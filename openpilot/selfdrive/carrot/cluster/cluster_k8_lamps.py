@@ -18,6 +18,8 @@ _LEFT_INDICATOR = ((-.235, -.497, .693), (-.275, -.496, .693), (-.315, -.495, .6
                    (-.355, -.491, .694), (-.395, -.487, .695))
 _LEFT_BRAKE_STRIP = ((-.071, -.492, .677), (-.257, -.492, .678), (-.405, -.480, .679))
 _SEQUENCE_STEP_SECONDS = 0.065
+_GROUND_GLOW_RIM = tuple((math.cos(i * math.tau / 40), math.sin(i * math.tau / 40)) for i in range(41))
+_GROUND_GLOW_FALLOFF = ((0.0, 1.0), (.27, .77), (.54, .39), (.78, .13), (1.0, 0.0))
 
 
 def _mirror(points: tuple[tuple[float, float, float], ...]) -> tuple[tuple[float, float, float], ...]:
@@ -46,6 +48,51 @@ class K8RearLampAnimation:
             elapsed = max(0.0, now - started_at)
             steps[side] = min(len(_LEFT_INDICATOR) - 1, 1 + int(elapsed / _SEQUENCE_STEP_SECONDS))
         return steps[0], steps[1], braking
+
+
+def _draw_ground_glow(vehicle: VehicleBox, z: float, center: tuple[float, float],
+                      radii: tuple[float, float], color: tuple[int, int, int], alpha: int) -> None:
+    center_x, center_y = center
+    radius_x, radius_y = radii
+
+    def vertex(direction: tuple[float, float], radius: float, opacity: float) -> None:
+        x = center_x + direction[0] * radius * radius_x
+        y = center_y + direction[1] * radius * radius_y
+        rl.rl_color4ub(*color, round(alpha * opacity))
+        rl.rl_vertex3f(vehicle.center.x + vehicle.right_x * x + vehicle.forward_x * y,
+                       vehicle.center.y + vehicle.right_y * x + vehicle.forward_y * y, z)
+
+    rl.rl_begin(rl.RL_TRIANGLES)
+    for (inner, inner_alpha), (outer, outer_alpha) in zip(_GROUND_GLOW_FALLOFF, _GROUND_GLOW_FALLOFF[1:]):
+        for current, following in zip(_GROUND_GLOW_RIM, _GROUND_GLOW_RIM[1:]):
+            vertex(current, inner, inner_alpha)
+            vertex(current, outer, outer_alpha)
+            vertex(following, outer, outer_alpha)
+            if inner:
+                vertex(current, inner, inner_alpha)
+                vertex(following, outer, outer_alpha)
+                vertex(following, inner, inner_alpha)
+    rl.rl_end()
+
+
+def draw_k8_ground_lights(vehicle: VehicleBox, levels: tuple[int, int, bool], road_z: float) -> None:
+    left, right, braking = levels
+    rear = -vehicle.length_m * .5
+    z = road_z + .011
+
+    # Let both translucent colors blend on the road and leave the depth buffer to the scene.
+    rl.rl_draw_render_batch_active()
+    rl.rl_disable_depth_mask()
+    try:
+        if braking:
+            _draw_ground_glow(vehicle, z, (0.0, rear + .42), (1.38, .80), (255, 51, 64), 144)
+        for side, step in ((-1, left), (1, right)):
+            if step:
+                _draw_ground_glow(vehicle, z, (side * vehicle.width_m * .51, rear + .40),
+                                  (.81, .79), (255, 157, 30), 119 + 9 * step)
+    finally:
+        rl.rl_draw_render_batch_active()
+        rl.rl_enable_depth_mask()
 
 
 def draw_k8_rear_lamps(renderer: ClusterUiRenderer, vehicle: VehicleBox, levels: tuple[int, int, bool]) -> None:

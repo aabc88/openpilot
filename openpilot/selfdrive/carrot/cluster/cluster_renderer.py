@@ -112,7 +112,7 @@ from cluster_scene import (
     glass_dome_sedan_geometry,
     vehicle_box_with_road_heading,
 )
-from cluster_k8_lamps import K8RearLampAnimation, draw_k8_rear_lamps
+from cluster_k8_lamps import K8RearLampAnimation, draw_k8_ground_lights, draw_k8_rear_lamps
 from cluster_k8_park_style import draw_k8_park_shadow, load_k8_park_shadow_texture
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, draw_surround_hud
@@ -4795,6 +4795,8 @@ class ClusterUiRenderer:
             and (not vehicle.source or vehicle.primary or vehicle.cut_in)
         )
         if use_model or self._uses_other_model(vehicle):  # EV6 HUD patch v3: realistic 3D cars
+            if surround and k8_ego and not vehicle.primary and not vehicle.cut_in and any(self._k8_rear_lamp_levels):
+                draw_k8_ground_lights(vehicle, self._k8_rear_lamp_levels, GROUND_Z_M)
             self._draw_vehicle_shadow(vehicle, soft=surround)
             self._draw_vehicle_model(vehicle)
             return

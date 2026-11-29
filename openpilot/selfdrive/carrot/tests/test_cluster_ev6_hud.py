@@ -162,6 +162,36 @@ def test_k8_lamps_reset_sequence_as_soon_as_raw_can_goes_dark():
   assert lamps.update((True, True, False), 10.26) == (1, 1, False)
 
 
+@pytest.mark.parametrize("surround,vehicle_changes,levels,expected", (
+  (True, {}, (0, 1, True), ["glow", "shadow", "model"]),
+  (False, {}, (0, 1, True), ["shadow", "model"]),
+  (True, {}, (0, 0, False), ["shadow", "model"]),
+  (True, {"model_name": "cybertruck"}, (0, 1, True), ["shadow", "model"]),
+  (True, {"source": "radarState"}, (0, 1, True), ["marker"]),
+))
+def test_k8_ground_lights_are_drawn_under_the_ego_model_only_in_surround(monkeypatch, surround, vehicle_changes, levels, expected):
+  state = replace(standby_state(), onroad=True, gear_text="D", car_fingerprint="KIA_K8_HEV_1ST_GEN")
+  ego = cluster_scene.build_cluster_scene(state).vehicles[0]
+  vehicle = replace(ego, **vehicle_changes)
+  renderer = ClusterUiRenderer()
+  renderer._k8_vehicle_model = object()
+  renderer._vehicle_model = object()
+  renderer._k8_rear_lamp_levels = levels
+  calls = []
+
+  def record_ground_lights(box, lamp_levels, road_z):
+    assert (box, lamp_levels, road_z) == (ego, levels, renderer_module.GROUND_Z_M)
+    calls.append("glow")
+
+  monkeypatch.setattr(renderer_module, "draw_k8_ground_lights", record_ground_lights)
+  monkeypatch.setattr(renderer, "_draw_vehicle_shadow", lambda *_, **__: calls.append("shadow"))
+  monkeypatch.setattr(renderer, "_draw_vehicle_model", lambda *_: calls.append("model"))
+  monkeypatch.setattr(renderer, "_draw_vehicle_marker", lambda *_, **__: calls.append("marker"))
+
+  renderer._draw_vehicle(vehicle, surround=surround)
+  assert calls == expected
+
+
 @pytest.mark.parametrize("bend", (-1, 0, 1))
 def test_surround_car_heading_follows_each_part_of_a_curve(bend):
   def lateral(forward_m):
