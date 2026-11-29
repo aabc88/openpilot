@@ -103,6 +103,7 @@ from cluster_scene import (
     MeshStrip,
     RADAR_STATIC_OBJECT_SPEED_KPH,
     RadarPointMarker,
+    SURROUND_DRIVING_CAMERA,
     Vec3,
     VehicleBox,
     build_cluster_scene,
@@ -112,8 +113,9 @@ from cluster_scene import (
     vehicle_box_with_road_heading,
 )
 from cluster_k8_lamps import K8RearLampAnimation, draw_k8_rear_lamps
+from cluster_k8_park_style import draw_k8_park_shadow, load_k8_park_shadow_texture
 from cluster_system_monitor import SystemStats, SystemStatsSampler
-from cluster_surround_hud import draw_surround_hud
+from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, draw_surround_hud
 from cluster_vehicle_models import K8_EGO_SCALE, ego_model_name
 from cluster_utils import blink_visible, clamp
 
@@ -1064,6 +1066,7 @@ EV6_PARK_COLORS_LIGHT = {"bg_top": (246, 247, 249), "bg_bot": (222, 225, 230), "
                          "card": (255, 255, 255), "line": (214, 218, 224), "accent": (0, 122, 255)}
 EV6_PARK_COLORS_DARK = {"bg_top": (30, 33, 38), "bg_bot": (10, 11, 13), "text": (236, 238, 241), "muted": (140, 146, 155),
                         "card": (30, 33, 38), "line": (54, 58, 65), "accent": (80, 160, 255)}
+K8_PARK_COLORS_LIGHT = {**EV6_PARK_COLORS_LIGHT, "muted": SURROUND_LIGHT_MUTED_TEXT}
 
 # EV6 HUD patch v15: reverse screen (gear R). Kia EV6: wheelbase 2.90 m, steer ratio 16 (opendbc CarSpecs),
 # rear axle 1.44 m and rear bumper 2.34 m behind the body centre.
@@ -1313,6 +1316,7 @@ class ClusterUiRenderer:
         self._other_vehicle_names: list[str] = []
         self._park_model_texture = None
         self._park_model_key = None
+        self._k8_park_shadow_texture = None
         self._ev6_reverse_sprite = None
         self._ev6_reverse_sprite_key = None
         self._k8_reverse_png_missing = False
@@ -1983,6 +1987,8 @@ class ClusterUiRenderer:
         textures = list(self._ev6_park_textures or ())
         if self._park_model_texture is not None:
             textures.append(self._park_model_texture)
+        if self._k8_park_shadow_texture is not None:
+            textures.append(self._k8_park_shadow_texture)
         if self._ev6_reverse_sprite:
             textures.append(self._ev6_reverse_sprite[0])
         self._ev6_reverse_sprite = None
@@ -1993,6 +1999,7 @@ class ClusterUiRenderer:
         self._ev6_park_retry_t = 0.0
         self._park_model_texture = None
         self._park_model_key = None
+        self._k8_park_shadow_texture = None
         self._park_model_retry_t = 0.0
         failure = None
         for texture in textures:
@@ -2159,6 +2166,11 @@ class ClusterUiRenderer:
                 rl.unload_texture(park_surface)
             if park_model is not None:
                 rl.unload_model(park_model)
+        if self._window_open and self._park_model_key == "k8" and self._k8_park_shadow_texture is None:
+            try:
+                self._k8_park_shadow_texture = load_k8_park_shadow_texture()
+            except (ImportError, OSError, RuntimeError) as exc:
+                print(f"K8 parking shadow unavailable: {exc}", flush=True)
 
     @staticmethod
     def _set_park_texture_filter(texture) -> None:
@@ -2318,16 +2330,35 @@ class ClusterUiRenderer:
             return f"{minutes // 60}시간 {minutes % 60:02d}분" if minutes >= 60 else f"{minutes}분"
         return f"{minutes // 60}h {minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
 
+    def _draw_k8_park_background(self, theme: ClusterTheme) -> None:
+        view = SURROUND_DRIVING_CAMERA
+        camera = rl.Camera3D(vec3(view.position), vec3(view.target), rl.Vector3(0.0, 0.0, 1.0),
+                             view.fovy_deg, rl.CameraProjection.CAMERA_PERSPECTIVE)
+        rl.clear_background(rl_color(theme.bg))
+        rl.begin_mode_3d(camera)
+        try:
+            self._draw_ground(theme)
+        finally:
+            rl.end_mode_3d()
+
     def _ev6_draw_park_screen(self, state: ClusterUiState) -> None:
         theme = self._current_theme()
         korean = self.language == CLUSTER_LANGUAGE_KO
+        name = ego_model_name(state.car_fingerprint)
+        k8 = name == "k8"
         colors = EV6_PARK_COLORS_DARK if theme.is_dark else EV6_PARK_COLORS_LIGHT
-        rl.clear_background(rl_color(colors["bg_bot"]))
+        if k8:
+            self._draw_k8_park_background(SURROUND_DARK_THEME if theme.is_dark else SURROUND_LIGHT_THEME)
+            if not theme.is_dark:
+                colors = K8_PARK_COLORS_LIGHT
+        else:
+            rl.clear_background(rl_color(colors["bg_bot"]))
         rl.rl_push_matrix()
         rl.rl_scalef(self.width / DESIGN_WIDTH, self.height / DESIGN_HEIGHT, 1.0)
         try:
-            rl.draw_rectangle_gradient_v(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT, rl_color(colors["bg_top"]),
-                                         rl_color(colors["bg_bot"]))
+            if not k8:
+                rl.draw_rectangle_gradient_v(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT, rl_color(colors["bg_top"]),
+                                             rl_color(colors["bg_bot"]))
 
             def text(value, x, y, size, color, anchor="left"):
                 self._draw_text(value, x, y, size, colors[color], anchor)
@@ -2354,22 +2385,24 @@ class ClusterUiRenderer:
 
             # centre: car photo on a soft floor shadow
             car_cx, car_bottom, car_h = 790.0, 412.0, 350.0
-            for i in range(12):
-                k = 1.0 - i * 0.045
-                rl.draw_ellipse(int(car_cx), int(car_bottom - 10), int(330 * k), int(30 * k),
-                                rl.Color(0, 0, 0, 8 if theme.is_dark else 7))
+            if not k8:
+                for i in range(12):
+                    k = 1.0 - i * 0.045
+                    rl.draw_ellipse(int(car_cx), int(car_bottom - 10), int(330 * k), int(30 * k),
+                                    rl.Color(0, 0, 0, 8 if theme.is_dark else 7))
             texture = self._park_model_texture
-            name = ego_model_name(state.car_fingerprint)
             if name == "ev6":
                 texture = self._ev6_park_car_texture(theme.is_dark) or texture
-            elif name == "k8" and self._park_model_key != "k8":
+            elif k8 and self._park_model_key != "k8":
                 texture = None
             if texture is not None:
                 source = rl.Rectangle(0, 0, texture.width, texture.height)
                 car_w = car_h * source.width / max(1, abs(source.height))
-                if name == "k8" and car_w > 700.0:
+                if k8 and car_w > 700.0:
                     car_h *= 700.0 / car_w
                     car_w = 700.0
+                if k8 and self._k8_park_shadow_texture is not None:
+                    draw_k8_park_shadow(self._k8_park_shadow_texture)
                 rl.draw_texture_pro(texture, source,
                                     rl.Rectangle(car_cx - car_w / 2, car_bottom - car_h, car_w, car_h),
                                     rl.Vector2(0, 0), 0.0, rl.WHITE)

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 _LEFT = 60.0
 _RIGHT = DESIGN_WIDTH - 64.0
+SURROUND_LIGHT_MUTED_TEXT = (55, 60, 64)
 
 
 def draw_surround_hud(
@@ -26,7 +27,7 @@ def draw_surround_hud(
     """Draw the surround driving readouts in the renderer's HUD coordinates."""
     korean = renderer.language == CLUSTER_LANGUAGE_KO
     text = (242, 243, 245) if theme.is_dark else (31, 34, 37)
-    muted = (194, 198, 205) if theme.is_dark else (55, 60, 64)
+    muted = (194, 198, 205) if theme.is_dark else SURROUND_LIGHT_MUTED_TEXT
     assist = (136, 211, 222) if theme.is_dark else (33, 77, 87)
     draw = renderer._draw_text
     measure = renderer._measure_text

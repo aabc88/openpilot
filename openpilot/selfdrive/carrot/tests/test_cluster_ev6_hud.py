@@ -252,16 +252,20 @@ def test_k8_park_prepares_the_3d_model(monkeypatch, gear, expected):
 
 def test_k8_park_caches_its_own_preview_if_its_mesh_failed(monkeypatch):
   renderer = ClusterUiRenderer()
+  renderer._window_open = True
   renderer._park_vehicle_model = object()
   attempts = []
   fallback = object()
+  shadow = object()
   loaded = []
+  shadow_uploads = []
 
   def load_preview(path, *, mipmaps):
     loaded.append((path, mipmaps))
     return fallback
 
   monkeypatch.setattr(renderer, "_load_k8_gear_texture", load_preview)
+  monkeypatch.setattr(renderer_module, "load_k8_park_shadow_texture", lambda: shadow_uploads.append(shadow) or shadow)
   monkeypatch.setattr(renderer_module.rl, "load_model", lambda path: attempts.append(path))
   monkeypatch.setattr(renderer_module.rl, "load_render_texture", lambda *_: pytest.fail("Wrong vehicle would render"))
   state = replace(standby_state(), onroad=True, gear_text="P", car_fingerprint="KIA_K8_HEV_1ST_GEN")
@@ -272,6 +276,8 @@ def test_k8_park_caches_its_own_preview_if_its_mesh_failed(monkeypatch):
   assert renderer._park_model_key == "k8"
   assert attempts == [str(renderer_module.K8_PARK_MODEL_PATH)]
   assert loaded == [(renderer_module.K8_PARK_PREVIEW_PATH, False)]
+  assert renderer._k8_park_shadow_texture is shadow
+  assert shadow_uploads == [shadow]
 
 
 def test_obj_texture_coordinates_are_loaded_in_face_order(monkeypatch, tmp_path):
@@ -375,7 +381,8 @@ def test_park_texture_cleanup_releases_all_handles_and_can_repeat(monkeypatch, i
   renderer = ClusterUiRenderer()
   renderer._ev6_park_textures = ["light", "dark"]
   renderer._park_model_texture = "model"
-  renderer._park_model_key = "ioniq5"
+  renderer._park_model_key = "k8"
+  renderer._k8_park_shadow_texture = "shadow"
   renderer._ev6_reverse_sprite = ("reverse", (0, 0, 1, 1))
   renderer._ev6_reverse_sprite_key = ("ioniq5", 1920, 462)
   renderer._park_model_retry_t = 1000.0
@@ -392,13 +399,14 @@ def test_park_texture_cleanup_releases_all_handles_and_can_repeat(monkeypatch, i
       renderer._close_park_textures()
   else:
     renderer._close_park_textures()
-  assert unloaded == ["light", "dark", "model", "reverse"]
+  assert unloaded == ["light", "dark", "model", "shadow", "reverse"]
   assert renderer._ev6_park_textures is None
   assert renderer._park_model_texture is None and renderer._park_model_key is None
+  assert renderer._k8_park_shadow_texture is None
   assert renderer._ev6_reverse_sprite is None and renderer._ev6_reverse_sprite_key is None
   assert renderer._park_model_retry_t == renderer._ev6_park_retry_t == 0.0
   renderer._close_park_textures()
-  assert unloaded == ["light", "dark", "model", "reverse"]
+  assert unloaded == ["light", "dark", "model", "shadow", "reverse"]
 
 
 def test_normal_renderer_close_clears_park_handles_before_window(monkeypatch):
