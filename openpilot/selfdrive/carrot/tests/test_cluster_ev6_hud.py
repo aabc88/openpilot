@@ -127,10 +127,11 @@ def test_surround_uses_the_live_scene_and_a_short_model_path():
   assert not cluster_scene.build_cluster_scene(replace(state, model_path=()), surround=True).planned_path
 
 
-def test_surround_preserves_an_explicit_road_camera_selection():
-  renderer = ClusterUiRenderer(screen_mode=CLUSTER_SCREEN_MODE_SURROUND)
+@pytest.mark.parametrize("screen_mode", (8, 9, "9"))
+def test_surround_preserves_an_explicit_road_camera_selection(screen_mode):
+  renderer = ClusterUiRenderer(screen_mode=screen_mode)
   state = replace(standby_state(), onroad=True, gear_text="D")
-  assert renderer._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
+  assert renderer._effective_screen_mode(state) == 8
   assert renderer._effective_screen_mode(replace(state, camera_view_mode=CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA)) != CLUSTER_SCREEN_MODE_SURROUND
 
 

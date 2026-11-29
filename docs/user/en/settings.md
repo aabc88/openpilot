@@ -403,7 +403,7 @@ P/R car images follow the detected supported vehicle, falling back to EV6. Rever
 - `5` always shows the driving report.
 - `6` shows external navigation fullscreen.
 - `7` keeps the driving view on the left and the grayscale Nav model map on the right. It preserves the camera/3D view, speed, steering information and alerts while reusing the shared map image. Missing route, GPS, or map data produces a black image or waiting message. The display refreshes at most twice per second; this setting does not select the driving model.
-- `9` selects the Surround driving view. In 3D views, the road and surrounding vehicles fill the screen, with current, set, and limit speeds and driving status along the edges. Road-camera view uses the default layout. Onroad P/R prioritizes the parking and reverse screens.
+- `8` selects the Surround driving view. A previously saved `9` also selects Surround. In 3D views, the road and surrounding vehicles fill the screen, with current, set, and limit speeds and driving status along the edges. Road-camera view uses the default layout. Onroad P/R prioritizes the parking and reverse screens.
 
 Use `ClusterHudTheme` to select the Surround appearance. `2` (Light) selects the day view and `1` (Dark) selects the night view. `0` (Auto) uses the day view from 06:00 until 18:00 device local time and the night view at other times. Changes apply while the HUD is running.
 
