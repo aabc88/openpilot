@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+import pyray as rl
+
+from cluster_scene import Vec3, VehicleBox
+
+if TYPE_CHECKING:
+    from cluster_renderer import ClusterUiRenderer
+
+
+# K8 mesh coordinates for the bent brake lamp and horizontal indicator.
+_LEFT_BRAKE_TIP = ((-.403, -.479, .678), (-.420, -.471, .643),
+                   (-.435, -.463, .606), (-.449, -.459, .568))
+_LEFT_INDICATOR = ((-.235, -.497, .693), (-.275, -.496, .693), (-.315, -.495, .694),
+                   (-.355, -.491, .694), (-.395, -.487, .695))
+_LEFT_BRAKE_STRIP = ((-.071, -.492, .677), (-.257, -.492, .678), (-.405, -.480, .679))
+_SEQUENCE_STEP_SECONDS = 0.065
+
+
+def _mirror(points: tuple[tuple[float, float, float], ...]) -> tuple[tuple[float, float, float], ...]:
+    return tuple((-x, y, z) for x, y, z in points)
+
+
+_BRAKE_TIPS = (_LEFT_BRAKE_TIP, _mirror(_LEFT_BRAKE_TIP))
+_INDICATORS = (_LEFT_INDICATOR, _mirror(_LEFT_INDICATOR))
+_BRAKE_STRIPS = (_LEFT_BRAKE_STRIP, _mirror(_LEFT_BRAKE_STRIP))
+
+
+class K8RearLampAnimation:
+    def __init__(self) -> None:
+        self._started_at: list[float | None] = [None, None]
+
+    def update(self, lamps: tuple[bool, bool, bool] | None, now: float) -> tuple[int, int, bool]:
+        left, right, braking = lamps or (False, False, False)
+        steps = [0, 0]
+        for side, active in enumerate((left, right)):
+            if not active:
+                self._started_at[side] = None
+                continue
+            started_at = self._started_at[side]
+            if started_at is None:
+                started_at = self._started_at[side] = now
+            elapsed = max(0.0, now - started_at)
+            steps[side] = min(len(_LEFT_INDICATOR) - 1, 1 + int(elapsed / _SEQUENCE_STEP_SECONDS))
+        return steps[0], steps[1], braking
+
+
+def draw_k8_rear_lamps(renderer: ClusterUiRenderer, vehicle: VehicleBox, levels: tuple[int, int, bool]) -> None:
+    left, right, braking = levels
+    yaw = math.atan2(-vehicle.forward_x, vehicle.forward_y)
+    cosine, sine = math.cos(yaw), math.sin(yaw)
+
+    def world(x: float, y: float, z: float) -> Vec3:
+        lateral, forward = x * vehicle.width_m, y * vehicle.length_m
+        return Vec3(vehicle.center.x + cosine * lateral - sine * forward,
+                    vehicle.center.y + sine * lateral + cosine * forward,
+                    0.035 + z * vehicle.height_m)
+
+    def draw_strip(points: tuple[tuple[float, float, float], ...], width_x: float, width_z: float,
+                   color: tuple[int, int, int, int], depth: float = 0.0) -> None:
+        for (x1, y1, z1), (x2, y2, z2) in zip(points, points[1:]):
+            renderer._draw_quad(
+                world(x1 - width_x, y1 + depth, z1 - width_z), world(x2 - width_x, y2 + depth, z2 - width_z),
+                world(x2 + width_x, y2 + depth, z2 + width_z), world(x1 + width_x, y1 + depth, z1 + width_z), color,
+            )
+
+    # The mirrored strips have opposite winding. Flush while culling is disabled.
+    rl.rl_draw_render_batch_active()
+    rl.rl_disable_backface_culling()
+    try:
+        if braking:
+            for strip in _BRAKE_STRIPS:
+                draw_strip(strip, 0.0, .026, (255, 23, 38, 55), .001)
+                draw_strip(strip, 0.0, .014, (255, 40, 49, 242))
+                draw_strip(strip, 0.0, .0065, (255, 114, 118, 255), -.001)
+            for tip in _BRAKE_TIPS:
+                draw_strip(tip, .027, 0.0, (255, 26, 39, 100), .001)
+                draw_strip(tip, .016, 0.0, (255, 75, 78, 247), -.001)
+        for step, indicator in zip((left, right), _INDICATORS, strict=True):
+            if step:
+                bar = indicator[:step + 1]
+                draw_strip(bar, 0.0, .030, (255, 139, 13, 85), .001)
+                draw_strip(bar, 0.0, .016, (255, 162, 22, 255))
+                draw_strip(bar, 0.0, .007, (255, 223, 124, 255), -.001)
+    finally:
+        rl.rl_draw_render_batch_active()
+        rl.rl_enable_backface_culling()

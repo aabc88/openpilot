@@ -9,6 +9,7 @@ from opendbc.car import Bus, create_button_events, structs, DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.k8_lamps import K8_STOP_LAMP_MSG, read_k8_rear_lamps
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import DISTANCE_SCALE as SECTION_DISTANCE_SCALE, SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
@@ -1536,6 +1537,12 @@ class CarState(CarStateBase):
       ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, left_blinker_lamp, right_blinker_lamp)
       ret.blinkerLamp = 1 if left_blinker_lamp else 2 if right_blinker_lamp else 0
 
+    if self.CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
+      rear_lamps = read_k8_rear_lamps(cp)
+      if rear_lamps is not None:
+        ret.rearLamps.available = True
+        ret.rearLamps.leftTurn, ret.rearLamps.rightTurn, ret.rearLamps.brake = rear_lamps
+
     if self.CP.enableBsm:
       if self.cp_bsm is None:
         if 442 in cp.seen_addresses:
@@ -1767,6 +1774,8 @@ class CarState(CarStateBase):
     msgs = ([(CANFD_HDA_INFO_MSG, math.nan), (CANFD_NAVI_PROFILE_MSG, math.nan)] if wrapped_navi else
             [("NEW_MSG_4B4", math.nan), ("NEW_MSG_4B9", math.nan), ("NEW_MSG_4BE", math.nan)])
     alt_msgs = [(CANFD_NAVI_STATUS_MSG, math.nan)] if wrapped_navi else []
+    if CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
+      msgs.append((K8_STOP_LAMP_MSG, math.nan))
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       # TODO: this can be removed once we add dynamic support to vl_all
       msgs += [

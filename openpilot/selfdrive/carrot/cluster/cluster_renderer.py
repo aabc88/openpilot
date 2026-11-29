@@ -111,6 +111,7 @@ from cluster_scene import (
     glass_dome_sedan_geometry,
     vehicle_box_with_road_heading,
 )
+from cluster_k8_lamps import K8RearLampAnimation, draw_k8_rear_lamps
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_surround_hud import draw_surround_hud
 from cluster_vehicle_models import K8_EGO_SCALE, ego_model_name
@@ -1351,6 +1352,8 @@ class ClusterUiRenderer:
         self._left_turn_signal_started_at: float | None = None
         self._right_turn_signal_started_at: float | None = None
         self._hazard_signal_started_at: float | None = None
+        self._k8_rear_lamp_animation = K8RearLampAnimation()
+        self._k8_rear_lamp_levels: tuple[int, int, bool] = (0, 0, False)
         self._lane_highlight_side: str | None = None
         self._lane_highlight_started_at: float | None = None
         self._triangle_strip_point_cache: OrderedDict[
@@ -1888,6 +1891,15 @@ class ClusterUiRenderer:
 
     def render(self, state: ClusterUiState, signal_lights: tuple[bool, bool] | None = None) -> None:
         """Draw one frame into the currently active raylib render target."""
+        show_rear_lamps = (
+            state.onroad and ego_model_name(state.car_fingerprint) == "k8"
+            and self.screen_mode in (CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_SURROUND)
+            and not cluster_camera_view_is_road_camera(state.camera_view_mode)
+            and (state.gear_text or "").strip().upper() not in ("P", "R")
+        )
+        self._k8_rear_lamp_levels = self._k8_rear_lamp_animation.update(
+            state.rear_lamps if show_rear_lamps else None, time.monotonic(),
+        )
         surround = False
         if self._ev6_park_screen_active(state):  # EV6 HUD patch v13: parked screen replaces the road view in P
             self._ev6_draw_park_screen(state)
@@ -5005,6 +5017,8 @@ class ClusterUiRenderer:
             rl.draw_model_ex(model, position, rotation_axis, yaw_deg, scale, tint)
         finally:
             rl.rl_enable_backface_culling()
+        if k8_ego and any(self._k8_rear_lamp_levels):
+            draw_k8_rear_lamps(self, vehicle, self._k8_rear_lamp_levels)
 
     def _draw_vehicle_badges(
         self,

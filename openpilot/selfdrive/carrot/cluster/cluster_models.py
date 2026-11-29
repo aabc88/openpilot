@@ -512,6 +512,7 @@ class ClusterUiState:
     recorded_cutin_active: bool = False
     recorded_cutin_sound: bool = False
     alert: ClusterAlert | None = None
+    rear_lamps: tuple[bool, bool, bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -300,6 +300,14 @@ struct CarState {
   naviRoundabout @117 :Bool; # stock cluster 0x162 SIGNS=24 rose in the last 20 s and below 60 km/h (RoundaboutLaneChangeHold): no Kick or auto lane change
   paddleStopActive @118 :Bool; # joongyu01: card still owns a paddle stop (slowing or handed to a light); the + paddle clears it
   naviMotorway @119 :Bool; # joongyu01: fresh stock HDA 0x4A3 LinkClass 1 (motorway); road-class fallback when carrotNavi cannot say
+  rearLamps @120 :RearLamps;
+
+  struct RearLamps {
+    available @0 :Bool; # at least one fresh CAN lamp source is available
+    leftTurn @1 :Bool; # current physical phase, no hold
+    rightTurn @2 :Bool;
+    brake @3 :Bool; # dedicated stop-lamp signal, not a deceleration estimate
+  }
 
   struct TeslaTrafficControl {
     available @0 :Bool;

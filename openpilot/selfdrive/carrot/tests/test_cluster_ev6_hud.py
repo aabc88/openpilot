@@ -13,10 +13,11 @@ sys.path.insert(0, str(CLUSTER))
 import cluster_renderer as renderer_module
 import cluster_scene
 from cluster_config import CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA, CLUSTER_SCREEN_MODE_SURROUND
+from cluster_k8_lamps import K8RearLampAnimation
 from cluster_live import standby_state
 from cluster_models import DetectedVehicle, LaneMarking, ModelPathPoint
 from cluster_renderer import ClusterUiRenderer
-from cluster_route_replay import RouteLogParser, frame_to_state
+from cluster_route_replay import RouteLogParser, blend_frames, frame_to_state
 from cluster_vehicle_models import EGO_MODEL_FINGERPRINTS, K8_EGO_SCALE, ego_model_name
 
 
@@ -133,6 +134,32 @@ def test_surround_preserves_an_explicit_road_camera_selection(screen_mode):
   state = replace(standby_state(), onroad=True, gear_text="D")
   assert renderer._effective_screen_mode(state) == 8
   assert renderer._effective_screen_mode(replace(state, camera_view_mode=CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA)) != CLUSTER_SCREEN_MODE_SURROUND
+
+
+def test_rear_lamps_follow_raw_states_without_using_held_signals():
+  replay = RouteLogParser(recompute_cutins=False)
+  replay.car_fingerprint = "KIA_K8_HEV_1ST_GEN"
+  state = SimpleNamespace(canValid=True, leftBlinker=True, rightBlinker=False, brakeLights=True)
+  first = replay._frame_from_car_state(state, 1.0)
+  assert frame_to_state(first).rear_lamps is None
+
+  state.rearLamps = SimpleNamespace(available=True, leftTurn=False, rightTurn=True, brake=False)
+  second = replay._frame_from_car_state(state, 2.0)
+  assert frame_to_state(second).rear_lamps == (False, True, False)
+  assert blend_frames(first, second, 0.9).rear_lamps is None
+  assert blend_frames(first, second, 1.0).rear_lamps == (False, True, False)
+
+  state.canValid = False
+  assert frame_to_state(replay._frame_from_car_state(state, 3.0)).rear_lamps is None
+
+
+def test_k8_lamps_reset_sequence_as_soon_as_raw_can_goes_dark():
+  lamps = K8RearLampAnimation()
+  assert lamps.update((True, True, True), 10.0) == (1, 1, True)
+  assert lamps.update((True, True, True), 10.22) == (4, 4, True)
+  assert lamps.update((False, True, True), 10.23) == (0, 4, True)
+  assert lamps.update(None, 10.24) == (0, 0, False)
+  assert lamps.update((True, True, False), 10.26) == (1, 1, False)
 
 
 @pytest.mark.parametrize("bend", (-1, 0, 1))
