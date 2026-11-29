@@ -4798,7 +4798,7 @@ class ClusterUiRenderer:
             if surround and k8_ego and not vehicle.primary and not vehicle.cut_in and any(self._k8_rear_lamp_levels):
                 draw_k8_ground_lights(vehicle, self._k8_rear_lamp_levels, GROUND_Z_M)
             self._draw_vehicle_shadow(vehicle, soft=surround)
-            self._draw_vehicle_model(vehicle)
+            self._draw_vehicle_model(vehicle, surround=surround)
             return
         if vehicle.source and (source_marker or (not vehicle.primary and not vehicle.cut_in)):
             self._draw_vehicle_marker(vehicle, surround=surround)
@@ -4992,7 +4992,7 @@ class ClusterUiRenderer:
             (0, 0, 0, alpha),
         )
 
-    def _draw_vehicle_model(self, vehicle: VehicleBox) -> None:
+    def _draw_vehicle_model(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
         is_ego = not vehicle.source and not vehicle.primary and not vehicle.cut_in
         k8_ego = is_ego and vehicle.model_name == "k8" and self._k8_vehicle_model is not None
         model = self._k8_vehicle_model if k8_ego else self._vehicle_model
@@ -5053,7 +5053,7 @@ class ClusterUiRenderer:
         finally:
             rl.rl_enable_backface_culling()
         if k8_ego and any(self._k8_rear_lamp_levels):
-            draw_k8_rear_lamps(self, vehicle, self._k8_rear_lamp_levels)
+            draw_k8_rear_lamps(self, vehicle, self._k8_rear_lamp_levels, surround=surround)
 
     def _draw_vehicle_badges(
         self,

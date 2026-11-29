@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import TYPE_CHECKING
 
 import pyray as rl
 
-from cluster_config import AMBER, DESIGN_WIDTH, MAX_SPEED_KPH, RED, WHITE, ClusterTheme
+from cluster_config import (
+    AMBER, DESIGN_WIDTH, MAX_SPEED_KPH, RED, TURN_SIGNAL_BLINK_ON_SECONDS, TURN_SIGNAL_BLINK_PERIOD_SECONDS,
+    WHITE, ClusterTheme,
+)
 from cluster_display import CLUSTER_LANGUAGE_KO, display_speed, format_radar_distance, speed_unit
 from cluster_models import ClusterUiState
+from cluster_utils import blend_color, smoothstep
+from cluster_vehicle_models import ego_model_name
 
 if TYPE_CHECKING:
     from cluster_renderer import ClusterUiRenderer
@@ -15,7 +21,27 @@ if TYPE_CHECKING:
 
 _LEFT = 60.0
 _RIGHT = DESIGN_WIDTH - 64.0
+_RAW_TURN_CUE_SWEEP_SECONDS = 0.35
 SURROUND_LIGHT_MUTED_TEXT = (55, 60, 64)
+
+
+def _draw_turn_cue(direction: int, progress: float, dark: bool) -> None:
+    center_x = DESIGN_WIDTH / 2.0 + direction * 200.0
+    center_y = 350.0
+    muted, highlighted = ((156, 108, 55), (246, 194, 122)) if dark else ((125, 85, 48), (82, 41, 12))
+    for index in range(3):
+        # Emphasize the chevrons from the center of the display outward.
+        weight = smoothstep(1.0 - abs(index - progress * 2.0))
+        color = rl.Color(*blend_color(muted, highlighted, weight), 255)
+        x = center_x + direction * (index - 1) * 19.0
+        top = rl.Vector2(x - direction * 5.5, center_y - 9.0)
+        point = rl.Vector2(x + direction * 5.5, center_y)
+        bottom = rl.Vector2(top.x, center_y + 9.0)
+        width = 3.6 + 1.7 * weight
+        rl.draw_line_ex(top, point, width, color)
+        rl.draw_line_ex(point, bottom, width, color)
+        for joint in (top, point, bottom):
+            rl.draw_circle_v(joint, width * 0.5, color)
 
 
 def draw_surround_hud(
@@ -103,9 +129,24 @@ def draw_surround_hud(
             distance_x = _RIGHT - measure(unit, 24.0)[0] - 9.0
             draw(distance, distance_x, 388.0, 56.0, text, anchor="right")
 
-    lights = renderer._turn_signal_lights(state) if signal_lights is None else signal_lights
-    renderer._draw_turn_signal("left", lights[0])
-    renderer._draw_turn_signal("right", lights[1])
+    if state.rear_lamps is not None and ego_model_name(state.car_fingerprint) == "k8":
+        elapsed = renderer._k8_rear_lamp_animation.indicator_elapsed(time.monotonic())
+        sweep_seconds = _RAW_TURN_CUE_SWEEP_SECONDS
+    else:
+        lights = renderer._turn_signal_lights(state) if signal_lights is None else signal_lights
+        now = time.perf_counter()
+        hazard_start = renderer._hazard_signal_started_at
+        starts = (renderer._left_turn_signal_started_at, renderer._right_turn_signal_started_at)
+        if hazard_start is not None:
+            starts = (hazard_start, hazard_start)
+        elapsed = tuple(
+            (max(0.0, now - start) % TURN_SIGNAL_BLINK_PERIOD_SECONDS if start is not None else 0.0) if lit else None
+            for lit, start in zip(lights, starts, strict=True)
+        )
+        sweep_seconds = TURN_SIGNAL_BLINK_ON_SECONDS
+    for direction, age in zip((-1, 1), elapsed, strict=True):
+        if age is not None:
+            _draw_turn_cue(direction, min(1.0, age / sweep_seconds), theme.is_dark)
 
     # Keep existing slowdown and speed-camera cues in the lower left strip.
     rl.rl_push_matrix()

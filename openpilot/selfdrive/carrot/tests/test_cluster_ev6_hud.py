@@ -156,10 +156,16 @@ def test_rear_lamps_follow_raw_states_without_using_held_signals():
 def test_k8_lamps_reset_sequence_as_soon_as_raw_can_goes_dark():
   lamps = K8RearLampAnimation()
   assert lamps.update((True, True, True), 10.0) == (1, 1, True)
+  assert lamps.indicator_elapsed(10.0) == (0.0, 0.0)
   assert lamps.update((True, True, True), 10.22) == (4, 4, True)
   assert lamps.update((False, True, True), 10.23) == (0, 4, True)
+  left, right = lamps.indicator_elapsed(10.23)
+  assert left is None
+  assert right == pytest.approx(0.23)
   assert lamps.update(None, 10.24) == (0, 0, False)
+  assert lamps.indicator_elapsed(10.24) == (None, None)
   assert lamps.update((True, True, False), 10.26) == (1, 1, False)
+  assert lamps.indicator_elapsed(10.26) == (0.0, 0.0)
 
 
 @pytest.mark.parametrize("surround,vehicle_changes,levels,expected", (
@@ -185,7 +191,7 @@ def test_k8_ground_lights_are_drawn_under_the_ego_model_only_in_surround(monkeyp
 
   monkeypatch.setattr(renderer_module, "draw_k8_ground_lights", record_ground_lights)
   monkeypatch.setattr(renderer, "_draw_vehicle_shadow", lambda *_, **__: calls.append("shadow"))
-  monkeypatch.setattr(renderer, "_draw_vehicle_model", lambda *_: calls.append("model"))
+  monkeypatch.setattr(renderer, "_draw_vehicle_model", lambda *_, **__: calls.append("model"))
   monkeypatch.setattr(renderer, "_draw_vehicle_marker", lambda *_, **__: calls.append("marker"))
 
   renderer._draw_vehicle(vehicle, surround=surround)

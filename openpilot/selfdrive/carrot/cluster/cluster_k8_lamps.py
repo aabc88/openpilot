@@ -17,6 +17,11 @@ _LEFT_BRAKE_TIP = ((-.403, -.479, .678), (-.420, -.471, .643),
 _LEFT_INDICATOR = ((-.235, -.497, .693), (-.275, -.496, .693), (-.315, -.495, .694),
                    (-.355, -.491, .694), (-.395, -.487, .695))
 _LEFT_BRAKE_STRIP = ((-.071, -.492, .677), (-.257, -.492, .678), (-.405, -.480, .679))
+# Fit the repeaters to the rear-facing edge of the mirror housing and the lower bumper trim.
+_LEFT_MIRROR_REPEATER = ((-.475, .130, .765), (-.494, .126, .765), (-.513, .123, .765),
+                         (-.535, .124, .763), (-.551, .126, .759), (-.562, .132, .751))
+_LEFT_BUMPER_REPEATER = ((-.247, -.500, .283), (-.287, -.495, .283),
+                         (-.329, -.487, .283), (-.368, -.477, .285))
 _SEQUENCE_STEP_SECONDS = 0.065
 _GROUND_GLOW_RIM = tuple((math.cos(i * math.tau / 40), math.sin(i * math.tau / 40)) for i in range(41))
 _GROUND_GLOW_FALLOFF = ((0.0, 1.0), (.27, .77), (.54, .39), (.78, .13), (1.0, 0.0))
@@ -29,6 +34,10 @@ def _mirror(points: tuple[tuple[float, float, float], ...]) -> tuple[tuple[float
 _BRAKE_TIPS = (_LEFT_BRAKE_TIP, _mirror(_LEFT_BRAKE_TIP))
 _INDICATORS = (_LEFT_INDICATOR, _mirror(_LEFT_INDICATOR))
 _BRAKE_STRIPS = (_LEFT_BRAKE_STRIP, _mirror(_LEFT_BRAKE_STRIP))
+_REPEATERS = (
+    (_LEFT_MIRROR_REPEATER, _LEFT_BUMPER_REPEATER),
+    (_mirror(_LEFT_MIRROR_REPEATER), _mirror(_LEFT_BUMPER_REPEATER)),
+)
 
 
 class K8RearLampAnimation:
@@ -48,6 +57,11 @@ class K8RearLampAnimation:
             elapsed = max(0.0, now - started_at)
             steps[side] = min(len(_LEFT_INDICATOR) - 1, 1 + int(elapsed / _SEQUENCE_STEP_SECONDS))
         return steps[0], steps[1], braking
+
+    def indicator_elapsed(self, now: float) -> tuple[float | None, float | None]:
+        left, right = self._started_at
+        return (max(0.0, now - left) if left is not None else None,
+                max(0.0, now - right) if right is not None else None)
 
 
 def _draw_ground_glow(vehicle: VehicleBox, z: float, center: tuple[float, float],
@@ -95,7 +109,8 @@ def draw_k8_ground_lights(vehicle: VehicleBox, levels: tuple[int, int, bool], ro
         rl.rl_enable_depth_mask()
 
 
-def draw_k8_rear_lamps(renderer: ClusterUiRenderer, vehicle: VehicleBox, levels: tuple[int, int, bool]) -> None:
+def draw_k8_rear_lamps(renderer: ClusterUiRenderer, vehicle: VehicleBox, levels: tuple[int, int, bool], *,
+                      surround: bool = False) -> None:
     left, right, braking = levels
     yaw = math.atan2(-vehicle.forward_x, vehicle.forward_y)
     cosine, sine = math.cos(yaw), math.sin(yaw)
@@ -126,12 +141,17 @@ def draw_k8_rear_lamps(renderer: ClusterUiRenderer, vehicle: VehicleBox, levels:
             for tip in _BRAKE_TIPS:
                 draw_strip(tip, .027, 0.0, (255, 26, 39, 100), .001)
                 draw_strip(tip, .016, 0.0, (255, 75, 78, 247), -.001)
-        for step, indicator in zip((left, right), _INDICATORS, strict=True):
+        for step, indicator, repeaters in zip((left, right), _INDICATORS, _REPEATERS, strict=True):
             if step:
                 bar = indicator[:step + 1]
                 draw_strip(bar, 0.0, .030, (255, 139, 13, 85), .001)
                 draw_strip(bar, 0.0, .016, (255, 162, 22, 255))
                 draw_strip(bar, 0.0, .007, (255, 223, 124, 255), -.001)
+                if surround:
+                    for strip in repeaters:
+                        draw_strip(strip, 0.0, .020, (255, 144, 28, 93), .001)
+                        draw_strip(strip, 0.0, .011, (255, 170, 46, 255))
+                        draw_strip(strip, 0.0, .005, (255, 222, 136, 255), -.001)
     finally:
         rl.rl_draw_render_batch_active()
         rl.rl_enable_backface_culling()
