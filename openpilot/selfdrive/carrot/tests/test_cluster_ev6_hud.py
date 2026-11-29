@@ -128,6 +128,46 @@ def test_surround_uses_the_live_scene_and_a_short_model_path():
   assert not cluster_scene.build_cluster_scene(replace(state, model_path=()), surround=True).planned_path
 
 
+def test_surround_cues_only_run_in_the_onroad_driving_view(monkeypatch):
+  from openpilot.common import indicator_display
+
+  renderer = ClusterUiRenderer(screen_mode=CLUSTER_SCREEN_MODE_SURROUND)
+  calls = []
+  monkeypatch.setattr(renderer, "_lead_start_cue", SimpleNamespace(
+    update=lambda state, now, *, enabled: calls.append(("lead", enabled)) or (0.0 if enabled else None),
+  ))
+  monkeypatch.setattr(renderer._surround_blindspot_cue, "reset", lambda: calls.append(("bsd", False)))
+  for method in ("_ev6_draw_park_screen", "_ev6_draw_reverse_screen", "_render_world", "_draw_hud",
+                 "_draw_alert_overlay"):
+    monkeypatch.setattr(renderer, method, lambda *args, **kwargs: None)
+  monkeypatch.setattr(indicator_display, "draw", lambda *_: None)
+  driving = replace(standby_state(), onroad=True, gear_text="D")
+
+  for state in (driving, replace(driving, gear_text="P"), replace(driving, gear_text="R"),
+                replace(driving, gear_text="N"), replace(driving, onroad=False),
+                replace(driving, camera_view_mode=CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA)):
+    calls.clear()
+    renderer.render(state, signal_lights=(False, False))
+    active = state is driving
+    assert calls == ([("lead", True)] if active else [("lead", False), ("bsd", False)])
+    assert (renderer._surround_cue_frame_time is not None) == active
+    assert (renderer._lead_start_age is not None) == active
+
+  calls.clear()
+  renderer.screen_mode = renderer_module.CLUSTER_SCREEN_MODE_DEFAULT
+  renderer.render(driving, signal_lights=(False, False))
+  assert calls == [("lead", False), ("bsd", False)]
+
+
+def test_surround_amber_cue_replaces_only_its_own_default_blindspot_lane_tint():
+  driving = replace(standby_state(), onroad=True, gear_text="D", left_blindspot=True)
+  normal = cluster_scene.build_cluster_scene(driving)
+  surround = cluster_scene.build_cluster_scene(driving, surround=True)
+
+  assert any(strip.color[:3] == cluster_scene.RED for strip in normal.lane_markings)
+  assert all(strip.color[:3] != cluster_scene.RED for strip in surround.lane_markings)
+
+
 @pytest.mark.parametrize("screen_mode", (8, 9, "9"))
 def test_surround_preserves_an_explicit_road_camera_selection(screen_mode):
   renderer = ClusterUiRenderer(screen_mode=screen_mode)

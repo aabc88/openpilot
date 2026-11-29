@@ -3997,7 +3997,7 @@ def build_cluster_scene(
     lane_model_ms = 0.0
     lane_offset_ms = 0.0
     lane_collect_ms = 0.0
-    bsd_marking_offsets = bsd_lane_marking_offsets(state)
+    bsd_marking_offsets = () if surround else bsd_lane_marking_offsets(state)
     for marking in state.lanes:
         if not marking.visible:
             continue

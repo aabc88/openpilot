@@ -103,7 +103,7 @@ def draw_surround_hud(
         rl.draw_circle_v(rl.Vector2(_RIGHT - width - 15.0, 69.0), 4.5, rl.Color(*color, 255))
         draw(label, _RIGHT, 69.0, 27.0, color, anchor="right")
 
-    if state.left_blindspot or state.right_blindspot:
+    if state.blindspot_data_valid and (state.left_blindspot or state.right_blindspot):
         if state.left_blindspot and state.right_blindspot:
             label = "양쪽 사각지대" if korean else "Blind spots: both sides"
         elif state.left_blindspot:

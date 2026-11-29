@@ -114,6 +114,8 @@ from cluster_scene import (
 )
 from cluster_k8_lamps import K8RearLampAnimation, draw_k8_ground_lights, draw_k8_rear_lamps
 from cluster_k8_park_style import draw_k8_park_shadow, load_k8_park_shadow_texture
+from cluster_surround_blindspot import SurroundBlindSpotCue
+from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, draw_surround_hud
 from cluster_vehicle_models import K8_EGO_SCALE, ego_model_name
@@ -1358,6 +1360,10 @@ class ClusterUiRenderer:
         self._hazard_signal_started_at: float | None = None
         self._k8_rear_lamp_animation = K8RearLampAnimation()
         self._k8_rear_lamp_levels: tuple[int, int, bool] = (0, 0, False)
+        self._surround_blindspot_cue = SurroundBlindSpotCue()
+        self._surround_cue_frame_time: float | None = None
+        self._lead_start_cue = LeadStartCue()
+        self._lead_start_age: float | None = None
         self._lane_highlight_side: str | None = None
         self._lane_highlight_started_at: float | None = None
         self._triangle_strip_point_cache: OrderedDict[
@@ -1895,22 +1901,31 @@ class ClusterUiRenderer:
 
     def render(self, state: ClusterUiState, signal_lights: tuple[bool, bool] | None = None) -> None:
         """Draw one frame into the currently active raylib render target."""
+        now = time.monotonic()
+        gear = (state.gear_text or "").strip().upper()
         show_rear_lamps = (
             state.onroad and ego_model_name(state.car_fingerprint) == "k8"
             and self.screen_mode in (CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_SURROUND)
             and not cluster_camera_view_is_road_camera(state.camera_view_mode)
-            and (state.gear_text or "").strip().upper() not in ("P", "R")
+            and gear not in ("P", "R")
         )
         self._k8_rear_lamp_levels = self._k8_rear_lamp_animation.update(
-            state.rear_lamps if show_rear_lamps else None, time.monotonic(),
+            state.rear_lamps if show_rear_lamps else None, now,
         )
-        surround = False
-        if self._ev6_park_screen_active(state):  # EV6 HUD patch v13: parked screen replaces the road view in P
+        park_screen = self._ev6_park_screen_active(state)
+        reverse_screen = not park_screen and self._ev6_reverse_screen_active(state)
+        surround = not (park_screen or reverse_screen) and self._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
+        surround_drive = surround and state.onroad and gear in ("D", "B", "L", "1", "2", "3", "4", "5", "6", "7", "8")
+        self._surround_cue_frame_time = now if surround_drive else None
+        self._lead_start_age = self._lead_start_cue.update(state, now, enabled=surround_drive)
+        if not surround_drive:
+            self._surround_blindspot_cue.reset()
+
+        if park_screen:
             self._ev6_draw_park_screen(state)
-        elif self._ev6_reverse_screen_active(state):
+        elif reverse_screen:
             self._ev6_draw_reverse_screen(state)
         else:
-            surround = self._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
             if signal_lights is None:
                 signal_lights = self._turn_signal_lights(state)
             profile_stage = self._profile_start()
@@ -4443,6 +4458,8 @@ class ClusterUiRenderer:
         try:
             if surround_theme is not None or clean_ui_enabled():
                 self._draw_ground(surround_theme)
+            if surround_theme is not None and self._surround_cue_frame_time is not None:
+                self._surround_blindspot_cue.draw(scene, state, now=self._surround_cue_frame_time, ground_z=GROUND_Z_M)
             profile_stage = self._profile_start()
             for strip in scene.highlight_lanes:
                 self._draw_strip(strip)
@@ -4474,6 +4491,11 @@ class ClusterUiRenderer:
             self._profile_add("draw_scene.radar_points", profile_stage)
             profile_stage = self._profile_start()
             vehicles = scene.vehicles if surround_theme is None else self._surround_display_vehicles(scene.vehicles)
+            if surround_theme is not None and self._lead_start_age is not None and state.lead_start_sample is not None:
+                lead = next((vehicle for vehicle in vehicles
+                             if vehicle.primary and vehicle.model_key == state.lead_start_sample.track_id), None)
+                if lead is not None:
+                    draw_lead_start_glow(lead, GROUND_Z_M, self._lead_start_age)
             for vehicle in vehicles:
                 self._draw_vehicle(vehicle, surround=surround_theme is not None)
             self._profile_add("draw_scene.vehicles", profile_stage)
@@ -5338,6 +5360,8 @@ class ClusterUiRenderer:
                 return
             if screen_mode == CLUSTER_SCREEN_MODE_SURROUND:
                 draw_surround_hud(self, state, self._current_theme(), signal_lights)
+                if self._lead_start_age is not None:
+                    draw_lead_start_badge(self, self._lead_start_age)
                 return
             navi_debug_active = state.navi_debug is not None
             navi_live_active = (

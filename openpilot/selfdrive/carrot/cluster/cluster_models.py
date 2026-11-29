@@ -363,6 +363,14 @@ class ClusterAlert:
 
 
 @dataclass(frozen=True, slots=True)
+class LeadStartSample:
+    track_id: int
+    time_s: float
+    distance_m: float
+    relative_speed_mps: float
+
+
+@dataclass(frozen=True, slots=True)
 class ClusterUiState:
     speed_kph: float
     accel_mps2: float
@@ -513,6 +521,8 @@ class ClusterUiState:
     recorded_cutin_sound: bool = False
     alert: ClusterAlert | None = None
     rear_lamps: tuple[bool, bool, bool] | None = None
+    lead_start_sample: LeadStartSample | None = None
+    blindspot_data_valid: bool = True
 
 
 @dataclass(frozen=True, slots=True)
