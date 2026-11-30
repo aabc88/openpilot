@@ -21,6 +21,7 @@ from . import (
   setting_profiles,
   ssh_keys,
   static,
+  stock_navi_probe,
   stream,
   support_terminal,
   system,
@@ -58,6 +59,7 @@ def register_all(app: web.Application) -> None:
   system.register(app)
   terminal.register(app)
   dashcam.register(app)
+  stock_navi_probe.register(app)
   egpu_model.register(app)
   screenrecord.register(app)
   tools.register(app)
