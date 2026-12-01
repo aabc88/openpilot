@@ -160,6 +160,18 @@ test("live: vehicle CAN navigation override renders lavender bump reason", () =>
   assert.equal(r.overrideLabel.style.fill, COLORS.vehicleNavi);
 });
 
+test("live: stock CAN ramp override draws exact canTurn text in blue", () => {
+  const r = renderFromCereal({
+    carState: { vEgoCluster: 60, vCruiseCluster: 88, gearShifter: "drive" },
+    carrotMan: { desiredSpeed: 55, desiredSource: "hda_ramp" },
+  });
+  assert.ok(isVisible(r.overrideSpeed));
+  assert.equal(r.overrideSpeed.textContent, "55");
+  assert.equal(r.overrideLabel.textContent, "canTurn");
+  assert.equal(r.overrideSpeed.style.fill, "#60acff");
+  assert.equal(r.overrideLabel.style.fill, "#60acff");
+});
+
 // 리플레이: 동일 파이프라인. eco(초록) 오버라이드, EV/레인은 꺼진 케이스로 변형 검증.
 test("replay: eco (green) override renders; EV and lane correctly hidden", () => {
   const r = renderFromCereal({

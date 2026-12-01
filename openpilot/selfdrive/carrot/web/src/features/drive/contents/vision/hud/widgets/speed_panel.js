@@ -1,6 +1,7 @@
 "use strict";
 
 import { SPEED_BG_URI, TRAFFIC_GREEN_URI, TRAFFIC_RED_URI } from "../assets.js";
+import { CAN_TURN_COLOR_MODE } from "../data_bridge.js";
 import { COLORS } from "../tokens.js";
 import { svg, setText } from "../dom.js";
 
@@ -191,7 +192,8 @@ export function createSpeedPanel(doc) {
         : lastOverride.mode === 1 ? COLORS.carrot
           : lastOverride.mode === 2 ? COLORS.override
             : lastOverride.mode === 3 ? COLORS.vehicleNavi
-              : lastOverride.mode === 4 ? COLORS.amber : COLORS.white;
+              : lastOverride.mode === 4 ? COLORS.amber
+                : lastOverride.mode === CAN_TURN_COLOR_MODE ? COLORS.canTurn : COLORS.white;
       place(overrideSpeed, OVERRIDE_SPEED_Y, OVERRIDE_SPEED_FS);
       setText(overrideSpeed, String(lastOverride.kph));
       overrideSpeed.style.fill = color;

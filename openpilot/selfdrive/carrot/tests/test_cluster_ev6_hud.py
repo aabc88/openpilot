@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from openpilot.selfdrive.carrot.deceleration_source import deceleration_source_presentation
+
 CLUSTER = Path(__file__).resolve().parents[1] / "cluster"
 sys.path.insert(0, str(CLUSTER))
 
@@ -25,6 +27,28 @@ from cluster_vehicle_models import EGO_MODEL_FINGERPRINTS, K8_EGO_SCALE, ego_mod
 def device_flags(monkeypatch, tmp_path):
   monkeypatch.setattr(renderer_module, "EV6_PARK_SCREEN_OFF_FLAG", str(tmp_path / "park-off"))
   monkeypatch.setattr(renderer_module, "EV6_REVERSE_SCREEN_OFF_FLAG", str(tmp_path / "reverse-off"))
+
+
+@pytest.mark.parametrize(("source", "is_dark", "expected_label", "expected_color"), (
+  ("hda_ramp", True, "canTurn", (96, 172, 255)),
+  ("hda_ramp", False, "canTurn", (18, 89, 177)),
+  ("vturn", True, "커브", renderer_module.AMBER),
+))
+def test_slowdown_badge_draws_the_selected_source(monkeypatch, source, is_dark, expected_label, expected_color):
+  renderer = ClusterUiRenderer()
+  calls = []
+  monkeypatch.setattr(renderer, "_measure_text", lambda *_: (60., 20.))
+  monkeypatch.setattr(renderer, "_rounded_rect", lambda *_: None)
+  monkeypatch.setattr(renderer, "_draw_text", lambda text, _x, _y, _size, color, **_: calls.append((text, color)))
+  monkeypatch.setattr(renderer, "_draw_text_with_stroke", lambda text, _x, _y, _size, color, *_, **_kw: calls.append((text, color)))
+
+  label, color_mode = deceleration_source_presentation(source)
+  state = replace(standby_state(), cruise_kph=80, cruise_display_state="engaged", cruise_override_kph=55,
+                  cruise_override_label=label, cruise_override_color_mode=color_mode)
+  theme = renderer_module.DARK_CLUSTER_THEME if is_dark else renderer_module.LIGHT_CLUSTER_THEME
+  renderer._draw_clean_slowdown_badge(state, theme)
+
+  assert calls == [(expected_label, expected_color), ("55", expected_color)]
 
 
 @pytest.mark.parametrize("override", [None, "0", "1"])

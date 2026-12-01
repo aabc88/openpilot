@@ -139,7 +139,7 @@
     setText(elements.distanceLabel, "DST");
     setText(elements.gapLabel, "GAP");
     const tempSource = model?.source === "stock" ? "TMP" : model?.temp?.label;
-    setText(elements.tempLabel, shortLabel(
+    setText(elements.tempLabel, model?.temp?.canTurn ? tempSource : shortLabel(
       tempSource,
       model?.alert?.name || model?.source || "SRC",
       maxLength,
@@ -229,7 +229,10 @@
     setText(elements.tempSpeed, tempVisible ? model.temp?.speed : "--");
     setHidden(elements.tempZone, false);
     setRowEmpty(elements.tempZone, !tempVisible);
-    if (elements.tempZone) elements.tempZone.dataset.miniHudTempDecel = model.temp?.decel ? "1" : "0";
+    if (elements.tempZone) {
+      elements.tempZone.dataset.miniHudTempDecel = model.temp?.decel ? "1" : "0";
+      elements.tempZone.dataset.miniHudTempCanTurn = model.temp?.canTurn ? "1" : "0";
+    }
 
     const gearStep = model.gearStep == null ? "" : String(model.gearStep);
     const gearLabel = String(model.gear || (gearStep ? "D" : "")).trim().toUpperCase();

@@ -2,7 +2,7 @@ import time
 import pyray as rl
 from dataclasses import dataclass
 from openpilot.common.constants import CV
-from openpilot.selfdrive.carrot.deceleration_source import deceleration_source_presentation
+from openpilot.selfdrive.carrot.deceleration_source import CAN_TURN_COLOR_MODE, CAN_TURN_RGB, deceleration_source_presentation
 from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
@@ -67,6 +67,7 @@ class Colors:
   GREEN_200 = rl.Color(0, 255, 0, 200)
   GREEN_210 = rl.Color(0, 255, 0, 210)
   BLUE_210 = rl.Color(0, 120, 255, 210)
+  CAN_TURN_BLUE = rl.Color(*CAN_TURN_RGB, 255)
   VEHICLE_NAVI_LAVENDER = rl.Color(199, 125, 255, 230)
   RED_200 = rl.Color(255, 0, 0, 200)
   RED_210 = rl.Color(255, 0, 0, 210)
@@ -89,7 +90,7 @@ class SetSpeedOverrideState:
   active: bool
   speed_kph: float
   label: str
-  speed_color_mode: int # 0: white, 1: eco green, 2: orange, 3: vehicle-navigation blue, 4: external-navigation green
+  speed_color_mode: int
   force_persist: bool
 
 
@@ -724,6 +725,8 @@ class HudRenderer(Widget):
         ov_color = COLORS.VEHICLE_NAVI_LAVENDER
       elif ov.speed_color_mode == 4:
         ov_color = COLORS.EXTERNAL_NAVI_ORANGE
+      elif ov.speed_color_mode == CAN_TURN_COLOR_MODE:
+        ov_color = COLORS.CAN_TURN_BLUE
       else:
         ov_color = rl.GREEN
 

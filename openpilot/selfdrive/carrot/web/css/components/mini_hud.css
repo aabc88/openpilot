@@ -552,6 +552,19 @@
   color: var(--mini-warning) !important;
 }
 
+.carrot-mini-hud__temp[data-mini-hud-temp-can-turn="1"] > small {
+  width: calc(var(--runtime-mini-alert-label-width) * 1.16);
+  text-transform: none;
+}
+
+.carrot-mini-hud__temp[data-mini-hud-temp-decel="1"][data-mini-hud-temp-can-turn="1"] {
+  color: #60acff !important;
+}
+
+.carrot-mini-hud__temp[data-mini-hud-temp-decel="1"][data-mini-hud-temp-can-turn="1"] > small {
+  color: inherit;
+}
+
 .carrot-mini-hud[data-source="nav"] [data-mini-hud-temp-zone] {
   grid-row: 3;
 }

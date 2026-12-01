@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import sys
 
 import pytest
+from openpilot.selfdrive.carrot.deceleration_source import CAN_TURN_COLOR_MODE
 
 
 CLUSTER_DIR = Path(__file__).resolve().parents[1] / "cluster"
@@ -51,8 +52,10 @@ def test_deceleration_source_display_label(source, expected) -> None:
     ("hda", "cam", 3),
     ("hda_section", "section", 3),
     ("hda_bump", "bump", 3),
+    ("hda_ramp", "canTurn", CAN_TURN_COLOR_MODE),
     ("school", "school", 3),
     ("route", "route", 4),
+    ("vturn", "vturn", 2),
     ("model", "model", 2),
   ),
 )

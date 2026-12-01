@@ -81,6 +81,7 @@ function cruiseOverridePayload(value) {
 }
 
 export const CRUISE_OVERRIDE_HOLD_MS = 2500;
+export const CAN_TURN_COLOR_MODE = 5;
 
 // Presentation-only grace for short service/sample gaps. The caller supplies
 // the live monotonic clock or replay media clock, so pausing a replay does not
@@ -118,7 +119,7 @@ export function createCruiseOverrideHold(options = {}) {
     lastClockMs = clockMs;
 
     if (next) {
-      if (next.mode === 2 || next.mode === 3 || next.mode === 4) {
+      if (next.mode === 2 || next.mode === 3 || next.mode === 4 || next.mode === CAN_TURN_COLOR_MODE) {
         held = next;
         lastSeenMs = clockMs;
       } else {
@@ -201,6 +202,7 @@ const DECEL_SOURCE_LABELS = Object.freeze({
 function decelerationSourcePresentation(source) {
   const normalized = String(source || "").trim().toLowerCase();
   if (!normalized) return { label: "apply", mode: 2 };
+  if (normalized === "hda_ramp") return { label: "canTurn", mode: CAN_TURN_COLOR_MODE };
   if (VEHICLE_NAVI_SOURCES.has(normalized)) {
     return { label: DECEL_SOURCE_LABELS[normalized] || normalized.slice(0, 8), mode: 3 };
   }
@@ -261,7 +263,7 @@ export function isCruiseDisplayVisible(state = {}, cruiseKph = resolveCruiseKph(
 // Cruise set-speed override telltale. Mirrors cluster_live.py priority/thresholds:
 //   mode 1 (eco, green)    = longitudinalPlan.cruiseTarget above the set speed
 //   mode 2 (other deceleration, orange) / 3 (vehicle navigation CAN, lavender)
-//   mode 4 (external navigation, orange)
+//   mode 4 (external navigation, orange) / 5 (stock CAN ramp, blue)
 // Returns { kph, label, mode } in kph, or null. Shared by live and replay.
 export function deriveCruiseOverride(state = {}) {
   const cruiseKph = resolveCruiseKph(state);

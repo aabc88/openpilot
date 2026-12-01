@@ -93,7 +93,7 @@ This experimental control is off by default. First verify that the displayed eve
 
 With external navigation disconnected, set `VehicleNaviCanControl` to `1` through `3` and `AutoTurnControl` to `2` or `3` to include speed control. Carrot longitudinal control must be active. Before ramp entry the feature requires the driver's right turn-signal stalk input. After entry it requires front-camera confirmation of a right curve. The stock-navigation curvature can only lower the Carrot longitudinal speed cap. The ramp cap is removed when longitudinal control disengages or the driver presses either pedal.
 
-When existing curve-speed control is also enabled, the lower speed cap wins. A brief **램프감속 작동** notice appears when the selected ramp cap starts limiting the cruise set speed. Driving warnings have display priority.
+When existing curve-speed control is also enabled, the lower speed cap wins. The speed-source indicator shows **canTurn** in blue while the selected ramp cap limits the cruise set speed. A brief **램프감속 작동** notice appears when that limit begins. Driving warnings have display priority.
 
 ### Stock-navigation camera kinds
 

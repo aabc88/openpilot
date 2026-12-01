@@ -646,3 +646,26 @@ def test_vehicle_navigation_profile_does_not_force_speed_with_cruise_off(hud_mod
   assert override.label == "MAX"
   assert override.speed_color_mode == 0
   assert not override.force_persist
+
+
+@pytest.mark.parametrize(("source", "label", "rgba"), [
+  ("hda_ramp", "canTurn", (96, 172, 255, 255)),
+  ("vturn", "vturn", (255, 165, 0, 230)),
+  ("hda", "cam", (199, 125, 255, 230)),
+])
+def test_speed_source_draws_label_and_limit_in_source_color(hud_module, monkeypatch, source, label, rgba):
+  module, fake_ui_state = hud_module
+  fake_ui_state.sm = {"carrotMan": SimpleNamespace(desiredSource=source, desiredSpeed=55)}
+  renderer = module.HudRenderer()
+  renderer.set_speed = 100
+  renderer.speed = 65
+  renderer.is_cruise_set = True
+  renderer._engaged = True
+  draws = {}
+  monkeypatch.setattr(renderer, "_draw_texture_rect", lambda *args: None)
+  monkeypatch.setattr(module, "draw_text_ui_style", lambda text, x, y, size, color, **kwargs: draws.update({text: color}))
+
+  renderer._draw_carrot_speed_panel(0, 0)
+
+  expected = module.rl.Color(*rgba)
+  assert draws[label] == draws["55"] == expected

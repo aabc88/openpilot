@@ -19,7 +19,7 @@ import pyray as rl
 
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
-from openpilot.selfdrive.carrot.deceleration_source import navigation_status_presentation
+from openpilot.selfdrive.carrot.deceleration_source import CAN_TURN_COLOR_MODE, CAN_TURN_RGB, navigation_status_presentation
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 
@@ -486,9 +486,10 @@ CLEAN_TTC_RED_S = 2.5
 # EV6 HUD patch v21: v12 freeze watchdog removed
 # EV6 HUD patch v22: signal assist chip, see ClusterUiRenderer._ev6_draw_signal_assist_chip
 CLEAN_CAMERA_SHOW_M = 1000  # speed camera chip appears this far before the camera
+CAN_TURN_LIGHT_RGB = (18, 89, 177)
 CLEAN_SLOWDOWN_LABELS_KO = {
     "turn": "커브", "vturn": "커브", "atc": "커브", "atc2": "커브", "cam": "카메라", "section": "구간단속",
-    "bump": "방지턱", "school": "어린이", "police": "경찰", "road": "도로제한", "route": "경로", "ramp": "램프",
+    "bump": "방지턱", "school": "어린이", "police": "경찰", "road": "도로제한", "route": "경로",
     "model": "모델", "gas": "가속", "eco": "에코", "apply": "감속", "waze": "waze",
 }
 VEHICLE_CUTIN_TINT = (255, 150, 30)  # EV6 HUD patch v4: cut-in vehicle paint
@@ -8644,17 +8645,13 @@ class ClusterUiRenderer:
                 rl.rl_pop_matrix()
 
         if self._cruise_set_visible(state) and state.cruise_override_kph is not None:
-            override_color = (
-                GREEN
-                if state.cruise_override_color_mode == 1
-                else AMBER
-                if state.cruise_override_color_mode == 4
-                else VEHICLE_NAVI
-                if state.cruise_override_color_mode == 3
-                else CRUISE_OVERRIDE_APPLY_COLOR
-                if state.cruise_override_color_mode == 2
-                else theme.text
-            )
+            override_color = {
+                1: GREEN,
+                2: CRUISE_OVERRIDE_APPLY_COLOR,
+                3: VEHICLE_NAVI,
+                4: AMBER,
+                CAN_TURN_COLOR_MODE: CAN_TURN_RGB if theme.is_dark else CAN_TURN_LIGHT_RGB,
+            }.get(state.cruise_override_color_mode, theme.text)
             override_text = str(int(round(display_speed(state.cruise_override_kph, self.is_metric))))
             override_label = state.cruise_override_label or ""
             override_label_font_size = CRUISE_OVERRIDE_LABEL_FONT_SIZE * min(
@@ -8775,10 +8772,15 @@ class ClusterUiRenderer:
         value = None
         color = AMBER
         if self._cruise_set_visible(state) and state.cruise_override_kph is not None:
-            source = (state.cruise_override_label or "").strip().lower()
-            label = CLEAN_SLOWDOWN_LABELS_KO.get(source, source[:6]) if self.language == CLUSTER_LANGUAGE_KO else source[:8]
+            source = (state.cruise_override_label or "").strip()
+            if state.cruise_override_color_mode == CAN_TURN_COLOR_MODE:
+                label = source
+                color = CAN_TURN_RGB if theme.is_dark else CAN_TURN_LIGHT_RGB
+            else:
+                source = source.lower()
+                label = CLEAN_SLOWDOWN_LABELS_KO.get(source, source[:6]) if self.language == CLUSTER_LANGUAGE_KO else source[:8]
+                color = GREEN if state.cruise_override_color_mode == 1 else (196, 160, 255) if state.cruise_override_color_mode == 3 else AMBER
             value = str(int(round(display_speed(state.cruise_override_kph, self.is_metric))))
-            color = GREEN if state.cruise_override_color_mode == 1 else (196, 160, 255) if state.cruise_override_color_mode == 3 else AMBER
         elif state.longitudinal_plan_should_stop and state.speed_kph > 3.0:
             label = "정지 예정" if self.language == CLUSTER_LANGUAGE_KO else "STOP"
         if not label:

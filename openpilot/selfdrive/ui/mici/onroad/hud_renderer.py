@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from typing import Optional
 from openpilot.common.constants import CV
 from openpilot.selfdrive.carrot.deceleration_source import (
+  CAN_TURN_COLOR_MODE,
+  CAN_TURN_RGB,
   deceleration_source_presentation,
   external_navigation_connected,
   navigation_status_presentation,
@@ -46,7 +48,7 @@ class SetSpeedOverrideState:
   active: bool
   speed_kph: float
   label: str
-  speed_color_mode: int # 0: white, 1: eco green, 2: orange, 3: vehicle-navigation blue, 4: external-navigation green
+  speed_color_mode: int
   force_persist: bool
 
 
@@ -840,6 +842,8 @@ class HudRenderer(Widget):
           set_color = rl.Color(199, 125, 255, 230)
         elif ov.speed_color_mode == 4:    # external navigation
           set_color = rl.Color(244, 172, 54, 230)
+        elif ov.speed_color_mode == CAN_TURN_COLOR_MODE:
+          set_color = rl.Color(*CAN_TURN_RGB, 255)
         else:
           set_color = rl.Color(0, 255, 0, 230)   # your sample is green
 
