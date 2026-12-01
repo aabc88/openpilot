@@ -25,6 +25,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+from openpilot.selfdrive.controls.lib.longitudinal_lead_restart import MAX_RADAR_AGE
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
 
@@ -195,9 +196,14 @@ class Controls:
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     t_since_plan = (self.sm.frame - self.sm.recv_frame['longitudinalPlan']) * DT_CTRL
+    restart_requested = getattr(long_plan, 'k8LeadRestartAccel', 0.0) > 0.0
+    radar_valid = not long_plan.smoothLeadStop or self.sm.all_checks(['radarState'])
+    if restart_requested:
+      radar_age = (self.sm.frame - self.sm.recv_frame['radarState']) * DT_CTRL
+      radar_valid = 0.0 <= radar_age <= MAX_RADAR_AGE and self.sm.all_checks(['radarState', 'carState', 'longitudinalPlan'])
     accel, aTarget, jerk = self.LoC.update(
       CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'],
-      radar_valid=not long_plan.smoothLeadStop or self.sm.all_checks(['radarState']),
+      radar_valid=radar_valid,
     )
     actuators.longControlState = self.LoC.long_control_state
     actuators.accel = float(accel)

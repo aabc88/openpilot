@@ -10,6 +10,9 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
+from openpilot.selfdrive.controls.lib.longitudinal_lead_restart import (
+  LeadRestart, MAX_SPEED, PREVIEW_SECONDS, RANGE_NOISE, forward_speed, restart_target,
+)
 from openpilot.selfdrive.controls.lib.longitudinal_stop_profile import stopped_lead_profile
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, N
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -72,6 +75,11 @@ class LongitudinalPlanner:
     self.smooth_lead_min_range = 0.0
     self.smooth_lead_accel = 0.0
     self.smooth_lead_jerk = 0.0
+    self.k8_lead_restart = (
+      LeadRestart() if getattr(CP, 'carFingerprint', '') == 'KIA_K8_HEV_1ST_GEN' and CP.openpilotLongitudinalControl else None
+    )
+    self.k8_restart_target = 0.0
+    self.k8_restart_min_range = 0.0
     self.output_v_target_now = 0.0
     self.output_j_target_now = 0.0
     self.output_should_stop = False
@@ -461,6 +469,57 @@ class LongitudinalPlanner:
     self.apply_signal_start_guard(carrot, v_ego)
     if getattr(self, 'tesla_traffic_decision', None) is not None:
       self.apply_tesla_traffic_stop()
+    if getattr(self, 'k8_lead_restart', None) is not None:
+      self.update_k8_lead_restart(sm, carrot, action_t, accel_limits_turns[1],
+                                  reset_state or force_slow_decel or cutin_predecel_limit is not None or coasting_turn_blocked)
+
+  def update_k8_lead_restart(self, sm, carrot, action_t, max_accel, blocked):
+    self.k8_restart_target = 0.0
+    cs = sm['carState']
+    services = ('carState', 'carControl', 'controlsState', 'radarState', 'modelV2')
+    enabled = (
+      self.params.get_bool('K8LeadRestart') and not blocked and self.allow_throttle
+      and self.mpc.mode == 'acc' and self.mpc.solution_status == 0 and not self.mpc.crash_cnt
+      and sm['carControl'].longActive and cs.canValid and cs.gearShifter == 'drive'
+      and not (cs.brakePressed or cs.gasPressed or cs.parkingBrake or cs.brakeHoldActive or carrot.soft_hold_active)
+      and not (carrot.lane_change_active or carrot.atc_active or carrot.prepare_control_active)
+      and not (carrot.start_decision and carrot.start_decision.hold)
+      and sm.all_checks(service_list=services)
+    )
+    if not enabled:
+      self.k8_lead_restart.reset()
+      return
+    radar = sm['radarState']
+    now = max(sm.logMonoTime[service] for service in services) * 1e-9
+    ready = self.k8_lead_restart.update(
+      radar, now=now, radar_time=sm.logMonoTime['radarState'] * 1e-9,
+      enabled=True, should_stop=self.output_should_stop, stopped=cs.standstill, v_ego=cs.vEgo,
+      brake_released=cs.k8ServiceBrakeReleased,
+    )
+    v_ego = forward_speed(cs.vEgo, cs.standstill)
+    source_ok = self.mpc.source == 'lead0' or (
+      self.mpc.source == 'cruise' and carrot.v_cruise > max(MAX_SPEED, v_ego + 0.5)
+    )
+    if (not ready or not source_ok or self.output_a_target <= 0.0
+        or self.output_a_target < self.output_a_target_base - 1e-6
+        or not 0.0 <= action_t < action_t + PREVIEW_SECONDS <= CONTROL_N_T_IDX[-1]
+        or not self.mpc.predicted_danger_margin >= 0.0):
+      return
+
+    # Read only acceleration already present in the normal MPC trajectory.
+    # A falling part of that trajectory has priority over the preview.
+    horizon = action_t + PREVIEW_SECONDS
+    planned = self.a_desired_trajectory[(CONTROL_N_T_IDX > action_t) & (CONTROL_N_T_IDX < horizon)]
+    planned_accel = float(np.interp(action_t, CONTROL_N_T_IDX, self.a_desired_trajectory))
+    future_accel = float(np.interp(horizon, CONTROL_N_T_IDX, self.a_desired_trajectory))
+    if not np.all(np.diff(np.r_[planned_accel, planned, future_accel]) >= -1e-6):
+      return
+    self.k8_restart_target, min_range = restart_target(
+      self.output_a_target, future_accel, max_accel, lead_distance=radar.leadOne.dRel,
+      v_ego=v_ego, stop_distance=carrot.stop_distance, t_follow=self.mpc.t_follow,
+      comfort_brake=carrot.comfort_brake, danger_factor=self.mpc.lead_danger_factor,
+    )
+    self.k8_restart_min_range = max(min_range, self.k8_lead_restart.last_distance - RANGE_NOISE)
 
   def apply_signal_stop_prepare(self, sm, carrot, reset_state, now=None):
     from openpilot.selfdrive.carrot.signal_stop_prepare import prepare_lead_blocked
@@ -594,6 +653,10 @@ class LongitudinalPlanner:
       longitudinalPlan.smoothLeadMinRange = self.smooth_lead_min_range
       longitudinalPlan.smoothLeadAccel = self.smooth_lead_accel
       longitudinalPlan.smoothLeadJerk = self.smooth_lead_jerk
+    if self.k8_restart_target > 0.0:
+      longitudinalPlan.k8LeadRestartAccel = float(self.k8_restart_target)
+      longitudinalPlan.k8LeadRestartTrackId = self.k8_lead_restart.track_id
+      longitudinalPlan.k8LeadRestartMinRange = float(self.k8_restart_min_range)
     longitudinalPlan.allowBrake = True
     longitudinalPlan.allowThrottle = bool(self.allow_throttle)
 

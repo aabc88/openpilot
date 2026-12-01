@@ -55,6 +55,7 @@ CANFD_NAVI_STATUS_TIMEOUT_NS = 1_000_000_000
 STANDSTILL_THRESHOLD = 12 * 0.03125 * CV.KPH_TO_MS
 CANFD_AVH_RELEASE_GRACE_FRAMES = round(0.5 / DT_CTRL)
 CANFD_AVH_LAMP_ACTIVE = 2
+K8_SERVICE_BRAKE_MAX_AGE_NS = 100_000_000
 
 BUTTONS_DICT = {Buttons.RES_ACCEL: ButtonType.accelCruise, Buttons.SET_DECEL: ButtonType.decelCruise,
                 Buttons.GAP_DIST: ButtonType.gapAdjustCruise, Buttons.CANCEL: ButtonType.cancel, Buttons.LFA_BUTTON: ButtonType.lfaButton}
@@ -131,6 +132,18 @@ def _get_ev_mode_state(cp: CANParser) -> tuple[bool, bool]:
   valid = timestamp > 0 and len(dat) == EV_MODE_STATUS_DLC and not cp.bus_timeout and 0 <= age <= EV_MODE_STATUS_TIMEOUT_NS
   active = valid and int(cp.vl[EV_MODE_STATUS_MSG][EV_MODE_STATUS_SIGNAL]) in EV_MODE_ACTIVE_VALUES
   return active, valid
+
+
+def _k8_service_brake_released(cp: CANParser) -> bool:
+  if cp.bus_timeout:
+    return False
+  for address, dlc, message, signal in ((0x60, 32, "ESP_STATUS", "AVH_Sta"), (0x175, 24, "TCS", "DriverBraking")):
+    stamp = cp.ts_nanos.get(message, {}).get(signal, 0)
+    if stamp <= 0 or not 0 <= cp._last_update_nanos - stamp <= K8_SERVICE_BRAKE_MAX_AGE_NS:
+      return False
+    if len(cp.dat.get(address, b"")) != dlc or cp.vl[message][signal] != 0:
+      return False
+  return True
 
 
 def is_canfd_navi_camera_active(values) -> bool:
@@ -1583,6 +1596,8 @@ class CarState(CarStateBase):
 
     avh_state = cp.vl["ESP_STATUS"]["AVH_Sta"]
     self.canfdSccHoldActive = avh_state == 1
+    if self.CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
+      ret.k8ServiceBrakeReleased = _k8_service_brake_released(cp)
     avh_lamp = cp.vl["ESP_STATUS"]["AVH_LAMP"]
     ret.brakeHoldActive, self.canfdAvhReleaseGraceFrames = update_canfd_auto_hold_interlock_state(
       avh_state, avh_lamp, self.canfdOemBrakeHoldLatched, self.canfdAvhReleaseGraceFrames,

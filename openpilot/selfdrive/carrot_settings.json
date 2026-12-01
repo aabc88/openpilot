@@ -778,6 +778,15 @@
           ]
         },
         {
+          "id": "EJ_RESTART",
+          "ko": "재출발",
+          "en": "Restart",
+          "zh": "重新起步",
+          "params": [
+            "K8LeadRestart"
+          ]
+        },
+        {
           "id": "EJ_UI",
           "ko": "UI",
           "en": "UI",
@@ -1465,6 +1474,24 @@
       "default": 0,
       "unit": 1,
       "control": "toggle"
+    },
+    {
+      "group": "ej",
+      "name": "K8LeadRestart",
+      "title": "K8 앞차 출발 반응",
+      "descr": "K8 롱컨이 정차를 해제한 뒤, 같은 앞차가 멀어지고 브레이크 해제와 차간 여유가 확인되면 시속 5km 미만에서 초기 가속 요청을 조금 앞당깁니다. 기본값은 꺼짐입니다.",
+      "egroup": "EJ",
+      "etitle": "K8 lead restart response",
+      "edescr": "After longitudinal control releases a stop, slightly advances the initial acceleration request below 5 km/h when the same lead pulls away, brake release is confirmed, and there is enough room. Off by default.",
+      "cgroup": "ej",
+      "ctitle": "K8 前车起步响应",
+      "cdescr": "纵向控制解除停车后，在同一前车驶离、确认制动已释放且车距充足时，略微提前低于 5 公里/小时的初始加速请求。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
     },
     {
       "group": "ej",

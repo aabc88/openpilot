@@ -301,6 +301,7 @@ struct CarState {
   paddleStopActive @118 :Bool; # joongyu01: card still owns a paddle stop (slowing or handed to a light); the + paddle clears it
   naviMotorway @119 :Bool; # joongyu01: fresh stock HDA 0x4A3 LinkClass 1 (motorway); road-class fallback when carrotNavi cannot say
   rearLamps @120 :RearLamps;
+  k8ServiceBrakeReleased @121 :Bool; # fresh K8 CAN reports no hydraulic hold and no driver brake; unknown is false
 
   struct RearLamps {
     available @0 :Bool; # at least one fresh CAN lamp source is available
