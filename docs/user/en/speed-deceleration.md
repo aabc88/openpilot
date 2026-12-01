@@ -87,6 +87,14 @@ PV5 section control does not calculate average speed or remaining distance. Rest
 
 This experimental control is off by default. First verify that the displayed event type, limit, and remaining distance match the road, and disable it immediately if they do not.
 
+### K8 stock navigation ramp deceleration
+
+**ej → Braking → K8 stock navigation ramp deceleration** (`K8StockRampSpeedControl`) is an experimental setting in Carrot Web and is off by default. It covers right-hand highway exits on the K8 CAN-FD with stock route guidance. It uses the car's stock-navigation CAN and works without a Mapbox connection.
+
+With external navigation disconnected, set `VehicleNaviCanControl` to `1` through `3` and `AutoTurnControl` to `2` or `3` to include speed control. Carrot longitudinal control must be active. Before ramp entry the feature requires the driver's right turn-signal stalk input. After entry it requires front-camera confirmation of a right curve. The stock-navigation curvature can only lower the Carrot longitudinal speed cap. The ramp cap is removed when longitudinal control disengages or the driver presses either pedal.
+
+When existing curve-speed control is also enabled, the lower speed cap wins. A brief **램프감속 작동** notice appears when the selected ramp cap starts limiting the cruise set speed. Driving warnings have display priority.
+
 ### Stock-navigation camera kinds
 
 The current stock warning (0x4A3) carries no camera kind. The kind of the preview received about 2 km ahead (0x4BE) is attached to the warning with the same limit at the same position. A warning starts about 6.1 m per km/h of the limit before its camera (about 366 m at 60 km/h), so only previews at that position match. A warning of unknown kind still decelerates as before.

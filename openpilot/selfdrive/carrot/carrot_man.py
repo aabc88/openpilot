@@ -39,6 +39,7 @@ from openpilot.selfdrive.carrot.curve_speed import VisionCurveSpeed, curve_speed
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.server.services.stock_navi_probe import K8_FINGERPRINT, NATIVE_ADDRESSES
 from openpilot.selfdrive.carrot.server.services.web_settings import read_web_settings
+from openpilot.selfdrive.carrot.stock_navi_ramp import RAMP_ADDRESSES, StockNaviRamp
 from openpilot.selfdrive.carrot.stock_navi_shadow import StockNaviShadow
 from openpilot.selfdrive.carrot.web_upload import (
   carrot_logs_web_target,
@@ -320,6 +321,7 @@ class CarrotMan:
 
     self.carrot_serv = CarrotServ()
     self._stock_navi_shadow = None
+    self._stock_navi_ramp = None
     self._stock_navi_can = None
     self._stock_navi_log_ns = 0
     self._stock_navi_log_failed = False
@@ -395,10 +397,25 @@ class CarrotMan:
           return None
 
 
-  def _record_stock_navi_shadow(self):
+  def _stock_ramp_camera_right(self, now_ns):
+    sm = self.sm
+    if not all(sm.valid[name] and 0 <= now_ns - sm.logMonoTime[name] <= 200_000_000
+               for name in ('modelV2', 'controlsState')):
+      return False
+    model = sm['modelV2']
+    y, yaw = model.position.y, model.orientationRate.z
+    if len(y) <= 14 or len(yaw) <= 14:
+      return False
+    rates = [float(yaw[i]) for i in range(8, 15)]
+    lateral = float(y[14] - y[0])
+    curvature = float(sm['controlsState'].curvature)
+    return (math.isfinite(lateral) and math.isfinite(curvature) and all(math.isfinite(rate) for rate in rates) and
+            lateral >= 0.4 and curvature >= 0.0015 and sorted(rates)[3] >= 0.02)
+
+  def _update_stock_navi(self):
     sm = self.sm
     if not (sm.valid['deviceState'] and sm['deviceState'].started):
-      self._stock_navi_shadow = self._stock_navi_can = None
+      self._stock_navi_shadow = self._stock_navi_ramp = self._stock_navi_can = None
       self._stock_navi_log_failed = False
       return
     if self._stock_navi_log_failed or not sm.valid['carParams'] or sm['carParams'].carFingerprint != K8_FINGERPRINT:
@@ -407,10 +424,12 @@ class CarrotMan:
     try:
       if self._stock_navi_shadow is None:
         self._stock_navi_shadow = StockNaviShadow()
+        self._stock_navi_ramp = StockNaviRamp()
         self._stock_navi_can = messaging.sub_sock('can')
         self._stock_navi_log_ns = 0
 
       observer = self._stock_navi_shadow
+      ramp = self._stock_navi_ramp
       now_ns = time.monotonic_ns()
       state = sm['carState']
       state_ns = sm.logMonoTime['carState']
@@ -418,6 +437,7 @@ class CarrotMan:
                  0 <= now_ns - state_ns <= 600_000_000)
       if sm.updated['carState'] or not driving:
         observer.update_motion(state_ns, float(state.vEgo), driving)
+        ramp.update_motion(state_ns, float(state.vEgo), driving)
 
       # Limit work per 20 Hz tick and discard old samples after a stalled subscriber.
       for _ in range(12):
@@ -427,15 +447,33 @@ class CarrotMan:
         if not (driving and event.valid and 0 <= time.monotonic_ns() - event.logMonoTime <= 600_000_000):
           continue
         for packet in event.can:
-          if packet.src == 0 and packet.address in NATIVE_ADDRESSES:
+          if packet.src != 0:
+            continue
+          if packet.address in NATIVE_ADDRESSES:
             observer.update_frame(event.logMonoTime, packet.address, packet.src, bytes(packet.dat))
+          if packet.address in RAMP_ADDRESSES:
+            ramp.update_frame(event.logMonoTime, packet.address, packet.src, bytes(packet.dat))
 
       now_ns = time.monotonic_ns()
-      if driving and now_ns >= self._stock_navi_log_ns:
+      control = sm['carControl']
+      serv = self.carrot_serv
+      long_active = (sm.valid['carControl'] and 0 <= now_ns - sm.logMonoTime['carControl'] <= 200_000_000 and
+                     control.longActive)
+      # An outgoing stock SCC cancellation request can coexist with active Carrot longitudinal control.
+      ramp_enabled = (driving and long_active and serv.k8StockRampSpeedControl and serv.vehicleNaviCanControl > 0 and
+                      serv.autoTurnControl in (2, 3) and not serv._external_navigation_connected() and
+                      not (state.gasPressed or state.brakePressed))
+      report = driving and now_ns >= self._stock_navi_log_ns
+      result = observer.snapshot(now_ns) if ramp_enabled or report else {}
+      manual_right = (state.blinkerLever != 0 and state.rightBlinker and not state.leftBlinker and
+                      not (control.leftBlinker or control.rightBlinker))
+      ramp_cap = ramp.speed_cap(now_ns, result, enabled=ramp_enabled,
+                                manual_right=manual_right, manual_left=bool(state.leftBlinker),
+                                camera_right=ramp_enabled and self._stock_ramp_camera_right(now_ns),
+                                ego_kph=float(state.vEgo) * 3.6, decel_rate=serv.autoNaviSpeedDecelRate)
+      if report:
         self._stock_navi_log_ns = now_ns + 500_000_000
-        result = observer.snapshot(now_ns)
         candidate = result['candidate']
-        serv = self.carrot_serv
         preview = None
         if candidate and candidate['direction'] in ('left', 'right') and 0 < candidate['remainingM'] <= 500:
           # Trial mapping for replay. No candidate becomes a published ATC input.
@@ -445,10 +483,11 @@ class CarrotMan:
           preview = {'turnInfo': turn_code, 'type': kind, 'capKph': round(cap, 1), 'targetKph': round(target, 1)}
         cloudlog.event('stockNaviAtcShadow', **result, preview=preview, atcMode=serv.autoTurnControl,
                        roadLimitKph=serv.nRoadLimitSpeed, egoKph=round(float(state.vEgo) * 3.6, 1),
-                       longActive=bool(sm.alive['carControl'] and sm.valid['carControl'] and sm['carControl'].longActive))
+                       longActive=bool(long_active), rampSpeedCapKph=round(ramp_cap, 1) if ramp_cap is not None else None)
+      return ramp_cap
     except Exception:
       self._stock_navi_log_failed = True
-      self._stock_navi_shadow = self._stock_navi_can = None
+      self._stock_navi_shadow = self._stock_navi_ramp = self._stock_navi_can = None
       cloudlog.exception('K8 stock navigation shadow recorder stopped for this drive')
 
   # 브로드캐스트 메시지 전송
@@ -477,8 +516,9 @@ class CarrotMan:
 
         #print("coords=", coords)
         #print("curvatures=", curvatures)
-        self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed, self.gps_location_service)
-        self._record_stock_navi_shadow()
+        ramp_cap = self._update_stock_navi()
+        self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed,
+                                     self.gps_location_service, stock_ramp_cap=ramp_cap)
 
         now = time.monotonic()
         if now >= next_broadcast_time:

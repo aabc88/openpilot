@@ -26,6 +26,7 @@ from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
 from openpilot.selfdrive.selfdrived.vehicle_faults import VehicleFaultMonitor
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
+from openpilot.selfdrive.carrot.ramp_deceleration_notice import RampDecelerationNotice
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 from openpilot.selfdrive.controls.lib.cutin_alert import (
   CutinAlertCandidate,
@@ -125,6 +126,7 @@ class SelfdriveD:
 
     self.CS_prev = car.CarState.new_message()
     self.AM = AlertManager()
+    self.ramp_deceleration_notice = RampDecelerationNotice()
     self.events = Events()
 
     self.initialized = False
@@ -775,6 +777,10 @@ class SelfdriveD:
     ss.alertType = self.AM.current_alert.alert_type
     ss.alertSound = self.AM.current_alert.audible_alert
     ss.alertHudVisual = self.AM.current_alert.visual_alert
+    if self.ramp_deceleration_notice.update(self.sm, CS, engaged=self.active, panel_available=self.AM.current_alert is EmptyAlert):
+      ss.alertText1 = "램프감속 작동"
+      ss.alertSize = 'small'
+      ss.alertType = 'rampDecelerationNotice'
 
     ss.distanceTraveled = float(self.distance_traveled)
     ss.atcTurnStartMonoTime = self.atc_turn_start
