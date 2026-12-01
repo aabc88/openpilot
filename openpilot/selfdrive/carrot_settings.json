@@ -713,6 +713,15 @@
       "zh": "ej",
       "groups": [
         {
+          "id": "EJ_RAMP",
+          "ko": "램프 감속",
+          "en": "Ramp deceleration",
+          "zh": "匝道减速",
+          "params": [
+            "K8StockRampSpeedControl"
+          ]
+        },
+        {
           "id": "EJ_CLAMP",
           "ko": "최소거리 클램프",
           "en": "Min-distance clamp",
@@ -765,8 +774,7 @@
           "zh": "制动",
           "params": [
             "ComfortBrake",
-            "SmoothLeadStop",
-            "K8StockRampSpeedControl"
+            "SmoothLeadStop"
           ]
         },
         {
