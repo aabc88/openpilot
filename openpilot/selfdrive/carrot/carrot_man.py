@@ -463,17 +463,19 @@ class CarrotMan:
       stock_speed_enabled = (driving and long_active and serv.vehicleNaviCanControl > 0 and
                              not serv._external_navigation_connected() and not (state.gasPressed or state.brakePressed))
       ramp_enabled = stock_speed_enabled and serv.k8StockRampSpeedControl and serv.autoTurnControl in (2, 3)
-      curve_enabled = stock_speed_enabled and serv.k8StockCurveSpeedControl
+      curve_monitoring = driving and serv.k8StockCurveSpeedControl
       report = driving and now_ns >= self._stock_navi_log_ns
-      result = observer.snapshot(now_ns) if ramp_enabled or curve_enabled or report else {}
+      result = observer.snapshot(now_ns) if ramp_enabled or curve_monitoring or report else {}
       manual_right = (state.blinkerLever != 0 and state.rightBlinker and not state.leftBlinker and
                       not (control.leftBlinker or control.rightBlinker))
       ramp_cap = ramp.speed_cap(now_ns, result, enabled=ramp_enabled,
                                 manual_right=manual_right, manual_left=bool(state.leftBlinker),
                                 camera_right=ramp_enabled and self._stock_ramp_camera_right(now_ns),
                                 ego_kph=float(state.vEgo) * 3.6, decel_rate=serv.autoNaviSpeedDecelRate)
-      curve_cap = ramp.preview_speed_cap(now_ns, result, enabled=curve_enabled, decel_rate=serv.autoNaviSpeedDecelRate,
-                                         minimum_kph=serv.autoCurveSpeedLowerLimit)
+      curve_cap = None
+      if curve_monitoring:
+        curve_cap = ramp.preview_speed_cap(now_ns, result, enabled=stock_speed_enabled, decel_rate=serv.autoNaviSpeedDecelRate,
+                                           minimum_kph=serv.autoCurveSpeedLowerLimit)
       if report:
         self._stock_navi_log_ns = now_ns + 500_000_000
         candidate = result['candidate']
@@ -487,7 +489,8 @@ class CarrotMan:
         cloudlog.event('stockNaviAtcShadow', **result, preview=preview, atcMode=serv.autoTurnControl,
                        roadLimitKph=serv.nRoadLimitSpeed, egoKph=round(float(state.vEgo) * 3.6, 1),
                        longActive=bool(long_active), rampSpeedCapKph=round(ramp_cap, 1) if ramp_cap is not None else None,
-                       curveSpeedCapKph=round(curve_cap, 1) if curve_cap is not None else None)
+                       curveSpeedCapKph=round(curve_cap, 1) if curve_cap is not None else None,
+                       curveForkMissed=ramp.preview_missed_fork)
       return ramp_cap, curve_cap
     except Exception:
       self._stock_navi_log_failed = True

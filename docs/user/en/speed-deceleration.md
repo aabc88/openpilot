@@ -97,7 +97,9 @@ When existing curve-speed control is also enabled, the lower speed cap wins. The
 
 ### K8 stock navigation curve preview deceleration
 
-`K8StockCurveSpeedControl` under **ej → Curve deceleration** in Carrot Web is experimental and off by default. With a destination active in the K8 CAN-FD stock navigation system, it calculates a speed cap from the curvature and distance of left and right curves up to 500 m ahead along the current highway, interchange, or junction route. It waits for path confirmation before using curves beyond an ambiguous split.
+`K8StockCurveSpeedControl` under **ej → Curve deceleration** in Carrot Web is experimental and off by default. With a destination active in the K8 CAN-FD stock navigation system, it calculates a speed cap from the curvature and distance of left and right curves up to 500 m ahead along the current highway, interchange, or junction route.
+
+Preview holds curves beyond an ambiguous fork until entry onto the guided branch is confirmed. If the car passes the fork without that confirmation, the feature discards the previous route's curves and drops the cap. Calculation resumes after stock navigation ends or resets the route and sends a fresh active route and new curve data.
 
 Set `VehicleNaviCanControl` to `1` through `3` and engage Carrot longitudinal control in Drive. The setting works independently of ATC and turn-signal input. The curve cap is dropped when navigation or CAN data becomes invalid, external navigation connects, the driver presses either pedal, or longitudinal control disengages.
 

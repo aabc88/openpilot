@@ -7,7 +7,7 @@
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### Behavior
 +
-+When enabled, this setting calculates a Carrot longitudinal speed cap for left and right curves on the K8 stock navigation route on highways, interchanges, and junctions. It waits for path confirmation before using curves beyond an ambiguous split. Turning the setting off removes its speed cap.
++When enabled, this setting calculates a Carrot longitudinal speed cap for left and right curves on the K8 stock navigation route on highways, interchanges, and junctions. It waits for confirmed entry before using curves beyond an ambiguous fork. If the car passes the fork without that confirmation, the feature drops the cap and discards the previous curves. Calculation resumes after stock navigation ends or resets the route and sends a fresh active route and curve data. Turning the setting off removes its speed cap.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->
@@ -25,7 +25,7 @@
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### 동작
 +
-+켜면 K8 순정 내비가 안내하는 고속도로·IC·JC 경로의 좌우 커브에서 캐럿 롱컨 속도 상한을 계산합니다. 갈림길 이후의 커브는 진입 경로를 확인한 뒤 사용합니다. 끄면 이 설정의 속도 상한을 사용하지 않습니다.
++켜면 K8 순정 내비가 안내하는 고속도로·IC·JC 경로의 좌우 커브에서 캐럿 롱컨 속도 상한을 계산합니다. 갈림길 이후의 커브는 안내된 방향으로 진입한 사실이 확인될 때까지 보류합니다. 진입 확인 없이 분기점을 통과하면 이전 곡률과 감속 상한을 지웁니다. 순정 내비가 기존 안내를 종료하거나 초기화하고 새 안내 경로와 곡률을 보내면 계산을 재개합니다. 끄면 이 설정의 속도 상한을 사용하지 않습니다.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->

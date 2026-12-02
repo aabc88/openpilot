@@ -71,17 +71,74 @@ def test_respects_speed_floor_before_calculating_the_approach_envelope():
 
 def test_fork_fence_and_link_transition_prevent_mixing_old_geometry_with_new_path():
   preview = new_preview()
+  curve(preview, 0)
   curve(preview, 150)
-  assert cap(preview, shadow=snapshot(175)) is None  # would cross the fork
-  assert cap(preview, shadow=snapshot(225)) is not None
+  before_fork = cap(preview, shadow=snapshot(175))
+  assert before_fork == pytest.approx(cap(preview))
+  assert before_fork is not None
+  preview = new_preview()
+  curve(preview, 150)
+  assert cap(preview, shadow=snapshot(175)) is None  # spans beyond the fork
+  assert cap(preview, shadow=snapshot(225)) is None  # farther candidates do not lift the fence
+  assert cap(preview) is None  # the fork remains after stubs expire
   preview.update_frame(0, ROAD, 0, road(1, 2))
   curve(preview, 180)
   assert cap(preview) is None
-  preview.update_frame(0, ROAD, 0, road(2, 2))
-  preview.update_frame(0, ROAD, 0, road(2))
-  assert cap(preview) is None
-  curve(preview, 150)
-  assert cap(preview) is not None
+
+
+def advance(preview, steps, link=1, fork=0):
+  start = preview._motion[-1].ns
+  for step in range(1, steps + 1):
+    now = start + step * SECOND // 10
+    preview.update_motion(now, 24., True)
+    preview.update_frame(now, ROAD, 0, road(link, fork))
+  return now
+
+
+def test_passed_fork_blocks_late_curves_and_active_heartbeats_until_new_route():
+  preview = new_preview()
+  assert cap(preview, shadow=snapshot(30), enabled=False) is None
+  now = advance(preview, 14)
+  assert cap(preview, now=now, shadow=snapshot(0), enabled=False) is None
+  assert not preview.preview_missed_fork
+  now = advance(preview, 1)
+  assert cap(preview, now=now, enabled=False) is None
+  assert preview.preview_missed_fork
+  preview.update_frame(now, SEGMENT, 0, wire(2000, state=1))
+  curve(preview, 150, now=now)
+  assert cap(preview, now=now) is None
+
+  preview.update_motion(now, 24., False)
+  now += SECOND
+  preview.update_motion(now, 24., True)
+  preview.update_frame(now, ROAD, 0, road(1))
+  preview.update_frame(now, SEGMENT, 0, wire(0, state=1))
+  curve(preview, 150, now=now)
+  assert cap(preview, now=now) is None
+  assert preview.preview_missed_fork
+
+  preview.update_frame(now, SEGMENT, 0, wire(0, state=2, path=0))
+  preview.update_frame(now, SEGMENT, 0, wire(0, state=1))
+  assert not preview.preview_missed_fork
+  assert cap(preview, now=now) is None
+  curve(preview, 150, now=now)
+  assert cap(preview, now=now) is not None
+
+
+@pytest.mark.parametrize('approach,fork', [(0, 1), (1, 2)])
+def test_confirmed_ramp_entry_releases_fence_without_rearming_from_same_stub(approach, fork):
+  preview = new_preview()
+  curve(preview, 15)
+  assert cap(preview, shadow=snapshot(30)) is None
+  advance(preview, 10, approach, fork)
+  now = advance(preview, 1, 2, 2)
+  now = advance(preview, 1, 2)
+  assert cap(preview, now=now, shadow=snapshot(1.2)) is None
+  curve(preview, 150, now=now)
+  assert cap(preview, now=now, shadow=snapshot(1.2)) is not None
+  now = advance(preview, 4, 2)
+  assert cap(preview, now=now) is not None
+  assert not preview.preview_missed_fork
 
 
 @pytest.mark.parametrize('state,path', [(0,8), (2,0), (3,8)])

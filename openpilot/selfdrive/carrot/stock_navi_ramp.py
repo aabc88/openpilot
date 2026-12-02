@@ -5,6 +5,7 @@ from math import isfinite, sqrt
 from typing import NamedTuple
 
 from openpilot.selfdrive.carrot.server.services.stock_navi_probe import MOTION_GAP_NS, NS, PADDING, SEGMENT
+from openpilot.selfdrive.carrot.stock_navi_shadow import PASSED_TOLERANCE_M
 
 
 ROAD, PROFILE = 0x4A3, 0x4BA
@@ -68,6 +69,7 @@ class StockNaviRamp:
     self._curves = deque(maxlen=64)
     self._preview_curves = deque(maxlen=96)
     self._preview_route_ns = None
+    self._clear_preview_fork()
     self._clear_intent()
 
   def _clear_intent(self):
@@ -75,15 +77,26 @@ class StockNaviRamp:
     self._entered = None
     self._last_camera_ns = None
 
+  def _clear_preview_fork(self):
+    self._preview_fork = None
+    self._preview_entered_fork = None
+    self.preview_missed_fork = False
+
+  def _reset_motion(self):
+    # An invalid motion sample does not establish a new navigation route.
+    missed_fork = self.preview_missed_fork
+    self.reset()
+    self.preview_missed_fork = missed_fork
+
   def update_motion(self, ns, speed_mps, valid):
     previous = self._motion[-1] if self._motion else None
     if ns < 0 or not valid or not isfinite(speed_mps) or not -0.01 <= speed_mps <= 100:
-      self.reset()
+      self._reset_motion()
       return
     if previous is not None and ns <= previous.ns:
       return
     if previous is not None and ns - previous.ns > MOTION_GAP_NS:
-      self.reset()
+      self._reset_motion()
       previous = None
     speed = max(0., speed_mps)
     distance = previous.distance + (speed + previous.speed) * (ns - previous.ns) / (2 * NS) if previous else 0.
@@ -103,7 +116,7 @@ class StockNaviRamp:
     elif len(self._pending) < self._pending.maxlen:
       self._pending.append((ns, address, data))
     else:
-      self.reset()
+      self._reset_motion()
 
   def _distance_at(self, ns):
     if not self._motion or ns < self._motion[0].ns:
@@ -130,6 +143,11 @@ class StockNaviRamp:
       ):
         # Avoid carrying a pre-fork profile through a road/path transition.
         self._preview_curves.clear()
+      if (self._preview_fork is not None and road.link == 2 and previous is not None
+          and (previous.link, previous.fork) in ((0, 1), (1, 2)) and ns - previous.ns <= ROAD_TIMEOUT_NS
+          and abs(distance - self._preview_fork) <= ENTRY_MATCH_M):
+        self._preview_entered_fork = self._preview_fork
+        self._preview_fork = None
       if road.link == 2 and previous and previous.link == 1 and previous.fork == 2 and ns - previous.ns <= ROAD_TIMEOUT_NS:
         if self._exit is not None and abs(distance - self._exit) <= ENTRY_MATCH_M:
           self._entered = ns
@@ -152,6 +170,8 @@ class StockNaviRamp:
         self._curves.clear()
         self._preview_curves.clear()
         self._route_key = key
+      if key != (8, 1):
+        self._clear_preview_fork()
       self._preview_route_ns = ns if key == (8, 1) else None
       return
     if self._route_key != (8, 1) or path != 8 or not 0 <= offset <= 2500:
@@ -163,7 +183,7 @@ class StockNaviRamp:
       self._remember(self._exits, row)
     elif kind == 1 and 10 <= span <= 250 and 55 <= 3.8 * (511 - code) <= 300:
       self._remember(self._curves, row)
-    if (kind == 1 and 10 <= span <= 250 and 0 < code < 1023 and 25 <= 3.8 * abs(code - 511) < 800
+    if (not self.preview_missed_fork and kind == 1 and 10 <= span <= 250 and 0 < code < 1023 and 25 <= 3.8 * abs(code - 511) < 800
         and self._preview_route_ns is not None and 0 <= ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
         and self._road is not None and self._road.link in PREVIEW_LINKS and not self._road.fork
         and 0 <= ns - self._road.ns <= ROAD_TIMEOUT_NS):
@@ -206,30 +226,43 @@ class StockNaviRamp:
         return speeds[i - 1] + fraction * (speeds[i] - speeds[i - 1])
     return speeds[-1]
 
+  def _track_preview_fork(self, distance, shadow):
+    # Path 8 can contain both branches. Keep the nearest fork position after its
+    # stubs expire so an unchanged route heartbeat cannot reintroduce its curves.
+    if self._preview_fork is not None and distance > self._preview_fork + PASSED_TOLERANCE_M:
+      self._preview_curves.clear()
+      self.preview_missed_fork = True
+      return
+    for row in (shadow.get('candidate'), shadow.get('nearestStub'), *shadow.get('otherTurns', ())):
+      if not (row and row['path'] == 8 and row['alternatives'] and 0 <= row['remainingM'] <= PREVIEW_MAX_DISTANCE_M):
+        continue
+      anchor = distance + row['remainingM']
+      if self._preview_entered_fork is not None and abs(anchor - self._preview_entered_fork) <= PASSED_TOLERANCE_M:
+        continue
+      if self._preview_fork is None or anchor < self._preview_fork:
+        self._preview_fork = anchor
+
   def preview_speed_cap(self, now_ns, shadow, *, enabled, decel_rate, minimum_kph):
     """EV4-style distance envelope for K8 on the current route, outside unresolved forks."""
-    road = self._road
-    if not (enabled and isfinite(decel_rate) and 0. < decel_rate <= 4. and isfinite(minimum_kph)
-            and 0. < minimum_kph < 250. and self._route_key == (8, 1)
-            and self._preview_route_ns is not None and 0 <= now_ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
-            and road is not None and road.link in PREVIEW_LINKS and not road.fork
-            and 0 <= now_ns - road.ns <= ROAD_TIMEOUT_NS
-            and self._motion and 0 <= now_ns - self._motion[-1].ns <= MOTION_TIMEOUT_NS):
+    if (self.preview_missed_fork or self._route_key != (8, 1) or not self._motion
+        or not 0 <= now_ns - self._motion[-1].ns <= MOTION_TIMEOUT_NS):
       return None
-
-    # Parent path 8 can contain both sides of a fork. A competing stub limits
-    # the corridor even before the 0x4A3 fork flag becomes visible.
-    remaining_at_fork = min((row['remainingM'] for row in (shadow.get('candidate'), *shadow.get('otherTurns', ()))
-                             if row and row['path'] == 8 and row['alternatives'] and 0 <= row['remainingM'] <= PREVIEW_MAX_DISTANCE_M),
-                            default=None)
     sample = self._motion[-1]
     distance = sample.distance + sample.speed * (now_ns - sample.ns) / NS
+    self._track_preview_fork(distance, shadow)
+    road = self._road
+    if not (enabled and not self.preview_missed_fork and isfinite(decel_rate) and 0. < decel_rate <= 4.
+            and isfinite(minimum_kph) and 0. < minimum_kph < 250.
+            and self._preview_route_ns is not None and 0 <= now_ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
+            and road is not None and road.link in PREVIEW_LINKS and not road.fork
+            and 0 <= now_ns - road.ns <= ROAD_TIMEOUT_NS):
+      return None
     outer = distance + PREVIEW_MAX_DISTANCE_M
-    if remaining_at_fork is not None:
-      outer = min(outer, distance + remaining_at_fork)
+    if self._preview_fork is not None:
+      outer = min(outer, self._preview_fork)
     nearby = [r for r in self._preview_curves if 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS
               and distance <= r.anchor + r.span and r.anchor <= outer
-              and (remaining_at_fork is None or r.anchor + r.span <= outer)]
+              and (self._preview_fork is None or r.anchor + r.span <= self._preview_fork)]
     decel_rate = min(decel_rate, PREVIEW_DECEL_LIMIT)
     caps = []
     for row in nearby:
