@@ -722,6 +722,15 @@
           ]
         },
         {
+          "id": "EJ_CURVE",
+          "ko": "커브 감속",
+          "en": "Curve deceleration",
+          "zh": "弯道减速",
+          "params": [
+            "K8StockCurveSpeedControl"
+          ]
+        },
+        {
           "id": "EJ_CLAMP",
           "ko": "최소거리 클램프",
           "en": "Min-distance clamp",
@@ -1504,6 +1513,24 @@
       "cgroup": "ej",
       "ctitle": "K8 原车导航匝道减速辅助",
       "cdescr": "使用 K8 CAN-FD 原车导航 CAN 数据降低高速公路右侧出口的速度上限。未连接外部导航时，需要启用原车导航 CAN 减速模式 1 至 3、ATC 模式 2 或 3，并启用 Carrot 纵向控制。进入匝道前需要驾驶员拨动右转向灯拨杆，进入后需要前置摄像头确认右弯。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "ej",
+      "name": "K8StockCurveSpeedControl",
+      "title": "K8 순정 내비 커브 선행 감속",
+      "descr": "K8의 순정 내비 안내 경로에서 곡률과 남은 거리로 커브 전 속도 상한을 계산합니다. 순정 내비 CAN 감속 모드 1~3, 캐럿 롱컨 작동, 외부 내비 미연결이 필요합니다. ATC 설정과 독립적으로 작동합니다. 이 상한이 적용되면 파란색 canTurn이 표시됩니다. 기본값은 꺼짐입니다.",
+      "egroup": "EJ",
+      "etitle": "K8 stock navigation curve preview deceleration",
+      "edescr": "Uses curvature and remaining distance on the K8's active stock navigation route to calculate a speed cap before curves. Requires stock navigation CAN deceleration mode 1–3, active Carrot longitudinal control, and no external navigation connection. Operates independently of ATC. Blue canTurn is displayed when this cap takes effect. Off by default.",
+      "cgroup": "ej",
+      "ctitle": "K8 原车导航弯道预减速",
+      "cdescr": "根据 K8 当前原车导航路线的曲率和剩余距离，在入弯前计算速度上限。需要启用原车导航 CAN 减速模式 1–3、Carrot 纵向控制且未连接外部导航。独立于 ATC 设置。当该速度上限生效时显示蓝色 canTurn。默认关闭。",
       "min": 0,
       "max": 1,
       "default": 0,

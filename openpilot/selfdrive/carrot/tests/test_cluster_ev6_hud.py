@@ -30,6 +30,8 @@ def device_flags(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(("source", "is_dark", "expected_label", "expected_color"), (
+  ("hda_curve", True, "canTurn", (96, 172, 255)),
+  ("hda_curve", False, "canTurn", (18, 89, 177)),
   ("hda_ramp", True, "canTurn", (96, 172, 255)),
   ("hda_ramp", False, "canTurn", (18, 89, 177)),
   ("vturn", True, "커브", renderer_module.AMBER),

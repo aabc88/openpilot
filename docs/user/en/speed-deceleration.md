@@ -95,6 +95,14 @@ With external navigation disconnected, set `VehicleNaviCanControl` to `1` throug
 
 When existing curve-speed control is also enabled, the lower speed cap wins. The speed-source indicator shows **canTurn** in blue while the selected ramp cap limits the cruise set speed. A brief **램프감속 작동** notice appears when that limit begins. Driving warnings have display priority.
 
+### K8 stock navigation curve preview deceleration
+
+`K8StockCurveSpeedControl` under **ej → Curve deceleration** in Carrot Web is experimental and off by default. With a destination active in the K8 CAN-FD stock navigation system, it calculates a speed cap from the curvature and distance of left and right curves up to 500 m ahead along the current highway, interchange, or junction route. It waits for path confirmation before using curves beyond an ambiguous split.
+
+Set `VehicleNaviCanControl` to `1` through `3` and engage Carrot longitudinal control in Drive. The setting works independently of ATC and turn-signal input. The curve cap is dropped when navigation or CAN data becomes invalid, external navigation connects, the driver presses either pedal, or longitudinal control disengages.
+
+The lowest speed cap wins across stock-navigation curves, speed cameras, speed bumps, and model-based curves. The speed-source indicator shows **canTurn** in blue when the stock-navigation curve is selected and limits the cruise set speed.
+
 ### Stock-navigation camera kinds
 
 The current stock warning (0x4A3) carries no camera kind. The kind of the preview received about 2 km ahead (0x4BE) is attached to the warning with the same limit at the same position. A warning starts about 6.1 m per km/h of the limit before its camera (about 366 m at 60 km/h), so only previews at that position match. A warning of unknown kind still decelerates as before.

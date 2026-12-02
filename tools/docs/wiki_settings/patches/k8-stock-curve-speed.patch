@@ -1,0 +1,36 @@
+--- a/EN-K8-stock-navigation-curve-preview-deceleration.md
++++ b/EN-K8-stock-navigation-curve-preview-deceleration.md
+@@ -28,3 +28,14 @@
+ <!-- CARROT:MANUAL:BEGIN K8StockCurveSpeedControl -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="0e5581049a1636779db4dcdbe049698ca86e1a4186f236f312ef316faa728237" reviewed-at="2026-12-02T18:46:01+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++When enabled, this setting calculates a Carrot longitudinal speed cap for left and right curves on the K8 stock navigation route on highways, interchanges, and junctions. It waits for path confirmation before using curves beyond an ambiguous split. Turning the setting off removes its speed cap.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++With a destination active in stock navigation, set stock navigation CAN deceleration to 1–3 and engage Carrot longitudinal control. The curve cap is dropped when external navigation connects or the driver presses either pedal. Blue **canTurn** appears when that cap limits the cruise set speed.
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END K8StockCurveSpeedControl -->
+--- a/KO-K8-순정-내비-커브-선행-감속.md
++++ b/KO-K8-순정-내비-커브-선행-감속.md
+@@ -28,3 +28,14 @@
+ <!-- CARROT:MANUAL:BEGIN K8StockCurveSpeedControl -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="0e5581049a1636779db4dcdbe049698ca86e1a4186f236f312ef316faa728237" reviewed-at="2026-12-02T18:46:01+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++켜면 K8 순정 내비가 안내하는 고속도로·IC·JC 경로의 좌우 커브에서 캐럿 롱컨 속도 상한을 계산합니다. 갈림길 이후의 커브는 진입 경로를 확인한 뒤 사용합니다. 끄면 이 설정의 속도 상한을 사용하지 않습니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++순정 내비로 목적지 안내를 받을 때 당근웹의 순정 내비 CAN 감속 모드를 1~3으로 설정하고 캐럿 롱컨을 사용합니다. 외부 내비가 연결되거나 운전자가 페달을 밟으면 커브 상한을 해제합니다. 커브 상한이 크루즈 설정 속도를 제한할 때 파란색 **canTurn**이 표시됩니다.
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END K8StockCurveSpeedControl -->

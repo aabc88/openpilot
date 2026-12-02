@@ -52,6 +52,7 @@ def test_deceleration_source_display_label(source, expected) -> None:
     ("hda", "cam", 3),
     ("hda_section", "section", 3),
     ("hda_bump", "bump", 3),
+    ("hda_curve", "canTurn", CAN_TURN_COLOR_MODE),
     ("hda_ramp", "canTurn", CAN_TURN_COLOR_MODE),
     ("school", "school", 3),
     ("route", "route", 4),

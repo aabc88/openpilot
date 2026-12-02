@@ -4,6 +4,13 @@ These patches preserve reviewed Wiki edits in the code branch when the author
 cannot push to the separate Wiki repository. Committing a patch here does not
 publish its content to the live Wiki.
 
+## K8 stock navigation curve preview deceleration
+
+`k8-stock-curve-speed.patch` fills the Korean and English manual sections for
+`K8StockCurveSpeedControl`. Generate the setting pages from this branch's
+catalog, apply the patch to the empty manual sections, then regenerate and
+validate the result. Reconcile any existing manual text in the Wiki checkout.
+
 ## Surround driving view
 
 `cluster-surround.patch` adds the Korean and English `ClusterHudScreenMode`

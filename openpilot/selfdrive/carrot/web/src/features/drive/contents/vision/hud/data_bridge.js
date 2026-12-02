@@ -202,7 +202,7 @@ const DECEL_SOURCE_LABELS = Object.freeze({
 function decelerationSourcePresentation(source) {
   const normalized = String(source || "").trim().toLowerCase();
   if (!normalized) return { label: "apply", mode: 2 };
-  if (normalized === "hda_ramp") return { label: "canTurn", mode: CAN_TURN_COLOR_MODE };
+  if (normalized === "hda_curve" || normalized === "hda_ramp") return { label: "canTurn", mode: CAN_TURN_COLOR_MODE };
   if (VEHICLE_NAVI_SOURCES.has(normalized)) {
     return { label: DECEL_SOURCE_LABELS[normalized] || normalized.slice(0, 8), mode: 3 };
   }

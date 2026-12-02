@@ -417,9 +417,9 @@ class CarrotMan:
     if not (sm.valid['deviceState'] and sm['deviceState'].started):
       self._stock_navi_shadow = self._stock_navi_ramp = self._stock_navi_can = None
       self._stock_navi_log_failed = False
-      return
+      return None, None
     if self._stock_navi_log_failed or not sm.valid['carParams'] or sm['carParams'].carFingerprint != K8_FINGERPRINT:
-      return
+      return None, None
 
     try:
       if self._stock_navi_shadow is None:
@@ -460,17 +460,20 @@ class CarrotMan:
       long_active = (sm.valid['carControl'] and 0 <= now_ns - sm.logMonoTime['carControl'] <= 200_000_000 and
                      control.longActive)
       # An outgoing stock SCC cancellation request can coexist with active Carrot longitudinal control.
-      ramp_enabled = (driving and long_active and serv.k8StockRampSpeedControl and serv.vehicleNaviCanControl > 0 and
-                      serv.autoTurnControl in (2, 3) and not serv._external_navigation_connected() and
-                      not (state.gasPressed or state.brakePressed))
+      stock_speed_enabled = (driving and long_active and serv.vehicleNaviCanControl > 0 and
+                             not serv._external_navigation_connected() and not (state.gasPressed or state.brakePressed))
+      ramp_enabled = stock_speed_enabled and serv.k8StockRampSpeedControl and serv.autoTurnControl in (2, 3)
+      curve_enabled = stock_speed_enabled and serv.k8StockCurveSpeedControl
       report = driving and now_ns >= self._stock_navi_log_ns
-      result = observer.snapshot(now_ns) if ramp_enabled or report else {}
+      result = observer.snapshot(now_ns) if ramp_enabled or curve_enabled or report else {}
       manual_right = (state.blinkerLever != 0 and state.rightBlinker and not state.leftBlinker and
                       not (control.leftBlinker or control.rightBlinker))
       ramp_cap = ramp.speed_cap(now_ns, result, enabled=ramp_enabled,
                                 manual_right=manual_right, manual_left=bool(state.leftBlinker),
                                 camera_right=ramp_enabled and self._stock_ramp_camera_right(now_ns),
                                 ego_kph=float(state.vEgo) * 3.6, decel_rate=serv.autoNaviSpeedDecelRate)
+      curve_cap = ramp.preview_speed_cap(now_ns, result, enabled=curve_enabled, decel_rate=serv.autoNaviSpeedDecelRate,
+                                         minimum_kph=serv.autoCurveSpeedLowerLimit)
       if report:
         self._stock_navi_log_ns = now_ns + 500_000_000
         candidate = result['candidate']
@@ -483,12 +486,14 @@ class CarrotMan:
           preview = {'turnInfo': turn_code, 'type': kind, 'capKph': round(cap, 1), 'targetKph': round(target, 1)}
         cloudlog.event('stockNaviAtcShadow', **result, preview=preview, atcMode=serv.autoTurnControl,
                        roadLimitKph=serv.nRoadLimitSpeed, egoKph=round(float(state.vEgo) * 3.6, 1),
-                       longActive=bool(long_active), rampSpeedCapKph=round(ramp_cap, 1) if ramp_cap is not None else None)
-      return ramp_cap
+                       longActive=bool(long_active), rampSpeedCapKph=round(ramp_cap, 1) if ramp_cap is not None else None,
+                       curveSpeedCapKph=round(curve_cap, 1) if curve_cap is not None else None)
+      return ramp_cap, curve_cap
     except Exception:
       self._stock_navi_log_failed = True
       self._stock_navi_shadow = self._stock_navi_ramp = self._stock_navi_can = None
       cloudlog.exception('K8 stock navigation shadow recorder stopped for this drive')
+      return None, None
 
   # 브로드캐스트 메시지 전송
   def broadcast_version_info(self):
@@ -516,9 +521,9 @@ class CarrotMan:
 
         #print("coords=", coords)
         #print("curvatures=", curvatures)
-        ramp_cap = self._update_stock_navi()
+        ramp_cap, curve_cap = self._update_stock_navi()
         self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed,
-                                     self.gps_location_service, stock_ramp_cap=ramp_cap)
+                                     self.gps_location_service, stock_ramp_cap=ramp_cap, stock_curve_cap=curve_cap)
 
         now = time.monotonic()
         if now >= next_broadcast_time:

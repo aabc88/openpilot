@@ -649,6 +649,7 @@ def test_vehicle_navigation_profile_does_not_force_speed_with_cruise_off(hud_mod
 
 
 @pytest.mark.parametrize(("source", "label", "rgba"), [
+  ("hda_curve", "canTurn", (96, 172, 255, 255)),
   ("hda_ramp", "canTurn", (96, 172, 255, 255)),
   ("vturn", "vturn", (255, 165, 0, 230)),
   ("hda", "cam", (199, 125, 255, 230)),

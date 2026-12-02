@@ -25,6 +25,12 @@ CAMERA_HOLD_NS = 600_000_000
 # EV4's existing CAN curve speed table, restricted to observed K8 ramp radii.
 CURVE_RADII = (360, 265, 190, 135, 85, 55)
 CURVE_SPEEDS = (90, 80, 70, 60, 50, 40)
+PREVIEW_RADII = (800, 670, 560, 440, *CURVE_RADII, 30, 25)
+PREVIEW_SPEEDS = (150, 120, 110, 100, *CURVE_SPEEDS, 15, 5)
+PREVIEW_MAX_DISTANCE_M = 500
+PREVIEW_DECEL_LIMIT = 0.8  # m/s² used for the approach envelope, not a brake command
+PREVIEW_TARGET_LEAD_S = 3.0  # EV4 preview reaches the target before the curve
+PREVIEW_LINKS = (1, 2, 3)
 
 
 class Motion(NamedTuple):
@@ -60,6 +66,8 @@ class StockNaviRamp:
     self._route_key = None
     self._exits = deque(maxlen=16)
     self._curves = deque(maxlen=64)
+    self._preview_curves = deque(maxlen=96)
+    self._preview_route_ns = None
     self._clear_intent()
 
   def _clear_intent(self):
@@ -117,6 +125,11 @@ class StockNaviRamp:
       road = Road(ns, data[0] & 7, data[0] >> 3 & 7)
       previous = self._road
       self._road = road
+      if road.fork or road.link not in PREVIEW_LINKS or (
+        previous is not None and (previous.fork or previous.link != road.link or ns - previous.ns > ROAD_TIMEOUT_NS)
+      ):
+        # Avoid carrying a pre-fork profile through a road/path transition.
+        self._preview_curves.clear()
       if road.link == 2 and previous and previous.link == 1 and previous.fork == 2 and ns - previous.ns <= ROAD_TIMEOUT_NS:
         if self._exit is not None and abs(distance - self._exit) <= ENTRY_MATCH_M:
           self._entered = ns
@@ -129,12 +142,17 @@ class StockNaviRamp:
     if address == SEGMENT:
       key = (path, bits >> 22 & 3)
       if offset == 8191 or key not in ((8, 0), (8, 1), (0, 2)):
+        if offset != 8191 and path in (0, 8):
+          self._preview_route_ns = None
+          self._preview_curves.clear()
         return
       if key != self._route_key:
         self._clear_intent()
         self._exits.clear()
         self._curves.clear()
+        self._preview_curves.clear()
         self._route_key = key
+      self._preview_route_ns = ns if key == (8, 1) else None
       return
     if self._route_key != (8, 1) or path != 8 or not 0 <= offset <= 2500:
       return
@@ -145,6 +163,11 @@ class StockNaviRamp:
       self._remember(self._exits, row)
     elif kind == 1 and 10 <= span <= 250 and 55 <= 3.8 * (511 - code) <= 300:
       self._remember(self._curves, row)
+    if (kind == 1 and 10 <= span <= 250 and 0 < code < 1023 and 25 <= 3.8 * abs(code - 511) < 800
+        and self._preview_route_ns is not None and 0 <= ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
+        and self._road is not None and self._road.link in PREVIEW_LINKS and not self._road.fork
+        and 0 <= ns - self._road.ns <= ROAD_TIMEOUT_NS):
+      self._remember(self._preview_curves, row)
 
   @staticmethod
   def _remember(rows, row):
@@ -173,13 +196,56 @@ class StockNaviRamp:
     return min(matches)
 
   @staticmethod
-  def _curve_kph(radius):
-    for i, lower in enumerate(CURVE_RADII[1:], start=1):
+  def _curve_kph(radius, radii=CURVE_RADII, speeds=CURVE_SPEEDS):
+    if radius >= radii[0]:
+      return speeds[0]
+    for i, lower in enumerate(radii[1:], start=1):
       if radius >= lower:
         # The source table is linear in curvature, not radius.
-        fraction = (1 / radius - 1 / CURVE_RADII[i - 1]) / (1 / lower - 1 / CURVE_RADII[i - 1])
-        return CURVE_SPEEDS[i - 1] + fraction * (CURVE_SPEEDS[i] - CURVE_SPEEDS[i - 1])
-    return CURVE_SPEEDS[-1]
+        fraction = (1 / radius - 1 / radii[i - 1]) / (1 / lower - 1 / radii[i - 1])
+        return speeds[i - 1] + fraction * (speeds[i] - speeds[i - 1])
+    return speeds[-1]
+
+  def preview_speed_cap(self, now_ns, shadow, *, enabled, decel_rate, minimum_kph):
+    """EV4-style distance envelope for K8 on the current route, outside unresolved forks."""
+    road = self._road
+    if not (enabled and isfinite(decel_rate) and 0. < decel_rate <= 4. and isfinite(minimum_kph)
+            and 0. < minimum_kph < 250. and self._route_key == (8, 1)
+            and self._preview_route_ns is not None and 0 <= now_ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
+            and road is not None and road.link in PREVIEW_LINKS and not road.fork
+            and 0 <= now_ns - road.ns <= ROAD_TIMEOUT_NS
+            and self._motion and 0 <= now_ns - self._motion[-1].ns <= MOTION_TIMEOUT_NS):
+      return None
+
+    # Parent path 8 can contain both sides of a fork. A competing stub limits
+    # the corridor even before the 0x4A3 fork flag becomes visible.
+    remaining_at_fork = min((row['remainingM'] for row in (shadow.get('candidate'), *shadow.get('otherTurns', ()))
+                             if row and row['path'] == 8 and row['alternatives'] and 0 <= row['remainingM'] <= PREVIEW_MAX_DISTANCE_M),
+                            default=None)
+    sample = self._motion[-1]
+    distance = sample.distance + sample.speed * (now_ns - sample.ns) / NS
+    outer = distance + PREVIEW_MAX_DISTANCE_M
+    if remaining_at_fork is not None:
+      outer = min(outer, distance + remaining_at_fork)
+    nearby = [r for r in self._preview_curves if 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS
+              and distance <= r.anchor + r.span and r.anchor <= outer
+              and (remaining_at_fork is None or r.anchor + r.span <= outer)]
+    decel_rate = min(decel_rate, PREVIEW_DECEL_LIMIT)
+    caps = []
+    for row in nearby:
+      radius = 3.8 * abs(row.code - 511)
+      # Tight bends and short map knots need nearby evidence of the same sign.
+      # Repeated copies and isolated corner nodes do not count as a second point.
+      if (row.span < 40 or radius < 135) and not any(
+        5 <= abs(row.anchor - other.anchor) <= 100 and (row.code - 511) * (other.code - 511) > 0
+        and .5 <= abs(other.code - 511) / abs(row.code - 511) <= 2 for other in nearby
+      ):
+        continue
+      target = max(minimum_kph, self._curve_kph(radius, PREVIEW_RADII, PREVIEW_SPEEDS)) / 3.6
+      braking_distance = max(0., row.anchor - distance - PREVIEW_TARGET_LEAD_S * target)
+      caps.append(3.6 * sqrt(target**2 + 2 * decel_rate * braking_distance))
+    result = min(caps, default=250.)
+    return result if result < 250. else None
 
   def _curve_cap(self, now_ns, distance, decel_rate):
     nearby = [(r, 3.8 * (511 - r.code)) for r in self._curves if 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS

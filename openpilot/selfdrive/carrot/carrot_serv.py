@@ -233,6 +233,7 @@ class CarrotServ:
     self.autoNaviSpeedCtrlMode = self.params.get_int("AutoNaviSpeedCtrlMode")
     self.vehicleNaviCanControl = min(3, max(0, self.params.get_int("VehicleNaviCanControl")))
     self.k8StockRampSpeedControl = self.params.get_int("K8StockRampSpeedControl") == 1
+    self.k8StockCurveSpeedControl = self.params.get_int("K8StockCurveSpeedControl") == 1
     self.vehicleNaviSchoolZoneControl = self.params.get_bool("VehicleNaviSchoolZoneControl")
     self.vehicleSpeedCameraControlMode = min(3, max(0, self.params.get_int("VehicleSpeedCameraControlMode")))
     self.autoNaviSpeedSafetyFactor = float(self.params.get_int("AutoNaviSpeedSafetyFactor")) * 0.01
@@ -1315,7 +1316,7 @@ class CarrotServ:
         self.xSpdDist = distance
         self.xSpdType = xSpdType
 
-  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *, stock_ramp_cap=None):
+  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *, stock_ramp_cap=None, stock_curve_cap=None):
 
     self.debugText = ""
     self.update_params()
@@ -1485,6 +1486,10 @@ class CarrotServ:
         self.autoTurnControl in (2, 3) and CS is not None and not (CS.gasPressed or CS.brakePressed) and
         stock_ramp_cap is not None and math.isfinite(stock_ramp_cap) and 0 < stock_ramp_cap < 250):
       speed_n_sources.append((max(stock_ramp_cap, self.autoCurveSpeedLowerLimit), "hda_ramp"))
+    if (stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250
+        and self.k8StockCurveSpeedControl and self.vehicleNaviCanControl > 0 and not self.external_navigation_active
+        and CS is not None and not (CS.gasPressed or CS.brakePressed)):
+      speed_n_sources.append((max(stock_curve_cap, self.autoCurveSpeedLowerLimit), "hda_curve"))
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
 
     if CS is not None:

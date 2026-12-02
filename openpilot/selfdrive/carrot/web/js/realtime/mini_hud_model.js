@@ -95,8 +95,8 @@
     const desiredSpeed = finite(carrotMan?.desiredSpeed);
     const vSetKph = finite(payload?.vSetKph);
     const tempSource = String(carrotMan?.desiredSource || "").trim();
-    const isRampSource = tempSource === "hda_ramp";
-    const canTurn = isRampSource && desiredSpeed != null && desiredSpeed > 0 && desiredSpeed < 200
+    const isCanTurnSource = tempSource === "hda_curve" || tempSource === "hda_ramp";
+    const canTurn = isCanTurnSource && desiredSpeed != null && desiredSpeed > 0 && desiredSpeed < 200
       && vSetKph != null && desiredSpeed < vSetKph;
     const source = sourceMode(carrotMan, canTurn);
     const alertType = integer(carrotMan?.xSpdType, -1);
@@ -110,7 +110,7 @@
     // Active speed-control source line ("road 55" etc). We read desiredSource
     // straight from carrotMan (not payload.temp, which blanks the label while
     // decelerating) so the compact HUD always shows the winning source label.
-    const tempVisible = source !== "stock" && desiredSpeed != null && desiredSpeed > 0 && (!isRampSource || canTurn);
+    const tempVisible = source !== "stock" && desiredSpeed != null && desiredSpeed > 0 && (!isCanTurnSource || canTurn);
 
     return {
       source,
