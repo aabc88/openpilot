@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from statistics import median
 
-from cluster_vehicle_models import K8_DRIVING_EGO_SCALE, K8_EGO_SCALE, ego_model_name
+from cluster_vehicle_models import K8_DRIVING_EGO_SCALE, K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
 
 from cluster_config import (
     AMBER,
@@ -250,6 +250,7 @@ class VehicleBox:
     model_key: int = -1  # Radar track id (stable surrounding model choice)
     model_name: str = "cybertruck"
     road_aligned: bool = False
+    object_kind: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,10 +440,11 @@ def render_relative_forward_m_from_scene(forward_m: float, longitudinal_scale: f
     return scene_data_relative_forward_m(forward_m) / scale
 
 
-def detected_vehicle_scene_forward_m(vehicle: DetectedVehicle, state: ClusterUiState) -> float:
+def detected_vehicle_scene_forward_m(vehicle: DetectedVehicle, state: ClusterUiState, surround: bool = False) -> float:
     forward_m = render_scene_forward_m(vehicle.longitudinal_m, state)
     if vehicle.longitudinal_m > 0.0 and (vehicle.primary or vehicle.cut_in):
-        forward_m += VEHICLE_LENGTH_M * 0.5
+        length = SURROUND_OBJECT_SIZES[vehicle.object_kind][1] if surround and vehicle.object_kind in SURROUND_OBJECT_SIZES else VEHICLE_LENGTH_M
+        forward_m += length * 0.5
     return forward_m
 
 
@@ -2024,6 +2026,7 @@ def merged_radar_point(points: list[RadarPoint], state: ClusterUiState) -> Radar
     first = points[0]
     label = first.label if len(points) == 1 else f"{first.label}+{len(points) - 1}"
     source = first.source if all(point.source == first.source for point in points) else "merged"
+    kinds = {point.object_kind for point in points if point.object_kind}
     return RadarPoint(
         label=label,
         longitudinal_m=average_float(point.longitudinal_m for point in points),
@@ -2039,6 +2042,7 @@ def merged_radar_point(points: list[RadarPoint], state: ClusterUiState) -> Radar
         in_my_lane=max_optional_int(point.in_my_lane for point in points),
         motion_consistent=merged_radar_motion_consistent(point.motion_consistent for point in points),
         promotion_held=any(point.promotion_held for point in points),
+        object_kind=next(iter(kinds)) if len(kinds) == 1 else "",
     )
 
 
@@ -2128,13 +2132,13 @@ def radar_point_hidden_by_vehicle_box(
     return any(radar_points_same_vehicle(point, vehicle_point) for vehicle_point in vehicle_points)
 
 
-def radar_vehicle_points(state: ClusterUiState, lane_width_m: float) -> tuple[RadarPoint, ...]:
+def radar_vehicle_points(state: ClusterUiState, lane_width_m: float, surround: bool = False) -> tuple[RadarPoint, ...]:
     selected: list[RadarPoint] = []
     candidates = sorted(
         (
             point
             for point in state.radar_points
-            if radar_point_is_vehicle_candidate(point, state, lane_width_m)
+            if radar_point_is_vehicle_candidate(point, state, lane_width_m, surround)
         ),
         key=lambda point: radar_point_display_priority(point, state),
     )
@@ -2173,6 +2177,7 @@ def detected_vehicles_with_merged_radar(
             replace(
                 vehicle,
                 source=f"{vehicle.source}{RADAR_MERGED_SOURCE_TAG}{point.label}",
+                object_kind=matching_display_kind(vehicle, point),
                 relative_speed_mps=point.relative_speed_mps
                 if point.relative_speed_mps is not None
                 else vehicle.relative_speed_mps,
@@ -2282,10 +2287,19 @@ def vehicle_source_is_radar_track(source: str) -> bool:
     return source in ("radarPoint", "liveTracks", "cornerRadar") or RADAR_MERGED_SOURCE_TAG in source
 
 
+def matching_display_kind(base, other):
+    if not other.object_kind:
+        return base.object_kind
+    if abs(base.longitudinal_m - other.longitudinal_m) > 1.5 or abs(base.lateral_m - other.lateral_m) > 1.:
+        return base.object_kind
+    return other.object_kind if not base.object_kind or base.object_kind == other.object_kind else ""
+
+
 def merge_detected_vehicle_for_display(base: DetectedVehicle, other: DetectedVehicle) -> DetectedVehicle:
     return replace(
         base,
         source=merged_detected_vehicle_source(base.source, other.source),
+        object_kind=matching_display_kind(base, other),
         probability=max(base.probability, other.probability),
         relative_speed_mps=base.relative_speed_mps if base.relative_speed_mps is not None else other.relative_speed_mps,
         absolute_speed_kph=base.absolute_speed_kph if base.absolute_speed_kph is not None else other.absolute_speed_kph,
@@ -2399,6 +2413,7 @@ def radar_vehicle_box(
     lane_width_m: float,
     theme: ClusterTheme = LIGHT_CLUSTER_THEME,
     lateral_speed_offset_mps: float = 0.0,
+    surround: bool = False,
 ) -> VehicleBox:
     confidence = radar_vehicle_confidence(point)
     alpha = int(92 + 163 * confidence)
@@ -2412,10 +2427,12 @@ def radar_vehicle_box(
     center_x_m = radar_point_scene_x_m(point, state, lane_width_m, forward_m)
     right_x, right_y, forward_x, forward_y = radar_point_vehicle_heading(point, state, lateral_speed_offset_mps)
     if point.source == "cornerRadar" and state.surround_view_active:
-        center_x_m += forward_x * VEHICLE_LENGTH_M * 0.5
-        forward_m += forward_y * VEHICLE_LENGTH_M * 0.5
+        length = SURROUND_OBJECT_SIZES[point.object_kind][1] if surround and point.object_kind in SURROUND_OBJECT_SIZES else VEHICLE_LENGTH_M
+        center_x_m += forward_x * length * 0.5
+        forward_m += forward_y * length * 0.5
     return VehicleBox(
         center=Vec3(center_x_m, forward_m, VEHICLE_HEIGHT_M * 0.5),
+        object_kind=point.object_kind,
         right_x=right_x,
         right_y=right_y,
         forward_x=forward_x,
@@ -2604,7 +2621,7 @@ def glass_dome_sedan_geometry(
     return tuple(quads), tuple(edges)
 
 
-def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, lane_width_m: float) -> bool:
+def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, lane_width_m: float, surround: bool = False) -> bool:
     if not 2.5 <= point.longitudinal_m <= RADAR_VEHICLE_MAX_DISTANCE_M:
         return False
     if abs(point.lateral_m) > lane_width_m * RADAR_VEHICLE_MAX_LATERAL_LANES:
@@ -2617,6 +2634,8 @@ def radar_point_is_vehicle_candidate(point: RadarPoint, state: ClusterUiState, l
     ):
         return False
     if radar_point_is_confirmed_vehicle_source(point):
+        return True
+    if surround and point.valid == 1 and point.object_kind in ("person", "bicycle", "motorcycle", "cone"):
         return True
     meaningful_motion = radar_point_has_meaningful_motion(point, state)
     if radar_point_is_outside_outer_lane(point, state, lane_width_m) and not meaningful_motion:
@@ -3108,6 +3127,7 @@ def vehicle_box(
     center_x_m_override: float | None = None,
     center_z_m_offset: float = 0.0,
     model_key: int = -1,
+    object_kind: str = "",
 ) -> VehicleBox:
     confidence = clamp(confidence, 0.0, 1.0)
     alpha = int(92 + 163 * confidence)
@@ -3164,6 +3184,7 @@ def vehicle_box(
         primary=primary,
         annotate=annotate,
         model_key=model_key,
+        object_kind=object_kind,
     )
 
 
@@ -3271,6 +3292,7 @@ def translate_vehicle_box_x(vehicle: VehicleBox, shift_x_m: float) -> VehicleBox
         annotate=vehicle.annotate,
         model_key=vehicle.model_key,
         model_name=vehicle.model_name,
+        object_kind=vehicle.object_kind,
     )
 
 
@@ -3948,9 +3970,9 @@ def build_cluster_scene(
     if surround and not state.surround_view_active:
         camera = SURROUND_DRIVING_CAMERA
     camera_active = state.surround_view_active
-    selected_radar_vehicle_points = radar_vehicle_points(state, lane_width_m)
+    selected_radar_vehicle_points = radar_vehicle_points(state, lane_width_m, surround)
     selected_radar_vehicle_boxes = tuple(
-        radar_vehicle_box(point, state, lane_width_m, theme, corner_lateral_speed_offset_mps)
+        radar_vehicle_box(point, state, lane_width_m, theme, corner_lateral_speed_offset_mps, surround)
         for point in selected_radar_vehicle_points
     )
     route_mode = data_geometry_mode_for_state(state)
@@ -4107,7 +4129,7 @@ def build_cluster_scene(
         detected_vehicle_boxes = tuple(
             vehicle_box(
                 clamp(detected.lateral_m / lane_width_m, -2.2, 2.2),
-                detected_vehicle_scene_forward_m(detected, state),
+                detected_vehicle_scene_forward_m(detected, state, surround),
                 state.steering,
                 lane_width_m,
                 vehicle_color_for_detection(detected, theme, state.radar_source_color_mode),
@@ -4133,6 +4155,7 @@ def build_cluster_scene(
                 center_x_m_override=detected.lateral_m + relative_scene_x_offset_m,
                 center_z_m_offset=DETECTED_VEHICLE_DISPLAY_HEIGHT_OFFSET_M,
                 model_key=detected.radar_track_id if detected.radar_track_id is not None else -1,
+                object_kind=detected.object_kind,
             )
             for detected in render_detected_vehicles
         )

@@ -118,7 +118,7 @@ from cluster_surround_blindspot import SurroundBlindSpotCue
 from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, draw_surround_hud
-from cluster_vehicle_models import K8_EGO_SCALE, ego_model_name
+from cluster_vehicle_models import K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
 from cluster_utils import blink_visible, clamp
 
 
@@ -138,6 +138,7 @@ K8_PARK_PREVIEW_PATH = K8_ASSET_DIR / "k8_park_preview.png"
 # Fit the overhead image, including its transparent margin, to the reverse guide.
 K8_REVERSE_CAR_RECT = (436.5, 141.5, 465.8, 183.4)
 OTHER_VEHICLE_MODELS_DIR = CLUSTER_DIR / "assets" / "models" / "others"
+SURROUND_OBJECT_MODELS_DIR = CLUSTER_DIR / "assets" / "models" / "road_users"
 OTHER_VEHICLE_MODEL_PATH = CLUSTER_DIR / "assets" / "models" / "generic" / "generic_car_cluster.obj"
 TPMS_CAR_ICON_PATH = CLUSTER_DIR / "assets" / "images" / "tpms_toy_car.png"
 SPEED_BG_PATH = SELFDRIVE_DIR / "assets" / "images" / "speed_bg.png"
@@ -1316,6 +1317,7 @@ class ClusterUiRenderer:
         self._park_vehicle_model = None
         self._park_vehicle_models_loaded = False
         self._other_vehicle_models: list[object] = []
+        self._surround_object_models: dict[str, object | None] = {}
         self._other_vehicle_names: list[str] = []
         self._park_model_texture = None
         self._park_model_key = None
@@ -1746,6 +1748,10 @@ class ClusterUiRenderer:
         self._park_vehicle_models_loaded = False
         for other_model in self._other_vehicle_models:
             rl.unload_model(other_model)
+        for model in self._surround_object_models.values():
+            if model is not None:
+                rl.unload_model(model)
+        self._surround_object_models.clear()
         self._other_vehicle_models = []
         self._other_vehicle_names = []
         self._other_vehicle_paint = []
@@ -4444,8 +4450,12 @@ class ClusterUiRenderer:
         scene_offset_x = driving_offset_x - view_shift_x
         if abs(scene_offset_x) > 0.001:
             rl.rl_viewport(int(round(scene_offset_x)), 0, self.width, self.height)
+        if surround_theme is not None and len(self._surround_object_models) < len(SURROUND_OBJECT_SIZES):
+            for vehicle in scene.vehicles:
+                if vehicle.source and vehicle.object_kind in SURROUND_OBJECT_SIZES:
+                    self._surround_object_model(vehicle.object_kind)
         shade_k8 = self._k8_vehicle_model is not None and ego_model_name(state.car_fingerprint) == "k8"
-        if (shade_k8 or clean_ui_enabled()) and self._vehicle_shaders:
+        if (shade_k8 or surround_theme is not None or clean_ui_enabled()) and self._vehicle_shaders:
             view_pos = rl.ffi.new("float[]", [float(camera.position.x), float(camera.position.y), float(camera.position.z)])
             for vehicle_shader, view_loc in self._vehicle_shaders:
                 if view_loc >= 0:
@@ -4810,6 +4820,9 @@ class ClusterUiRenderer:
         return points, point_count
 
     def _draw_vehicle(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
+        if surround and vehicle.source and vehicle.object_kind in SURROUND_OBJECT_SIZES:
+            if self._draw_surround_object(vehicle):
+                return
         source_marker = vehicle.source.startswith("modelV2") or vehicle.source in ("radarState", "radarPoint", "cornerRadar")
         k8_ego = vehicle.model_name == "k8" and not vehicle.source and self._k8_vehicle_model is not None
         use_model = (
@@ -4827,6 +4840,40 @@ class ClusterUiRenderer:
             self._draw_vehicle_marker(vehicle, surround=surround)
             return
         self._draw_vehicle_sedan(vehicle, surround=surround)
+
+    def _surround_object_model(self, kind: str):
+        if kind not in self._surround_object_models:
+            try:
+                self._surround_object_models[kind] = self._load_shaded_vehicle_model(SURROUND_OBJECT_MODELS_DIR / f"{kind}.obj")
+            except Exception as exc:
+                print(f"Surround object model {kind} load failed: {exc}", flush=True)
+                self._surround_object_models[kind] = None
+        return self._surround_object_models[kind]
+
+    def _draw_surround_object(self, vehicle: VehicleBox) -> bool:
+        kind = vehicle.object_kind
+        model = self._surround_object_model(kind)
+        if model is None:
+            return False
+        width, length, height = SURROUND_OBJECT_SIZES[kind]
+        footprint = replace(vehicle, width_m=width, length_m=length, height_m=height)
+        self._draw_vehicle_shadow(footprint, soft=True)
+        # Models use local +Y forward. Preserve the existing traffic heading and
+        # warning colours while treating class dimensions as display estimates.
+        yaw = math.degrees(math.atan2(-vehicle.forward_x, vehicle.forward_y))
+        color = vehicle.body_color[:3]
+        if vehicle.cut_in:
+            color = VEHICLE_CUTIN_TINT
+        elif color not in (RED, AMBER):
+            color = WHITE
+        alpha = int(92 + 163 * clamp(vehicle.confidence, 0.0, 1.0))
+        rl.rl_disable_backface_culling()
+        try:
+            rl.draw_model_ex(model, rl.Vector3(vehicle.center.x, vehicle.center.y, 0.035),
+                             rl.Vector3(0.0, 0.0, 1.0), yaw, rl.Vector3(1.0, 1.0, 1.0), rl_color(color, alpha))
+        finally:
+            rl.rl_enable_backface_culling()
+        return True
 
     def _draw_vehicle_marker(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
         alpha = int(80 + 150 * clamp(vehicle.confidence, 0.0, 1.0))

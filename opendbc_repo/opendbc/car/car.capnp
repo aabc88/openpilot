@@ -302,6 +302,26 @@ struct CarState {
   naviMotorway @119 :Bool; # joongyu01: fresh stock HDA 0x4A3 LinkClass 1 (motorway); road-class fallback when carrotNavi cannot say
   rearLamps @120 :RearLamps;
   k8ServiceBrakeReleased @121 :Bool; # fresh K8 CAN reports no hydraulic hold and no driver brake; unknown is false
+  k8DisplayIconMonoTime @122 :UInt64; # 0x162 receive time, zero when unavailable
+  k8DisplayIconAgeMs @123 :UInt16; # age at the carState CAN batch
+  k8DisplayIcons @124 :List(K8DisplayIcon);
+
+  struct K8DisplayIcon {
+    zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear
+    code @1 :UInt8; # original stock display icon, including its colour variant
+    forwardDm @2 :UInt16; # longitudinal magnitude in decimetres. Zero can indicate an alongside object.
+    lateralDm @3 :UInt16; # lateral magnitude in decimetres. Zone supplies the side.
+    kind @4 :Kind;
+    enum Kind {
+      unknown @0;
+      car @1;
+      truck @2;
+      person @3;
+      bicycle @4;
+      motorcycle @5;
+      cone @6;
+    }
+  }
 
   struct RearLamps {
     available @0 :Bool; # at least one fresh CAN lamp source is available

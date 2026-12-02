@@ -328,7 +328,11 @@ class OpenpilotLiveSource:
                 self._apply_current_car_params(self._read_cached_car_params("CarParams"))
             profile_stage = self._profile_start()
             event_t = self._service_time("carState")
-            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t)
+            display_time = time.monotonic()
+            can_clock_offset = time.clock_gettime(time.CLOCK_BOOTTIME) - display_time if hasattr(time, "CLOCK_BOOTTIME") else 0.
+            frame = self.parser._frame_from_car_state(self.sm["carState"], event_t, display_time=display_time,
+                                                      car_state_valid=self._service_valid("carState"),
+                                                      can_clock_offset=can_clock_offset)
             self._profile_add("source.live.car_frame", profile_stage)
 
             profile_stage = self._profile_start()

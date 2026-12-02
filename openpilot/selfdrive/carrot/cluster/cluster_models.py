@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from cluster_config import DEFAULT_LANE_WIDTH_M, WHITE
@@ -301,6 +301,7 @@ class DetectedVehicle:
     x_std_m: float | None = None
     y_std_m: float | None = None
     radar_track_id: int | None = None
+    object_kind: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +320,9 @@ class RadarPoint:
     in_my_lane: int | None = None
     motion_consistent: bool | None = None
     promotion_held: bool = False
+    object_kind: str = ""
+    measured_at: float | None = field(default=None, compare=False)
+    identity_since: float | None = field(default=None, compare=False)
 
 
 RADAR_ZERO_POSITION_EPS_M = 1e-3

@@ -9,6 +9,7 @@ from opendbc.car import Bus, create_button_events, structs, DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.k8_display_icons import K8DisplayIcons
 from opendbc.car.hyundai.k8_lamps import K8_STOP_LAMP_MSG, read_k8_rear_lamps
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import DISTANCE_SCALE as SECTION_DISTANCE_SCALE, SectionAverage
@@ -219,6 +220,7 @@ class CarState(CarStateBase):
     self.adrv_0x1ea = None
     self.adrv_0x160 = None
     self.ccnc_0x162 = None
+    self.k8_display_icons = K8DisplayIcons() if CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN else None
     self.canfd_wrapped_navi = CP.carFingerprint == CAR.KIA_PV5
     self.navi_profile_msg = CANFD_NAVI_PROFILE_MSG if self.canfd_wrapped_navi else "NEW_MSG_4BE"
     self.vehicleNaviZoneControlSupported = not self.canfd_wrapped_navi  # Legacy kind-7 profile zones only
@@ -1551,6 +1553,8 @@ class CarState(CarStateBase):
       ret.blinkerLamp = 1 if left_blinker_lamp else 2 if right_blinker_lamp else 0
 
     if self.CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
+      if self.ccnc_0x162 is not None:
+        self.k8_display_icons.publish(ret, cp_cam, max(cp._last_update_nanos, cp_cam._last_update_nanos))
       rear_lamps = read_k8_rear_lamps(cp)
       if rear_lamps is not None:
         ret.rearLamps.available = True
