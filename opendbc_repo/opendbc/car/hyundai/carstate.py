@@ -86,7 +86,7 @@ VEHICLE_NAVI_GV80_BUMP_PAIR_MAX_KEEP = 180.0        # 연속 쌍 보존 절대 �
 VEHICLE_NAVI_SCHOOL_ZONE_PRE_DISTANCE = 150.0       # 0x4B8 kind=9 스쿨존 시작점 사전 감속 진입 거리(m)
 VEHICLE_NAVI_MAX_CURVES = 64
 VEHICLE_NAVI_CURVE_MAX_DISTANCE = 8190.0  # 13-bit offset; 8191 is the invalid sentinel
-VEHICLE_NAVI_CURVE_RADIUS_SCALE = 4.4  # Empirical Hyundai/Kia CAN-FD scale: R ~= 4.4 * |v0 - 511| m
+VEHICLE_NAVI_CURVE_RADIUS_SCALE = 3.8  # K8 rlog cross-check 2026-12-02 (7 logs, 13 curves): 3.8 median error +7% vs 4.4 +24%; R ~= 3.8 * |v0 - 511| m
 VEHICLE_NAVI_CURVE_DISTANCE_FACTOR = 2.0
 VEHICLE_NAVI_CURVE_SHORT_SPOT_MAX_DISTANCE = 10.0
 VEHICLE_NAVI_CURVE_SHORT_SPOT_MAX_SPEED = 60.0
@@ -1172,7 +1172,7 @@ class CarState(CarStateBase):
 
   @staticmethod
   def _decode_hyundai_navi_curvature(value):
-    """Decode Hyundai CAN-FD PROSHORT ptype=1 10-bit radius code: R ~= 4.4 * |v0 - 511| m (+left / -right)."""
+    """Decode Hyundai CAN-FD PROSHORT ptype=1 10-bit radius code: R ~= 3.8 * |v0 - 511| m (+left / -right)."""
     value = int(value)
     if not 0 <= value < 1023 or value == 511:
       return None

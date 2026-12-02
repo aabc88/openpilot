@@ -13,12 +13,12 @@ SECOND = 1_000_000_000
 def test_curve_radius_scale_matches_upstream_decoder():
   """ej 램프의 반경 스케일은 upstream 커브 디코더와 같아야 한다.
 
-  upstream carstate.py의 VEHICLE_NAVI_CURVE_RADIUS_SCALE(4.4)과 동기화됨.
+  upstream carstate.py의 VEHICLE_NAVI_CURVE_RADIUS_SCALE(3.8)과 동기화됨.
   둘 중 하나만 바꾸면 같은 CAN 곡률 코드에 서로 다른 목표 속도가 나와
   중재자(arbitrator)가 두 시스템을 오가며 속도가 튀게 된다.
   스케일을 바꿀 때는 carstate.py 값과 함께 바꿀 것.
   """
-  assert CURVE_RADIUS_SCALE == 4.4
+  assert CURVE_RADIUS_SCALE == 3.8
 
 
 def wire(offset, *, path=8, kind=0, span=0, code=0, state=0):

@@ -29,11 +29,11 @@ CURVE_SPEEDS = (90, 80, 70, 60, 50, 40)
 # Radius decode scale for 0x4BA PROSHORT curve codes. Must match
 # VEHICLE_NAVI_CURVE_RADIUS_SCALE in opendbc carstate.py (upstream's shared
 # decoder): the same CAN code must not decode to two different radii.
-# 2026-12-02 tentative 4.4: neither 3.8 nor 4.4 has K8 on-road verification
-# yet, so follow the upstream shared decoder until the rlog cross-check
-# (model curvature R=1/|kappa| vs CAN code, +/-10% over >=3 curves) decides.
+# 2026-12-02 K8 rlog cross-check (7 logs, 13 curves, model curvature
+# R=1/|kappa| vs CAN code): 3.8 median error +7% (within +/-10%),
+# 4.4 median error +24% (fails). So 3.8 is used, not the tentative 4.4.
 # Change this together with carstate.py, never alone.
-CURVE_RADIUS_SCALE = 4.4
+CURVE_RADIUS_SCALE = 3.8
 
 
 class Motion(NamedTuple):
