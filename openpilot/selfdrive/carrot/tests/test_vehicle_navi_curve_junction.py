@@ -298,7 +298,9 @@ def test_carrot_serv_curve_gates_scaling_and_external_nav_priority():
   serv.vehicleNaviCurveControl = True
   expected = serv.calculate_current_speed(120.0, 55.0, 3.0, serv.autoNaviSpeedDecelRate)
   assert serv._vehicle_navi_curve_speed(CS) == pytest.approx(expected)
-  assert deceleration_source_presentation("hda_ramp") == ("ramp", 3)
+  # hda_ramp는 ej-wip 머지에서 canTurn(파란색, mode 5)으로 통일됨.
+  # EV4 램프 표시도 "ramp"(mode 3)에서 "canTurn"(mode 5)으로 바뀜.
+  assert deceleration_source_presentation("hda_ramp") == ("canTurn", 5)
   assert deceleration_source_presentation("hda_curve") == ("curve", 3)
 
   # Ramp gate off -> ignores ramp curve
@@ -317,6 +319,62 @@ def test_carrot_serv_curve_gates_scaling_and_external_nav_priority():
   assert serv._vehicle_navi_curve_speed(CS) == 250.0
   assert serv._vehicle_navi_curve_display_speed(CS) == 0.0
   assert serv._vehicle_navi_junction_display(CS) == (0, 0, 0)
+
+
+def test_ramp_curve_arbitration_ej_ramp_wins_and_upstream_suppressed():
+  """ej 램프가 살아있으면 upstream 커브는 250으로 억제되고 ej 캡만 남는다.
+
+  설계 (c) 상호배타적 중재: 두 시스템이 같은 사이클에 각자 캡을 내면
+  min()이 더 낮은 쪽을 고르긴 하지만, 표시(desiredSource)와 속도
+  프로파일이 두 캡 사이를 오갈 수 있다. ej 램프가 켜진 사이클에는
+  upstream 커브 속도를 250으로 밀어 ej 캡 하나만 유효하게 만든다.
+  ej 게이트가 꺼져 있으면 upstream 커브를 건드리지 않는다.
+  """
+  serv = _make_serv(1)
+  serv.k8StockRampSpeedControl = True
+  serv.vehicleNaviCanControl = 1
+  serv.external_navigation_active = False
+  serv.autoTurnControl = 2
+  serv.autoCurveSpeedLowerLimit = 30
+
+  CS = _serv_cs()
+  CS.gasPressed = False
+  CS.brakePressed = False
+
+  # ej ramp live (cap 55) + upstream curve live (45): ej wins, curve -> 250
+  ej_cap, curve_speed = serv._ramp_curve_arbitration(CS, 55.0, 45.0)
+  assert ej_cap == 55.0
+  assert curve_speed == 250.0
+
+  # ej ramp cap below the lower limit: floored to autoCurveSpeedLowerLimit
+  ej_cap, curve_speed = serv._ramp_curve_arbitration(CS, 20.0, 45.0)
+  assert ej_cap == 30.0
+  assert curve_speed == 250.0
+
+  # no ej ramp cap (None): upstream curve untouched
+  ej_cap, curve_speed = serv._ramp_curve_arbitration(CS, None, 45.0)
+  assert ej_cap is None
+  assert curve_speed == 45.0
+
+  # ej gate off (AutoTurnControl=0): upstream curve NOT suppressed
+  serv.autoTurnControl = 0
+  ej_cap, curve_speed = serv._ramp_curve_arbitration(CS, 55.0, 45.0)
+  assert ej_cap is None
+  assert curve_speed == 45.0
+  serv.autoTurnControl = 2
+
+  # ej gate off (K8StockRampSpeedControl=0): upstream curve NOT suppressed
+  serv.k8StockRampSpeedControl = False
+  ej_cap, curve_speed = serv._ramp_curve_arbitration(CS, 55.0, 45.0)
+  assert ej_cap is None
+  assert curve_speed == 45.0
+  serv.k8StockRampSpeedControl = True
+
+  # gas pressed: ej ramp vetoed, upstream curve NOT suppressed
+  CS.gasPressed = True
+  ej_cap, curve_speed = serv._ramp_curve_arbitration(CS, 55.0, 45.0)
+  assert ej_cap is None
+  assert curve_speed == 45.0
 
 
 def test_carrot_planner_junction_accel_smoothing():

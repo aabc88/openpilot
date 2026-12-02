@@ -210,6 +210,9 @@ class CameraSpec:
     fovy_deg: float
 
 
+SURROUND_DRIVING_CAMERA = CameraSpec(Vec3(0.0, -9.3, 6.2), Vec3(0.0, 10.0, 0.0), 34.0)
+
+
 @dataclass(frozen=True, slots=True)
 class MeshStrip:
     left: tuple[Vec3, ...]
@@ -3943,7 +3946,7 @@ def build_cluster_scene(
     radar_vehicle_x_offset_m = relative_scene_x_offset_m
     camera = scene_camera(state, lane_width_m, anchor_x_m)
     if surround and not state.surround_view_active:
-        camera = CameraSpec(Vec3(0.0, -9.3, 6.2), Vec3(0.0, 10.0, 0.0), 34.0)
+        camera = SURROUND_DRIVING_CAMERA
     camera_active = state.surround_view_active
     selected_radar_vehicle_points = radar_vehicle_points(state, lane_width_m)
     selected_radar_vehicle_boxes = tuple(
@@ -3994,7 +3997,7 @@ def build_cluster_scene(
     lane_model_ms = 0.0
     lane_offset_ms = 0.0
     lane_collect_ms = 0.0
-    bsd_marking_offsets = bsd_lane_marking_offsets(state)
+    bsd_marking_offsets = () if surround else bsd_lane_marking_offsets(state)
     for marking in state.lanes:
         if not marking.visible:
             continue

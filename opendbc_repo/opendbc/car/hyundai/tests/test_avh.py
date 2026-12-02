@@ -1,6 +1,10 @@
-from opendbc.can import CANDefine, CANParser
+import pytest
+
+from opendbc.can import CANDefine, CANPacker, CANParser
 from opendbc.can.dbc import DBC
-from opendbc.car.hyundai.carstate import CANFD_AVH_RELEASE_GRACE_FRAMES, update_canfd_auto_hold_interlock_state
+from opendbc.car import structs
+from opendbc.car.hyundai.carstate import CANFD_AVH_RELEASE_GRACE_FRAMES, K8_SERVICE_BRAKE_MAX_AGE_NS, \
+  _k8_service_brake_released, update_canfd_auto_hold_interlock_state
 
 
 def test_canfd_avh_status_definition():
@@ -131,3 +135,25 @@ def test_canfd_avh_release_state_does_not_start_oem_hold_latch():
   sequence = [(0, 3), (2, 3)]
 
   assert _classify_avh_sequence(sequence) == [False, False]
+
+
+@pytest.mark.parametrize(("avh_state", "driver_brake", "released"), (
+  (0, 0, True), (0, 1, False), (1, 0, False), (2, 0, False), (3, 0, False),
+))
+def test_k8_service_brake_release_needs_both_fresh_conditions(avh_state, driver_brake, released):
+  parser = CANParser("hyundai_canfd_generated", [("ESP_STATUS", 50), ("TCS", 100)], 0)
+  packer = CANPacker(parser.dbc_name)
+  avh = packer.make_can_msg("ESP_STATUS", 0, {"AVH_Sta": avh_state})
+  brake = packer.make_can_msg("TCS", 0, {"DriverBraking": driver_brake})
+  now = 1_000_000_000
+
+  assert not structs.CarState().k8ServiceBrakeReleased
+  assert not _k8_service_brake_released(parser)
+  parser.update([now, [avh, (brake[0], brake[1], 1)]])
+  assert not _k8_service_brake_released(parser)
+  parser.update([now + 1, [brake]])
+  assert _k8_service_brake_released(parser) is released
+
+  # TCS is still fresh in this update; ESP_STATUS alone has gone stale.
+  parser.update([now + K8_SERVICE_BRAKE_MAX_AGE_NS + 1, [brake]])
+  assert not _k8_service_brake_released(parser)

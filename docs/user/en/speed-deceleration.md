@@ -9,6 +9,14 @@ This page explains all **speed and deceleration settings** in the current code: 
 
 Change them in **Carrot Web → Settings → Driving control → Speed and deceleration**.
 
+### Speed and distance units
+
+Turn off **Use Metric System (IsMetric)** in Device settings to show speed settings, presets, defaults, popular values and change history in mph. Distance settings use ft, or mi for settings with a longer distance range. Numeric entry and +/− adjustments use the displayed unit. Examples explicitly labeled km/h, cm or m in descriptions retain those reference units.
+
+Existing saved values and profiles are not migrated. Settings already interpreted in the selected speed unit, including cruise presets and button increments, keep their numeric values with the correct label. Settings stored in fixed km/h, cm or m are converted in the editor; entries are rounded to the existing integer storage precision and the resulting value is shown. Confirming an unchanged entry does not rewrite it.
+
+Holding cruise +/− moves to the next/previous 10 km/h boundary in metric mode or 10 mph boundary in imperial mode. Existing acceleration, minimum/maximum speed and section-control relock conditions still apply.
+
 > [!CAUTION]
 > These settings can affect desired speed and the deceleration plan. Route, speed-limit, distance, and model inputs can be missing, late, or incorrect. The driver must always monitor the road and intervene immediately.
 
@@ -90,6 +98,14 @@ The Kia PV5 also holds a section speed cap after a section alert. A currently ac
 PV5 section control does not calculate average speed or remaining distance. Restarting, losing signals, or re-enabling the setting requires a new section alert, so the cap may not resume immediately within a zone. Recorded driving validates entry, retention within the zone, and early exit; passage through the actual enforcement endpoint remains to be validated. `VehicleNaviSchoolZoneControl` remains unsupported on the PV5.
 
 This experimental control is off by default. First verify that the displayed event type, limit, and remaining distance match the road, and disable it immediately if they do not.
+
+### K8 stock navigation ramp deceleration
+
+**ej → Ramp deceleration → K8 stock navigation ramp deceleration** (`K8StockRampSpeedControl`) is an experimental setting in Carrot Web and is off by default. It covers right-hand highway exits on the K8 CAN-FD with stock route guidance. It uses the car's stock-navigation CAN and works without a Mapbox connection.
+
+With external navigation disconnected, set `VehicleNaviCanControl` to `1` through `3` and `AutoTurnControl` to `2` or `3` to include speed control. Carrot longitudinal control must be active. Before ramp entry the feature requires the driver's right turn-signal stalk input. After entry it requires front-camera confirmation of a right curve. The stock-navigation curvature can only lower the Carrot longitudinal speed cap. The ramp cap is removed when longitudinal control disengages or the driver presses either pedal.
+
+When existing curve-speed control is also enabled, the lower speed cap wins. The speed-source indicator shows **canTurn** in blue while the selected ramp cap limits the cruise set speed. A brief **램프감속 작동** notice appears when that limit begins. Driving warnings have display priority.
 
 ### Stock-navigation camera kinds
 

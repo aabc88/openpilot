@@ -604,6 +604,7 @@ class RouteReplayFrame:
     disk_used_percent: float | None = None
     alert: ClusterAlert | None = None
     car_fingerprint: str = ""
+    rear_lamps: tuple[bool, bool, bool] | None = None
 
 
 @dataclass
@@ -1717,6 +1718,10 @@ class RouteLogParser:
         lane_values = self._lane_values()
         left_signal = bool(safe_get(car_state, "leftBlinker", False))
         right_signal = bool(safe_get(car_state, "rightBlinker", False))
+        lamps = safe_get(car_state, "rearLamps")
+        rear_lamps = None
+        if safe_get(car_state, "canValid", False) and safe_get(lamps, "available", False):
+            rear_lamps = (bool(lamps.leftTurn), bool(lamps.rightTurn), bool(lamps.brake))
         left_blindspot = bool(safe_get(car_state, "leftBlindspot", False))
         right_blindspot = bool(safe_get(car_state, "rightBlindspot", False))
         observed_ego_lane_offset = 0.0
@@ -1779,6 +1784,7 @@ class RouteLogParser:
             active_lane_line=self.active_lane_line,
             left_signal=left_signal,
             right_signal=right_signal,
+            rear_lamps=rear_lamps,
             left_blindspot=left_blindspot,
             right_blindspot=right_blindspot,
             lane_width_m=lane_values["width"],
@@ -3758,6 +3764,7 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
         active_lane_line=frame.active_lane_line,
         left_signal=frame.left_signal,
         right_signal=frame.right_signal,
+        rear_lamps=frame.rear_lamps,
         left_blindspot=frame.left_blindspot,
         right_blindspot=frame.right_blindspot,
         lane_change=frame.lane_change,
@@ -3969,6 +3976,7 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         active_lane_line=discrete.active_lane_line,
         left_signal=discrete.left_signal,
         right_signal=discrete.right_signal,
+        rear_lamps=right.rear_lamps if amount >= 1.0 else left.rear_lamps,
         left_blindspot=discrete.left_blindspot,
         right_blindspot=discrete.right_blindspot,
         lane_width_m=lerp(left.lane_width_m, right.lane_width_m),

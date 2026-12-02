@@ -224,6 +224,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"CarrotCruiseDecel", {PERSISTENT, INT, "-1"}},
     {"CruiseCoastingPercent", {PERSISTENT, INT, "0"}},
     {"SmoothLeadStop", {PERSISTENT, BOOL, "0"}},
+    {"K8LeadRestart", {PERSISTENT, BOOL, "0"}},
     {"CarrotCruiseAtcDecel", {PERSISTENT, INT, "-1"}},
 
     {"AutoGasTokSpeed", {PERSISTENT, INT, "0"}},
@@ -250,6 +251,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AutoNaviRearCameraHoldDistance", {PERSISTENT, INT, "100"}},
     {"AutoNaviSpeedCtrlMode", {PERSISTENT, INT, "2"}},
     {"VehicleNaviCanControl", {PERSISTENT, INT, "0"}},
+    {"K8StockRampSpeedControl", {PERSISTENT, INT, "0"}},
     {"VehicleNaviSchoolZoneControl", {PERSISTENT, BOOL, "0"}},
     {"VehicleNaviCurveControl", {PERSISTENT, BOOL, "0"}},
     {"VehicleNaviCurveMppControl", {PERSISTENT, BOOL, "1"}},

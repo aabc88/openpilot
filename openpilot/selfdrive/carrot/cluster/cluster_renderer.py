@@ -19,7 +19,7 @@ import pyray as rl
 
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
-from openpilot.selfdrive.carrot.deceleration_source import navigation_status_presentation
+from openpilot.selfdrive.carrot.deceleration_source import CAN_TURN_COLOR_MODE, CAN_TURN_RGB, navigation_status_presentation
 from openpilot.selfdrive.carrot.signal_display import SignalDisplayReader, project_box
 from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 
@@ -53,14 +53,10 @@ from cluster_config import (
     CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
     CLUSTER_SCREEN_MODE_NAVI,
     CLUSTER_SCREEN_MODE_NAV_MODEL,
-    CLUSTER_SCREEN_MODE_PREMIUM,
     CLUSTER_SCREEN_MODE_SURROUND,
     CLUSTER_SCREEN_MODE_TRIP_REPORT,
     CLUSTER_SCREEN_MODE_DEFAULT,
     CLUSTER_SCREEN_MODE_DEBUG_SYSTEM,
-    PREMIUM_CHAMPAGNE,
-    PREMIUM_CLUSTER_THEME,
-    PREMIUM_GOLD,
     ClusterTheme,
     DARK_CLUSTER_THEME,
     DESIGN_HEIGHT,
@@ -107,6 +103,7 @@ from cluster_scene import (
     MeshStrip,
     RADAR_STATIC_OBJECT_SPEED_KPH,
     RadarPointMarker,
+    SURROUND_DRIVING_CAMERA,
     Vec3,
     VehicleBox,
     build_cluster_scene,
@@ -115,8 +112,12 @@ from cluster_scene import (
     glass_dome_sedan_geometry,
     vehicle_box_with_road_heading,
 )
+from cluster_k8_lamps import K8RearLampAnimation, draw_k8_ground_lights, draw_k8_rear_lamps
+from cluster_k8_park_style import draw_k8_park_shadow, load_k8_park_shadow_texture
+from cluster_surround_blindspot import SurroundBlindSpotCue
+from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_system_monitor import SystemStats, SystemStatsSampler
-from cluster_surround_hud import draw_surround_hud
+from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, draw_surround_hud
 from cluster_vehicle_models import K8_EGO_SCALE, ego_model_name
 from cluster_utils import blink_visible, clamp
 
@@ -363,21 +364,6 @@ FULLSCREEN_3D_TRAFFIC_PANEL_RIGHT = DESIGN_WIDTH - 28.0
 NAVI_MAP_BACKGROUND = (0, 0, 0, 255)
 TPMS_STATUS_CENTER_X = NAVI_LIVE_PANEL_X - 62.0
 
-# Premium mode (Kia ccNC style) layout constants.
-PREMIUM_PARTICLE_COUNT = 400
-PREMIUM_PARTICLE_WAVE_AMPLITUDE = 60.0
-PREMIUM_PARTICLE_WAVE_FREQ = 0.004
-PREMIUM_PARTICLE_FLOW_SPEED = 0.35
-PREMIUM_PARTICLE_CENTER_Y = DESIGN_HEIGHT * 0.5
-PREMIUM_TOP_BAR_H = 44.0
-PREMIUM_TOP_BAR_TIME_SIZE = 30.0
-PREMIUM_TOP_BAR_DATE_SIZE = 22.0
-PREMIUM_CHAMFER = 18.0
-PREMIUM_CARD_BORDER = (255, 255, 255, 51)
-PREMIUM_CARD_FILL = (0, 0, 0, 153)
-PREMIUM_SPEED_FONT_SIZE = 120.0
-PREMIUM_SPEED_PANEL_X = 40.0
-PREMIUM_SPEED_PANEL_Y = DESIGN_HEIGHT - 170.0
 TPMS_STATUS_VALUE_CENTER_Y = 429.5
 TPMS_STATUS_CAR_CENTER_Y = 429.5
 TPMS_STATUS_COLUMN_OFFSET = 29.5
@@ -508,6 +494,7 @@ CLEAN_TTC_RED_S = 2.5
 # EV6 HUD patch v21: v12 freeze watchdog removed
 # EV6 HUD patch v22: signal assist chip, see ClusterUiRenderer._ev6_draw_signal_assist_chip
 CLEAN_CAMERA_SHOW_M = 1000  # speed camera chip appears this far before the camera
+CAN_TURN_LIGHT_RGB = (18, 89, 177)
 CLEAN_SLOWDOWN_LABELS_KO = {
     "turn": "커브", "vturn": "커브", "atc": "커브", "atc2": "커브", "cam": "카메라", "section": "구간단속",
     "bump": "방지턱", "school": "어린이", "police": "경찰", "road": "도로제한", "route": "경로",
@@ -1090,6 +1077,7 @@ EV6_PARK_COLORS_LIGHT = {"bg_top": (246, 247, 249), "bg_bot": (222, 225, 230), "
                          "card": (255, 255, 255), "line": (214, 218, 224), "accent": (0, 122, 255)}
 EV6_PARK_COLORS_DARK = {"bg_top": (30, 33, 38), "bg_bot": (10, 11, 13), "text": (236, 238, 241), "muted": (140, 146, 155),
                         "card": (30, 33, 38), "line": (54, 58, 65), "accent": (80, 160, 255)}
+K8_PARK_COLORS_LIGHT = {**EV6_PARK_COLORS_LIGHT, "muted": SURROUND_LIGHT_MUTED_TEXT}
 
 # EV6 HUD patch v15: reverse screen (gear R). Kia EV6: wheelbase 2.90 m, steer ratio 16 (opendbc CarSpecs),
 # rear axle 1.44 m and rear bumper 2.34 m behind the body centre.
@@ -1339,6 +1327,7 @@ class ClusterUiRenderer:
         self._other_vehicle_names: list[str] = []
         self._park_model_texture = None
         self._park_model_key = None
+        self._k8_park_shadow_texture = None
         self._ev6_reverse_sprite = None
         self._ev6_reverse_sprite_key = None
         self._k8_reverse_png_missing = False
@@ -1378,6 +1367,12 @@ class ClusterUiRenderer:
         self._left_turn_signal_started_at: float | None = None
         self._right_turn_signal_started_at: float | None = None
         self._hazard_signal_started_at: float | None = None
+        self._k8_rear_lamp_animation = K8RearLampAnimation()
+        self._k8_rear_lamp_levels: tuple[int, int, bool] = (0, 0, False)
+        self._surround_blindspot_cue = SurroundBlindSpotCue()
+        self._surround_cue_frame_time: float | None = None
+        self._lead_start_cue = LeadStartCue()
+        self._lead_start_age: float | None = None
         self._lane_highlight_side: str | None = None
         self._lane_highlight_started_at: float | None = None
         self._triangle_strip_point_cache: OrderedDict[
@@ -1504,11 +1499,6 @@ class ClusterUiRenderer:
             self._profile_add("renderer.set_target_fps", profile_stage)
 
     def _current_theme(self) -> ClusterTheme:
-        # Premium mode always uses the gold-on-black premium theme,
-        # regardless of the user's dark/light theme setting.
-        if getattr(self, "screen_mode", CLUSTER_SCREEN_MODE_DEFAULT) == CLUSTER_SCREEN_MODE_PREMIUM:
-            self._theme = PREMIUM_CLUSTER_THEME
-            return self._theme
         self._theme = current_cluster_theme(self.theme_mode)
         return self._theme
 
@@ -1920,13 +1910,31 @@ class ClusterUiRenderer:
 
     def render(self, state: ClusterUiState, signal_lights: tuple[bool, bool] | None = None) -> None:
         """Draw one frame into the currently active raylib render target."""
-        surround = False
-        if self._ev6_park_screen_active(state):  # EV6 HUD patch v13: parked screen replaces the road view in P
+        now = time.monotonic()
+        gear = (state.gear_text or "").strip().upper()
+        show_rear_lamps = (
+            state.onroad and ego_model_name(state.car_fingerprint) == "k8"
+            and self.screen_mode in (CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_SURROUND)
+            and not cluster_camera_view_is_road_camera(state.camera_view_mode)
+            and gear not in ("P", "R")
+        )
+        self._k8_rear_lamp_levels = self._k8_rear_lamp_animation.update(
+            state.rear_lamps if show_rear_lamps else None, now,
+        )
+        park_screen = self._ev6_park_screen_active(state)
+        reverse_screen = not park_screen and self._ev6_reverse_screen_active(state)
+        surround = not (park_screen or reverse_screen) and self._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
+        surround_drive = surround and state.onroad and gear in ("D", "B", "L", "1", "2", "3", "4", "5", "6", "7", "8")
+        self._surround_cue_frame_time = now if surround_drive else None
+        self._lead_start_age = self._lead_start_cue.update(state, now, enabled=surround_drive)
+        if not surround_drive:
+            self._surround_blindspot_cue.reset()
+
+        if park_screen:
             self._ev6_draw_park_screen(state)
-        elif self._ev6_reverse_screen_active(state):
+        elif reverse_screen:
             self._ev6_draw_reverse_screen(state)
         else:
-            surround = self._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
             if signal_lights is None:
                 signal_lights = self._turn_signal_lights(state)
             profile_stage = self._profile_start()
@@ -2003,6 +2011,8 @@ class ClusterUiRenderer:
         textures = list(self._ev6_park_textures or ())
         if self._park_model_texture is not None:
             textures.append(self._park_model_texture)
+        if self._k8_park_shadow_texture is not None:
+            textures.append(self._k8_park_shadow_texture)
         if self._ev6_reverse_sprite:
             textures.append(self._ev6_reverse_sprite[0])
         self._ev6_reverse_sprite = None
@@ -2013,6 +2023,7 @@ class ClusterUiRenderer:
         self._ev6_park_retry_t = 0.0
         self._park_model_texture = None
         self._park_model_key = None
+        self._k8_park_shadow_texture = None
         self._park_model_retry_t = 0.0
         failure = None
         for texture in textures:
@@ -2179,6 +2190,11 @@ class ClusterUiRenderer:
                 rl.unload_texture(park_surface)
             if park_model is not None:
                 rl.unload_model(park_model)
+        if self._window_open and self._park_model_key == "k8" and self._k8_park_shadow_texture is None:
+            try:
+                self._k8_park_shadow_texture = load_k8_park_shadow_texture()
+            except (ImportError, OSError, RuntimeError) as exc:
+                print(f"K8 parking shadow unavailable: {exc}", flush=True)
 
     @staticmethod
     def _set_park_texture_filter(texture) -> None:
@@ -2338,16 +2354,35 @@ class ClusterUiRenderer:
             return f"{minutes // 60}시간 {minutes % 60:02d}분" if minutes >= 60 else f"{minutes}분"
         return f"{minutes // 60}h {minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
 
+    def _draw_k8_park_background(self, theme: ClusterTheme) -> None:
+        view = SURROUND_DRIVING_CAMERA
+        camera = rl.Camera3D(vec3(view.position), vec3(view.target), rl.Vector3(0.0, 0.0, 1.0),
+                             view.fovy_deg, rl.CameraProjection.CAMERA_PERSPECTIVE)
+        rl.clear_background(rl_color(theme.bg))
+        rl.begin_mode_3d(camera)
+        try:
+            self._draw_ground(theme)
+        finally:
+            rl.end_mode_3d()
+
     def _ev6_draw_park_screen(self, state: ClusterUiState) -> None:
         theme = self._current_theme()
         korean = self.language == CLUSTER_LANGUAGE_KO
+        name = ego_model_name(state.car_fingerprint)
+        k8 = name == "k8"
         colors = EV6_PARK_COLORS_DARK if theme.is_dark else EV6_PARK_COLORS_LIGHT
-        rl.clear_background(rl_color(colors["bg_bot"]))
+        if k8:
+            self._draw_k8_park_background(SURROUND_DARK_THEME if theme.is_dark else SURROUND_LIGHT_THEME)
+            if not theme.is_dark:
+                colors = K8_PARK_COLORS_LIGHT
+        else:
+            rl.clear_background(rl_color(colors["bg_bot"]))
         rl.rl_push_matrix()
         rl.rl_scalef(self.width / DESIGN_WIDTH, self.height / DESIGN_HEIGHT, 1.0)
         try:
-            rl.draw_rectangle_gradient_v(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT, rl_color(colors["bg_top"]),
-                                         rl_color(colors["bg_bot"]))
+            if not k8:
+                rl.draw_rectangle_gradient_v(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT, rl_color(colors["bg_top"]),
+                                             rl_color(colors["bg_bot"]))
 
             def text(value, x, y, size, color, anchor="left"):
                 self._draw_text(value, x, y, size, colors[color], anchor)
@@ -2374,22 +2409,24 @@ class ClusterUiRenderer:
 
             # centre: car photo on a soft floor shadow
             car_cx, car_bottom, car_h = 790.0, 412.0, 350.0
-            for i in range(12):
-                k = 1.0 - i * 0.045
-                rl.draw_ellipse(int(car_cx), int(car_bottom - 10), int(330 * k), int(30 * k),
-                                rl.Color(0, 0, 0, 8 if theme.is_dark else 7))
+            if not k8:
+                for i in range(12):
+                    k = 1.0 - i * 0.045
+                    rl.draw_ellipse(int(car_cx), int(car_bottom - 10), int(330 * k), int(30 * k),
+                                    rl.Color(0, 0, 0, 8 if theme.is_dark else 7))
             texture = self._park_model_texture
-            name = ego_model_name(state.car_fingerprint)
             if name == "ev6":
                 texture = self._ev6_park_car_texture(theme.is_dark) or texture
-            elif name == "k8" and self._park_model_key != "k8":
+            elif k8 and self._park_model_key != "k8":
                 texture = None
             if texture is not None:
                 source = rl.Rectangle(0, 0, texture.width, texture.height)
                 car_w = car_h * source.width / max(1, abs(source.height))
-                if name == "k8" and car_w > 700.0:
+                if k8 and car_w > 700.0:
                     car_h *= 700.0 / car_w
                     car_w = 700.0
+                if k8 and self._k8_park_shadow_texture is not None:
+                    draw_k8_park_shadow(self._k8_park_shadow_texture)
                 rl.draw_texture_pro(texture, source,
                                     rl.Rectangle(car_cx - car_w / 2, car_bottom - car_h, car_w, car_h),
                                     rl.Vector2(0, 0), 0.0, rl.WHITE)
@@ -4430,6 +4467,8 @@ class ClusterUiRenderer:
         try:
             if surround_theme is not None or clean_ui_enabled():
                 self._draw_ground(surround_theme)
+            if surround_theme is not None and self._surround_cue_frame_time is not None:
+                self._surround_blindspot_cue.draw(scene, state, now=self._surround_cue_frame_time, ground_z=GROUND_Z_M)
             profile_stage = self._profile_start()
             for strip in scene.highlight_lanes:
                 self._draw_strip(strip)
@@ -4461,6 +4500,11 @@ class ClusterUiRenderer:
             self._profile_add("draw_scene.radar_points", profile_stage)
             profile_stage = self._profile_start()
             vehicles = scene.vehicles if surround_theme is None else self._surround_display_vehicles(scene.vehicles)
+            if surround_theme is not None and self._lead_start_age is not None and state.lead_start_sample is not None:
+                lead = next((vehicle for vehicle in vehicles
+                             if vehicle.primary and vehicle.model_key == state.lead_start_sample.track_id), None)
+                if lead is not None:
+                    draw_lead_start_glow(lead, GROUND_Z_M, self._lead_start_age)
             for vehicle in vehicles:
                 self._draw_vehicle(vehicle, surround=surround_theme is not None)
             self._profile_add("draw_scene.vehicles", profile_stage)
@@ -4782,8 +4826,10 @@ class ClusterUiRenderer:
             and (not vehicle.source or vehicle.primary or vehicle.cut_in)
         )
         if use_model or self._uses_other_model(vehicle):  # EV6 HUD patch v3: realistic 3D cars
+            if surround and k8_ego and not vehicle.primary and not vehicle.cut_in and any(self._k8_rear_lamp_levels):
+                draw_k8_ground_lights(vehicle, self._k8_rear_lamp_levels, GROUND_Z_M)
             self._draw_vehicle_shadow(vehicle, soft=surround)
-            self._draw_vehicle_model(vehicle)
+            self._draw_vehicle_model(vehicle, surround=surround)
             return
         if vehicle.source and (source_marker or (not vehicle.primary and not vehicle.cut_in)):
             self._draw_vehicle_marker(vehicle, surround=surround)
@@ -4977,7 +5023,7 @@ class ClusterUiRenderer:
             (0, 0, 0, alpha),
         )
 
-    def _draw_vehicle_model(self, vehicle: VehicleBox) -> None:
+    def _draw_vehicle_model(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
         is_ego = not vehicle.source and not vehicle.primary and not vehicle.cut_in
         k8_ego = is_ego and vehicle.model_name == "k8" and self._k8_vehicle_model is not None
         model = self._k8_vehicle_model if k8_ego else self._vehicle_model
@@ -5037,6 +5083,8 @@ class ClusterUiRenderer:
             rl.draw_model_ex(model, position, rotation_axis, yaw_deg, scale, tint)
         finally:
             rl.rl_enable_backface_culling()
+        if k8_ego and any(self._k8_rear_lamp_levels):
+            draw_k8_rear_lamps(self, vehicle, self._k8_rear_lamp_levels, surround=surround)
 
     def _draw_vehicle_badges(
         self,
@@ -5319,14 +5367,10 @@ class ClusterUiRenderer:
                 self._draw_navi_dashboard(state)
                 self._draw_status_footer(state)
                 return
-            if screen_mode == CLUSTER_SCREEN_MODE_PREMIUM:
-                profile_stage = self._profile_start()
-                self._draw_premium_hud(state, left_signal_lit, right_signal_lit)
-                self._profile_add("hud.premium", profile_stage)
-                self._draw_status_footer(state)
-                return
             if screen_mode == CLUSTER_SCREEN_MODE_SURROUND:
                 draw_surround_hud(self, state, self._current_theme(), signal_lights)
+                if self._lead_start_age is not None:
+                    draw_lead_start_badge(self, self._lead_start_age)
                 return
             navi_debug_active = state.navi_debug is not None
             navi_live_active = (
@@ -5484,164 +5528,6 @@ class ClusterUiRenderer:
         while size > minimum_size and self._measure_text(text, size)[0] > max_width:
             size -= 2.0
         return self._ellipsize_text(text, size, max_width), size
-
-    # ── Premium mode (Kia ccNC style) ──────────────────────────────────
-    # Gold particle wave, chamfered cards, thin typography on pure black.
-    # Only active when screen_mode == CLUSTER_SCREEN_MODE_PREMIUM.
-
-    def _draw_premium_particle_wave(self, now: float) -> None:
-        """Gold/white dots flowing along sine waves across the screen.
-
-        Points are evenly spread across the full width; each point's y
-        follows a sine wave whose phase drifts with time, giving a flowing
-        wave. Amplitude is largest near the vertical center and fades
-        toward the top and bottom edges. ~400 points at 10 FPS is cheap.
-        """
-        count = PREMIUM_PARTICLE_COUNT
-        center_y = PREMIUM_PARTICLE_CENTER_Y
-        for i in range(count):
-            # x spans the full width; phase drifts with time for flow.
-            x = (i / count) * DESIGN_WIDTH
-            phase = x * PREMIUM_PARTICLE_WAVE_FREQ * math.tau + now * PREMIUM_PARTICLE_FLOW_SPEED
-            # Two layered waves for depth: a slow large one + a fast small one.
-            wave = math.sin(phase) * 0.7 + math.sin(phase * 2.3 + 1.7) * 0.3
-            # Amplitude envelope: peak at center, fading toward edges.
-            envelope = 1.0 - abs((x / DESIGN_WIDTH) - 0.5) * 0.6
-            y = center_y + wave * PREMIUM_PARTICLE_WAVE_AMPLITUDE * envelope
-            # Alternate gold and white dots; size 1-3 px by wave position.
-            is_gold = (i % 3) != 0
-            size = 1.0 + (1.0 + wave) * 1.0
-            alpha = int(120 + (1.0 + wave) * 60)
-            color = PREMIUM_GOLD if is_gold else WHITE
-            rl.draw_circle(int(x), int(y), size, rl_color(color, min(255, alpha)))
-
-    def _draw_premium_chamfered_card(
-        self,
-        x: float,
-        y: float,
-        w: float,
-        h: float,
-        chamfer: float = PREMIUM_CHAMFER,
-    ) -> None:
-        """Octagonal card with diagonally cut corners (Kia ccNC style).
-
-        Fill: semi-transparent black. Border: thin white line at 20%
-        opacity drawn as 8 line segments so the diagonal cuts are crisp.
-        """
-        c = min(chamfer, w / 2.0, h / 2.0)
-        # Fill: central rectangle + 4 edge rectangles (avoids polygon API).
-        rl.draw_rectangle(int(x + c), int(y), int(w - 2 * c), int(h), rl_color(PREMIUM_CARD_FILL))
-        rl.draw_rectangle(int(x), int(y + c), int(w), int(h - 2 * c), rl_color(PREMIUM_CARD_FILL))
-        # Border: 8 segments forming the chamfered outline.
-        pts = [
-            (x + c, y), (x + w - c, y),
-            (x + w, y + c), (x + w, y + h - c),
-            (x + w - c, y + h), (x + c, y + h),
-            (x, y + h - c), (x, y + c),
-        ]
-        border = rl_color(PREMIUM_CARD_BORDER)
-        for i in range(len(pts)):
-            x0, y0 = pts[i]
-            x1, y1 = pts[(i + 1) % len(pts)]
-            rl.draw_line_ex(rl.Vector2(x0, y0), rl.Vector2(x1, y1), 1.0, border)
-
-    def _draw_premium_top_bar(self) -> None:
-        """Top bar: hamburger icon (left), date (center), time (right)."""
-        import datetime
-
-        now_dt = datetime.datetime.now()
-        weekdays = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]
-        date_text = f"{now_dt.month}월 {now_dt.day}일 {weekdays[now_dt.weekday()]}"
-        hour = now_dt.hour
-        ampm = "AM" if hour < 12 else "PM"
-        hour12 = hour % 12 or 12
-        time_text = f"{hour12}:{now_dt.minute:02d} {ampm}"
-        bar_y = PREMIUM_TOP_BAR_H / 2.0
-        # Hamburger: three horizontal lines.
-        hx = 28.0
-        for i in range(3):
-            ly = bar_y - 8.0 + i * 8.0
-            rl.draw_line_ex(
-                rl.Vector2(hx, ly), rl.Vector2(hx + 22.0, ly), 2.0, rl_color(WHITE, 220)
-            )
-        self._draw_text(date_text, DESIGN_WIDTH / 2.0, bar_y,
-                        PREMIUM_TOP_BAR_DATE_SIZE, WHITE, anchor="center")
-        self._draw_text(time_text, DESIGN_WIDTH - 28.0, bar_y,
-                        PREMIUM_TOP_BAR_TIME_SIZE, WHITE, anchor="right")
-
-    def _draw_premium_speed(self, state: ClusterUiState) -> None:
-        """Large thin speed number + SET pill + gear circle + gap dots."""
-        display_speed_kph = state.display_speed_kph if state.display_speed_kph is not None else state.speed_kph
-        speed_value = int(round(display_speed(clamp(display_speed_kph, 0.0, MAX_SPEED_KPH), self.is_metric)))
-        speed_text = str(speed_value)
-        x = PREMIUM_SPEED_PANEL_X
-        y = PREMIUM_SPEED_PANEL_Y
-        # Large thin speed number (raylib has no font weights; the thin look
-        # comes from the large size + light color on black).
-        self._draw_text(speed_text, x, y, PREMIUM_SPEED_FONT_SIZE, WHITE, anchor="left")
-        speed_w = self._measure_text(speed_text, PREMIUM_SPEED_FONT_SIZE)[0]
-        unit = "km/h" if self.is_metric else "mph"
-        self._draw_text(unit, x + speed_w + 12.0, y + 30.0, 28.0, PREMIUM_GOLD, anchor="left")
-        # SET pill badge below the speed.
-        cruise_text = self._cruise_set_speed_text(state)
-        pill_y = y + 90.0
-        pill_text = f"SET {cruise_text}"
-        pill_w = self._measure_text(pill_text, 22.0)[0] + 28.0
-        pill_h = 30.0
-        rl.draw_rectangle_rounded(
-            rl.Rectangle(x, pill_y, pill_w, pill_h), 0.5, 8,
-            rl_color(PREMIUM_GOLD, 40),
-        )
-        self._draw_text(pill_text, x + pill_w / 2.0, pill_y + pill_h / 2.0,
-                        22.0, PREMIUM_CHAMPAGNE, anchor="center")
-        # Gear circle badge to the right of the SET pill.
-        gear = (state.gear_text or "").strip().upper()[:1] or "D"
-        gear_cx = x + pill_w + 32.0
-        gear_cy = pill_y + pill_h / 2.0
-        rl.draw_circle_lines(int(gear_cx), int(gear_cy), 16, rl_color(PREMIUM_GOLD, 200))
-        self._draw_text(gear, gear_cx, gear_cy, 22.0, WHITE, anchor="center")
-        # Gap dots: 4 dots, filled up to the current gap level.
-        gap_count = 0 if state.cruise_gap is None else int(clamp(float(state.cruise_gap), 1.0, 4.0))
-        dot_y = pill_y + pill_h + 22.0
-        for i in range(4):
-            dot_x = x + 10.0 + i * 22.0
-            filled = i < gap_count
-            if filled:
-                rl.draw_circle(int(dot_x), int(dot_y), 5.0, rl_color(PREMIUM_GOLD, 230))
-            else:
-                rl.draw_circle_lines(int(dot_x), int(dot_y), 5.0, rl_color(WHITE, 80))
-
-    def _draw_premium_hud(
-        self,
-        state: ClusterUiState,
-        left_signal_lit: bool,
-        right_signal_lit: bool,
-    ) -> None:
-        """Premium HUD: particle wave + top bar + gold speed + chamfered cards.
-
-        The 3D world is rendered underneath by render(); this draws the
-        premium 2D overlay on top. The info panel reuses the default
-        navigation/trip content inside chamfered cards.
-        """
-        now = time.monotonic()
-        self._draw_premium_particle_wave(now)
-        self._draw_premium_top_bar()
-        self._draw_premium_speed(state)
-        # Info panel as a chamfered card with navigation content.
-        # Uses _information_panel_x so panel-layout swap (driving right)
-        # moves the card to the left side like the default mode.
-        panel_x = self._information_panel_x(NAVI_LIVE_PANEL_X)
-        panel_y = PREMIUM_TOP_BAR_H + 8.0
-        panel_w = NAVI_LIVE_PANEL_W
-        panel_h = DESIGN_HEIGHT - panel_y - 8.0
-        self._draw_premium_chamfered_card(panel_x, panel_y, panel_w, panel_h)
-        # Turn signals: soft gold chevrons at the top corners.
-        if left_signal_lit:
-            self._draw_text("◀", 80.0, PREMIUM_TOP_BAR_H / 2.0 + 4.0,
-                            26.0, PREMIUM_GOLD, anchor="center")
-        if right_signal_lit:
-            self._draw_text("▶", DESIGN_WIDTH - 180.0, PREMIUM_TOP_BAR_H / 2.0 + 4.0,
-                            26.0, PREMIUM_GOLD, anchor="center")
 
     def _draw_driving_hud_content(
         self,
@@ -8767,17 +8653,13 @@ class ClusterUiRenderer:
                 rl.rl_pop_matrix()
 
         if self._cruise_set_visible(state) and state.cruise_override_kph is not None:
-            override_color = (
-                GREEN
-                if state.cruise_override_color_mode == 1
-                else AMBER
-                if state.cruise_override_color_mode == 4
-                else VEHICLE_NAVI
-                if state.cruise_override_color_mode == 3
-                else CRUISE_OVERRIDE_APPLY_COLOR
-                if state.cruise_override_color_mode == 2
-                else theme.text
-            )
+            override_color = {
+                1: GREEN,
+                2: CRUISE_OVERRIDE_APPLY_COLOR,
+                3: VEHICLE_NAVI,
+                4: AMBER,
+                CAN_TURN_COLOR_MODE: CAN_TURN_RGB if theme.is_dark else CAN_TURN_LIGHT_RGB,
+            }.get(state.cruise_override_color_mode, theme.text)
             override_text = str(int(round(display_speed(state.cruise_override_kph, self.is_metric))))
             override_label = state.cruise_override_label or ""
             override_label_font_size = CRUISE_OVERRIDE_LABEL_FONT_SIZE * min(
@@ -8934,10 +8816,15 @@ class ClusterUiRenderer:
         value = None
         color = AMBER
         if self._cruise_set_visible(state) and state.cruise_override_kph is not None:
-            source = (state.cruise_override_label or "").strip().lower()
-            label = CLEAN_SLOWDOWN_LABELS_KO.get(source, source[:6]) if self.language == CLUSTER_LANGUAGE_KO else source[:8]
+            source = (state.cruise_override_label or "").strip()
+            if state.cruise_override_color_mode == CAN_TURN_COLOR_MODE:
+                label = source
+                color = CAN_TURN_RGB if theme.is_dark else CAN_TURN_LIGHT_RGB
+            else:
+                source = source.lower()
+                label = CLEAN_SLOWDOWN_LABELS_KO.get(source, source[:6]) if self.language == CLUSTER_LANGUAGE_KO else source[:8]
+                color = GREEN if state.cruise_override_color_mode == 1 else (196, 160, 255) if state.cruise_override_color_mode == 3 else AMBER
             value = str(int(round(display_speed(state.cruise_override_kph, self.is_metric))))
-            color = GREEN if state.cruise_override_color_mode == 1 else (196, 160, 255) if state.cruise_override_color_mode == 3 else AMBER
         elif state.longitudinal_plan_should_stop and state.speed_kph > 3.0:
             label = "정지 예정" if self.language == CLUSTER_LANGUAGE_KO else "STOP"
         if not label:

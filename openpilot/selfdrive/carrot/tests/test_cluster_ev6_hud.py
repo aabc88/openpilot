@@ -7,16 +7,19 @@ from types import SimpleNamespace
 
 import pytest
 
+from openpilot.selfdrive.carrot.deceleration_source import deceleration_source_presentation
+
 CLUSTER = Path(__file__).resolve().parents[1] / "cluster"
 sys.path.insert(0, str(CLUSTER))
 
 import cluster_renderer as renderer_module
 import cluster_scene
 from cluster_config import CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA, CLUSTER_SCREEN_MODE_SURROUND
+from cluster_k8_lamps import K8RearLampAnimation
 from cluster_live import standby_state
 from cluster_models import DetectedVehicle, LaneMarking, ModelPathPoint
 from cluster_renderer import ClusterUiRenderer
-from cluster_route_replay import RouteLogParser, frame_to_state
+from cluster_route_replay import RouteLogParser, blend_frames, frame_to_state
 from cluster_vehicle_models import EGO_MODEL_FINGERPRINTS, K8_EGO_SCALE, ego_model_name
 
 
@@ -24,6 +27,28 @@ from cluster_vehicle_models import EGO_MODEL_FINGERPRINTS, K8_EGO_SCALE, ego_mod
 def device_flags(monkeypatch, tmp_path):
   monkeypatch.setattr(renderer_module, "EV6_PARK_SCREEN_OFF_FLAG", str(tmp_path / "park-off"))
   monkeypatch.setattr(renderer_module, "EV6_REVERSE_SCREEN_OFF_FLAG", str(tmp_path / "reverse-off"))
+
+
+@pytest.mark.parametrize(("source", "is_dark", "expected_label", "expected_color"), (
+  ("hda_ramp", True, "canTurn", (96, 172, 255)),
+  ("hda_ramp", False, "canTurn", (18, 89, 177)),
+  ("vturn", True, "커브", renderer_module.AMBER),
+))
+def test_slowdown_badge_draws_the_selected_source(monkeypatch, source, is_dark, expected_label, expected_color):
+  renderer = ClusterUiRenderer()
+  calls = []
+  monkeypatch.setattr(renderer, "_measure_text", lambda *_: (60., 20.))
+  monkeypatch.setattr(renderer, "_rounded_rect", lambda *_: None)
+  monkeypatch.setattr(renderer, "_draw_text", lambda text, _x, _y, _size, color, **_: calls.append((text, color)))
+  monkeypatch.setattr(renderer, "_draw_text_with_stroke", lambda text, _x, _y, _size, color, *_, **_kw: calls.append((text, color)))
+
+  label, color_mode = deceleration_source_presentation(source)
+  state = replace(standby_state(), cruise_kph=80, cruise_display_state="engaged", cruise_override_kph=55,
+                  cruise_override_label=label, cruise_override_color_mode=color_mode)
+  theme = renderer_module.DARK_CLUSTER_THEME if is_dark else renderer_module.LIGHT_CLUSTER_THEME
+  renderer._draw_clean_slowdown_badge(state, theme)
+
+  assert calls == [(expected_label, expected_color), ("55", expected_color)]
 
 
 @pytest.mark.parametrize("override", [None, "0", "1"])
@@ -127,11 +152,114 @@ def test_surround_uses_the_live_scene_and_a_short_model_path():
   assert not cluster_scene.build_cluster_scene(replace(state, model_path=()), surround=True).planned_path
 
 
-def test_surround_preserves_an_explicit_road_camera_selection():
+def test_surround_cues_only_run_in_the_onroad_driving_view(monkeypatch):
+  from openpilot.common import indicator_display
+
   renderer = ClusterUiRenderer(screen_mode=CLUSTER_SCREEN_MODE_SURROUND)
+  calls = []
+  monkeypatch.setattr(renderer, "_lead_start_cue", SimpleNamespace(
+    update=lambda state, now, *, enabled: calls.append(("lead", enabled)) or (0.0 if enabled else None),
+  ))
+  monkeypatch.setattr(renderer._surround_blindspot_cue, "reset", lambda: calls.append(("bsd", False)))
+  for method in ("_ev6_draw_park_screen", "_ev6_draw_reverse_screen", "_render_world", "_draw_hud",
+                 "_draw_alert_overlay"):
+    monkeypatch.setattr(renderer, method, lambda *args, **kwargs: None)
+  monkeypatch.setattr(indicator_display, "draw", lambda *_: None)
+  driving = replace(standby_state(), onroad=True, gear_text="D")
+
+  for state in (driving, replace(driving, gear_text="P"), replace(driving, gear_text="R"),
+                replace(driving, gear_text="N"), replace(driving, onroad=False),
+                replace(driving, camera_view_mode=CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA)):
+    calls.clear()
+    renderer.render(state, signal_lights=(False, False))
+    active = state is driving
+    assert calls == ([("lead", True)] if active else [("lead", False), ("bsd", False)])
+    assert (renderer._surround_cue_frame_time is not None) == active
+    assert (renderer._lead_start_age is not None) == active
+
+  calls.clear()
+  renderer.screen_mode = renderer_module.CLUSTER_SCREEN_MODE_DEFAULT
+  renderer.render(driving, signal_lights=(False, False))
+  assert calls == [("lead", False), ("bsd", False)]
+
+
+def test_surround_amber_cue_replaces_only_its_own_default_blindspot_lane_tint():
+  driving = replace(standby_state(), onroad=True, gear_text="D", left_blindspot=True)
+  normal = cluster_scene.build_cluster_scene(driving)
+  surround = cluster_scene.build_cluster_scene(driving, surround=True)
+
+  assert any(strip.color[:3] == cluster_scene.RED for strip in normal.lane_markings)
+  assert all(strip.color[:3] != cluster_scene.RED for strip in surround.lane_markings)
+
+
+@pytest.mark.parametrize("screen_mode", (8, 9, "9"))
+def test_surround_preserves_an_explicit_road_camera_selection(screen_mode):
+  renderer = ClusterUiRenderer(screen_mode=screen_mode)
   state = replace(standby_state(), onroad=True, gear_text="D")
-  assert renderer._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
+  assert renderer._effective_screen_mode(state) == 8
   assert renderer._effective_screen_mode(replace(state, camera_view_mode=CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA)) != CLUSTER_SCREEN_MODE_SURROUND
+
+
+def test_rear_lamps_follow_raw_states_without_using_held_signals():
+  replay = RouteLogParser(recompute_cutins=False)
+  replay.car_fingerprint = "KIA_K8_HEV_1ST_GEN"
+  state = SimpleNamespace(canValid=True, leftBlinker=True, rightBlinker=False, brakeLights=True)
+  first = replay._frame_from_car_state(state, 1.0)
+  assert frame_to_state(first).rear_lamps is None
+
+  state.rearLamps = SimpleNamespace(available=True, leftTurn=False, rightTurn=True, brake=False)
+  second = replay._frame_from_car_state(state, 2.0)
+  assert frame_to_state(second).rear_lamps == (False, True, False)
+  assert blend_frames(first, second, 0.9).rear_lamps is None
+  assert blend_frames(first, second, 1.0).rear_lamps == (False, True, False)
+
+  state.canValid = False
+  assert frame_to_state(replay._frame_from_car_state(state, 3.0)).rear_lamps is None
+
+
+def test_k8_lamps_reset_sequence_as_soon_as_raw_can_goes_dark():
+  lamps = K8RearLampAnimation()
+  assert lamps.update((True, True, True), 10.0) == (1, 1, True)
+  assert lamps.indicator_elapsed(10.0) == (0.0, 0.0)
+  assert lamps.update((True, True, True), 10.22) == (4, 4, True)
+  assert lamps.update((False, True, True), 10.23) == (0, 4, True)
+  left, right = lamps.indicator_elapsed(10.23)
+  assert left is None
+  assert right == pytest.approx(0.23)
+  assert lamps.update(None, 10.24) == (0, 0, False)
+  assert lamps.indicator_elapsed(10.24) == (None, None)
+  assert lamps.update((True, True, False), 10.26) == (1, 1, False)
+  assert lamps.indicator_elapsed(10.26) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize("surround,vehicle_changes,levels,expected", (
+  (True, {}, (0, 1, True), ["glow", "shadow", "model"]),
+  (False, {}, (0, 1, True), ["shadow", "model"]),
+  (True, {}, (0, 0, False), ["shadow", "model"]),
+  (True, {"model_name": "cybertruck"}, (0, 1, True), ["shadow", "model"]),
+  (True, {"source": "radarState"}, (0, 1, True), ["marker"]),
+))
+def test_k8_ground_lights_are_drawn_under_the_ego_model_only_in_surround(monkeypatch, surround, vehicle_changes, levels, expected):
+  state = replace(standby_state(), onroad=True, gear_text="D", car_fingerprint="KIA_K8_HEV_1ST_GEN")
+  ego = cluster_scene.build_cluster_scene(state).vehicles[0]
+  vehicle = replace(ego, **vehicle_changes)
+  renderer = ClusterUiRenderer()
+  renderer._k8_vehicle_model = object()
+  renderer._vehicle_model = object()
+  renderer._k8_rear_lamp_levels = levels
+  calls = []
+
+  def record_ground_lights(box, lamp_levels, road_z):
+    assert (box, lamp_levels, road_z) == (ego, levels, renderer_module.GROUND_Z_M)
+    calls.append("glow")
+
+  monkeypatch.setattr(renderer_module, "draw_k8_ground_lights", record_ground_lights)
+  monkeypatch.setattr(renderer, "_draw_vehicle_shadow", lambda *_, **__: calls.append("shadow"))
+  monkeypatch.setattr(renderer, "_draw_vehicle_model", lambda *_, **__: calls.append("model"))
+  monkeypatch.setattr(renderer, "_draw_vehicle_marker", lambda *_, **__: calls.append("marker"))
+
+  renderer._draw_vehicle(vehicle, surround=surround)
+  assert calls == expected
 
 
 @pytest.mark.parametrize("bend", (-1, 0, 1))
@@ -224,16 +352,20 @@ def test_k8_park_prepares_the_3d_model(monkeypatch, gear, expected):
 
 def test_k8_park_caches_its_own_preview_if_its_mesh_failed(monkeypatch):
   renderer = ClusterUiRenderer()
+  renderer._window_open = True
   renderer._park_vehicle_model = object()
   attempts = []
   fallback = object()
+  shadow = object()
   loaded = []
+  shadow_uploads = []
 
   def load_preview(path, *, mipmaps):
     loaded.append((path, mipmaps))
     return fallback
 
   monkeypatch.setattr(renderer, "_load_k8_gear_texture", load_preview)
+  monkeypatch.setattr(renderer_module, "load_k8_park_shadow_texture", lambda: shadow_uploads.append(shadow) or shadow)
   monkeypatch.setattr(renderer_module.rl, "load_model", lambda path: attempts.append(path))
   monkeypatch.setattr(renderer_module.rl, "load_render_texture", lambda *_: pytest.fail("Wrong vehicle would render"))
   state = replace(standby_state(), onroad=True, gear_text="P", car_fingerprint="KIA_K8_HEV_1ST_GEN")
@@ -244,6 +376,8 @@ def test_k8_park_caches_its_own_preview_if_its_mesh_failed(monkeypatch):
   assert renderer._park_model_key == "k8"
   assert attempts == [str(renderer_module.K8_PARK_MODEL_PATH)]
   assert loaded == [(renderer_module.K8_PARK_PREVIEW_PATH, False)]
+  assert renderer._k8_park_shadow_texture is shadow
+  assert shadow_uploads == [shadow]
 
 
 def test_obj_texture_coordinates_are_loaded_in_face_order(monkeypatch, tmp_path):
@@ -347,7 +481,8 @@ def test_park_texture_cleanup_releases_all_handles_and_can_repeat(monkeypatch, i
   renderer = ClusterUiRenderer()
   renderer._ev6_park_textures = ["light", "dark"]
   renderer._park_model_texture = "model"
-  renderer._park_model_key = "ioniq5"
+  renderer._park_model_key = "k8"
+  renderer._k8_park_shadow_texture = "shadow"
   renderer._ev6_reverse_sprite = ("reverse", (0, 0, 1, 1))
   renderer._ev6_reverse_sprite_key = ("ioniq5", 1920, 462)
   renderer._park_model_retry_t = 1000.0
@@ -364,13 +499,14 @@ def test_park_texture_cleanup_releases_all_handles_and_can_repeat(monkeypatch, i
       renderer._close_park_textures()
   else:
     renderer._close_park_textures()
-  assert unloaded == ["light", "dark", "model", "reverse"]
+  assert unloaded == ["light", "dark", "model", "shadow", "reverse"]
   assert renderer._ev6_park_textures is None
   assert renderer._park_model_texture is None and renderer._park_model_key is None
+  assert renderer._k8_park_shadow_texture is None
   assert renderer._ev6_reverse_sprite is None and renderer._ev6_reverse_sprite_key is None
   assert renderer._park_model_retry_t == renderer._ev6_park_retry_t == 0.0
   renderer._close_park_textures()
-  assert unloaded == ["light", "dark", "model", "reverse"]
+  assert unloaded == ["light", "dark", "model", "shadow", "reverse"]
 
 
 def test_normal_renderer_close_clears_park_handles_before_window(monkeypatch):

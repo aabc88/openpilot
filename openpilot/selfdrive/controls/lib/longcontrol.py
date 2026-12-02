@@ -7,6 +7,7 @@ from openpilot.common.pid import PIDController
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.params import Params
 from opendbc.car.hyundai.values import is_ray_pedal_control
+from openpilot.selfdrive.controls.lib.longitudinal_lead_restart import restart_command
 from openpilot.selfdrive.controls.lib.cruise_coasting import (
   CruiseCoastingControl, MAX_PLAN_AGE, coasting_relief, no_coasting_lead,
 )
@@ -226,6 +227,10 @@ class LongControl:
         output_accel = self.coasting.apply(output_accel, relief, DT_CTRL)
       else:
         self.coasting.reset()
+
+      if (getattr(self.CP, 'carFingerprint', '') == 'KIA_K8_HEV_1ST_GEN' and self.CP.openpilotLongitudinalControl
+          and not should_stop):
+        output_accel = restart_command(output_accel, long_plan, CS, radarState, radar_valid, t_since_plan)
 
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
     return self.last_output_accel, a_target_ff, j_target_now

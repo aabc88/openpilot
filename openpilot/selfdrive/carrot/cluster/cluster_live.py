@@ -14,6 +14,7 @@ from cluster_models import (
     ClusterUiState,
     DebugPlotSnapshot,
     LaneMarking,
+    LeadStartSample,
     LiveDebugInfo,
     ModelPathPoint,
     NaviDebugInfo,
@@ -54,6 +55,8 @@ ACCELERATION_DUE_TO_GRAVITY = 9.80665
 DEFAULT_MAX_LATERAL_ACCEL = 3.0
 SELFDRIVE_STATE_TIMEOUT_SECONDS = 5.0
 SELFDRIVE_UNRESPONSIVE_TIMEOUT_SECONDS = 10.0
+LIVE_HUD_SENSOR_MAX_AGE_SECONDS = 0.30
+LEAD_START_MAX_EGO_SPEED_KPH = 0.6
 
 
 def deceleration_source_display_label(source: str | None) -> str:
@@ -518,7 +521,54 @@ class OpenpilotLiveSource:
             vehicle_navi_curve_speed_kph=vehicle_navi_curve_speed_kph,
             vehicle_navi_curve_is_ramp=vehicle_navi_curve_is_ramp,
             vehicle_navi_junction_badge=vehicle_navi_junction_badge,
+            lead_start_sample=self._lead_start_sample(car_state, now) if onroad else None,
+            blindspot_data_valid=bool(
+                car_state is not None
+                and safe_get(car_state, "canValid", True)
+                and self._fresh_sensor_time("carState", now) is not None
+            ),
         )
+
+    def _lead_start_sample(self, car_state: Any | None, now: float) -> LeadStartSample | None:
+        if str(safe_get(car_state, "gearShifter", "")) != "drive" or not safe_get(car_state, "standstill", False):
+            return None
+        speed = safe_optional_float(car_state, "vEgoRaw")
+        if speed is None or abs(speed) * 3.6 > LEAD_START_MAX_EGO_SPEED_KPH:
+            return None
+        if self._fresh_sensor_time("carState", now) is None or self._fresh_sensor_time("radarState", now) is None:
+            return None
+
+        lead = safe_get(self._service_data("radarState"), "leadOne")
+        track_id = safe_get(lead, "radarTrackId")
+        if not (
+            safe_get(lead, "status", False)
+            and safe_get(lead, "radar", False)
+            and isinstance(track_id, int)
+            and track_id >= 0
+        ):
+            return None
+
+        measured_t = self._fresh_sensor_time("liveTracks", now)
+        if measured_t is None:
+            return None
+        for point in safe_get(self._service_data("liveTracks"), "points", ()) or ():
+            if safe_get(point, "trackId") != track_id or not safe_get(point, "measured", False):
+                continue
+            distance = safe_optional_float(point, "dRel")
+            relative_speed = safe_optional_float(point, "vRel")
+            if distance is not None and distance > 0.0 and relative_speed is not None:
+                return LeadStartSample(track_id, measured_t, distance, relative_speed)
+        return None
+
+    def _fresh_sensor_time(self, service: str, now: float) -> float | None:
+        sm = getattr(self, "sm", None)
+        if not getattr(sm, "valid", {}).get(service, False):
+            return None
+        stamp_ns = finite_float(getattr(sm, "logMonoTime", {}).get(service))
+        if stamp_ns is None or stamp_ns <= 0.0:
+            return None
+        stamp_s = stamp_ns / 1_000_000_000.0
+        return stamp_s if 0.0 <= now - stamp_s <= LIVE_HUD_SENSOR_MAX_AGE_SECONDS else None
 
     def _live_cluster_alert(self, current_alert: ClusterAlert | None, onroad: bool) -> ClusterAlert | None:
         now = time.monotonic()

@@ -313,6 +313,15 @@ struct CarState {
   vehicleNaviJunctionDistance @130 :Float32; # meters to upcoming junction/taper (0 while inside active taper)
   vehicleNaviJunctionLane @131 :UInt8; # 1-indexed lane number from 0x094/0x4B7 ptype=16 v1>>1 (0 unknown)
   vehicleNaviFrwInfo @132 :UInt8; # fresh 0x364/0x4A3 Frwinfo (0 none, 1..4 fork within ~500 m)
+  rearLamps @133 :RearLamps;
+  k8ServiceBrakeReleased @134 :Bool; # fresh K8 CAN reports no hydraulic hold and no driver brake; unknown is false
+
+  struct RearLamps {
+    available @0 :Bool; # at least one fresh CAN lamp source is available
+    leftTurn @1 :Bool; # current physical phase, no hold
+    rightTurn @2 :Bool;
+    brake @3 :Bool; # dedicated stop-lamp signal, not a deceleration estimate
+  }
 
   struct TeslaTrafficControl {
     available @0 :Bool;

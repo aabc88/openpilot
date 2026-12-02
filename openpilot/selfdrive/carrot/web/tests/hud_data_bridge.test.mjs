@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 import {
+  CAN_TURN_COLOR_MODE,
   createCruiseOverrideHold,
   deriveVehicleHudPayload,
   deriveCruiseOverride,
@@ -243,6 +245,7 @@ test("navigation deceleration sources distinguish external and vehicle CAN prese
     atc2: ["turn", 4],
     hda: ["cam", 3],
     hda_bump: ["bump", 3],
+    hda_ramp: ["canTurn", CAN_TURN_COLOR_MODE],
     school: ["school", 3],
     route: ["route", 4],
     gas: ["gas", 2],
@@ -255,6 +258,30 @@ test("navigation deceleration sources distinguish external and vehicle CAN prese
       carrotMan: { desiredSpeed: 70, desiredSource: source },
     }), { kph: 70, label, mode }, source);
   }
+});
+
+test("stock CAN ramp has the same grace period as other speed limit sources", () => {
+  const hold = createCruiseOverrideHold({ holdMs: 200 });
+  const ramp = { kph: 55, label: "canTurn", mode: CAN_TURN_COLOR_MODE };
+  assert.deepEqual(hold.update(ramp, { clockMs: 0 }), ramp);
+  assert.deepEqual(hold.update(null, { clockMs: 200 }), ramp);
+  assert.equal(hold.update(null, { clockMs: 201 }), null);
+});
+
+test("compact HUD shows the CAN ramp source without an active navigation warning", () => {
+  const window = {};
+  const source = readFileSync(new URL("../js/realtime/mini_hud_model.js", import.meta.url), "utf8");
+  runInNewContext(source, { window });
+  const rawState = { carrotMan: { desiredSpeed: 55, desiredSource: "hda_ramp", xSpdType: -1, activeCarrot: 0 } };
+  const model = window.CarrotMiniHudModel.build({ vSetKph: 80 }, rawState);
+  assert.equal(model.temp.label, "canTurn");
+  assert.equal(model.temp.visible, true);
+  assert.equal(model.temp.canTurn, true);
+  assert.equal(model.temp.decel, true);
+  assert.equal(model.alert.visible, false);
+  const slowerCruise = window.CarrotMiniHudModel.build({ vSetKph: 50 }, rawState);
+  assert.equal(slowerCruise.temp.canTurn, false);
+  assert.equal(slowerCruise.temp.visible, false);
 });
 
 test("cruise override is hidden while cluster cruise display is off", () => {

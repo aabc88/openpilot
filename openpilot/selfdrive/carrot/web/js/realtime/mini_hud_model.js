@@ -59,7 +59,7 @@
     return { name: "ALERT", kind: "alert" };
   }
 
-  function sourceMode(carrotMan) {
+  function sourceMode(carrotMan, canTurn) {
     // Waze cannot be reliably distinguished from other nav providers in normal
     // driving (CarrotMan carries no provider field; only xSpdType 100/101 and
     // desiredSource "waze"/"police" hint at it, and only during an active alert).
@@ -67,6 +67,7 @@
     const type = integer(carrotMan?.xSpdType, -1);
     if (type >= 0) return "nav";
     if (integer(carrotMan?.activeCarrot, 0) > 1) return "nav";
+    if (canTurn) return "nav";
     return "stock";
   }
 
@@ -91,7 +92,13 @@
     const rawFast = rawCarrotMan && typeof rawCarrotMan === "object" ? rawCarrotMan : null;
     const carrotMan = (liveBase || rawFast) ? { ...(liveBase || {}), ...(rawFast || {}) } : {};
     const isMetric = payload?.isMetric !== false;
-    const source = sourceMode(carrotMan);
+    const desiredSpeed = finite(carrotMan?.desiredSpeed);
+    const vSetKph = finite(payload?.vSetKph);
+    const tempSource = String(carrotMan?.desiredSource || "").trim();
+    const isRampSource = tempSource === "hda_ramp";
+    const canTurn = isRampSource && desiredSpeed != null && desiredSpeed > 0 && desiredSpeed < 200
+      && vSetKph != null && desiredSpeed < vSetKph;
+    const source = sourceMode(carrotMan, canTurn);
     const alertType = integer(carrotMan?.xSpdType, -1);
     const alert = alertDescriptor(alertType);
     const alertDistance = finite(carrotMan?.xSpdDist);
@@ -103,9 +110,7 @@
     // Active speed-control source line ("road 55" etc). We read desiredSource
     // straight from carrotMan (not payload.temp, which blanks the label while
     // decelerating) so the compact HUD always shows the winning source label.
-    const desiredSpeed = finite(carrotMan?.desiredSpeed);
-    const vSetKph = finite(payload?.vSetKph);
-    const tempVisible = source !== "stock" && desiredSpeed != null && desiredSpeed > 0;
+    const tempVisible = source !== "stock" && desiredSpeed != null && desiredSpeed > 0 && (!isRampSource || canTurn);
 
     return {
       source,
@@ -121,9 +126,10 @@
       gap: displayGap(payload?.tfGap ?? payload?.tfBars),
       temp: {
         visible: tempVisible,
-        label: tempVisible ? String(carrotMan?.desiredSource || "").trim() : "",
+        label: canTurn ? "canTurn" : tempVisible ? tempSource : "",
         speed: tempVisible ? displaySpeed(desiredSpeed, isMetric) : "",
         decel: tempVisible && vSetKph != null && desiredSpeed < vSetKph,
+        canTurn,
       },
       alert: {
         visible: alertVisible,

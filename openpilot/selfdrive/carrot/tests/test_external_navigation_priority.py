@@ -48,13 +48,66 @@ def navigation_update(monkeypatch):
   sent = {}
   pm = SimpleNamespace(send=lambda name, message: sent.update({name: message}))
 
-  def update(distance_traveled=None):
+  def update(distance_traveled=None, *, stock_ramp_cap=None, vturn_speed=200.):
     if distance_traveled is not None:
       sm['selfdriveState'].distanceTraveled = distance_traveled
-    serv.update_navi("", sm, pm, 200., [], [], 200., "gpsLocationExternal")
+    serv.update_navi("", sm, pm, vturn_speed, [], [], 200., "gpsLocationExternal", stock_ramp_cap=stock_ramp_cap)
     return sent["carrotMan"].carrotMan
 
   return serv, CS, update
+
+
+@pytest.mark.parametrize(("enabled", "atc_mode", "stock_navi", "gas", "brake", "external", "cap", "source"), (
+  (1, 3, 1, False, False, False, 55., "hda_ramp"),
+  (0, 3, 1, False, False, False, 55., "road"),
+  (1, 1, 1, False, False, False, 55., "road"),
+  (1, 3, 0, False, False, False, 55., "road"),
+  (1, 3, 1, True, False, False, 55., "road"),
+  (1, 3, 1, False, True, False, 55., "road"),
+  (1, 3, 1, False, False, True, 55., "road"),
+  (1, 3, 1, False, False, False, float('nan'), "road"),
+))
+def test_stock_ramp_cap_requires_eligible_speed_control(navigation_update, monkeypatch,
+                                                       enabled, atc_mode, stock_navi, gas, brake, external, cap, source):
+  serv, cs, update = navigation_update
+  original = serv.params.get_int
+  ramp_settings = {"K8StockRampSpeedControl": enabled, "AutoTurnControl": atc_mode, "VehicleNaviCanControl": stock_navi}
+  monkeypatch.setattr(serv.params, "get_int", lambda key: ramp_settings.get(key, original(key)))
+  cs.gasPressed, cs.brakePressed = gas, brake
+  if external:
+    serv.active_count = 80
+  result = update(stock_ramp_cap=cap)
+  assert result.desiredSource == source
+  assert result.desiredSpeed == (55 if source == "hda_ramp" else 200)
+  assert result.atcType == "none" and result.xTurnInfo == -1
+
+
+def test_stock_ramp_cap_preserves_stronger_stock_speed_limit(navigation_update, monkeypatch):
+  serv, cs, update = navigation_update
+  original = serv.params.get_int
+  ramp_settings = {"K8StockRampSpeedControl": 1, "AutoTurnControl": 3}
+  monkeypatch.setattr(serv.params, "get_int", lambda key: ramp_settings.get(key, original(key)))
+  cs.speedBumpDistance = 7  # The fixture releases its bump target at 6 m.
+  result = update(stock_ramp_cap=55.)
+  assert (result.desiredSource, result.desiredSpeed) == ("hda_bump", 22)
+
+
+@pytest.mark.parametrize(("vturn", "ramp", "curve_floor", "source", "speed"), (
+  (46., 55., 30, "vturn", 46),
+  (70., 55., 30, "hda_ramp", 55),
+  (55., 55., 30, "vturn", 55),
+  (70., 41., 50, "hda_ramp", 50),
+))
+def test_stock_ramp_shares_existing_curve_speed_arbitration(navigation_update, monkeypatch, vturn, ramp, curve_floor, source, speed):
+  serv, _, update = navigation_update
+  original = serv.params.get
+  settings = {"K8StockRampSpeedControl": 1, "AutoTurnControl": 3, "TurnSpeedControlMode": 1,
+              "AutoCurveSpeedLowerLimit": curve_floor}
+  monkeypatch.setattr(serv.params, "get", lambda key: str(settings[key]) if key in settings else original(key))
+
+  result = update(stock_ramp_cap=ramp, vturn_speed=vturn)
+
+  assert (result.desiredSource, result.desiredSpeed) == (source, speed)
 
 
 @pytest.mark.parametrize("sdi_type", (75, 76))

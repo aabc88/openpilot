@@ -4,6 +4,12 @@ import os
 
 from aiohttp import web
 
+from openpilot.selfdrive.carrot.cluster.cluster_config import (
+  CLUSTER_SCREEN_MODE_PARAM,
+  CLUSTER_SCREEN_MODE_SURROUND,
+  CLUSTER_SCREEN_MODE_SURROUND_LEGACY,
+)
+
 from ..config import PARAMS_BACKUP_PATH
 from ..services.param_changes import (
   append_param_change,
@@ -68,6 +74,8 @@ async def api_params_bulk(request: web.Request) -> web.Response:
   # GitPullTime and hardware values like DeviceType -- which change on every
   # read -- never appear in the change history.
   observe_param_values(values, allowed=set(by_name))
+  if str(values.get(CLUSTER_SCREEN_MODE_PARAM)) == str(CLUSTER_SCREEN_MODE_SURROUND_LEGACY):
+    values[CLUSTER_SCREEN_MODE_PARAM] = CLUSTER_SCREEN_MODE_SURROUND
   return web.json_response({"ok": True, "values": values})
 
 

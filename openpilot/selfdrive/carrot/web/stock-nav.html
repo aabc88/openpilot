@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>순정 내비 진단 · Carrot Web</title>
+  <link rel="stylesheet" href="/css/pages/stock_nav.css">
+  <script src="/js/pages/stock_nav.js" type="module"></script>
+</head>
+<body>
+  <main class="page">
+    <header class="page-header">
+      <div>
+        <h1>순정 내비 진단</h1>
+        <p>저장된 주행 로그에서 분기 후보와 내비 관련 코드 변화를 조회합니다.</p>
+      </div>
+      <a class="back" href="/">Carrot Web으로 돌아가기</a>
+    </header>
+
+    <section class="panel controls" aria-labelledby="selection-title">
+      <h2 id="selection-title">주행 선택</h2>
+      <form id="log-form">
+        <label class="route-field">최근 주행
+          <select id="route" disabled required aria-describedby="status"></select>
+        </label>
+        <label>시작 구간
+          <select id="start" disabled required></select>
+        </label>
+        <label>구간 수
+          <select id="count" disabled required></select>
+        </label>
+        <button id="analyze" type="submit" disabled>분석</button>
+      </form>
+      <p id="status" class="status" role="status" aria-live="polite">저장된 주행을 불러오는 중입니다.</p>
+    </section>
+
+    <section class="panel results" id="results" hidden aria-labelledby="result-title">
+      <header class="result-header">
+        <div>
+          <h2 id="result-title">분석 결과</h2>
+          <p id="scope"></p>
+        </div>
+        <button id="download" type="button" class="secondary" disabled>CSV 다운로드</button>
+      </header>
+      <p id="coverage" class="status" hidden></p>
+
+      <h3>EV4 방식 직접 안내 <span id="ev4-count" class="count"></span></h3>
+      <p class="table-note">버스 0의 <code>0x2A3</code> 24바이트 형식에서 읽은 안내입니다. <a href="https://github.com/ssikssik/openpilot/tree/af8d7854c767fcbe76bf9bd16023e301c20c64d2">EV4 기준 코드</a></p>
+      <p class="empty" id="no-ev4" hidden>EV4 방식 0x2A3(24바이트) 안내 없음</p>
+      <div class="scroll-region" id="ev4-region" tabindex="0" role="region" aria-label="EV4 방식 직접 안내 표" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">수신 시각</th>
+              <th scope="col">현재 안내</th>
+              <th scope="col">다음 안내</th>
+              <th scope="col">표시 유형</th>
+            </tr>
+          </thead>
+          <tbody id="ev4-rows"></tbody>
+        </table>
+      </div>
+
+      <h3>분기 후보 <span id="candidate-count" class="count"></span></h3>
+      <p class="interpretation">K8 방향과 거리는 로그에서 추정한 후보입니다. <code>0x4B4</code> 등 원시 필드의 의미는 검증 중입니다.</p>
+      <p class="table-note"><code>169</code>의 각도와 수신 당시 거리, 같은 지점으로 추정되는 <code>1</code>·<code>73</code> 후보를 표시합니다.</p>
+      <p class="empty" id="no-candidate" hidden>이 범위에서 분기 후보가 관측되지 않았습니다.</p>
+      <div class="scroll-region" id="candidate-region" tabindex="0" role="region" aria-label="분기 후보 표" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">수신 시각</th>
+              <th scope="col">169 후보 · 추정</th>
+              <th scope="col">동반 후보 · 추정</th>
+              <th scope="col">계산 경로 상태</th>
+            </tr>
+          </thead>
+          <tbody id="candidates"></tbody>
+        </table>
+      </div>
+      <details id="other-records" hidden>
+        <summary>추가 관측값 <span id="other-count" class="count"></span></summary>
+        <p class="table-note"><code>169</code>와 위치가 연결되지 않은 후보, <code>0x4C1</code> 경로 9, EV4의 <code>0x09A</code> 분기 형식 기록입니다.</p>
+        <div class="scroll-region" tabindex="0" role="region" aria-label="추가 관측값 표">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">수신 시각</th>
+                <th scope="col">기록 종류</th>
+                <th scope="col">관측값</th>
+                <th scope="col">수신 당시 거리</th>
+              </tr>
+            </thead>
+            <tbody id="other-rows"></tbody>
+          </table>
+        </div>
+      </details>
+
+      <h3>0x4B4 원시 코드 변화 <span id="lane-count" class="count"></span></h3>
+      <p class="empty" id="no-lane" hidden>이 범위에서 코드 변화가 관측되지 않았습니다.</p>
+      <div class="scroll-region" id="lane-region" tabindex="0" role="region" aria-label="0x4B4 원시 코드 변화 표" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">수신 시각</th>
+              <th scope="col">원시 코드</th>
+            </tr>
+          </thead>
+          <tbody id="lane-changes"></tbody>
+        </table>
+      </div>
+
+      <details id="transport-records" hidden>
+        <summary>관련 CAN 수신 기록</summary>
+        <div class="scroll-region" tabindex="0" role="region" aria-label="관련 CAN 수신 기록 표">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">CAN ID</th>
+                <th scope="col">버스</th>
+                <th scope="col">바이트</th>
+                <th scope="col">수신 건수</th>
+                <th scope="col">형식</th>
+              </tr>
+            </thead>
+            <tbody id="transport-rows"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

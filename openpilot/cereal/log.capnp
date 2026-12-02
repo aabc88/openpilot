@@ -1288,6 +1288,9 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   smoothLeadMinRange @69 :Float32;
   smoothLeadAccel @70 :Float32;
   smoothLeadJerk @71 :Float32;
+  k8LeadRestartAccel @72 :Float32;  # optional positive target; zero leaves standard control in charge
+  k8LeadRestartTrackId @73 :Int32 = -1;
+  k8LeadRestartMinRange @74 :Float32;
 
   solverExecutionTime @35 :Float32;
 

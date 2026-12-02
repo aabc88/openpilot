@@ -9,6 +9,7 @@ from opendbc.car import Bus, create_button_events, structs, DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.k8_lamps import K8_STOP_LAMP_MSG, read_k8_rear_lamps
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import DISTANCE_SCALE as SECTION_DISTANCE_SCALE, SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
@@ -103,6 +104,7 @@ CANFD_NAVI_STATUS_TIMEOUT_NS = 1_000_000_000
 STANDSTILL_THRESHOLD = 12 * 0.03125 * CV.KPH_TO_MS
 CANFD_AVH_RELEASE_GRACE_FRAMES = round(0.5 / DT_CTRL)
 CANFD_AVH_LAMP_ACTIVE = 2
+K8_SERVICE_BRAKE_MAX_AGE_NS = 100_000_000
 
 BUTTONS_DICT = {Buttons.RES_ACCEL: ButtonType.accelCruise, Buttons.SET_DECEL: ButtonType.decelCruise,
                 Buttons.GAP_DIST: ButtonType.gapAdjustCruise, Buttons.CANCEL: ButtonType.cancel, Buttons.LFA_BUTTON: ButtonType.lfaButton}
@@ -179,6 +181,18 @@ def _get_ev_mode_state(cp: CANParser) -> tuple[bool, bool]:
   valid = timestamp > 0 and len(dat) == EV_MODE_STATUS_DLC and not cp.bus_timeout and 0 <= age <= EV_MODE_STATUS_TIMEOUT_NS
   active = valid and int(cp.vl[EV_MODE_STATUS_MSG][EV_MODE_STATUS_SIGNAL]) in EV_MODE_ACTIVE_VALUES
   return active, valid
+
+
+def _k8_service_brake_released(cp: CANParser) -> bool:
+  if cp.bus_timeout:
+    return False
+  for address, dlc, message, signal in ((0x60, 32, "ESP_STATUS", "AVH_Sta"), (0x175, 24, "TCS", "DriverBraking")):
+    stamp = cp.ts_nanos.get(message, {}).get(signal, 0)
+    if stamp <= 0 or not 0 <= cp._last_update_nanos - stamp <= K8_SERVICE_BRAKE_MAX_AGE_NS:
+      return False
+    if len(cp.dat.get(address, b"")) != dlc or cp.vl[message][signal] != 0:
+      return False
+  return True
 
 
 def is_canfd_navi_camera_active(values) -> bool:
@@ -1474,6 +1488,11 @@ class CarState(CarStateBase):
     upcoming_exits = [j for j in self.vehicleNaviJunctions
                       if j["type"] == 1 and j["end"] >= self.totalDistance and j["start"] - self.totalDistance <= 600.0]
     expected_exit_side = next((j["side"] for j in upcoming_exits if j["side"] in (1, 2)), 0)
+    # NOTE (2026-12-02, ej-wip): K8(legacy) never fills vehicleNaviRampCurves.
+    # navi_ramp_msg is None and the 0x4B0 alternate path is dead once 0x4B9 is
+    # seen (_is_alt_legacy_navi_arch() becomes False), so IsRamp is always
+    # False on K8 and ramp deceleration is owned by ej stock_navi_ramp.py.
+    # This ramp_armed branch is only alive on EV4 (0x098) / GV80 (0x4B0).
     ramp_armed = bool(self.vehicleNaviRampCurveControl and frw_info in VEHICLE_NAVI_RAMP_FRWINFO_VALUES and
                       single_blinker and blinker_side == expected_exit_side)
     if ramp_armed:
@@ -2413,6 +2432,12 @@ class CarState(CarStateBase):
       ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, left_blinker_lamp, right_blinker_lamp)
       ret.blinkerLamp = 1 if left_blinker_lamp else 2 if right_blinker_lamp else 0
 
+    if self.CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
+      rear_lamps = read_k8_rear_lamps(cp)
+      if rear_lamps is not None:
+        ret.rearLamps.available = True
+        ret.rearLamps.leftTurn, ret.rearLamps.rightTurn, ret.rearLamps.brake = rear_lamps
+
     if self.CP.enableBsm:
       if self.cp_bsm is None:
         if 442 in cp.seen_addresses:
@@ -2457,6 +2482,8 @@ class CarState(CarStateBase):
 
     avh_state = cp.vl["ESP_STATUS"]["AVH_Sta"]
     self.canfdSccHoldActive = avh_state == 1
+    if self.CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
+      ret.k8ServiceBrakeReleased = _k8_service_brake_released(cp)
     avh_lamp = cp.vl["ESP_STATUS"]["AVH_LAMP"]
     ret.brakeHoldActive, self.canfdAvhReleaseGraceFrames = update_canfd_auto_hold_interlock_state(
       avh_state, avh_lamp, self.canfdOemBrakeHoldLatched, self.canfdAvhReleaseGraceFrames,
@@ -2680,6 +2707,8 @@ class CarState(CarStateBase):
       ]
       alt_msgs = []
     msgs.append((LEGACY_NAVI_PROFILE_4B8_MSG, math.nan))
+    if CP.carFingerprint == CAR.KIA_K8_HEV_1ST_GEN:
+      msgs.append((K8_STOP_LAMP_MSG, math.nan))
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       # TODO: this can be removed once we add dynamic support to vl_all
       msgs += [

@@ -1,5 +1,9 @@
+import asyncio
+import importlib.util
 import json
+import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -88,6 +92,30 @@ def test_unregistered_fallback_does_not_hide_other_write_failures(tmp_path, monk
 def test_web_params_cannot_write_internal_driver_monitoring_session_state():
   with pytest.raises(ValueError, match="controlled internally"):
     params_service.set_param_value("DriverMonitoringSessionDisabled", True, {"min": 0, "max": 1, "default": 0})
+
+
+@pytest.mark.parametrize(("stored", "displayed"), [(0, 0), (8, 8), (9, 8), ("9", 8)])
+def test_web_displays_the_saved_cluster_screen_mode(monkeypatch, stored, displayed):
+  # Load the Params endpoints independently of the device IPC routes.
+  package = "openpilot.selfdrive.carrot.server.features"
+  directory = Path(__file__).resolve().parents[1] / "features"
+  namespace = ModuleType(package)
+  namespace.__path__ = [str(directory)]
+  monkeypatch.setitem(sys.modules, package, namespace)
+  spec = importlib.util.spec_from_file_location(package + ".params", directory / "params.py")
+  params_feature = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(params_feature)
+
+  name = "ClusterHudScreenMode"
+  observed = []
+  monkeypatch.setattr(params_feature, "get_settings_cached", lambda: (None, None, {name: {"default": 0}}, None))
+  monkeypatch.setattr(params_feature, "get_param_values", lambda *args: {name: stored})
+  monkeypatch.setattr(params_feature, "observe_param_values", lambda values, *, allowed: observed.append(values[name]))
+
+  response = asyncio.run(params_feature.api_params_bulk(SimpleNamespace(query={"names": name})))
+
+  assert json.loads(response.body)["values"] == {name: displayed}
+  assert observed == [stored]
 
 
 @pytest.mark.parametrize(

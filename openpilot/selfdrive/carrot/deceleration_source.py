@@ -2,6 +2,8 @@ EXTERNAL_NAVI_SOURCES = frozenset((
   "cam", "section", "bump", "police", "waze", "road", "atc", "atc2", "route",
 ))
 VEHICLE_NAVI_SOURCES = frozenset(("hda", "hda_section", "hda_bump", "hda_curve", "hda_ramp", "school"))
+CAN_TURN_COLOR_MODE = 5
+CAN_TURN_RGB = (96, 172, 255)
 
 DECELERATION_SOURCE_LABELS = {
   "cam": "cam",
@@ -17,7 +19,7 @@ DECELERATION_SOURCE_LABELS = {
   "hda_section": "section",
   "hda_bump": "bump",
   "hda_curve": "curve",
-  "hda_ramp": "ramp",
+  "hda_ramp": "canTurn",
   "school": "school",
   "gas": "gas",
   "vturn": "vturn",
@@ -35,11 +37,14 @@ def deceleration_source_presentation(source: str | None) -> tuple[str, int]:
   """Return the actual deceleration reason and its source color mode.
 
   Color mode 2 is the normal deceleration orange, mode 3 is vehicle CAN
-  navigation lavender, and mode 4 is external-navigation orange.
+  navigation lavender, mode 4 is external-navigation orange, and mode 5 is
+  stock CAN ramp blue.
   """
   normalized = str(source or "").strip().lower()
   if not normalized:
     return "apply", 2
+  if normalized == "hda_ramp":
+    return DECELERATION_SOURCE_LABELS[normalized], CAN_TURN_COLOR_MODE
   if is_vehicle_navigation_source(normalized):
     base = normalized.removesuffix(":v")
     return DECELERATION_SOURCE_LABELS.get(base, base[:8]), 3
