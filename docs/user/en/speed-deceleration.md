@@ -101,6 +101,8 @@ When existing curve-speed control is also enabled, the lower speed cap wins. The
 
 Preview holds curves beyond an ambiguous fork until entry onto the guided branch is confirmed. If the car passes the fork without that confirmation, the feature discards the previous route's curves and drops the cap. Calculation resumes after stock navigation ends or resets the route and sends a fresh active route and new curve data.
 
+On a ramp, a sustained sharp bend can qualify when stock navigation reports the current path with route state 0 or 1. The branch path (`0x4DC`) must report the bend first. The current path (`0x4BA`) must then report matching turn direction, curvature, length, and position while the vehicle is on the ramp. An unresolved fork before the bend blocks the preview. If the fork is within the bend, the speed cap ends just before the fork.
+
 Set `VehicleNaviCanControl` to `1` through `3` and engage Carrot longitudinal control in Drive. The setting works independently of ATC and turn-signal input. The curve cap is dropped when navigation or CAN data becomes invalid, external navigation connects, the driver presses either pedal, or longitudinal control disengages.
 
 The lowest speed cap wins across stock-navigation curves, speed cameras, speed bumps, and model-based curves. The speed-source indicator shows **canTurn** in blue when the stock-navigation curve is selected and limits the cruise set speed.

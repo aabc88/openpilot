@@ -1,15 +1,16 @@
-"""Bounded K8 right-exit speed preview. This module emits no CAN requests."""
+"""K8 stock navigation curve and right-exit speed previews."""
 
 from collections import deque
 from math import isfinite, sqrt
 from typing import NamedTuple
 
-from openpilot.selfdrive.carrot.server.services.stock_navi_probe import MOTION_GAP_NS, NS, PADDING, SEGMENT
+from openpilot.selfdrive.carrot.server.services.stock_navi_probe import MOTION_GAP_NS, NS, PADDING, SEGMENT, STUB
+from openpilot.selfdrive.carrot.stock_curve_forks import StockCurveForks
 from openpilot.selfdrive.carrot.stock_navi_shadow import PASSED_TOLERANCE_M
 
 
-ROAD, PROFILE = 0x4A3, 0x4BA
-RAMP_ADDRESSES = frozenset((ROAD, PROFILE, SEGMENT))
+ROAD, PROFILE, BRANCH_PROFILE = 0x4A3, 0x4BA, 0x4DC
+RAMP_ADDRESSES = frozenset((ROAD, PROFILE, BRANCH_PROFILE, SEGMENT, STUB))
 MOTION_TIMEOUT_NS = 200_000_000
 ROAD_TIMEOUT_NS = 2 * NS
 PROFILE_TIMEOUT_NS = 240 * NS
@@ -32,6 +33,7 @@ PREVIEW_MAX_DISTANCE_M = 500
 PREVIEW_DECEL_LIMIT = 0.8  # m/s² used for the approach envelope, not a brake command
 PREVIEW_TARGET_LEAD_S = 3.0  # EV4 preview reaches the target before the curve
 PREVIEW_LINKS = (1, 2, 3)
+PROFILE_MATCH_M = 35  # Path-9 and re-issued path-8 anchors use independent offsets.
 
 
 class Motion(NamedTuple):
@@ -53,6 +55,12 @@ class Road(NamedTuple):
   fork: int
 
 
+class ConfirmedCurve(NamedTuple):
+  profile: Profile
+  received_at_m: float
+  end_m: float
+
+
 class StockNaviRamp:
   """Combine route geometry, a live road hint, and independent driver/path intent."""
 
@@ -69,6 +77,12 @@ class StockNaviRamp:
     self._curves = deque(maxlen=64)
     self._preview_curves = deque(maxlen=96)
     self._preview_route_ns = None
+    self._branch_profiles = deque(maxlen=64)
+    self._confirmed = deque(maxlen=16)
+    self._forks = StockCurveForks()
+    self._profile_route_key = None
+    self._profile_route_ns = None
+    self._refresh_started = None
     self._clear_preview_fork()
     self._clear_intent()
 
@@ -134,10 +148,17 @@ class StockNaviRamp:
     distance = self._distance_at(ns)
     if distance is None:
       return
+    if address == STUB:
+      self._forks.update(ns, distance, data)
+      if self._confirmed:
+        self._limit_confirmed_curves(ns)
+      return
     if address == ROAD:
       road = Road(ns, data[0] & 7, data[0] >> 3 & 7)
       previous = self._road
       self._road = road
+      if (road.link, road.fork) != (2, 0) or previous is None or ns - previous.ns > ROAD_TIMEOUT_NS:
+        self._confirmed.clear()
       if road.fork or road.link not in PREVIEW_LINKS or (
         previous is not None and (previous.fork or previous.link != road.link or ns - previous.ns > ROAD_TIMEOUT_NS)
       ):
@@ -159,6 +180,8 @@ class StockNaviRamp:
     offset, path = bits & 8191, bits >> 13 & 63
     if address == SEGMENT:
       key = (path, bits >> 22 & 3)
+      if offset != 8191 and path in (0, 8):
+        self._update_profile_route(ns, key)
       if offset == 8191 or key not in ((8, 0), (8, 1), (0, 2)):
         if offset != 8191 and path in (0, 8):
           self._preview_route_ns = None
@@ -174,11 +197,27 @@ class StockNaviRamp:
         self._clear_preview_fork()
       self._preview_route_ns = ns if key == (8, 1) else None
       return
-    if self._route_key != (8, 1) or path != 8 or not 0 <= offset <= 2500:
+    if offset > 2500:
       return
     kind, code = bits >> 53 & 31, bits >> 33 & 1023
     span = (bits >> 23 & 1023) * 2
     row = Profile(ns, distance + offset, span, code)
+    if address == PROFILE and path == 8 and kind == 1 and self._confirmed:
+      # A new curvature or length at the same path station replaces the old map entry.
+      self._confirmed = deque((c for c in self._confirmed if abs(c.profile.anchor - row.anchor) > 3 or
+                               (c.profile.code, c.profile.span) == (code, span)), maxlen=self._confirmed.maxlen)
+    if address == BRANCH_PROFILE and path == 9 and kind == 1 and self._branch_profiles:
+      # Even a replacement straight segment supersedes the old child at this station.
+      self._branch_profiles = deque((p for p in self._branch_profiles if abs(p.anchor - row.anchor) > 3),
+                                    maxlen=self._branch_profiles.maxlen)
+    if (kind == 1 and 80 <= span <= 500 and 30 <= 3.8 * abs(511 - code) <= 120
+        and self._profile_route_ns is not None and 0 <= ns - self._profile_route_ns <= ROUTE_TIMEOUT_S * NS):
+      if address == BRANCH_PROFILE and path == 9:
+        self._branch_profiles.append(row)
+      elif address == PROFILE and path == 8:
+        self._confirm_profile(row, distance)
+    if address != PROFILE or self._route_key != (8, 1) or path != 8:
+      return
     if kind == 16 and code == 1 and 10 <= span <= 250:
       self._remember(self._exits, row)
     elif kind == 1 and 10 <= span <= 250 and 55 <= 3.8 * (511 - code) <= 300:
@@ -188,6 +227,54 @@ class StockNaviRamp:
         and self._road is not None and self._road.link in PREVIEW_LINKS and not self._road.fork
         and 0 <= ns - self._road.ns <= ROAD_TIMEOUT_NS):
       self._remember(self._preview_curves, row)
+
+  def _update_profile_route(self, ns, key):
+    # The K8 can announce (0,2) briefly while rebuilding the horizon at a
+    # fork. Only inert observations survive it; a fresh parent must confirm.
+    if key == (0, 2):
+      self._confirmed.clear()
+      if self._profile_route_ns is not None and ns - self._profile_route_ns > ROUTE_TIMEOUT_S * NS:
+        self._branch_profiles.clear()
+      self._profile_route_ns = None
+      if self._refresh_started is None:
+        self._refresh_started = ns
+      return
+    valid = key in ((8, 0), (8, 1))
+    if self._profile_route_key is not None and (not valid or self._profile_route_key != key):
+      self._forks = StockCurveForks()
+    if (not valid or key != self._profile_route_key
+        or (self._refresh_started is not None and ns - self._refresh_started > ROAD_TIMEOUT_NS)
+        or (self._profile_route_ns is not None and ns - self._profile_route_ns > ROUTE_TIMEOUT_S * NS)):
+      self._branch_profiles.clear()
+      self._confirmed.clear()
+    self._refresh_started = None
+    self._profile_route_key = key if valid else None
+    self._profile_route_ns = ns if valid else None
+
+  def _confirm_profile(self, parent, distance):
+    road = self._road
+    if (road is None or (road.link, road.fork) != (2, 0) or not 0 <= parent.ns - road.ns <= ROAD_TIMEOUT_NS
+        or not 0 <= parent.anchor - distance <= PREVIEW_MAX_DISTANCE_M):
+      return
+    if not any(0 < parent.ns - child.ns <= PROFILE_TIMEOUT_NS and parent.code == child.code and parent.span == child.span
+               and abs(parent.anchor - child.anchor) <= PROFILE_MATCH_M for child in self._branch_profiles):
+      return
+    end = self._forks.limit_end(parent.ns, distance, parent.anchor, parent.anchor + parent.span)
+    if end is None or end <= parent.anchor:
+      return
+    for old in self._confirmed:
+      if old.profile.code == parent.code and old.profile.span == parent.span and abs(old.profile.anchor - parent.anchor) <= 3:
+        return
+    self._confirmed.append(ConfirmedCurve(parent, distance, end))
+
+  def _limit_confirmed_curves(self, ns):
+    # A late fork message must still fence an already published map horizon.
+    clipped = deque(maxlen=self._confirmed.maxlen)
+    for curve in self._confirmed:
+      end = self._forks.limit_end(ns, curve.received_at_m, curve.profile.anchor, curve.end_m)
+      if end is not None and end > curve.profile.anchor:
+        clipped.append(curve._replace(end_m=min(end, curve.end_m)))
+    self._confirmed = clipped
 
   @staticmethod
   def _remember(rows, row):
@@ -243,28 +330,36 @@ class StockNaviRamp:
         self._preview_fork = anchor
 
   def preview_speed_cap(self, now_ns, shadow, *, enabled, decel_rate, minimum_kph):
-    """EV4-style distance envelope for K8 on the current route, outside unresolved forks."""
-    if (self.preview_missed_fork or self._route_key != (8, 1) or not self._motion
-        or not 0 <= now_ns - self._motion[-1].ns <= MOTION_TIMEOUT_NS):
+    """Distance envelope for current-route curves and re-confirmed ramp curves."""
+    if not self._motion or not 0 <= now_ns - self._motion[-1].ns <= MOTION_TIMEOUT_NS:
       return None
     sample = self._motion[-1]
     distance = sample.distance + sample.speed * (now_ns - sample.ns) / NS
-    self._track_preview_fork(distance, shadow)
+    if self._route_key == (8, 1) and not self.preview_missed_fork:
+      self._track_preview_fork(distance, shadow)
     road = self._road
     if not (enabled and not self.preview_missed_fork and isfinite(decel_rate) and 0. < decel_rate <= 4.
             and isfinite(minimum_kph) and 0. < minimum_kph < 250.
-            and self._preview_route_ns is not None and 0 <= now_ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
             and road is not None and road.link in PREVIEW_LINKS and not road.fork
             and 0 <= now_ns - road.ns <= ROAD_TIMEOUT_NS):
       return None
     outer = distance + PREVIEW_MAX_DISTANCE_M
     if self._preview_fork is not None:
       outer = min(outer, self._preview_fork)
-    nearby = [r for r in self._preview_curves if 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS
+    active_route = self._preview_route_ns is not None and 0 <= now_ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
+    nearby = [r for r in self._preview_curves if active_route and 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS
               and distance <= r.anchor + r.span and r.anchor <= outer
               and (self._preview_fork is None or r.anchor + r.span <= self._preview_fork)]
     decel_rate = min(decel_rate, PREVIEW_DECEL_LIMIT)
     caps = []
+    if (road.link == 2 and self._profile_route_ns is not None and
+        0 <= now_ns - self._profile_route_ns <= ROUTE_TIMEOUT_S * NS):
+      for curve in self._confirmed:
+        row = curve.profile
+        if (0 <= now_ns - row.ns <= PROFILE_TIMEOUT_NS and distance < curve.end_m and row.anchor <= outer
+            and (self._preview_fork is None or curve.end_m <= self._preview_fork)):
+          target = max(minimum_kph, self._curve_kph(3.8 * abs(row.code - 511))) / 3.6
+          caps.append(self._approach_kph(target, row.anchor - distance, decel_rate))
     for row in nearby:
       radius = 3.8 * abs(row.code - 511)
       # Tight bends and short map knots need nearby evidence of the same sign.
@@ -275,10 +370,14 @@ class StockNaviRamp:
       ):
         continue
       target = max(minimum_kph, self._curve_kph(radius, PREVIEW_RADII, PREVIEW_SPEEDS)) / 3.6
-      braking_distance = max(0., row.anchor - distance - PREVIEW_TARGET_LEAD_S * target)
-      caps.append(3.6 * sqrt(target**2 + 2 * decel_rate * braking_distance))
+      caps.append(self._approach_kph(target, row.anchor - distance, decel_rate))
     result = min(caps, default=250.)
     return result if result < 250. else None
+
+  @staticmethod
+  def _approach_kph(target_mps, remaining_m, decel_rate):
+    braking_distance = max(0., remaining_m - PREVIEW_TARGET_LEAD_S * target_mps)
+    return 3.6 * sqrt(target_mps**2 + 2 * decel_rate * braking_distance)
 
   def _curve_cap(self, now_ns, distance, decel_rate):
     nearby = [(r, 3.8 * (511 - r.code)) for r in self._curves if 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS
