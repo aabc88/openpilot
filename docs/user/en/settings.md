@@ -226,7 +226,7 @@ Force-sensor trends do not establish loss of hand contact or driver consent to h
 
 Enable `K8StockRampSpeedControl` under **ej → Ramp deceleration** in Carrot Web to use stock-navigation speed assistance on eligible right-hand highway exits. [K8 stock navigation ramp deceleration](speed-deceleration.md#k8-stock-navigation-ramp-deceleration)
 
-Enable `K8StockCurveSpeedControl` under **ej → Curve deceleration** in Carrot Web to slow ahead of left and right curves on the highway, interchange, and junction route selected by K8 stock navigation. On a ramp, a sharp bend first reported on a branch can also qualify when the current path reports the same bend at the same location. An unresolved fork blocks preview beyond it. [K8 stock navigation curve preview deceleration](speed-deceleration.md#k8-stock-navigation-curve-preview-deceleration)
+Carrot Web offers two independent toggles under **ej → Curve deceleration**. **K8 stock navigation curve preview deceleration** (`K8StockCurveSpeedControl`) uses left and right curves on the highway, interchange, or junction route selected by stock navigation. **K8 ramp sharp curve preview** (`K8StockRampCurvePreview`) uses sharp bends that stock navigation confirms on the current path after ramp entry. When both are enabled, the lower speed cap applies. [K8 stock navigation curve preview deceleration](speed-deceleration.md#k8-stock-navigation-curve-preview-deceleration)
 
 While external navigation is connected, deceleration, countdowns, and navigation speed displays use it exclusively. Stock navigation remains excluded even without an external guidance item and resumes according to its settings after disconnection or receive timeout is detected.
 

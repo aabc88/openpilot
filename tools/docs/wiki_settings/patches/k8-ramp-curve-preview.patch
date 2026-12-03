@@ -1,0 +1,54 @@
+--- a/EN-K8-ramp-sharp-curve-preview.md
++++ b/EN-K8-ramp-sharp-curve-preview.md
+@@ -28,3 +28,14 @@
+ <!-- CARROT:MANUAL:BEGIN K8StockRampCurvePreview -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="9996ff2dd3ad925d656e6d1abfed0e2e97fbd2ccc96e054032f212d864faee1c" reviewed-at="2026-12-03T23:39:01+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++After ramp entry, this setting lowers the speed cap with distance to a sharp bend when the current path confirms an earlier branch report. An unresolved fork before the bend blocks the preview. A fork within the bend ends the cap just before the fork. Turning the toggle off removes this ramp cap.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Set stock navigation CAN deceleration mode to 1–3 and engage Carrot longitudinal control in Drive. You can enable the ramp toggle independently of general curve preview. Blue **canTurn** appears when the selected cap limits the cruise set speed.
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END K8StockRampCurvePreview -->
+--- a/KO-K8-램프-급커브-선행-감속.md
++++ b/KO-K8-램프-급커브-선행-감속.md
+@@ -28,3 +28,14 @@
+ <!-- CARROT:MANUAL:BEGIN K8StockRampCurvePreview -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="9996ff2dd3ad925d656e6d1abfed0e2e97fbd2ccc96e054032f212d864faee1c" reviewed-at="2026-12-03T23:39:01+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++램프에 진입한 뒤 분기 경로가 예고한 급커브를 현재 경로에서 다시 확인하면 커브까지 남은 거리에 따라 속도 상한을 낮춥니다. 미확인 갈림길이 커브 앞에 있으면 보류하고, 커브 도중에 있으면 갈림길 직전까지만 적용합니다. 끄면 이 램프 상한이 해제됩니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++순정 내비 CAN 감속 모드를 1~3으로 설정하고 D에서 캐럿 롱컨을 사용합니다. 일반 커브 감속과 별개로 켤 수 있습니다. 크루즈 설정 속도보다 낮은 최종 상한으로 선택되면 파란색 **canTurn**이 표시됩니다.
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END K8StockRampCurvePreview -->
+--- a/ZH-K8-匝道急弯预减速.md
++++ b/ZH-K8-匝道急弯预减速.md
+@@ -28,3 +28,14 @@
+ <!-- CARROT:MANUAL:BEGIN K8StockRampCurvePreview -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="9996ff2dd3ad925d656e6d1abfed0e2e97fbd2ccc96e054032f212d864faee1c" reviewed-at="2026-12-03T23:39:01+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 行为
++
++进入匝道后，如果当前路径再次确认分支路径先前预告的急弯，系统会根据到弯道的距离降低速度上限。急弯前有尚未确认的分岔时，暂缓预减速。若分岔在弯道内，限速只持续到分岔点之前。关闭此开关会解除这项匝道限速。
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 使用
++
++将原车导航 CAN 减速模式设为 1–3，在 D 挡启用 Carrot 纵向控制。匝道开关可与常规弯道预减速分别设置。当此限速被选中并低于巡航设定速度时，屏幕显示蓝色 **canTurn**。
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END K8StockRampCurvePreview -->

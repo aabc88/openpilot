@@ -2,11 +2,15 @@ import pytest
 
 from openpilot.selfdrive.carrot.stock_navi_ramp import BRANCH_PROFILE, PROFILE, ROAD, SEGMENT, STUB, StockNaviRamp
 from openpilot.selfdrive.carrot.tests.test_stock_curve_forks import stub
-from openpilot.selfdrive.carrot.tests.test_stock_navi_curve_preview import cap
+from openpilot.selfdrive.carrot.tests.test_stock_navi_curve_preview import cap as curve_cap
 from openpilot.selfdrive.carrot.tests.test_stock_navi_ramp import SECOND, road, wire
 
 
 STEP = SECOND // 10
+
+
+def cap(preview, *, now=0, enabled=True, floor=30.):
+  return curve_cap(preview, now=now, enabled=False, ramp_enabled=enabled, floor=floor)
 
 
 def on_road(state=0, link=2, fork=0, speed=20.):
@@ -26,6 +30,21 @@ def publish(preview, now, address, data, *, speed=20., bus=0):
   preview.update_frame(now, address, bus, data)
 
 
+def test_live_toggle_changes_select_only_enabled_curves_and_take_the_lower_speed():
+  preview = on_road(state=1)
+  # Gentle current-path bend 150 m away and a tighter re-confirmed bend just ahead.
+  preview.update_frame(0, PROFILE, 0, profile(150, path=8, code=470, span_m=50))
+  preview.update_frame(0, BRANCH_PROFILE, 0, profile(50, path=9))
+  publish(preview, STEP, PROFILE, profile(48, path=8))
+  general = curve_cap(preview, now=STEP)
+  ramp = cap(preview, now=STEP)
+  assert 0 < ramp < general
+  assert curve_cap(preview, now=STEP, enabled=True, ramp_enabled=True) == ramp
+  assert curve_cap(preview, now=STEP, enabled=True, ramp_enabled=False) == general
+  assert curve_cap(preview, now=STEP, enabled=False, ramp_enabled=True) == ramp
+  assert curve_cap(preview, now=STEP, enabled=False, ramp_enabled=False) is None
+
+
 @pytest.mark.parametrize('state', [0, 1])
 @pytest.mark.parametrize('code', [494, 528])
 def test_preview_reconfirms_both_signed_bends_on_the_current_ramp(state, code):
@@ -35,6 +54,7 @@ def test_preview_reconfirms_both_signed_bends_on_the_current_ramp(state, code):
   publish(preview, STEP, PROFILE, profile(198, path=8, code=code))
   first = cap(preview, now=STEP)
   assert first is not None
+  assert curve_cap(preview, now=STEP) is None
   assert cap(preview, now=STEP, enabled=False) is None
   assert cap(preview, now=STEP, floor=100.) >= 100.
   for i in range(2, 21):

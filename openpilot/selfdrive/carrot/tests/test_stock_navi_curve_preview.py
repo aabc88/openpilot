@@ -18,8 +18,8 @@ def curve(preview, offset, *, code=470, span=22, path=8, now=0, bus=0):
   preview.update_frame(now, PROFILE, bus, wire(offset, kind=1, code=code, span=span, path=path))
 
 
-def cap(preview, *, now=0, shadow=None, enabled=True, decel=1.7, floor=30.):
-  return preview.preview_speed_cap(now, shadow or {}, enabled=enabled, decel_rate=decel, minimum_kph=floor)
+def cap(preview, *, now=0, shadow=None, enabled=True, ramp_enabled=False, decel=1.7, floor=30.):
+  return preview.preview_speed_cap(now, shadow or {}, enabled=enabled, ramp_enabled=ramp_enabled, decel_rate=decel, minimum_kph=floor)
 
 
 @pytest.mark.parametrize('link', [1, 2, 3])

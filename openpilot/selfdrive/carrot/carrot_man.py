@@ -463,7 +463,7 @@ class CarrotMan:
       stock_speed_enabled = (driving and long_active and serv.vehicleNaviCanControl > 0 and
                              not serv._external_navigation_connected() and not (state.gasPressed or state.brakePressed))
       ramp_enabled = stock_speed_enabled and serv.k8StockRampSpeedControl and serv.autoTurnControl in (2, 3)
-      curve_monitoring = driving and serv.k8StockCurveSpeedControl
+      curve_monitoring = driving and (serv.k8StockCurveSpeedControl or serv.k8StockRampCurvePreview)
       report = driving and now_ns >= self._stock_navi_log_ns
       result = observer.snapshot(now_ns) if ramp_enabled or curve_monitoring or report else {}
       manual_right = (state.blinkerLever != 0 and state.rightBlinker and not state.leftBlinker and
@@ -474,7 +474,9 @@ class CarrotMan:
                                 ego_kph=float(state.vEgo) * 3.6, decel_rate=serv.autoNaviSpeedDecelRate)
       curve_cap = None
       if curve_monitoring:
-        curve_cap = ramp.preview_speed_cap(now_ns, result, enabled=stock_speed_enabled, decel_rate=serv.autoNaviSpeedDecelRate,
+        curve_cap = ramp.preview_speed_cap(now_ns, result, enabled=stock_speed_enabled and serv.k8StockCurveSpeedControl,
+                                           ramp_enabled=stock_speed_enabled and serv.k8StockRampCurvePreview,
+                                           decel_rate=serv.autoNaviSpeedDecelRate,
                                            minimum_kph=serv.autoCurveSpeedLowerLimit)
       if report:
         self._stock_navi_log_ns = now_ns + 500_000_000
@@ -524,9 +526,11 @@ class CarrotMan:
 
         #print("coords=", coords)
         #print("curvatures=", curvatures)
+        # Compute and publish this tick's caps using the same switch settings.
+        self.carrot_serv.update_params()
         ramp_cap, curve_cap = self._update_stock_navi()
         self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed,
-                                     self.gps_location_service, stock_ramp_cap=ramp_cap, stock_curve_cap=curve_cap)
+                                     self.gps_location_service, stock_ramp_cap=ramp_cap, stock_curve_cap=curve_cap, refresh_params=False)
 
         now = time.monotonic()
         if now >= next_broadcast_time:

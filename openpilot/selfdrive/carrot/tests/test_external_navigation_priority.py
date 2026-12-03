@@ -93,6 +93,7 @@ def test_stock_ramp_cap_preserves_stronger_stock_speed_limit(navigation_update, 
   assert (result.desiredSource, result.desiredSpeed) == ("hda_bump", 22)
 
 
+@pytest.mark.parametrize('setting', ['K8StockCurveSpeedControl', 'K8StockRampCurvePreview'])
 @pytest.mark.parametrize('curve,enabled,master,gas,brake,external,vturn,source,speed', (
   (65., 1, 1, False, False, False, 85., 'hda_curve', 65),
   (65., 1, 1, False, False, False, 50., 'vturn', 50),
@@ -105,11 +106,11 @@ def test_stock_ramp_cap_preserves_stronger_stock_speed_limit(navigation_update, 
   (float('nan'), 1, 1, False, False, False, 85., 'vturn', 85),
 ))
 def test_active_stock_curve_is_independent_of_atc_but_obeys_existing_speed_priority(
-  navigation_update, monkeypatch, curve, enabled, master, gas, brake, external, vturn, source, speed,
+  navigation_update, monkeypatch, setting, curve, enabled, master, gas, brake, external, vturn, source, speed,
 ):
   serv, cs, update = navigation_update
   original = serv.params.get_int
-  settings = {'K8StockCurveSpeedControl': enabled, 'VehicleNaviCanControl': master, 'TurnSpeedControlMode': 1, 'AutoTurnControl': 0}
+  settings = {setting: enabled, 'VehicleNaviCanControl': master, 'TurnSpeedControlMode': 1, 'AutoTurnControl': 0}
   monkeypatch.setattr(serv.params, 'get_int', lambda key: settings.get(key, original(key)))
   cs.gasPressed, cs.brakePressed = gas, brake
   if external:

@@ -11,6 +11,10 @@ publish its content to the live Wiki.
 catalog, apply the patch to the empty manual sections, then regenerate and
 validate the result. Reconcile any existing manual text in the Wiki checkout.
 
+`k8-ramp-curve-preview.patch` documents the independent ramp toggle
+`K8StockRampCurvePreview` in Korean, English and Chinese. Apply it to
+the matching generated pages in the same way.
+
 ## Surround driving view
 
 `cluster-surround.patch` adds the Korean and English `ClusterHudScreenMode`

@@ -329,7 +329,7 @@ class StockNaviRamp:
       if self._preview_fork is None or anchor < self._preview_fork:
         self._preview_fork = anchor
 
-  def preview_speed_cap(self, now_ns, shadow, *, enabled, decel_rate, minimum_kph):
+  def preview_speed_cap(self, now_ns, shadow, *, enabled, ramp_enabled=False, decel_rate, minimum_kph):
     """Distance envelope for current-route curves and re-confirmed ramp curves."""
     if not self._motion or not 0 <= now_ns - self._motion[-1].ns <= MOTION_TIMEOUT_NS:
       return None
@@ -338,7 +338,7 @@ class StockNaviRamp:
     if self._route_key == (8, 1) and not self.preview_missed_fork:
       self._track_preview_fork(distance, shadow)
     road = self._road
-    if not (enabled and not self.preview_missed_fork and isfinite(decel_rate) and 0. < decel_rate <= 4.
+    if not ((enabled or ramp_enabled) and not self.preview_missed_fork and isfinite(decel_rate) and 0. < decel_rate <= 4.
             and isfinite(minimum_kph) and 0. < minimum_kph < 250.
             and road is not None and road.link in PREVIEW_LINKS and not road.fork
             and 0 <= now_ns - road.ns <= ROAD_TIMEOUT_NS):
@@ -346,13 +346,13 @@ class StockNaviRamp:
     outer = distance + PREVIEW_MAX_DISTANCE_M
     if self._preview_fork is not None:
       outer = min(outer, self._preview_fork)
-    active_route = self._preview_route_ns is not None and 0 <= now_ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
+    active_route = enabled and self._preview_route_ns is not None and 0 <= now_ns - self._preview_route_ns <= ROUTE_TIMEOUT_S * NS
     nearby = [r for r in self._preview_curves if active_route and 0 <= now_ns - r.ns <= PROFILE_TIMEOUT_NS
               and distance <= r.anchor + r.span and r.anchor <= outer
               and (self._preview_fork is None or r.anchor + r.span <= self._preview_fork)]
     decel_rate = min(decel_rate, PREVIEW_DECEL_LIMIT)
     caps = []
-    if (road.link == 2 and self._profile_route_ns is not None and
+    if (ramp_enabled and road.link == 2 and self._profile_route_ns is not None and
         0 <= now_ns - self._profile_route_ns <= ROUTE_TIMEOUT_S * NS):
       for curve in self._confirmed:
         row = curve.profile
