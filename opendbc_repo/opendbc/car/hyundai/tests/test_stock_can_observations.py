@@ -1,0 +1,85 @@
+from dataclasses import replace
+from unittest.mock import Mock
+
+import pytest
+
+from opendbc.can import CANPacker
+from opendbc.car import Bus, interfaces, structs
+from opendbc.car.hyundai import carstate, hyundaicanfd
+from opendbc.car.hyundai.interface import CarInterface
+from opendbc.car.hyundai.values import CAR, HyundaiFlags
+from opendbc.car.stock_can.profiles import STOCK_CAN_PROFILES, StockCanProfile
+
+
+def vehicle_interface(monkeypatch, vehicle, hda2=False, panda_count=1):
+  params = Mock()
+  params.get_int.return_value = 0
+  params.get_bool.side_effect = lambda key: key == "ControlsReady"
+  params.get.return_value = str({bus: {} for bus in range(4 * panda_count)})
+  monkeypatch.setattr(carstate, "Params", lambda: params)
+  monkeypatch.setattr(hyundaicanfd, "Params", lambda: params)
+  monkeypatch.setattr(interfaces, "Params", lambda: params)
+  monkeypatch.setattr(CarInterface, "CarController", Mock())
+  flags = HyundaiFlags.CANFD | (HyundaiFlags.HYBRID if vehicle == CAR.KIA_K8_HEV_1ST_GEN else HyundaiFlags.EV)
+  if hda2:
+    flags |= HyundaiFlags.CANFD_HDA2
+  cp = structs.CarParams(carFingerprint=vehicle, flags=int(flags), safetyConfigs=[{}] * panda_count)
+  return CarInterface(cp)
+
+
+@pytest.mark.parametrize("vehicle,hda2,panda_count", [(CAR.KIA_K8_HEV_1ST_GEN, False, 1),
+                                                     (CAR.KIA_K8_HEV_1ST_GEN, True, 1),
+                                                     (CAR.KIA_K8_HEV_1ST_GEN, True, 2),
+                                                     (CAR.KIA_EV6, False, 1)])
+def test_observations_through_vehicle_receive_path(monkeypatch, vehicle, hda2, panda_count):
+  ci = vehicle_interface(monkeypatch, vehicle, hda2, panda_count)
+  camera = ci.can_parsers[Bus.cam]
+  camera.controls_ready = True
+  ci.CS.controls_ready_count = 121
+  packer = CANPacker(camera.dbc_name)
+
+  def icon(counter):
+    return packer.make_can_msg("CCNC_0x162", camera.bus, {"COUNTER": counter, "LF_DETECT": 3, "LF_DETECT_DISTANCE": 12.3})
+
+  # The normal discovery path waits for a verified camera frame.
+  assert ci.update([1_000_000_000, [icon(1)]]).stockDisplayIconMonoTime == 0
+  nav_bus = 4 * (panda_count - 1)
+  stamp = 1_010_000_000
+  decoded = ci.update([(stamp, [icon(2), (0x4BA, bytes.fromhex("0d07f92f8c042060"), nav_bus),
+                                (0x4DC, bytes.fromhex("8927f911ae032064"), nav_bus)])])
+  assert not camera.message_states[0x162].ignore_counter
+  with structs.CarState.from_bytes(decoded.to_bytes()) as state:
+    if vehicle == CAR.KIA_K8_HEV_1ST_GEN:
+      assert state.stockDisplayIconMonoTime == stamp
+      assert [(obj.zone, str(obj.kind), obj.forwardDm) for obj in state.stockDisplayIcons] == [(2, "car", 123)]
+      assert [(c.sourceCanId, c.pathIndex, c.offsetAtRxM) for c in state.stockNaviCurves] == [(0x4BA, 8, 1805), (0x4DC, 9, 1929)]
+    else:
+      assert state.stockDisplayIconMonoTime == 0
+      assert not state.stockDisplayIcons and not state.stockNaviCurves
+
+  empty = ci.update([])
+  assert empty.stockDisplayIconMonoTime == 0 and not empty.stockDisplayIcons and not empty.stockNaviCurves
+
+
+@pytest.mark.parametrize("feature", ["display_icons", "navi_curves", "hud_lanes"])
+def test_independent_features_on_another_fingerprint(monkeypatch, feature):
+  # Synthetic profile; move the inputs to a different physical bus.
+  source = getattr(STOCK_CAN_PROFILES[CAR.KIA_K8_HEV_1ST_GEN], feature)
+  options = {"bus": 0} if feature == "navi_curves" else {"bus": 0, "dedicated_rx": True}
+  monkeypatch.setitem(STOCK_CAN_PROFILES, CAR.KIA_EV6, StockCanProfile(**{feature: replace(source, **options)}))
+  ci = vehicle_interface(monkeypatch, CAR.KIA_EV6, hda2=True, panda_count=2)
+  assert ci.can_parsers[Bus.alt].bus == 4
+  packer = CANPacker(ci.can_parsers[Bus.pt].dbc_name)
+  lane = packer.make_can_msg("CAM_0x362", 4, {"LEFT_LANE_COLOR": 1})
+  icon = packer.make_can_msg("CCNC_0x162", 4, {"COUNTER": 1, "LF_DETECT": 3})
+  curve = (0x4BA, bytes.fromhex("0d07f92f8c042060"), 4)
+  state = ci.update([(1_000_000_000, [icon, lane, curve])])
+  assert bool(state.stockDisplayIcons) == (feature == "display_icons")
+  assert bool(state.stockNaviCurves) == (feature == "navi_curves")
+  hud_parser = ci.CS.stock_can.hud_lane_parser
+  if feature == "hud_lanes":
+    assert hud_parser.dat[0x362] == lane[1]
+  else:
+    assert hud_parser is None
+  assert 0x162 not in ci.can_parsers[Bus.alt].addresses
+  assert 0x362 not in ci.can_parsers[Bus.alt].addresses

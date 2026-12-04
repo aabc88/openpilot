@@ -40,7 +40,7 @@ def y_at(path, x):
 
 
 def test_vehicle_scope_and_missing_or_disabled_setting():
-  assert LaneBoundaryClamp.for_vehicle("KIA_EV6", {}) is None
+  assert LaneBoundaryClamp.for_vehicle("UNREGISTERED", {}) is None
   assert LaneBoundaryClamp.for_vehicle("", {}) is None
   model, path = scene(path_y=1.6)
   for params in ({}, {"ClampEnable": False}):

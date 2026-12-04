@@ -313,18 +313,18 @@ struct CarState {
   vehicleNaviJunctionDistance @130 :Float32; # meters to upcoming junction/taper (0 while inside active taper)
   vehicleNaviJunctionLane @131 :UInt8; # 1-indexed lane number from 0x094/0x4B7 ptype=16 v1>>1 (0 unknown)
   vehicleNaviFrwInfo @132 :UInt8; # fresh 0x364/0x4A3 Frwinfo (0 none, 1..4 fork within ~500 m)
-  k8DisplayIconMonoTime @133 :UInt64; # camera 0x162 receive time; zero when unavailable
-  k8DisplayIconAgeMs @134 :UInt16;
-  k8DisplayIcons @135 :List(K8DisplayIcon);
-  k8NaviCurves @136 :List(K8NaviCurve); # latest observed curve profile per source
+  stockDisplayIconMonoTime @133 :UInt64; # receive time of the stock display objects; zero when unavailable
+  stockDisplayIconAgeMs @134 :UInt16;
+  stockDisplayIcons @135 :List(StockDisplayIcon);
+  stockNaviCurves @136 :List(StockNaviCurve); # latest observed curve profile per source
 
-  struct K8DisplayIcon {
+  struct StockDisplayIcon @0xa138f27131867c06 {
     zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear
     code @1 :UInt8; # stock icon code, including colour
     forwardDm @2 :UInt16; # longitudinal magnitude in decimetres; zone supplies the direction
     lateralDm @3 :UInt16;
     kind @4 :Kind;
-    enum Kind {
+    enum Kind @0x917223a0f866de13 {
       unknown @0;
       car @1;
       truck @2;
@@ -335,8 +335,8 @@ struct CarState {
     }
   }
 
-  struct K8NaviCurve {
-    sourceCanId @0 :UInt16; # 0x4BA main profile or 0x4DC candidate branch
+  struct StockNaviCurve @0xd9740de756716e9d {
+    sourceCanId @0 :UInt16; # address of the vehicle's navigation profile message
     pathIndex @1 :UInt8;
     receivedMonoTime @2 :UInt64;
     offsetAtRxM @3 :UInt16; # encoded profile offset at receipt, without ego-motion compensation

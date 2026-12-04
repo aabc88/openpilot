@@ -1,5 +1,4 @@
 from opendbc.car import Bus, get_safety_config, structs
-from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, CANFD_RADAR_SCC_CAR, \
                                                    CANFD_UNSUPPORTED_LONGITUDINAL_CAR, \
@@ -30,21 +29,6 @@ class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
   RadarInterface = RadarInterface
-
-  def update(self, can_packets: list[tuple[int, list[CanData]]]) -> structs.CarState:
-    ret = super().update(can_packets)
-    if can_packets and self.CS.k8_navi_curves is not None:
-      # panda_runner supplies one unwrapped batch; card supplies a list of batches.
-      batches = can_packets if isinstance(can_packets[0], (tuple, list)) else [can_packets]
-      now = batches[-1][0]
-      self.CS.k8_display_icons.publish(ret, self.can_parsers[Bus.cam], now)
-      # Stock navigation is on physical bus 0 of the vehicle Panda, even when ECAN and ACAN swap.
-      nav_bus = min(self.can_parsers[Bus.pt].bus, self.can_parsers[Bus.alt].bus)
-      self.CS.k8_navi_curves.update(batches, nav_bus)
-      curves = self.CS.k8_navi_curves.samples(now)
-      if curves:
-        ret.k8NaviCurves = curves
-    return ret
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:

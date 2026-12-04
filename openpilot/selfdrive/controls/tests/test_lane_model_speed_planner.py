@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from openpilot.selfdrive.controls.lib.lane_boundary_clamp import LaneBoundaryClamp, clamp_maneuver_active
+from openpilot.selfdrive.controls.lib.lane_boundary_profiles import ClampProfile, VEHICLE_PROFILES
 from openpilot.selfdrive.controls.lib.lane_model_speed import LaneModelSpeedGuard
 from opendbc.car.lateral_geometry import LateralGeometry
 
@@ -132,10 +133,14 @@ def test_missing_model_speed_cannot_reuse_lane_mode_eligibility():
   assert update(planner, inputs())
 
 
-@pytest.mark.parametrize('fingerprint,enabled', [('KIA_K8_HEV_1ST_GEN', True), ('KIA_K8_HEV_1ST_GEN', False), ('UNREGISTERED', True)])
-def test_planner_clamps_after_path_offset_and_passes_consistent_mpc_heading(fingerprint, enabled):
+@pytest.mark.parametrize('fingerprint,enabled,expected_y', [
+  ('KIA_K8_HEV_1ST_GEN', True, .25), ('TEST_SEDAN', True, .40),
+  ('KIA_K8_HEV_1ST_GEN', False, None), ('UNREGISTERED', True, None),
+])
+def test_planner_clamps_after_path_offset_and_passes_consistent_mpc_heading(monkeypatch, fingerprint, enabled, expected_y):
+  monkeypatch.setitem(VEHICLE_PROFILES, 'TEST_SEDAN', ClampProfile(lane_cm=120, edge_cm=95, steer_gain_tenths=8))
   # The unshifted y=0.15 path clears this straight right boundary. Adding
-  # PathOffset moves it to 0.50 m, inside the 1.35 m margin (target y=0.25).
+  # PathOffset moves it to 0.50 m, inside both registered lane margins.
   cp = SimpleNamespace(carFingerprint=fingerprint, wheelbase=2.7, centerToFront=1.1, mass=1800, tireStiffnessFront=110000, tireStiffnessRear=100000)
   now = 1_000_000_000
   planner = make_planner(cp, settings={'PathOffset': 35, 'ClampEnable': enabled}, now_ns=lambda: now)
@@ -160,9 +165,9 @@ def test_planner_clamps_after_path_offset_and_passes_consistent_mpc_heading(fing
     now += 50_000_000
   assert planner.lanelines_active
   mpc = planner.lat_mpc
-  if enabled and fingerprint == 'KIA_K8_HEV_1ST_GEN':
+  if expected_y is not None:
     assert mpc.input_y[0] == pytest.approx(.50)  # Current position anchored.
-    assert mpc.input_y[x == 18].item() == pytest.approx(.25)
+    assert mpc.input_y[x == 18].item() == pytest.approx(expected_y)
     assert np.allclose(mpc.input_y[x >= 30], .50)
     assert np.any(mpc.input_heading < -1e-4) and np.any(mpc.input_heading > 1e-4)
     assert np.any(np.abs(mpc.input_yaw_rate) > 1e-4)
@@ -182,8 +187,8 @@ def test_planner_clamps_after_path_offset_and_passes_consistent_mpc_heading(fing
     np.testing.assert_allclose(mpc.input_heading, 0., atol=1e-8)
     setattr(cs, control_input, False)
     now += 50_000_000
-    if control_input == 'steeringPressed' and enabled and fingerprint == 'KIA_K8_HEV_1ST_GEN':
+    if control_input == 'steeringPressed' and expected_y is not None:
       sm.logMonoTime['modelV2'] = now
       update(planner, sm)
-      assert mpc.input_y[x == 18].item() == pytest.approx(.25)
+      assert mpc.input_y[x == 18].item() == pytest.approx(expected_y)
       now += 50_000_000

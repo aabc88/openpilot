@@ -21,6 +21,9 @@ from opendbc.car.common.simple_kalman import KF1D, get_kalman_gain
 from opendbc.car.values import PLATFORMS
 from opendbc.car.radar_tracks import MyTrack as MyTrack, estimate_radar_jerk as estimate_radar_jerk
 from opendbc.can import CANParser
+from opendbc.car import CanBusBase
+from opendbc.car.stock_can.observations import StockCanObservations
+from opendbc.car.stock_can.profiles import get_stock_can_profile
 
 from openpilot.common.params import Params
 
@@ -302,6 +305,9 @@ class CarInterfaceBase(ABC):
 
     self.CS: CarStateBase = self.CarState(CP)
     self.can_parsers: dict[StrEnum, CANParser] = self.CS.get_can_parsers(CP)
+    profile = get_stock_can_profile(CP.carFingerprint)
+    if profile is not None:
+      self.CS.stock_can = StockCanObservations(profile, self.can_parsers, CanBusBase(CP, None).offset)
 
     dbc_names = {bus: cp.dbc_name for bus, cp in self.can_parsers.items()}
     self.CC: CarControllerBase = self.CarController(dbc_names, CP)
@@ -491,6 +497,8 @@ class CarInterfaceBase(ABC):
       ret.cruiseState.speedCluster = ret.cruiseState.speed
 
     ret.buttonEnable = self.CS.update_button_enable(ret.buttonEvents)
+    if can_packets and self.CS.stock_can is not None:
+      self.CS.stock_can.publish(ret, can_packets)
 
     # save for next iteration
     self.CS.out = ret
@@ -501,6 +509,7 @@ class CarInterfaceBase(ABC):
 class CarStateBase(ABC):
   def __init__(self, CP: structs.CarParams):
     self.CP = CP
+    self.stock_can: StockCanObservations | None = None
     self.car_fingerprint = CP.carFingerprint
     self.out = structs.CarState()
 

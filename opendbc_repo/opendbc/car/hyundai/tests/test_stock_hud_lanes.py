@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ from opendbc.can import CANPacker, CANParser
 from opendbc.can.parser import get_raw_value
 from opendbc.car import structs
 from opendbc.car.hyundai import hyundaicanfd
+from opendbc.car.stock_can.profiles import HudLaneProfile, STOCK_CAN_PROFILES, get_stock_can_profile
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
 
@@ -29,6 +31,7 @@ def hud(monkeypatch):
   output = CANPacker(DBC)
   state = SimpleNamespace(
     cp=CANParser(DBC, [], 0), cp_alt=lane, cp_cam=camera, cam_0x362=lane.vl[0x362], adrv_0x161=camera.vl[0x161],
+    stock_can=SimpleNamespace(hud_lane_parser=lane),
     out=structs.CarState(canValid=True), modelV2=log.ModelDataV2.new_message(), trailer_connected=False,
     lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=None,
     is_metric=True, paddle_button_prev=0, softHoldActive=0,
@@ -131,3 +134,29 @@ def test_physical_lane_bus_with_swapped_roles_and_second_panda(hud):
   hud.lane.bus = 5
   hud.receive(RIGHT_DASH)
   assert hud.send() == (2, 8)
+
+
+@pytest.mark.parametrize("bus", [0, 2])
+@pytest.mark.parametrize("vehicle", [CAR.KIA_EV6, CAR.KIA_EV4])
+def test_alternate_profile_selects_another_source_and_style(hud, monkeypatch, bus, vehicle):
+  # Synthetic profile, registered only in this test.
+  source = "CAM_0x2a4"
+  lane_profile = HudLaneProfile(message_name=source, bus=bus, max_age_ns=10_000_000, dashed_types=(5,),
+                                paint_colors=(3,), confidence_levels=(2,), dashed_styles=((2, 10), (4, 8)))
+  base = get_stock_can_profile(hud.cp.carFingerprint)
+  hud.cp.carFingerprint = vehicle
+  monkeypatch.setitem(STOCK_CAN_PROFILES, vehicle, replace(base, hud_lanes=lane_profile))
+  hud.receive(LEFT_DASH)  # This otherwise valid observation is on the wrong source.
+  assert hud.send() == (2, 2)
+  parser = hud.state.cp if bus == 0 else hud.state.cp_cam
+  hud.state.stock_can.hud_lane_parser = parser
+  parser._add_message(source, 20)
+  packet = CANPacker(DBC).make_can_msg(source, bus, {
+    "LEFT_LANE_COLOR": 3, "LEFT_LANE_LINE": 2, "LEFT_LANE_TYPE": 5,
+    "RIGHT_LANE_COLOR": 1, "RIGHT_LANE_LINE": 3, "RIGHT_LANE_TYPE": 0,
+  })
+  parser.update([(T, [packet])])
+  assert hud.send(T + 10_000_000) == (10, 2)
+  assert hud.send(T + 10_000_001) == (2, 2)
+  hud.state.out.leftBlindspot = True
+  assert hud.send() == (4, 2)

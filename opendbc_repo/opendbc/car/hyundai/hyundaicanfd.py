@@ -2,7 +2,8 @@ import copy
 import math
 import numpy as np
 from opendbc.car.hyundai.scalar import clip_float
-from opendbc.car.hyundai.k8_hud_lanes import apply_k8_hud_lane_styles
+from opendbc.car.stock_can.profiles import get_stock_can_profile
+from opendbc.car.hyundai.stock_hud_lanes import apply_stock_hud_lane_styles
 from opendbc.car import CanBusBase, DT_CTRL
 from opendbc.car.carlog import carlog
 from opendbc.car.crc import CRC16_XMODEM
@@ -946,7 +947,7 @@ def _set_raw_bits(msg, bits, value):
 # (owner report 11-12).
 NON_DBC_CLUSTER_VALUE_CARS = (CAR.HYUNDAI_IONIQ_5_PE, CAR.HYUNDAI_AZERA_7TH_GEN, CAR.KIA_EV4)
 # The dashed codes 8/10 only on the clusters above (an allow list; Ioniq 5 PE seen 10-18, GN7 / EV4 by the same 11-12
-# owner report). IONIQ 9 / EV9 drew no line for them. K8 uses its own timestamped camera source.
+# owner report). IONIQ 9 / EV9 drew no line for them. A vehicle profile can provide a timestamped camera source.
 DASHED_LANE_CARS = NON_DBC_CLUSTER_VALUE_CARS
 # IONIQ 9 / EV9 drew no line for a non-DBC lane code (owner reports above), so they also keep carrot-wip's lane values
 # instead of the unseen code 14 (decision 11-15). Every other CCNC car gets 14.
@@ -1468,6 +1469,10 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
 
         trailer_lane_change_blocked = CS.trailer_connected
         stock_lane_lines = _pv5_stock_lane_lines(CP, CS, CAN.CAM, now_nanos)
+        stock_profile = get_stock_can_profile(car) if cluster_display else None
+        hud_lanes = stock_profile.hud_lanes if stock_profile is not None else None
+        # A registered camera source determines the dash. Legacy clusters still use carState lane types.
+        legacy_dash_car = car if hud_lanes is None else None
         # CcncClusterDisplay: an unseen line is drawn as nothing (14), a dashed camera line as dashed (8/10)
         lane_display = cluster_display and car not in LANE_UNSEEN_WIP_CARS
         if lane_display:
@@ -1495,7 +1500,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
             # stock orange also takes priority over the green availability cue.
             values["LANELINE_LEFT"] = stock_lane_lines[0]
           elif lane_display:
-            values["LANELINE_LEFT"] = _dashed_lane_line(lane_color, CS.out.leftLaneLine, car) if left_seen or lane_color == 4 else LANE_LINE_UNSEEN  # orange stays
+            values["LANELINE_LEFT"] = _dashed_lane_line(lane_color, CS.out.leftLaneLine, legacy_dash_car) if left_seen or lane_color == 4 else LANE_LINE_UNSEEN  # orange stays
           else:
             values["LANELINE_LEFT"] = lane_color if hud_control.leftLaneVisible else 0
 
@@ -1510,12 +1515,12 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
           elif stock_lane_lines is not None and stock_lane_lines[1] is not None and (lane_color == 2 or stock_lane_lines[1] == 4):
             values["LANELINE_RIGHT"] = stock_lane_lines[1]
           elif lane_display:
-            values["LANELINE_RIGHT"] = _dashed_lane_line(lane_color, CS.out.rightLaneLine, car) if right_seen or lane_color == 4 else LANE_LINE_UNSEEN
+            values["LANELINE_RIGHT"] = _dashed_lane_line(lane_color, CS.out.rightLaneLine, legacy_dash_car) if right_seen or lane_color == 4 else LANE_LINE_UNSEEN
           else:
             values["LANELINE_RIGHT"] = lane_color if hud_control.rightLaneVisible else 0
 
-          if lane_display and car == CAR.KIA_K8_HEV_1ST_GEN:
-            apply_k8_hud_lane_styles(values, CS, CAN.CAM, now_nanos)
+          if hud_lanes is not None:
+            apply_stock_hud_lane_styles(values, CS, CAN.CAM, now_nanos, hud_lanes)
 
         values["LCA_LEFT_ARROW"] = 2 if CS.out.leftBlinker else 0
         values["LCA_RIGHT_ARROW"] = 2 if CS.out.rightBlinker else 0

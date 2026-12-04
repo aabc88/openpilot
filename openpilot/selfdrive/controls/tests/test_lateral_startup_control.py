@@ -19,6 +19,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarInterfaceBase
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau
 from openpilot.selfdrive.controls.lib.lane_boundary_clamp import LaneBoundaryClamp, clamp_maneuver_active
+from openpilot.selfdrive.controls.lib.lane_boundary_profiles import ClampProfile, VEHICLE_PROFILES
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
@@ -179,13 +180,15 @@ def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():
   assert laneless_curvature_smooth_tau(3.0, 0.002, -0.020) == pytest.approx(0.10)
 
 
-@pytest.mark.parametrize('fingerprint,enabled,side,override', [
-  ('KIA_K8_HEV_1ST_GEN', False, 'right', 'steeringPressed'),
-  ('UNREGISTERED', True, 'left', 'leftBlinker'),
-  ('KIA_K8_HEV_1ST_GEN', True, 'right', 'rightBlinker'),
-  ('KIA_K8_HEV_1ST_GEN', True, 'left', 'steeringPressed'),
+@pytest.mark.parametrize('fingerprint,enabled,side,override,expected_active', [
+  ('KIA_K8_HEV_1ST_GEN', False, 'right', 'steeringPressed', False),
+  ('UNREGISTERED', True, 'left', 'leftBlinker', False),
+  ('KIA_K8_HEV_1ST_GEN', True, 'right', 'rightBlinker', True),
+  ('KIA_K8_HEV_1ST_GEN', True, 'left', 'steeringPressed', True),
+  ('TEST_SEDAN', True, 'left', 'steeringPressed', True),
 ])
-def test_laneless_clamp_enters_before_original_smoothing_and_limits_then_yields(fingerprint, enabled, side, override):
+def test_laneless_clamp_enters_before_original_smoothing_and_limits_then_yields(monkeypatch, fingerprint, enabled, side, override, expected_active):
+  monkeypatch.setitem(VEHICLE_PROFILES, 'TEST_SEDAN', ClampProfile(lane_cm=120, edge_cm=95, steer_gain_tenths=8))
   now = 1_000_000_000
   control, step = control_fixture(fingerprint=fingerprint, clamp_enabled=enabled, clock=NS(monotonic_ns=lambda: now))
   cs, md = control.sm['carState'], control.sm['modelV2']
@@ -201,14 +204,13 @@ def test_laneless_clamp_enters_before_original_smoothing_and_limits_then_yields(
   prev = 0.
   clip_observed = False
   assisted_clip_observed = False
-  expected_active = enabled and fingerprint == 'KIA_K8_HEV_1ST_GEN'
   for frame in range(24):
     # Reuse each 20 Hz model across five real 100 Hz state_control cycles.
     if frame % 5 == 0:
       control.sm.logMonoTime['modelV2'] = now
     setattr(cs, override, frame >= 20)
     md.action.desiredCurvature = .025 if frame in (0, 4) else 0.
-    # At 16 m lookahead the path at y=0 intrudes by 0.6 m. During these 20
+    # At 16 m lookahead the path at y=0 intrudes by at least 0.45 m. During these 20
     # ticks the 0.01/m/s slew rate dominates the pure-pursuit and accel caps.
     offset = sign * .01 * (frame * DT_CTRL) if expected_active and frame < 20 else 0.
     target = md.action.desiredCurvature + offset
