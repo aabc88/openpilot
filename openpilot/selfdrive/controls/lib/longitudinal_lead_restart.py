@@ -11,7 +11,15 @@ MAX_RADAR_AGE = 0.15
 MAX_PLAN_AGE = 0.10
 STOPPED_SPEED = 0.12
 STOP_OBSERVATION_SECONDS = 0.25
-RESTART_SECONDS = 1.20
+RESTART_SECONDS = 3.00
+# Standstill restart only needs a small buffer. The car is already stopped and
+# the lead is pulling away, so the gap only grows from here. Capping the
+# stop-distance contribution keeps min_range near ~2 m instead of ~5 m, so a
+# restart can fire from a close (4 m) stop. 2 m still leaves ~7x the distance
+# needed to stop again from the projected restart speed (0.65 s response +
+# 2.4 m/s^2 comfort brake), and the lead-pulling-away + 0.25 m opening gates
+# below still require the gap to actually be growing.
+RESTART_STOP_DISTANCE_MAX = 2.0
 BRAKING_RESPONSE_SECONDS = 0.65
 MIN_LEAD_SPEED = 0.35
 MIN_OPENING_SPEED = 0.15
@@ -127,6 +135,11 @@ def restart_target(base_accel, next_accel, max_accel, *, lead_distance, v_ego, s
 
   # Reserve space even if the lead stops in place. Keep the MPC's existing
   # danger margin at the projected speed and cover travel until braking.
+  # The stop-distance term is capped for a standstill restart: the full
+  # 6 m following distance would demand a ~5 m gap and block every close
+  # city stop (a 4 m stop could never fire). At v_ego ~ 0 with the lead
+  # pulling away, ~2 m is the closest safe buffer (see RESTART_STOP_DISTANCE_MAX).
+  stop_distance = min(stop_distance, RESTART_STOP_DISTANCE_MAX)
   seconds = BRAKING_RESPONSE_SECONDS
   projected_speed = v_ego + target * seconds
   travel = v_ego * seconds + 0.5 * target * seconds ** 2

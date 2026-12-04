@@ -110,11 +110,12 @@ def test_controls_radar_and_speed_vetoes_prevent_launch_assist(veto):
 def test_creeping_without_completing_launch_cannot_extend_departure_window():
   restart = LeadRestart()
   assert depart(restart)[-1]
-  for index in range(11, 31):
+  # RESTART_SECONDS is 3.0 s from release (t=1.35), so the window ends at 4.35.
+  for index in range(11, 62):
     elapsed = index * 0.05
     ready = update(restart, 1.30 + elapsed, radar_state(distance=5.5 + elapsed, speed=1.0))
   assert not ready
-  assert not update(restart, 2.85, radar_state(distance=7.05, speed=1.0))
+  assert not update(restart, 4.45, radar_state(distance=8.60, speed=1.0))
 
 
 def target(base=0.35, future=0.9, ceiling=1.0, *, distance=6.0):
@@ -131,7 +132,9 @@ def target(base=0.35, future=0.9, ceiling=1.0, *, distance=6.0):
 def test_target_is_bounded_by_the_existing_future_plan_and_acceleration_limits(base, future, ceiling, expected):
   accel, min_range = target(base, future, ceiling)
   assert accel == pytest.approx(expected)
-  assert 0.8 * 5.3 < min_range < 6.0
+  # stop_distance is capped at RESTART_STOP_DISTANCE_MAX (2.0 m) for a
+  # standstill restart, so min_range sits near ~2.1-2.3 m, not near 5.3 m.
+  assert 1.8 < min_range < 2.6
 
 
 @pytest.mark.parametrize(('base', 'future', 'ceiling', 'distance'), [
@@ -140,13 +143,24 @@ def test_target_is_bounded_by_the_existing_future_plan_and_acceleration_limits(b
   (0.3, 0.2, 1.0, 6.0),
   (0.3, 0.9, 0.2, 6.0),
   (0.7, 0.9, 1.0, 6.0),
-  (0.3, 0.9, 1.0, 4.1),
+  # 4.1 m is now allowed (min_range is ~2.2 m after the stop-distance cap),
+  # so the too-close case uses 1.5 m, which is still below min_range.
+  (0.3, 0.9, 1.0, 1.5),
   (0.3, float('nan'), 1.0, 6.0),
   (0.3, 0.9, 1.0, float('nan')),
 ])
 def test_target_cannot_raise_a_nonpositive_plan_or_spend_the_braking_reserve(base, future, ceiling, distance):
   accel, _ = target(base, future, ceiling, distance=distance)
   assert accel == 0.0
+
+
+def test_close_stop_behind_lead_can_restart():
+  # Regression: route 00000535 seg 12 stopped 4.0 m behind the lead and the
+  # restart never fired because min_range was ~5 m (stop_distance 6.0 m).
+  # With the stop-distance cap, min_range is ~2.2 m, so a 4.0 m gap fires.
+  accel, min_range = target(0.3, 0.9, 1.0, distance=4.0)
+  assert accel == pytest.approx(0.5)
+  assert min_range < 4.0
 
 
 def command(output=0.29, *, plan_changes=None, state_changes=None, lead_changes=None, radar_valid=True, plan_age=0.05):
