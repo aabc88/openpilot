@@ -54,9 +54,17 @@ command() {
   if [[ "$1" == -v && ( "$2" == tailscale || "$2" == tailscaled ) ]]; then return 1; fi
   builtin command "$@"
 }
-pgrep() { [[ "$LIVE" == 1 ]]; }
+pgrep() {
+  [[ "$LIVE" == 1 ]] || return 1
+  echo 1234
+}
+readlink() {
+  if [[ "$1 $2" == "-e /proc/1234/exe" ]]; then realpath -e "$DAEMON_EXE"; else builtin command readlink "$@"; fi
+}
 # The fixture files represent AGNOS-owned binaries on a developer filesystem.
-stat() { echo 'root 755'; }
+stat() {
+  if [[ -n "$UNTRUSTED" && "${!#}" == */"$UNTRUSTED" ]]; then echo 'comma 777'; else echo 'root 755'; fi
+}
 install() { [[ "$1 $2 $3" == "-d -m 0700" ]] && mkdir -p -- "$4"; }
 systemctl() {
   case "$1" in
@@ -69,19 +77,21 @@ systemctl() {
 python3() { "$TEST_PYTHON" "$@"; }
 sleep() { :; }
 if [[ -n "$ACTION" ]]; then
-  export -f command stat
+  export -f command stat pgrep readlink
   bash ./start.sh "$ACTION"
 else
   start_tailscale
 fi
 '''
 
-  def run(*, unit="not-found", live=False, unit_active=False, backend="Running", has_daemon=False, up_result=0, action="", check=True):
+  def run(*, unit="not-found", live=False, unit_active=False, backend="Running", has_daemon=False, up_result=0, action="",
+          daemon_exe="", untrusted="", check=True):
     if has_daemon:
       shutil.copy2(daemon, cli.with_name("tailscaled"))
     result = subprocess.run([bash, "-c", probe], cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=12,
                             env={**os.environ, "LIVE": str(int(live)), "UNIT": unit, "BACKEND_STATE": backend,
                                  "UNIT_ACTIVE": str(int(unit_active)), "ACTION": action, "UP_RESULT": str(up_result),
+                                 "DAEMON_EXE": daemon_exe, "UNTRUSTED": untrusted,
                                  "TEST_PYTHON": Path(sys.executable).as_posix()})
     if check:
       assert result.returncode == 0, result.stdout + result.stderr
@@ -117,6 +127,26 @@ def test_live_daemon_keeps_its_own_service(boot, tmp_path, active):
 def test_device_terminal_commands(boot, action, expected):
   _, calls = boot(action=action)
   assert calls == [expected]
+
+
+@pytest.mark.parametrize("action", ["status", "login", ""])
+def test_versioned_native_daemon_uses_its_sibling_cli(boot, tmp_path, action):
+  version = tmp_path / "data/tailscale_1.80.0_arm64"
+  (tmp_path / "data/tailscale").rename(version)
+  shutil.copy2(tmp_path / "fake-daemon", version / "tailscaled")
+  _, calls = boot(live=True, unit="loaded", unit_active=True, action=action, daemon_exe="./data/tailscale_1.80.0_arm64/tailscaled")
+  assert calls == {"status": ["cli status"], "login": ["cli up"],
+                   "": ["service tailscaled.service", "cli status --json --peers=false"]}[action]
+
+
+@pytest.mark.parametrize("untrusted", ["tailscale", "tailscaled", "tailscale_1.80.0_arm64"])
+def test_versioned_native_daemon_rejects_writable_files_and_directory(boot, tmp_path, untrusted):
+  version = tmp_path / "data/tailscale_1.80.0_arm64"
+  (tmp_path / "data/tailscale").rename(version)
+  shutil.copy2(tmp_path / "fake-daemon", version / "tailscaled")
+  result, calls = boot(live=True, action="status", daemon_exe="./data/tailscale_1.80.0_arm64/tailscaled", untrusted=untrusted, check=False)
+  assert result.returncode != 0
+  assert calls == []
 
 
 def test_starting_daemon_is_rechecked_before_resuming(boot):

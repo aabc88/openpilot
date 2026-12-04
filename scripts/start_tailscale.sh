@@ -20,13 +20,25 @@ trusted_binary() {
 }
 
 find_binary() {
-  local name="$1" path
+  local name="$1" path pid daemon
   for path in "$(command -v "$name")" "/data/tailscale/$name" "/data/tailscale/bin/$name" "$managed_dir/bin/$name"; do
     if trusted_binary "$path"; then
       realpath -e "$path"
       return
     fi
   done
+  # A custom AGNOS service can run the official static pair from a versioned directory.
+  if [[ "$name" == tailscale ]]; then
+    while read -r pid; do
+      daemon="$(readlink -e "/proc/$pid/exe")" || continue
+      [[ "${daemon##*/}" == tailscaled ]] && trusted_binary "$daemon" || continue
+      path="${daemon%/*}/tailscale"
+      if trusted_binary "$path"; then
+        realpath -e "$path"
+        return
+      fi
+    done < <(pgrep -u root -x tailscaled)
+  fi
   return 1
 }
 
