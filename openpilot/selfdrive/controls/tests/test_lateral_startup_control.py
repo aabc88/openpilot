@@ -181,10 +181,10 @@ def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():
 
 
 @pytest.mark.parametrize('fingerprint,enabled,side,override,expected_active', [
-  ('KIA_K8_HEV_1ST_GEN', False, 'right', 'steeringPressed', False),
+  ('KIA_K8_HEV_PE', False, 'right', 'steeringPressed', False),
   ('UNREGISTERED', True, 'left', 'leftBlinker', False),
-  ('KIA_K8_HEV_1ST_GEN', True, 'right', 'rightBlinker', True),
-  ('KIA_K8_HEV_1ST_GEN', True, 'left', 'steeringPressed', True),
+  ('KIA_K8_HEV_PE', True, 'right', 'rightBlinker', True),
+  ('KIA_K8_HEV_PE', True, 'left', 'steeringPressed', True),
   ('TEST_SEDAN', True, 'left', 'steeringPressed', True),
 ])
 def test_laneless_clamp_enters_before_original_smoothing_and_limits_then_yields(monkeypatch, fingerprint, enabled, side, override, expected_active):

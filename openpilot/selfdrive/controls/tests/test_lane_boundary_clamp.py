@@ -7,7 +7,7 @@ from openpilot.selfdrive.controls.lib.lane_boundary_clamp import LaneBoundaryCla
 from openpilot.selfdrive.controls.lib.lane_boundary_profiles import ClampProfile, VEHICLE_PROFILES
 
 
-K8 = "KIA_K8_HEV_1ST_GEN"
+K8 = "KIA_K8_HEV_PE"
 START = 10_000_000_000
 FRAME = 50_000_000  # 20 Hz model output
 
@@ -40,6 +40,7 @@ def y_at(path, x):
 
 
 def test_vehicle_scope_and_missing_or_disabled_setting():
+  assert LaneBoundaryClamp.for_vehicle("KIA_K8_HEV_1ST_GEN", {"ClampEnable": True}) is None
   assert LaneBoundaryClamp.for_vehicle("UNREGISTERED", {}) is None
   assert LaneBoundaryClamp.for_vehicle("", {}) is None
   model, path = scene(path_y=1.6)

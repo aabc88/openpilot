@@ -11,7 +11,7 @@ from opendbc.car.stock_can.profiles import get_stock_can_profile
 
 
 DBC = "hyundai_canfd_generated"
-PROFILE = get_stock_can_profile(CAR.KIA_K8_HEV_1ST_GEN).display_icons
+PROFILE = get_stock_can_profile(CAR.KIA_K8_HEV_PE).display_icons
 STAMP = 1_000_000_000
 # Original camera-bus frames from K8 route 50e, segments 12 and 18.
 RIGHT = bytes.fromhex("c521672164000000c4080000000000000005041d0000000085ba030000000000")

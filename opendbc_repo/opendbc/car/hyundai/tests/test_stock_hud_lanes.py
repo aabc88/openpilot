@@ -36,7 +36,7 @@ def hud(monkeypatch):
     lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=None,
     is_metric=True, paddle_button_prev=0, softHoldActive=0,
   )
-  cp = SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC, carFingerprint=CAR.KIA_K8_HEV_1ST_GEN, notCar=False)
+  cp = SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC, carFingerprint=CAR.KIA_K8_HEV_PE, notCar=False)
   can = SimpleNamespace(ECAN=0, CAM=2, ACAN=1)
   control = structs.CarControl(enabled=True, latActive=True)
   control.hudControl.leftLaneVisible = control.hudControl.rightLaneVisible = True

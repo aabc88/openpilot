@@ -134,8 +134,8 @@ def test_missing_model_speed_cannot_reuse_lane_mode_eligibility():
 
 
 @pytest.mark.parametrize('fingerprint,enabled,expected_y', [
-  ('KIA_K8_HEV_1ST_GEN', True, .25), ('TEST_SEDAN', True, .40),
-  ('KIA_K8_HEV_1ST_GEN', False, None), ('UNREGISTERED', True, None),
+  ('KIA_K8_HEV_PE', True, .25), ('TEST_SEDAN', True, .40),
+  ('KIA_K8_HEV_PE', False, None), ('UNREGISTERED', True, None),
 ])
 def test_planner_clamps_after_path_offset_and_passes_consistent_mpc_heading(monkeypatch, fingerprint, enabled, expected_y):
   monkeypatch.setitem(VEHICLE_PROFILES, 'TEST_SEDAN', ClampProfile(lane_cm=120, edge_cm=95, steer_gain_tenths=8))

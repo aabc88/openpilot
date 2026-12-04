@@ -20,16 +20,17 @@ def vehicle_interface(monkeypatch, vehicle, hda2=False, panda_count=1):
   monkeypatch.setattr(hyundaicanfd, "Params", lambda: params)
   monkeypatch.setattr(interfaces, "Params", lambda: params)
   monkeypatch.setattr(CarInterface, "CarController", Mock())
-  flags = HyundaiFlags.CANFD | (HyundaiFlags.HYBRID if vehicle == CAR.KIA_K8_HEV_1ST_GEN else HyundaiFlags.EV)
+  flags = HyundaiFlags.CANFD | (HyundaiFlags.EV if vehicle == CAR.KIA_EV6 else HyundaiFlags.HYBRID)
   if hda2:
     flags |= HyundaiFlags.CANFD_HDA2
   cp = structs.CarParams(carFingerprint=vehicle, flags=int(flags), safetyConfigs=[{}] * panda_count)
   return CarInterface(cp)
 
 
-@pytest.mark.parametrize("vehicle,hda2,panda_count", [(CAR.KIA_K8_HEV_1ST_GEN, False, 1),
+@pytest.mark.parametrize("vehicle,hda2,panda_count", [(CAR.KIA_K8_HEV_PE, False, 1),
+                                                     (CAR.KIA_K8_HEV_PE, True, 1),
+                                                     (CAR.KIA_K8_HEV_PE, True, 2),
                                                      (CAR.KIA_K8_HEV_1ST_GEN, True, 1),
-                                                     (CAR.KIA_K8_HEV_1ST_GEN, True, 2),
                                                      (CAR.KIA_EV6, False, 1)])
 def test_observations_through_vehicle_receive_path(monkeypatch, vehicle, hda2, panda_count):
   ci = vehicle_interface(monkeypatch, vehicle, hda2, panda_count)
@@ -49,7 +50,7 @@ def test_observations_through_vehicle_receive_path(monkeypatch, vehicle, hda2, p
                                 (0x4DC, bytes.fromhex("8927f911ae032064"), nav_bus)])])
   assert not camera.message_states[0x162].ignore_counter
   with structs.CarState.from_bytes(decoded.to_bytes()) as state:
-    if vehicle == CAR.KIA_K8_HEV_1ST_GEN:
+    if vehicle == CAR.KIA_K8_HEV_PE:
       assert state.stockDisplayIconMonoTime == stamp
       assert [(obj.zone, str(obj.kind), obj.forwardDm) for obj in state.stockDisplayIcons] == [(2, "car", 123)]
       assert [(c.sourceCanId, c.pathIndex, c.offsetAtRxM) for c in state.stockNaviCurves] == [(0x4BA, 8, 1805), (0x4DC, 9, 1929)]
@@ -64,7 +65,7 @@ def test_observations_through_vehicle_receive_path(monkeypatch, vehicle, hda2, p
 @pytest.mark.parametrize("feature", ["display_icons", "navi_curves", "hud_lanes"])
 def test_independent_features_on_another_fingerprint(monkeypatch, feature):
   # Synthetic profile; move the inputs to a different physical bus.
-  source = getattr(STOCK_CAN_PROFILES[CAR.KIA_K8_HEV_1ST_GEN], feature)
+  source = getattr(STOCK_CAN_PROFILES[CAR.KIA_K8_HEV_PE], feature)
   options = {"bus": 0} if feature == "navi_curves" else {"bus": 0, "dedicated_rx": True}
   monkeypatch.setitem(STOCK_CAN_PROFILES, CAR.KIA_EV6, StockCanProfile(**{feature: replace(source, **options)}))
   ci = vehicle_interface(monkeypatch, CAR.KIA_EV6, hda2=True, panda_count=2)

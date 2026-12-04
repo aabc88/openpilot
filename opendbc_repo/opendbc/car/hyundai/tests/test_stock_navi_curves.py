@@ -12,7 +12,7 @@ from opendbc.car.stock_can.profiles import get_stock_can_profile
 MAIN = bytes.fromhex("0d07f92f8c042060")
 ALTERNATIVE = bytes.fromhex("8927f911ae032064")
 TIME = 10_000_000_000
-PROFILE = get_stock_can_profile(CAR.KIA_K8_HEV_1ST_GEN).navi_curves
+PROFILE = get_stock_can_profile(CAR.KIA_K8_HEV_PE).navi_curves
 
 
 @pytest.fixture

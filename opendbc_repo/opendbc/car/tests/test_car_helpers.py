@@ -3,8 +3,22 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.car import car_helpers
+from opendbc.car.fingerprints import FW_VERSIONS, all_legacy_fingerprint_cars
+from opendbc.car.hyundai.values import CAR as HYUNDAI
+from opendbc.car.selected_car import get_selected_car_platform
 from opendbc.car.structs import CarParams
 from opendbc.car.vin import VIN_UNKNOWN
+
+
+def test_k8_pe_manual_selection_keeps_original_k8_identity():
+  original = HYUNDAI.KIA_K8_HEV_1ST_GEN
+  pe = HYUNDAI.KIA_K8_HEV_PE
+  assert get_selected_car_platform("Kia K8 Hybrid (with HDA II) 2023") == original
+  assert get_selected_car_platform("Kia K8 Hybrid PE (with HDA II) 2026") == pe
+  assert car_helpers.interfaces[pe] is car_helpers.interfaces[original]
+  assert original in FW_VERSIONS
+  assert pe not in FW_VERSIONS
+  assert pe not in all_legacy_fingerprint_cars()
 
 
 def test_skip_fw_query_keeps_can_fingerprint(monkeypatch):

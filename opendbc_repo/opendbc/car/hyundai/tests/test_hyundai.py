@@ -84,7 +84,7 @@ class TestHyundaiFingerprint:
 
   def test_canfd_ecu_whitelist(self):
     # Asserts only expected Ecus can exist in database for CAN-FD cars
-    for car_model in CANFD_CAR:
+    for car_model in CANFD_CAR & FW_VERSIONS.keys():
       ecus = {fw[0] for fw in FW_VERSIONS[car_model].keys()}
       ecus_not_in_whitelist = ecus - CANFD_EXPECTED_ECUS
       ecu_strings = ", ".join([f"Ecu.{ecu}" for ecu in ecus_not_in_whitelist])
@@ -244,4 +244,4 @@ class TestHyundaiFingerprint:
       else:
         platforms_with_shared_codes.add(platform)
 
-    assert platforms_with_shared_codes == excluded_platforms
+    assert platforms_with_shared_codes == excluded_platforms & FW_VERSIONS.keys()

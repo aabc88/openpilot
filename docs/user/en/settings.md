@@ -102,6 +102,8 @@ Each entry in `carrot_settings.json` contains:
 
 For a 2026 Staria EV, use `Hyundai Staria EV 2026` in vehicle selection. Existing Staria selections are not migrated automatically; check HDA2 and camera SCC settings separately against the vehicle wiring. See [vehicle selection](carrot-web.md#tools-page).
 
+For a 2026 K8 Hybrid PE, open **Tools → Car Select → Kia** in Carrot Web, select `Kia K8 Hybrid PE (with HDA II) 2026`, and reboot the device. Select the PE entry manually even if you previously selected the 2023 model. The PE HUD lane display and lane boundary clamp each follow their own setting.
+
 Persistent values stored on the device may remain after an update. Record the value currently shown by your device before relying on the JSON `default`, a number in a title, or another user's value.
 
 A catalog default is not a recommended tune for every vehicle. Vehicle tuning, existing Params, and the branch from which the device was updated can all affect the starting value.
@@ -134,7 +136,7 @@ The current `carrot_settings.json` contains **228 parameters**. The driver-monit
 
 On vehicles with a registered clamp profile, the clamp moves the near-field path inward when it comes too close to a detected lane line or road edge. It corrects the planned path in lane-line and laneless modes. Laneless driving also adds a steering correction. Distances describe the clearance between the planned path and the boundary.
 
-When you first enable the clamp, it uses the defaults registered for the current vehicle. The K8 Hybrid profile uses 135 cm for lane lines, 115 cm for road edges and 1.0× steering gain. To support another vehicle, add its fingerprint and these three tuning values to the [clamp profiles](../../../openpilot/selfdrive/controls/lib/lane_boundary_profiles.py). Switch on custom values to use the three settings below. Switching back to vehicle defaults preserves your saved settings.
+When you first enable the clamp, it uses the defaults registered for the current vehicle. The K8 Hybrid PE profile uses 135 cm for lane lines, 115 cm for road edges and 1.0× steering gain. To support another vehicle, add its fingerprint and these three tuning values to the [clamp profiles](../../../openpilot/selfdrive/controls/lib/lane_boundary_profiles.py). Switch on custom values to use the three settings below. Switching back to vehicle defaults preserves your saved settings.
 
 | Setting | Default | Behavior |
 |---|---|---|
@@ -333,7 +335,7 @@ Automatic lamp feedback is isolated from steering requests. During exclusive own
 
 `CcncClusterDisplay` and `CcncTrafficBackground` (both default `0`) change the CCNC cluster frames that openpilot re-sends. This needs Hyundai/Kia/Genesis CAN-FD with camera SCC and openpilot longitudinal control (`HyundaiCameraSCC` 1 or 2), and the camera's 0x161 frame (0x162 for the HDP icon) must have been received. `0` turns off only that key's items; the [always-on changes](#always-on-changes) apply regardless. `CcncClusterDisplay=1` shows lane visibility, steering state, the target-gap ring, engage popups, selected openpilot alert texts and the HDP icon like the stock HDA2 display. `CcncTrafficBackground=1` turns the background red while a red light is detected and green for 2 s after it turns green.
 
-On vehicles with a stock HUD lane profile, enable **CCNC cluster stock-style display** (`CcncClusterDisplay`) to use the stock camera’s latest lane marking for each side. The K8 Hybrid profile requests a dashed display for a dashed marking or the dashed inner line of a double marking. A solid marking uses the solid style. Lane-departure and blind-spot warnings take priority. The appearance on the K8 windshield HUD still needs in-vehicle confirmation.
+On vehicles with a stock HUD lane profile, enable **CCNC cluster stock-style display** (`CcncClusterDisplay`) to use the stock camera’s latest lane marking for each side. The K8 Hybrid PE profile requests a dashed display for a dashed marking or the dashed inner line of a double marking. A solid marking uses the solid style. Lane-departure and blind-spot warnings take priority. The appearance on the K8 PE windshield HUD still needs in-vehicle confirmation.
 
 With CAN-FD CameraSCC, openpilot longitudinal control and corner radar enabled, valid CAN, Drive, released brakes and speed above 10.8 km/h allow periodic requests to switch on stock SCC MAIN. This applies independently of AutoEngage and Carrot cruise engagement, and these requests stop once MAIN is on. SET and standstill-resume requests retain the existing Carrot cruise engagement requirement. With CAN-FD CameraSCC and openpilot longitudinal control, the OEM SCC MAIN state used for cluster display is tracked separately from Carrot engagement intent. Steering activation follows AutoEngage initialization and the existing driver-button settings.
 
