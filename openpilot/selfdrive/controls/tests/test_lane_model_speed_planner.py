@@ -134,6 +134,7 @@ def test_missing_model_speed_cannot_reuse_lane_mode_eligibility():
 
 
 @pytest.mark.parametrize('fingerprint,enabled,expected_y', [
+  ('KIA_K8_HEV_1ST_GEN', True, .25), ('KIA_K8_HEV_1ST_GEN', False, None),
   ('KIA_K8_HEV_PE', True, .25), ('TEST_SEDAN', True, .40),
   ('KIA_K8_HEV_PE', False, None), ('UNREGISTERED', True, None),
 ])

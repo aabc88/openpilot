@@ -50,7 +50,7 @@ def test_observations_through_vehicle_receive_path(monkeypatch, vehicle, hda2, p
                                 (0x4DC, bytes.fromhex("8927f911ae032064"), nav_bus)])])
   assert not camera.message_states[0x162].ignore_counter
   with structs.CarState.from_bytes(decoded.to_bytes()) as state:
-    if vehicle == CAR.KIA_K8_HEV_PE:
+    if vehicle in (CAR.KIA_K8_HEV_1ST_GEN, CAR.KIA_K8_HEV_PE):
       assert state.stockDisplayIconMonoTime == stamp
       assert [(obj.zone, str(obj.kind), obj.forwardDm) for obj in state.stockDisplayIcons] == [(2, "car", 123)]
       assert [(c.sourceCanId, c.pathIndex, c.offsetAtRxM) for c in state.stockNaviCurves] == [(0x4BA, 8, 1805), (0x4DC, 9, 1929)]

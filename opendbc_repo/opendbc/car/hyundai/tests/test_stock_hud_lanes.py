@@ -63,7 +63,9 @@ def hud(monkeypatch):
 
 
 @pytest.mark.parametrize('data,expected', [(LEFT_DASH, (8, 2)), (RIGHT_DASH, (2, 8))])
-def test_recorded_sides_and_legacy_switch(hud, data, expected):
+@pytest.mark.parametrize('vehicle', [CAR.KIA_K8_HEV_1ST_GEN, CAR.KIA_K8_HEV_PE])
+def test_recorded_sides_and_legacy_switch(hud, data, expected, vehicle):
+  hud.cp.carFingerprint = vehicle
   hud.receive(data)
   assert hud.send() == expected
   hud.keys['CcncClusterDisplay'] = 0

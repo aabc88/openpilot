@@ -60,15 +60,18 @@ CCNC_DISPLAY_ICONS = DisplayIconProfile(bus=2, message="CCNC_0x162", slots=(
   (5, "RR_DETECT", "RR_DETECT_DISTANCE", "RR_DETECT_LATERAL"),
 ))
 
+K8_HYBRID_STOCK_CAN = StockCanProfile(
+  display_icons=CCNC_DISPLAY_ICONS,
+  navi_curves=NaviCurveProfile(bus=0, message="NEW_MSG_4BA", sources=((0x4BA, 8), (0x4DC, 9)),
+                              span_scale_m=2, radius_center=511, radius_scale_m=3.8,
+                              max_offset_m=2500, min_span_m=10, max_span_m=500, min_radius_m=25),
+  hud_lanes=HudLaneProfile(bus=1, message_name="CAM_0x362"),
+)
+
 # Add one entry per validated vehicle. Omit features that the car does not support.
 STOCK_CAN_PROFILES: dict[str, StockCanProfile] = {
-  "KIA_K8_HEV_PE": StockCanProfile(
-    display_icons=CCNC_DISPLAY_ICONS,
-    navi_curves=NaviCurveProfile(bus=0, message="NEW_MSG_4BA", sources=((0x4BA, 8), (0x4DC, 9)),
-                                span_scale_m=2, radius_center=511, radius_scale_m=3.8,
-                                max_offset_m=2500, min_span_m=10, max_span_m=500, min_radius_m=25),
-    hud_lanes=HudLaneProfile(bus=1, message_name="CAM_0x362"),
-  ),
+  "KIA_K8_HEV_1ST_GEN": K8_HYBRID_STOCK_CAN,
+  "KIA_K8_HEV_PE": K8_HYBRID_STOCK_CAN,
 }
 
 
