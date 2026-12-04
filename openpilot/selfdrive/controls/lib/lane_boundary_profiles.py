@@ -14,9 +14,6 @@ class ClampProfile:
   steer_gain_tenths: int
 
 
-K8_HYBRID_CLAMP = ClampProfile(lane_cm=135, edge_cm=115, steer_gain_tenths=10)
-
 VEHICLE_PROFILES: dict[str, ClampProfile] = {
-  "KIA_K8_HEV_1ST_GEN": K8_HYBRID_CLAMP,
-  "KIA_K8_HEV_PE": K8_HYBRID_CLAMP,
+  "KIA_K8_HEV_PE": ClampProfile(lane_cm=135, edge_cm=115, steer_gain_tenths=10),
 }

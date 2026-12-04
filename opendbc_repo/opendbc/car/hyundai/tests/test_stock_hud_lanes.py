@@ -62,8 +62,12 @@ def hud(monkeypatch):
   hyundaicanfd.create_ccnc_messages.__dict__.clear()
 
 
-@pytest.mark.parametrize('data,expected', [(LEFT_DASH, (8, 2)), (RIGHT_DASH, (2, 8))])
-@pytest.mark.parametrize('vehicle', [CAR.KIA_K8_HEV_1ST_GEN, CAR.KIA_K8_HEV_PE])
+@pytest.mark.parametrize('vehicle,data,expected', [
+  (CAR.KIA_K8_HEV_1ST_GEN, LEFT_DASH, (2, 2)),
+  (CAR.KIA_K8_HEV_1ST_GEN, RIGHT_DASH, (2, 2)),
+  (CAR.KIA_K8_HEV_PE, LEFT_DASH, (8, 2)),
+  (CAR.KIA_K8_HEV_PE, RIGHT_DASH, (2, 8)),
+])
 def test_recorded_sides_and_legacy_switch(hud, data, expected, vehicle):
   hud.cp.carFingerprint = vehicle
   hud.receive(data)
