@@ -224,9 +224,7 @@ Force-sensor trends do not establish loss of hand contact or driver consent to h
 
 `AutoNaviSpeedCtrlMode` is `0` off, `1` fixed speed cameras, `2` cameras plus speed bumps, or `3` those events plus mobile-camera events.
 
-Enable `K8StockRampSpeedControl` under **ej → Ramp deceleration** in Carrot Web to use stock-navigation speed assistance on eligible right-hand highway exits. [K8 stock navigation ramp deceleration](speed-deceleration.md#k8-stock-navigation-ramp-deceleration)
-
-Carrot Web offers two independent toggles under **ej → Curve deceleration**. **K8 stock navigation curve preview deceleration** (`K8StockCurveSpeedControl`) uses left and right curves on the highway, interchange, or junction route selected by stock navigation. **K8 ramp sharp curve preview** (`K8StockRampCurvePreview`) uses sharp bends that stock navigation confirms on the current path after ramp entry. When both are enabled, the lower speed cap applies. [K8 stock navigation curve preview deceleration](speed-deceleration.md#k8-stock-navigation-curve-preview-deceleration)
+In Carrot Web, **ej → Curve deceleration → K8 stock navigation curve speed control** lowers the Carrot longitudinal speed cap ahead of bends on the current road. [How it works](speed-deceleration.md#k8-stock-navigation-curve-speed-control)
 
 While external navigation is connected, deceleration, countdowns, and navigation speed displays use it exclusively. Stock navigation remains excluded even without an external guidance item and resumes according to its settings after disconnection or receive timeout is detected.
 

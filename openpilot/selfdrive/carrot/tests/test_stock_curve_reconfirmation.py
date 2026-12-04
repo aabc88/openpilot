@@ -1,20 +1,19 @@
 import pytest
 
-from openpilot.selfdrive.carrot.stock_navi_ramp import BRANCH_PROFILE, PROFILE, ROAD, SEGMENT, STUB, StockNaviRamp
+from openpilot.selfdrive.carrot.stock_navi_curve import BRANCH_PROFILE, PROFILE, ROAD, SEGMENT, STUB, StockNaviCurve
 from openpilot.selfdrive.carrot.tests.test_stock_curve_forks import stub
-from openpilot.selfdrive.carrot.tests.test_stock_navi_curve_preview import cap as curve_cap
-from openpilot.selfdrive.carrot.tests.test_stock_navi_ramp import SECOND, road, wire
+from openpilot.selfdrive.carrot.tests.test_stock_navi_curve import SECOND, road, wire, cap as curve_cap
 
 
 STEP = SECOND // 10
 
 
 def cap(preview, *, now=0, enabled=True, floor=30.):
-  return curve_cap(preview, now=now, enabled=False, ramp_enabled=enabled, floor=floor)
+  return curve_cap(preview, now=now, enabled=enabled, minimum_kph=floor)
 
 
 def on_road(state=0, link=2, fork=0, speed=20.):
-  preview = StockNaviRamp()
+  preview = StockNaviCurve()
   preview.update_motion(0, speed, True)
   preview.update_frame(0, ROAD, 0, road(link, fork))
   preview.update_frame(0, SEGMENT, 0, wire(0, state=state))
@@ -30,21 +29,6 @@ def publish(preview, now, address, data, *, speed=20., bus=0):
   preview.update_frame(now, address, bus, data)
 
 
-def test_live_toggle_changes_select_only_enabled_curves_and_take_the_lower_speed():
-  preview = on_road(state=1)
-  # Gentle current-path bend 150 m away and a tighter re-confirmed bend just ahead.
-  preview.update_frame(0, PROFILE, 0, profile(150, path=8, code=470, span_m=50))
-  preview.update_frame(0, BRANCH_PROFILE, 0, profile(50, path=9))
-  publish(preview, STEP, PROFILE, profile(48, path=8))
-  general = curve_cap(preview, now=STEP)
-  ramp = cap(preview, now=STEP)
-  assert 0 < ramp < general
-  assert curve_cap(preview, now=STEP, enabled=True, ramp_enabled=True) == ramp
-  assert curve_cap(preview, now=STEP, enabled=True, ramp_enabled=False) == general
-  assert curve_cap(preview, now=STEP, enabled=False, ramp_enabled=True) == ramp
-  assert curve_cap(preview, now=STEP, enabled=False, ramp_enabled=False) is None
-
-
 @pytest.mark.parametrize('state', [0, 1])
 @pytest.mark.parametrize('code', [494, 528])
 def test_preview_reconfirms_both_signed_bends_on_the_current_ramp(state, code):
@@ -54,7 +38,6 @@ def test_preview_reconfirms_both_signed_bends_on_the_current_ramp(state, code):
   publish(preview, STEP, PROFILE, profile(198, path=8, code=code))
   first = cap(preview, now=STEP)
   assert first is not None
-  assert curve_cap(preview, now=STEP) is None
   assert cap(preview, now=STEP, enabled=False) is None
   assert cap(preview, now=STEP, floor=100.) >= 100.
   for i in range(2, 21):
@@ -124,8 +107,8 @@ def test_matching_pair_on_the_mainline_or_at_an_open_fork_cannot_confirm(link, f
   assert cap(preview, now=2 * STEP) is None
 
 
-@pytest.mark.parametrize('offset,code,span', [(510, 494, 250), (200, 470, 250), (200, 494, 60), (200, 494, 510)])
-def test_only_nearby_sustained_sharp_curves_qualify(offset, code, span):
+@pytest.mark.parametrize('offset,code,span', [(2510, 494, 250), (200, 470, 250), (200, 494, 60), (200, 494, 510)])
+def test_only_valid_horizon_sustained_sharp_curves_qualify(offset, code, span):
   preview = on_road()
   preview.update_frame(0, BRANCH_PROFILE, 0, profile(offset, path=9, code=code, span_m=span))
   publish(preview, STEP, PROFILE, profile(offset - 2, path=8, code=code, span_m=span))

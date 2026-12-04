@@ -232,9 +232,7 @@ class CarrotServ:
     self.autoNaviRearCameraHoldDistance = float(min(300, max(0, self.params.get_int("AutoNaviRearCameraHoldDistance"))))
     self.autoNaviSpeedCtrlMode = self.params.get_int("AutoNaviSpeedCtrlMode")
     self.vehicleNaviCanControl = min(3, max(0, self.params.get_int("VehicleNaviCanControl")))
-    self.k8StockRampSpeedControl = self.params.get_int("K8StockRampSpeedControl") == 1
-    self.k8StockCurveSpeedControl = self.params.get_int("K8StockCurveSpeedControl") == 1
-    self.k8StockRampCurvePreview = self.params.get_int("K8StockRampCurvePreview") == 1
+    self.k8StockNaviCurveControl = self.params.get_bool("K8StockNaviCurveControl")
     self.vehicleNaviSchoolZoneControl = self.params.get_bool("VehicleNaviSchoolZoneControl")
     self.vehicleSpeedCameraControlMode = min(3, max(0, self.params.get_int("VehicleSpeedCameraControlMode")))
     self.autoNaviSpeedSafetyFactor = float(self.params.get_int("AutoNaviSpeedSafetyFactor")) * 0.01
@@ -1318,7 +1316,7 @@ class CarrotServ:
         self.xSpdType = xSpdType
 
   def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *,
-                  stock_ramp_cap=None, stock_curve_cap=None, refresh_params=True):
+                  stock_curve_cap=None, refresh_params=True):
 
     self.debugText = ""
     if refresh_params:
@@ -1485,12 +1483,8 @@ class CarrotServ:
       speed_n_sources.append((route_speed, "route"))
       #speed_n_sources.append((self.calculate_current_speed(dist, speed * self.mapTurnSpeedFactor, 0, 1.2), "route"))
 
-    if (self.k8StockRampSpeedControl and self.vehicleNaviCanControl > 0 and not self.external_navigation_active and
-        self.autoTurnControl in (2, 3) and CS is not None and not (CS.gasPressed or CS.brakePressed) and
-        stock_ramp_cap is not None and math.isfinite(stock_ramp_cap) and 0 < stock_ramp_cap < 250):
-      speed_n_sources.append((max(stock_ramp_cap, self.autoCurveSpeedLowerLimit), "hda_ramp"))
     if (stock_curve_cap is not None and math.isfinite(stock_curve_cap) and 0 < stock_curve_cap < 250
-        and (self.k8StockCurveSpeedControl or self.k8StockRampCurvePreview)
+        and self.k8StockNaviCurveControl
         and self.vehicleNaviCanControl > 0 and not self.external_navigation_active
         and CS is not None and not (CS.gasPressed or CS.brakePressed)):
       speed_n_sources.append((max(stock_curve_cap, self.autoCurveSpeedLowerLimit), "hda_curve"))

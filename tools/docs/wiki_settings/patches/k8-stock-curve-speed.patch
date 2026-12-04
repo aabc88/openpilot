@@ -1,36 +1,54 @@
---- a/EN-K8-stock-navigation-curve-preview-deceleration.md
-+++ b/EN-K8-stock-navigation-curve-preview-deceleration.md
+--- a/EN-K8-stock-navigation-curve-speed-control.md
++++ b/EN-K8-stock-navigation-curve-speed-control.md
 @@ -28,3 +28,14 @@
- <!-- CARROT:MANUAL:BEGIN K8StockCurveSpeedControl -->
+ <!-- CARROT:MANUAL:BEGIN K8StockNaviCurveControl -->
 -<!-- CARROT:REVIEW reviewed-for="" -->
-+<!-- CARROT:REVIEW reviewed-for="0e5581049a1636779db4dcdbe049698ca86e1a4186f236f312ef316faa728237" reviewed-at="2026-12-02T18:46:01+09:00" -->
++<!-- CARROT:REVIEW reviewed-for="5a48a439890a4b3b1363135d0c48683c916910d4201d4fb14fa51ac0a75dc498" reviewed-at="2026-12-04T17:33:58+09:00" -->
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### Behavior
 +
-+When enabled, this setting calculates a Carrot longitudinal speed cap for left and right curves on the K8 stock navigation route on highways, interchanges, and junctions. It waits for confirmed entry before using curves beyond an ambiguous fork. If the car passes the fork without that confirmation, the feature drops the cap and discards the previous curves. Calculation resumes after stock navigation ends or resets the route and sends a fresh active route and curve data. Turning the setting off removes its speed cap.
++Stock navigation must report consistent bends on the current road. Carrot uses the same lateral acceleration target as vTurn to calculate the curve speed. Tighter bends have lower targets. The remaining distance and navigation deceleration rate determine the approach speed cap. A bend reported only on a branch must match the current road after the vehicle enters the branch.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->
 +### Usage
 +
-+With a destination active in stock navigation, set stock navigation CAN deceleration to 1–3 and engage Carrot longitudinal control. The curve cap is dropped when external navigation connects or the driver presses either pedal. Blue **canTurn** appears when that cap limits the cruise set speed.
++On a K8 CAN-FD, select stock navigation CAN deceleration mode 1–3, enable the toggle, and engage Carrot longitudinal control in Drive. A destination, ATC, and turn signal input are optional. An external navigation connection or a pedal press releases this cap. Blue **canTurn** appears when this source limits the cruise set speed. The new toggle defaults off, including on devices that used an earlier K8 ramp or curve setting.
 +<!-- CARROT:SECTION:END USAGE -->
- <!-- CARROT:MANUAL:END K8StockCurveSpeedControl -->
---- a/KO-K8-순정-내비-커브-선행-감속.md
-+++ b/KO-K8-순정-내비-커브-선행-감속.md
+ <!-- CARROT:MANUAL:END K8StockNaviCurveControl -->
+--- a/KO-K8-순정-내비-곡률-선행-감속.md
++++ b/KO-K8-순정-내비-곡률-선행-감속.md
 @@ -28,3 +28,14 @@
- <!-- CARROT:MANUAL:BEGIN K8StockCurveSpeedControl -->
+ <!-- CARROT:MANUAL:BEGIN K8StockNaviCurveControl -->
 -<!-- CARROT:REVIEW reviewed-for="" -->
-+<!-- CARROT:REVIEW reviewed-for="0e5581049a1636779db4dcdbe049698ca86e1a4186f236f312ef316faa728237" reviewed-at="2026-12-02T18:46:01+09:00" -->
++<!-- CARROT:REVIEW reviewed-for="5a48a439890a4b3b1363135d0c48683c916910d4201d4fb14fa51ac0a75dc498" reviewed-at="2026-12-04T17:33:58+09:00" -->
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### 동작
 +
-+켜면 K8 순정 내비가 안내하는 고속도로·IC·JC 경로의 좌우 커브에서 캐럿 롱컨 속도 상한을 계산합니다. 갈림길 이후의 커브는 안내된 방향으로 진입한 사실이 확인될 때까지 보류합니다. 진입 확인 없이 분기점을 통과하면 이전 곡률과 감속 상한을 지웁니다. 순정 내비가 기존 안내를 종료하거나 초기화하고 새 안내 경로와 곡률을 보내면 계산을 재개합니다. 끄면 이 설정의 속도 상한을 사용하지 않습니다.
++순정 내비가 현재 도로에서 연속으로 예고한 커브에 대해 vTurn과 같은 횡가속 기준으로 통과 속도를 계산합니다. 급한 커브일수록 목표 속도가 낮고, 남은 거리와 내비 감속률에 따라 접근 속도 상한을 낮춥니다. 갈림길에서는 분기 경로에만 예고된 커브를 보류하고, 실제 진입 후 현재 경로에서도 같은 커브가 확인되면 사용합니다.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->
 +### 사용
 +
-+순정 내비로 목적지 안내를 받을 때 당근웹의 순정 내비 CAN 감속 모드를 1~3으로 설정하고 캐럿 롱컨을 사용합니다. 외부 내비가 연결되거나 운전자가 페달을 밟으면 커브 상한을 해제합니다. 커브 상한이 크루즈 설정 속도를 제한할 때 파란색 **canTurn**이 표시됩니다.
++K8 CAN-FD에서 순정 내비 CAN 감속 모드를 1~3으로 설정한 뒤 이 토글을 켜고 D에서 캐럿 롱컨을 사용합니다. 목적지 설정, ATC, 방향지시등 조작은 필요하지 않습니다. 외부 내비가 연결되거나 운전자가 페달을 밟으면 이 상한을 해제합니다. 크루즈 설정 속도를 제한하는 최종 상한으로 선택되면 파란색 **canTurn**이 표시됩니다. 이전 K8 커브·램프 설정의 사용 여부와 관계없이 기본값은 꺼짐입니다.
 +<!-- CARROT:SECTION:END USAGE -->
- <!-- CARROT:MANUAL:END K8StockCurveSpeedControl -->
+ <!-- CARROT:MANUAL:END K8StockNaviCurveControl -->
+--- a/ZH-K8-原车导航曲率预减速.md
++++ b/ZH-K8-原车导航曲率预减速.md
+@@ -28,3 +28,14 @@
+ <!-- CARROT:MANUAL:BEGIN K8StockNaviCurveControl -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="5a48a439890a4b3b1363135d0c48683c916910d4201d4fb14fa51ac0a75dc498" reviewed-at="2026-12-04T17:33:58+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 行为
++
++原车导航连续确认当前道路上的弯道时，系统会按照与 vTurn 相同的横向加速度目标计算过弯速度。弯道越急，目标速度越低。系统根据剩余距离和导航减速度降低入弯前的速度上限。若只有分支路线预告了弯道，车辆驶入该分支且当前道路再次确认同一弯道后，才会使用该信息。
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 使用
++
++在 K8 CAN-FD 上将原车导航 CAN 减速模式设为 1–3，打开此开关，在 D 挡使用 Carrot 纵向控制。无需设定目的地、启用 ATC 或操作转向灯。连接外部导航或踩下任一踏板时，解除该速度上限。该上限实际限制巡航设定速度时显示蓝色 **canTurn**。新开关默认关闭，包括曾开启旧 K8 弯道或匝道设置的设备。
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END K8StockNaviCurveControl -->

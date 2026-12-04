@@ -4,16 +4,11 @@ These patches preserve reviewed Wiki edits in the code branch when the author
 cannot push to the separate Wiki repository. Committing a patch here does not
 publish its content to the live Wiki.
 
-## K8 stock navigation curve preview deceleration
+## K8 stock navigation curve speed control
 
-`k8-stock-curve-speed.patch` fills the Korean and English manual sections for
-`K8StockCurveSpeedControl`. Generate the setting pages from this branch's
-catalog, apply the patch to the empty manual sections, then regenerate and
-validate the result. Reconcile any existing manual text in the Wiki checkout.
-
-`k8-ramp-curve-preview.patch` documents the independent ramp toggle
-`K8StockRampCurvePreview` in Korean, English and Chinese. Apply it to
-the matching generated pages in the same way.
+`k8-stock-curve-speed.patch` fills the Korean, English and Chinese manual sections
+for `K8StockNaviCurveControl`. Generate the pages from the current setting catalog,
+apply the patch to their empty manual sections, then regenerate and validate.
 
 ## Surround driving view
 

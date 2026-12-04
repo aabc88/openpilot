@@ -87,25 +87,13 @@ PV5 section control does not calculate average speed or remaining distance. Rest
 
 This experimental control is off by default. First verify that the displayed event type, limit, and remaining distance match the road, and disable it immediately if they do not.
 
-### K8 stock navigation ramp deceleration
+### K8 stock navigation curve speed control
 
-**ej → Ramp deceleration → K8 stock navigation ramp deceleration** (`K8StockRampSpeedControl`) is an experimental setting in Carrot Web and is off by default. It covers right-hand highway exits on the K8 CAN-FD with stock route guidance. It uses the car's stock-navigation CAN and works without a Mapbox connection.
+In Carrot Web, open **ej → Curve deceleration** and enable **K8 stock navigation curve speed control** (`K8StockNaviCurveControl`). This new setting starts off after an update, including on devices that used an earlier K8 ramp or curve toggle.
 
-With external navigation disconnected, set `VehicleNaviCanControl` to `1` through `3` and `AutoTurnControl` to `2` or `3` to include speed control. Carrot longitudinal control must be active. Before ramp entry the feature requires the driver's right turn-signal stalk input. After entry it requires front-camera confirmation of a right curve. The stock-navigation curvature can only lower the Carrot longitudinal speed cap. The ramp cap is removed when longitudinal control disengages or the driver presses either pedal.
+When K8 CAN-FD stock navigation reports a bend on the current road, Carrot uses its radius and the vTurn sensitivity (`AutoCurveSpeedFactor`) to calculate a target speed. Tighter bends have lower targets. The minimum curve speed (`AutoCurveSpeedLowerLimit`), remaining distance, and navigation deceleration rate (`AutoNaviSpeedDecelRate`) determine the approach speed cap. A destination is optional when consecutive map values confirm a bend on the current road. A bend reported only on a branch must match a bend on the current road after the vehicle enters the branch.
 
-When existing curve-speed control is also enabled, the lower speed cap wins. The speed-source indicator shows **canTurn** in blue while the selected ramp cap limits the cruise set speed. A brief **램프감속 작동** notice appears when that limit begins. Driving warnings have display priority.
-
-### K8 stock navigation curve preview deceleration
-
-`K8StockCurveSpeedControl` under **ej → Curve deceleration** in Carrot Web is experimental and off by default. With a destination active in the K8 CAN-FD stock navigation system, it calculates a speed cap from the curvature and distance of left and right curves up to 500 m ahead along the current highway, interchange, or junction route.
-
-Preview holds curves beyond an ambiguous fork until entry onto the guided branch is confirmed. If the car passes the fork without that confirmation, the feature discards the previous route's curves and drops the cap. Calculation resumes after stock navigation ends or resets the route and sends a fresh active route and new curve data.
-
-**K8 ramp sharp curve preview** (`K8StockRampCurvePreview`) in the same menu is an independent toggle, off by default. With this toggle enabled, a sustained sharp bend can qualify after ramp entry when stock navigation reports the current path with route state 0 or 1. The branch path (`0x4DC`) must report the bend first. The current path (`0x4BA`) must then report matching turn direction, curvature, length, and position while the vehicle is on the ramp. An unresolved fork before the bend blocks the preview. If the fork is within the bend, the speed cap ends just before the fork.
-
-Both features require `VehicleNaviCanControl` set to `1` through `3` and Carrot longitudinal control engaged in Drive. They work independently of ATC and turn-signal input. The curve cap is dropped when navigation or CAN data becomes invalid, external navigation connects, the driver presses either pedal, or longitudinal control disengages.
-
-The lowest speed cap wins across stock-navigation curves, speed cameras, speed bumps, and model-based curves. The speed-source indicator shows **canTurn** in blue when the stock-navigation curve is selected and limits the cruise set speed.
+Set stock navigation CAN deceleration (`VehicleNaviCanControl`) to `1`–`3` and use Carrot longitudinal control in Drive. The cap works regardless of the ATC setting or turn signal input. Connecting external navigation, pressing either pedal, disengaging longitudinal control, or losing valid road data releases this cap. Blue **canTurn** appears when this source limits the cruise set speed.
 
 ### Stock-navigation camera kinds
 

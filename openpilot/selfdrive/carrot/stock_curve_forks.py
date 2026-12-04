@@ -63,3 +63,14 @@ class StockCurveForks:
       if seen <= now_ns and parent_distance <= hi + PASSED_TOLERANCE_M:
         end = min(end, lo - PASSED_TOLERANCE_M)
     return end if start < end else None
+
+  def crossed(self, previous, distance, entered):
+    """Detect an unresolved split as the car passes its far edge."""
+    return any(previous <= hi + PASSED_TOLERANCE_M < distance
+               and (entered is None or not lo - PAIR_DISTANCE_M <= entered <= hi + PAIR_DISTANCE_M)
+               for lo, hi, _ in self._forks)
+
+  def nearest_within(self, distance, tolerance):
+    candidates = ((lo + hi) / 2 for lo, hi, _ in self._forks)
+    anchor = min(candidates, key=lambda m: abs(distance - m), default=None)
+    return anchor if anchor is not None and abs(distance - anchor) <= tolerance else None
