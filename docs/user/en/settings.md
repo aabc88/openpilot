@@ -120,7 +120,7 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **223 parameters**. The driver-monitoring exception and `NNFF` are search only; the remaining entries appear in these menus:
+The current `carrot_settings.json` contains **228 parameters**. The driver-monitoring exception and `NNFF` are search only; the remaining entries appear in these menus:
 
 | Category | Count | Groups |
 |---|---:|---|
@@ -128,6 +128,21 @@ The current `carrot_settings.json` contains **223 parameters**. The driver-monit
 | Vehicle and hardware | 32 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
 | Display | 34 | Information, path, brightness/on-road view, external HUD |
 | System | 9 | Recording/power, network/map, sound, software |
+| ej | 5 | Minimum-distance clamp |
+
+### ej > Minimum-distance clamp
+
+In the K8 Hybrid, the clamp moves the near-field path inward when it comes too close to a detected lane line or road edge. It corrects the planned path in lane-line and laneless modes. Laneless driving also adds a steering correction. Distances describe the clearance between the planned path and the boundary.
+
+When you first enable the clamp, it uses the defaults registered for the current vehicle. Switch on custom values to apply the three numbers below. Switching back to vehicle defaults preserves those numbers.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| Enable minimum-distance clamp (`ClampEnable`) | Off | Enables near-field path correction and allows additional steering correction in laneless driving. |
+| Use custom values instead of vehicle defaults (`ClampCustomTuning`) | Off | Off uses the vehicle profile. On uses the three saved numbers below. |
+| Minimum lane-line distance (`ClampMinDistLane`) | 135 cm | Adjust from 60 to 200 cm in steps of 5 cm. A higher value increases the target clearance from a lane line. |
+| Minimum road-edge distance (`ClampMinDistEdge`) | 115 cm | Adjust from 40 to 180 cm in steps of 5 cm. A higher value increases the target clearance from a road edge. |
+| Clamp steering gain (`ClampSteerGain`) | 10 (1.0×) | Adjust from 0 to 20. Zero disables the added steering correction. Turning the clamp off also disables path correction. |
 
 ## Driving control
 

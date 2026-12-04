@@ -711,9 +711,114 @@
           ]
         }
       ]
+    },
+    {
+      "id": "EJ",
+      "ko": "ej",
+      "en": "ej",
+      "zh": "ej",
+      "groups": [
+        {
+          "id": "EJ_CLAMP",
+          "ko": "최소거리 클램프",
+          "en": "Minimum-distance clamp",
+          "zh": "最小距离限制",
+          "params": [
+            "ClampEnable",
+            "ClampCustomTuning",
+            "ClampMinDistLane",
+            "ClampMinDistEdge",
+            "ClampSteerGain"
+          ]
+        }
+      ]
     }
   ],
   "params": [
+    {
+      "group": "ej",
+      "name": "ClampEnable",
+      "title": "최소거리 클램프 사용",
+      "descr": "K8 하이브리드에서 가까운 차선이나 도로 경계에 경로가 붙으면 경로를 안쪽으로 보정합니다. 레인리스 주행에서는 조향에도 보정을 더합니다. 기본값은 꺼짐입니다.",
+      "egroup": "ej",
+      "etitle": "Enable minimum-distance clamp",
+      "edescr": "In the K8 Hybrid, shift the near-field path inward when it comes too close to a detected lane line or road edge. Laneless driving also adds a steering correction. Off by default.",
+      "cgroup": "ej",
+      "ctitle": "启用最小距离限制",
+      "cdescr": "K8 混合动力车型的近处路径过于靠近检测到的车道线或道路边缘时，将路径向内修正。无车道线模式下还会叠加转向修正。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
+      "group": "ej",
+      "name": "ClampCustomTuning",
+      "title": "차종 기본값 대신 직접 설정",
+      "descr": "끄면 현재 차종에 등록된 거리와 조향 강도를 사용합니다. 켜면 아래 세 항목에 저장한 값을 적용합니다. 껐다가 다시 켜도 저장한 값은 유지됩니다.",
+      "egroup": "ej",
+      "etitle": "Use custom values instead of vehicle defaults",
+      "edescr": "Off uses the clearance and steering gain registered for this vehicle. On uses the three saved settings below. Switching to vehicle defaults preserves your saved values.",
+      "cgroup": "ej",
+      "ctitle": "使用自定义值代替车型默认值",
+      "cdescr": "关闭时使用当前车型的默认距离和转向强度。打开时应用下面三项已保存的数值。切换回车型默认值时仍保留自定义设置。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
+      "group": "ej",
+      "name": "ClampMinDistLane",
+      "title": "차선 최소거리",
+      "descr": "직접 설정을 켰을 때 적용하는 차선과 모델 경로 사이의 목표 거리입니다. 값을 키우면 경로가 차선에서 더 멀어집니다.",
+      "egroup": "ej",
+      "etitle": "Minimum lane-line distance",
+      "edescr": "Target clearance between a detected lane line and the model path when custom values are on. Increase it to move the target farther from the line.",
+      "cgroup": "ej",
+      "ctitle": "车道线最小距离",
+      "cdescr": "启用自定义值时，设置检测到的车道线与模型路径之间的目标距离。增大此值可使目标路径离车道线更远。",
+      "min": 60,
+      "max": 200,
+      "default": 135,
+      "unit": 5,
+      "display_unit": "distanceCm"
+    },
+    {
+      "group": "ej",
+      "name": "ClampMinDistEdge",
+      "title": "도로 경계 최소거리",
+      "descr": "직접 설정을 켰을 때 적용하는 도로 경계와 모델 경로 사이의 목표 거리입니다. 값을 키우면 경로가 경계에서 더 멀어집니다.",
+      "egroup": "ej",
+      "etitle": "Minimum road-edge distance",
+      "edescr": "Target road-edge clearance when custom values are on. Increase it to move the target path farther from a detected edge.",
+      "cgroup": "ej",
+      "ctitle": "道路边缘最小距离",
+      "cdescr": "启用自定义值时，设置检测到的道路边缘与模型路径之间的目标距离。增大此值可使目标路径离边缘更远。",
+      "min": 40,
+      "max": 180,
+      "default": 115,
+      "unit": 5,
+      "display_unit": "distanceCm"
+    },
+    {
+      "group": "ej",
+      "name": "ClampSteerGain",
+      "title": "클램프 조향 보정 강도",
+      "descr": "직접 설정을 켰을 때 레인리스 추가 조향 보정의 강도입니다. 10은 1배이며 0이면 추가 조향 보정만 꺼집니다. 경로 보정까지 끄려면 최소거리 클램프를 끄세요.",
+      "egroup": "ej",
+      "etitle": "Clamp steering gain",
+      "edescr": "Scales the added laneless steering correction when custom values are on. A value of 10 gives a gain of 1.0. Zero disables the added steering correction. Turn the clamp off to disable path correction as well.",
+      "cgroup": "ej",
+      "ctitle": "转向修正强度",
+      "cdescr": "启用自定义值时，设置无车道线模式下的附加转向修正强度。10 表示 1 倍，0 关闭附加转向修正。关闭最小距离限制也会关闭路径修正。",
+      "min": 0,
+      "max": 20,
+      "default": 10,
+      "unit": 1
+    },
     {
       "group": "조향일반",
       "name": "PathOffset",

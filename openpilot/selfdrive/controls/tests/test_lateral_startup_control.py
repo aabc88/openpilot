@@ -1,5 +1,6 @@
 import ast
 import math
+import time
 from functools import partial
 from numbers import Number
 from pathlib import Path
@@ -12,10 +13,12 @@ from openpilot.cereal import car, log
 from openpilot.common.realtime import DT_CTRL
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.voice_indicator import set_lane_change_blinkers
+from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
 from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarInterfaceBase
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau
+from openpilot.selfdrive.controls.lib.lane_boundary_clamp import LaneBoundaryClamp, clamp_maneuver_active
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
@@ -23,7 +26,7 @@ from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_s
 from openpilot.selfdrive.controls.tests.test_lateral_readiness import Messages
 
 
-def control_fixture():
+def control_fixture(*, fingerprint='', clamp_enabled=False, clock=time):
   # Execute the complete production state_control and actual torque controller,
   # replacing only IPC/settings, the longitudinal loop and hardware construction.
   path = Path(__file__).parents[1] / 'controlsd.py'
@@ -36,13 +39,14 @@ def control_fixture():
         'LaneChangeDirection': log.LaneChangeDirection, 'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
         'clip_curvature': clip_curvature, 'get_lag_adjusted_curvature': get_lag_adjusted_curvature,
         'laneless_curvature_smooth_tau': laneless_curvature_smooth_tau,
+        'time': clock, 'get_carrot_man': get_carrot_man, 'clamp_maneuver_active': clamp_maneuver_active,
         'resolve_vehicle_model_steer_ratio': resolve_vehicle_model_steer_ratio,
         'lateral_vehicle_parameters': lateral_vehicle_parameters,
         'set_lane_change_blinkers': set_lane_change_blinkers,
         'inhibit_faulted_controls': inhibit_faulted_controls,
         'cloudlog': NS(error=lambda msg: pytest.fail(msg))}
   exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), ns)
-  cp = car.CarParams.new_message(brand='hyundai', steerRatio=12.81, wheelbase=2.84, mass=1600,
+  cp = car.CarParams.new_message(brand='hyundai', carFingerprint=fingerprint, steerRatio=12.81, wheelbase=2.84, mass=1600,
                                  rotationalInertia=2700, centerToFront=1.136,
                                  tireStiffnessFront=100000, tireStiffnessRear=100000)
   torque = cp.lateralTuning.init('torque')
@@ -60,15 +64,18 @@ def control_fixture():
   sm.update(longitudinalPlan=NS(), radarState=NS(), carrotMan=NS(vTurnSpeed=100), liveDelay=NS(lateralDelay=0.1))
   sm.frame = 1
   sm.recv_frame = {'longitudinalPlan': 1}
+  sm.seen['carrotMan'] = False
+  sm.logMonoTime = {'modelV2': clock.monotonic_ns()}
   sm['carState'].gearShifter = 'drive'
   sm['carState'].latEnabled = True
-  settings = {'AlwaysLateral': True, 'SteerRatioRate': 88, 'CustomSR': 0, 'LatSmoothSec': 13}
-  params = NS(get_float=lambda k: float(settings.get(k, 0)), get_int=lambda k: int(settings.get(k, 0)),
+  settings = {'AlwaysLateral': True, 'SteerRatioRate': 88, 'CustomSR': 0, 'LatSmoothSec': 13, 'ClampEnable': clamp_enabled}
+  params = NS(get=settings.get, get_float=lambda k: float(settings.get(k, 0)), get_int=lambda k: int(settings.get(k, 0)),
               get_bool=lambda k: bool(settings.get(k, False)))
   control = NS(CP=cp, CI=ci, sm=sm, params=params, VM=VehicleModel(cp), LaC=LatControlTorque(cp, ci),
                LoC=NS(reset=lambda: None, update=lambda *args: (0.0, 0.0, 0.0), long_control_state='off'),
                carrot_controls=NS(lat_suspend_control=lambda cs, active: active), is_vw_meb=False,
                desired_curvature=0.0, lateral_startup=LateralStartupGate(), lateral_started=False,
+               boundary_clamp=LaneBoundaryClamp.for_vehicle(cp.carFingerprint, params),
                steer_limited_by_safety=False)
   return control, lambda: ns['state_control'](control)
 
@@ -170,3 +177,52 @@ def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():
   assert 0.15 < mid_tau < 0.22
   assert laneless_curvature_smooth_tau(3.0, 0.020, 0.005) == pytest.approx(0.10)
   assert laneless_curvature_smooth_tau(3.0, 0.002, -0.020) == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize('fingerprint,enabled,side,override', [
+  ('KIA_K8_HEV_1ST_GEN', False, 'right', 'steeringPressed'),
+  ('UNREGISTERED', True, 'left', 'leftBlinker'),
+  ('KIA_K8_HEV_1ST_GEN', True, 'right', 'rightBlinker'),
+  ('KIA_K8_HEV_1ST_GEN', True, 'left', 'steeringPressed'),
+])
+def test_laneless_clamp_enters_before_original_smoothing_and_limits_then_yields(fingerprint, enabled, side, override):
+  now = 1_000_000_000
+  control, step = control_fixture(fingerprint=fingerprint, clamp_enabled=enabled, clock=NS(monotonic_ns=lambda: now))
+  cs, md = control.sm['carState'], control.sm['modelV2']
+  cs.vEgo = 16.0
+  cs.steeringAngleDeg = 0.0
+  md.position.x, md.position.y = [0., 40.], [0., 0.]
+  sign = 1 if side == 'left' else -1
+  lane = md.init('laneLines', 4)[1 if side == 'left' else 2]
+  lane.x, lane.y = [0., 40.], [-sign * .75] * 2
+  md.laneLineProbs = [0., float(side == 'left'), float(side == 'right'), 0.]
+  md.laneLineStds = [1., .05, .05, 1.]
+  control.lateral_startup.ready = True
+  prev = 0.
+  clip_observed = False
+  assisted_clip_observed = False
+  expected_active = enabled and fingerprint == 'KIA_K8_HEV_1ST_GEN'
+  for frame in range(24):
+    # Reuse each 20 Hz model across five real 100 Hz state_control cycles.
+    if frame % 5 == 0:
+      control.sm.logMonoTime['modelV2'] = now
+    setattr(cs, override, frame >= 20)
+    md.action.desiredCurvature = .025 if frame in (0, 4) else 0.
+    # At 16 m lookahead the path at y=0 intrudes by 0.6 m. During these 20
+    # ticks the 0.01/m/s slew rate dominates the pure-pursuit and accel caps.
+    offset = sign * .01 * (frame * DT_CTRL) if expected_active and frame < 20 else 0.
+    target = md.action.desiredCurvature + offset
+    tau = laneless_curvature_smooth_tau(cs.vEgo, target, prev)
+    smooth = prev + (target - prev) * (1. - math.exp(-DT_CTRL / tau))
+    expected, _ = clip_curvature(cs.vEgo, prev, smooth, 0.)
+    clip_observed |= abs(expected - smooth) > 1e-6
+    assisted_clip_observed |= offset != 0 and abs(expected - smooth) > 1e-6
+    cc, _ = step()
+    assert cc.latActive
+    assert cc.actuators.curvature == pytest.approx(expected, abs=1e-9)
+    if expected_active and frame == 19:
+      assert sign * cc.actuators.curvature > .0005
+    prev = expected
+    now += 10_000_000
+  assert clip_observed  # The path through the stock curvature limiter was exercised.
+  assert assisted_clip_observed == expected_active

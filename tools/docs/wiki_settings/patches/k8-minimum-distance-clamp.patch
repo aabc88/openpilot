@@ -1,0 +1,165 @@
+--- a/EN-Clamp-steering-gain.md
++++ b/EN-Clamp-steering-gain.md
+@@ -29,3 +29,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampSteerGain -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="fba5ffc77515161e7be154b6b86b834a49707ce3206ae3bf394a4e2a1d3c8add" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++With custom values on, a higher value increases the added laneless steering correction. Switch the clamp off to stop path correction as well.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampSteerGain -->
+--- a/EN-Enable-minimum-distance-clamp.md
++++ b/EN-Enable-minimum-distance-clamp.md
+@@ -28,3 +28,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampEnable -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="012b7f930a63586e20e773855f3eeb57b6c65c1bd8ecb4ee21494628e1f8e4b0" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++The clamp moves the near-field path inward as it approaches a lane line or road edge. Laneless driving also adds steering correction. Correction pauses during a lane change.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampEnable -->
+--- a/EN-Minimum-lane-line-distance.md
++++ b/EN-Minimum-lane-line-distance.md
+@@ -30,3 +30,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampMinDistLane -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="688a9bb1621e88533510172b791a4d7a71dfc7c48ae851fc92df786d513b5c17" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++With custom values on, increasing this value moves the target path farther from a detected lane line.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampMinDistLane -->
+--- a/EN-Minimum-road-edge-distance.md
++++ b/EN-Minimum-road-edge-distance.md
+@@ -30,3 +30,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampMinDistEdge -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="411ce956ada7c791922554da4daf2b8161c06c8b4eb52a5e2522aba3f497ffe0" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++With custom values on, this value sets clearance from a reliable road edge when the lane line on that side is unavailable. Lowering it allows a target path closer to that edge.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampMinDistEdge -->
+--- a/EN-Use-custom-values-instead-of-vehicle-defaults.md
++++ b/EN-Use-custom-values-instead-of-vehicle-defaults.md
+@@ -28,3 +28,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampCustomTuning -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="da5d190d9f5cea91eea0f9d366d145e1f51a34ce00819c6f8cadbd8c306d157b" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++Turn this off to use the clearance and steering gain in the current vehicle profile. Turn it back on to use your three previously saved values.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampCustomTuning -->
+--- a/KO-도로-경계-최소거리.md
++++ b/KO-도로-경계-최소거리.md
+@@ -30,3 +30,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampMinDistEdge -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="411ce956ada7c791922554da4daf2b8161c06c8b4eb52a5e2522aba3f497ffe0" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++직접 설정을 켜면 차선을 사용할 수 없는 쪽의 도로 경계에 이 값을 적용합니다. 값을 낮추면 경로가 경계에 더 가까워질 수 있습니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampMinDistEdge -->
+--- a/KO-차선-최소거리.md
++++ b/KO-차선-최소거리.md
+@@ -30,3 +30,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampMinDistLane -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="688a9bb1621e88533510172b791a4d7a71dfc7c48ae851fc92df786d513b5c17" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++직접 설정을 켜면 값을 높일수록 감지된 차선에서 더 멀리 떨어진 경로를 목표로 합니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampMinDistLane -->
+--- a/KO-차종-기본값-대신-직접-설정.md
++++ b/KO-차종-기본값-대신-직접-설정.md
+@@ -28,3 +28,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampCustomTuning -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="da5d190d9f5cea91eea0f9d366d145e1f51a34ce00819c6f8cadbd8c306d157b" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++끄면 현재 차종의 기본 거리와 조향 강도가 적용됩니다. 다시 켜면 이전에 저장한 세 숫자가 적용됩니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampCustomTuning -->
+--- a/KO-최소거리-클램프-사용.md
++++ b/KO-최소거리-클램프-사용.md
+@@ -28,3 +28,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampEnable -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="012b7f930a63586e20e773855f3eeb57b6c65c1bd8ecb4ee21494628e1f8e4b0" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++차 가까이에서 계획 경로가 차선이나 도로 경계에 붙으면 안쪽으로 보정합니다. 레인리스에서는 조향 보정도 더하며 차로 변경 중에는 보정을 쉽니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampEnable -->
+--- a/KO-클램프-조향-보정-강도.md
++++ b/KO-클램프-조향-보정-강도.md
+@@ -29,3 +29,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampSteerGain -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="fba5ffc77515161e7be154b6b86b834a49707ce3206ae3bf394a4e2a1d3c8add" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++직접 설정을 켜면 값을 높일수록 레인리스 주행에서 더하는 조향 보정이 강해집니다. 경로 보정도 중지하려면 최소거리 클램프를 끄세요.
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampSteerGain -->
+--- a/ZH-使用自定义值代替车型默认值.md
++++ b/ZH-使用自定义值代替车型默认值.md
+@@ -28,3 +28,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampCustomTuning -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="da5d190d9f5cea91eea0f9d366d145e1f51a34ce00819c6f8cadbd8c306d157b" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++关闭后使用当前车型的默认距离和转向强度。重新打开可恢复使用之前保存的三个自定义值。
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampCustomTuning -->
+--- a/ZH-启用最小距离限制.md
++++ b/ZH-启用最小距离限制.md
+@@ -28,3 +28,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampEnable -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="012b7f930a63586e20e773855f3eeb57b6c65c1bd8ecb4ee21494628e1f8e4b0" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++近处路径过于靠近车道线或道路边缘时，系统将路径向内修正。无车道线模式下还会叠加转向修正。变道期间暂停修正。
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampEnable -->
+--- a/ZH-车道线最小距离.md
++++ b/ZH-车道线最小距离.md
+@@ -30,3 +30,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampMinDistLane -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="688a9bb1621e88533510172b791a4d7a71dfc7c48ae851fc92df786d513b5c17" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++启用自定义值后，数值越大，目标路径离检测到的车道线越远。
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampMinDistLane -->
+--- a/ZH-转向修正强度.md
++++ b/ZH-转向修正强度.md
+@@ -29,3 +29,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampSteerGain -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="fba5ffc77515161e7be154b6b86b834a49707ce3206ae3bf394a4e2a1d3c8add" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++启用自定义值后，数值越大，无车道线模式下的附加转向修正越强。关闭最小距离限制也会关闭路径修正。
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampSteerGain -->
+--- a/ZH-道路边缘最小距离.md
++++ b/ZH-道路边缘最小距离.md
+@@ -30,3 +30,7 @@
+ <!-- CARROT:MANUAL:BEGIN ClampMinDistEdge -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="411ce956ada7c791922554da4daf2b8161c06c8b4eb52a5e2522aba3f497ffe0" reviewed-at="2026-12-04T16:30:35Z" -->
++
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++启用自定义值后，若一侧没有可用车道线，则以该侧可靠的道路边缘为参考。降低此值可使目标路径更靠近边缘。
++<!-- CARROT:SECTION:END BEHAVIOR -->
+ <!-- CARROT:MANUAL:END ClampMinDistEdge -->
