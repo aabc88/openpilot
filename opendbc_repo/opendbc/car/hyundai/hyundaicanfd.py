@@ -2,6 +2,7 @@ import copy
 import math
 import numpy as np
 from opendbc.car.hyundai.scalar import clip_float
+from opendbc.car.hyundai.k8_hud_lanes import apply_k8_hud_lane_styles
 from opendbc.car import CanBusBase, DT_CTRL
 from opendbc.car.carlog import carlog
 from opendbc.car.crc import CRC16_XMODEM
@@ -945,7 +946,7 @@ def _set_raw_bits(msg, bits, value):
 # (owner report 11-12).
 NON_DBC_CLUSTER_VALUE_CARS = (CAR.HYUNDAI_IONIQ_5_PE, CAR.HYUNDAI_AZERA_7TH_GEN, CAR.KIA_EV4)
 # The dashed codes 8/10 only on the clusters above (an allow list; Ioniq 5 PE seen 10-18, GN7 / EV4 by the same 11-12
-# owner report). IONIQ 9 / EV9 drew no line for them (owner reports 10-28~30); others stay solid.
+# owner report). IONIQ 9 / EV9 drew no line for them. K8 uses its own timestamped camera source.
 DASHED_LANE_CARS = NON_DBC_CLUSTER_VALUE_CARS
 # IONIQ 9 / EV9 drew no line for a non-DBC lane code (owner reports above), so they also keep carrot-wip's lane values
 # instead of the unseen code 14 (decision 11-15). Every other CCNC car gets 14.
@@ -1512,6 +1513,9 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
             values["LANELINE_RIGHT"] = _dashed_lane_line(lane_color, CS.out.rightLaneLine, car) if right_seen or lane_color == 4 else LANE_LINE_UNSEEN
           else:
             values["LANELINE_RIGHT"] = lane_color if hud_control.rightLaneVisible else 0
+
+          if lane_display and car == CAR.KIA_K8_HEV_1ST_GEN:
+            apply_k8_hud_lane_styles(values, CS, CAN.CAM, now_nanos)
 
         values["LCA_LEFT_ARROW"] = 2 if CS.out.leftBlinker else 0
         values["LCA_RIGHT_ARROW"] = 2 if CS.out.rightBlinker else 0
