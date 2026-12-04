@@ -126,7 +126,7 @@
       gap: displayGap(payload?.tfGap ?? payload?.tfBars),
       temp: {
         visible: tempVisible,
-        label: canTurn ? "canTurn" : tempVisible ? tempSource : "",
+        label: canTurn ? "cTurn" : tempVisible ? tempSource : "",
         speed: tempVisible ? displaySpeed(desiredSpeed, isMetric) : "",
         decel: tempVisible && vSetKph != null && desiredSpeed < vSetKph,
         canTurn,

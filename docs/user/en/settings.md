@@ -224,7 +224,7 @@ Force-sensor trends do not establish loss of hand contact or driver consent to h
 
 `AutoNaviSpeedCtrlMode` is `0` off, `1` fixed speed cameras, `2` cameras plus speed bumps, or `3` those events plus mobile-camera events.
 
-In Carrot Web, **ej → Curve deceleration → K8 stock navigation curve speed control** lowers the Carrot longitudinal speed cap ahead of bends on the current road. [How it works](speed-deceleration.md#k8-stock-navigation-curve-speed-control)
+In Carrot Web, **ej → Curve deceleration → K8 stock navigation curve speed control** lowers the Carrot longitudinal speed cap ahead of bends on the current road. The HUD shows **cTurn** in blue when this cap limits the cruise set speed. [How it works](speed-deceleration.md#k8-stock-navigation-curve-speed-control)
 
 While external navigation is connected, deceleration, countdowns, and navigation speed displays use it exclusively. Stock navigation remains excluded even without an external guidance item and resumes according to its settings after disconnection or receive timeout is detected.
 

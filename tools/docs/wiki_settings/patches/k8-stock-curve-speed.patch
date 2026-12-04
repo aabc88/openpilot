@@ -13,7 +13,7 @@
 +<!-- CARROT:SECTION:BEGIN USAGE -->
 +### Usage
 +
-+On a K8 CAN-FD, select stock navigation CAN deceleration mode 1–3, enable the toggle, and engage Carrot longitudinal control in Drive. A destination, ATC, and turn signal input are optional. An external navigation connection or a pedal press releases this cap. Blue **canTurn** appears when this source limits the cruise set speed. The new toggle defaults off, including on devices that used an earlier K8 ramp or curve setting.
++On a K8 CAN-FD, select stock navigation CAN deceleration mode 1–3, enable the toggle, and engage Carrot longitudinal control in Drive. A destination, ATC, and turn signal input are optional. An external navigation connection or a pedal press releases this cap. Blue **cTurn** appears when this source limits the cruise set speed. The new toggle defaults off, including on devices that used an earlier K8 ramp or curve setting.
 +<!-- CARROT:SECTION:END USAGE -->
  <!-- CARROT:MANUAL:END K8StockNaviCurveControl -->
 --- a/KO-K8-순정-내비-곡률-선행-감속.md
@@ -31,7 +31,7 @@
 +<!-- CARROT:SECTION:BEGIN USAGE -->
 +### 사용
 +
-+K8 CAN-FD에서 순정 내비 CAN 감속 모드를 1~3으로 설정한 뒤 이 토글을 켜고 D에서 캐럿 롱컨을 사용합니다. 목적지 설정, ATC, 방향지시등 조작은 필요하지 않습니다. 외부 내비가 연결되거나 운전자가 페달을 밟으면 이 상한을 해제합니다. 크루즈 설정 속도를 제한하는 최종 상한으로 선택되면 파란색 **canTurn**이 표시됩니다. 이전 K8 커브·램프 설정의 사용 여부와 관계없이 기본값은 꺼짐입니다.
++K8 CAN-FD에서 순정 내비 CAN 감속 모드를 1~3으로 설정한 뒤 이 토글을 켜고 D에서 캐럿 롱컨을 사용합니다. 목적지 설정, ATC, 방향지시등 조작은 필요하지 않습니다. 외부 내비가 연결되거나 운전자가 페달을 밟으면 이 상한을 해제합니다. 크루즈 설정 속도를 제한하는 최종 상한으로 선택되면 파란색 **cTurn**이 표시됩니다. 이전 K8 커브·램프 설정의 사용 여부와 관계없이 기본값은 꺼짐입니다.
 +<!-- CARROT:SECTION:END USAGE -->
  <!-- CARROT:MANUAL:END K8StockNaviCurveControl -->
 --- a/ZH-K8-原车导航曲率预减速.md
@@ -49,6 +49,6 @@
 +<!-- CARROT:SECTION:BEGIN USAGE -->
 +### 使用
 +
-+在 K8 CAN-FD 上将原车导航 CAN 减速模式设为 1–3，打开此开关，在 D 挡使用 Carrot 纵向控制。无需设定目的地、启用 ATC 或操作转向灯。连接外部导航或踩下任一踏板时，解除该速度上限。该上限实际限制巡航设定速度时显示蓝色 **canTurn**。新开关默认关闭，包括曾开启旧 K8 弯道或匝道设置的设备。
++在 K8 CAN-FD 上将原车导航 CAN 减速模式设为 1–3，打开此开关，在 D 挡使用 Carrot 纵向控制。无需设定目的地、启用 ATC 或操作转向灯。连接外部导航或踩下任一踏板时，解除该速度上限。该上限实际限制巡航设定速度时显示蓝色 **cTurn**。新开关默认关闭，包括曾开启旧 K8 弯道或匝道设置的设备。
 +<!-- CARROT:SECTION:END USAGE -->
  <!-- CARROT:MANUAL:END K8StockNaviCurveControl -->

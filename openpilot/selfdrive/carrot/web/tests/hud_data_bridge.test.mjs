@@ -245,8 +245,8 @@ test("navigation deceleration sources distinguish external and vehicle CAN prese
     atc2: ["turn", 4],
     hda: ["cam", 3],
     hda_bump: ["bump", 3],
-    hda_curve: ["canTurn", CAN_TURN_COLOR_MODE],
-    hda_ramp: ["canTurn", CAN_TURN_COLOR_MODE],
+    hda_curve: ["cTurn", CAN_TURN_COLOR_MODE],
+    hda_ramp: ["cTurn", CAN_TURN_COLOR_MODE],
     school: ["school", 3],
     route: ["route", 4],
     gas: ["gas", 2],
@@ -263,7 +263,7 @@ test("navigation deceleration sources distinguish external and vehicle CAN prese
 
 test("stock CAN ramp has the same grace period as other speed limit sources", () => {
   const hold = createCruiseOverrideHold({ holdMs: 200 });
-  const ramp = { kph: 55, label: "canTurn", mode: CAN_TURN_COLOR_MODE };
+  const ramp = { kph: 55, label: "cTurn", mode: CAN_TURN_COLOR_MODE };
   assert.deepEqual(hold.update(ramp, { clockMs: 0 }), ramp);
   assert.deepEqual(hold.update(null, { clockMs: 200 }), ramp);
   assert.equal(hold.update(null, { clockMs: 201 }), null);
@@ -276,7 +276,7 @@ test("compact HUD shows stock CAN curve and ramp sources without an active navig
   for (const desiredSource of ["hda_curve", "hda_ramp"]) {
     const rawState = { carrotMan: { desiredSpeed: 55, desiredSource, xSpdType: -1, activeCarrot: 0 } };
     const model = window.CarrotMiniHudModel.build({ vSetKph: 80 }, rawState);
-    assert.equal(model.temp.label, "canTurn");
+    assert.equal(model.temp.label, "cTurn");
     assert.equal(model.temp.visible, true);
     assert.equal(model.temp.canTurn, true);
     assert.equal(model.temp.decel, true);

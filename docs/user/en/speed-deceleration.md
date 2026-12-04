@@ -93,7 +93,7 @@ In Carrot Web, open **ej → Curve deceleration** and enable **K8 stock navigati
 
 When K8 CAN-FD stock navigation reports a bend on the current road, Carrot uses its radius and the vTurn sensitivity (`AutoCurveSpeedFactor`) to calculate a target speed. Tighter bends have lower targets. The minimum curve speed (`AutoCurveSpeedLowerLimit`), remaining distance, and navigation deceleration rate (`AutoNaviSpeedDecelRate`) determine the approach speed cap. A destination is optional when consecutive map values confirm a bend on the current road. A bend reported only on a branch must match a bend on the current road after the vehicle enters the branch.
 
-Set stock navigation CAN deceleration (`VehicleNaviCanControl`) to `1`–`3` and use Carrot longitudinal control in Drive. The cap works regardless of the ATC setting or turn signal input. Connecting external navigation, pressing either pedal, disengaging longitudinal control, or losing valid road data releases this cap. Blue **canTurn** appears when this source limits the cruise set speed.
+Set stock navigation CAN deceleration (`VehicleNaviCanControl`) to `1`–`3` and use Carrot longitudinal control in Drive. The cap works regardless of the ATC setting or turn signal input. Connecting external navigation, pressing either pedal, disengaging longitudinal control, or losing valid road data releases this cap. Blue **cTurn** appears when this source limits the cruise set speed.
 
 ### Stock-navigation camera kinds
 
