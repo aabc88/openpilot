@@ -727,6 +727,13 @@ function launch {
     start_carrot_recovery
   )
 
+  # Let systemd own the VPN and its retries independently of the build and boot lock.
+  if [ -f /AGNOS ]; then
+    sudo -n systemd-run --no-block --collect --unit=carrot-tailscale \
+      --property=Restart=on-failure --property=RestartSec=60s \
+      /bin/bash "$DIR/scripts/start_tailscale.sh" 9>&- </dev/null &
+  fi
+
   # hardware specific init
   if [ -f /AGNOS ]; then
     # The updater UI imports TiciLPA through HARDWARE before the full runtime

@@ -14,6 +14,26 @@ With the variable absent (the default), or set to any other value:
 | Driving and local data | Control code, Panda safety, calibration, saved settings, keys, local routes and pending upload queues are unchanged. Normal local log deletion still applies when storage fills. |
 | Downloads and other services | Public software/model/OS downloads and Git updates remain available. Carrot services, user-configured map providers and independent SSH/Tailscale access are unchanged. |
 
+### Connecting to Carrot Web with Tailscale on the k8 branch
+
+After updating the comma and rebooting, connect it to Wi-Fi or a hotspot.
+AGNOS starts Tailscale independently of the openpilot build. The launcher uses
+an existing Tailscale service first. On a fresh device it installs the official
+ARM64 binaries under `/data/carrot-tailscale` and keeps the login on the data partition.
+
+For first-time login or an expired login, open Carrot Web on the same LAN, open
+**Terminal**, and run the following command. Open the printed link on your phone
+or computer and sign in to the tailnet you use for the comma.
+
+```sh
+sudo bash /data/openpilot/scripts/start_tailscale.sh login
+```
+
+Run `sudo bash /data/openpilot/scripts/start_tailscale.sh status` to see the
+comma's Tailscale IP. On a phone or computer connected to the same tailnet,
+open `http://<comma-tailscale-IP>:7000`. If installation is still pending,
+check `sudo journalctl -u carrot-tailscale -b -n 15` in the terminal.
+
 ## Applying or reverting the policy
 
 After installing this change, **reboot the device**. An Athena daemon from the previous
