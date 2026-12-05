@@ -307,7 +307,7 @@ class CarInterfaceBase(ABC):
     self.can_parsers: dict[StrEnum, CANParser] = self.CS.get_can_parsers(CP)
     profile = get_stock_can_profile(CP.carFingerprint)
     if profile is not None:
-      self.CS.stock_can = StockCanObservations(profile, self.can_parsers, CanBusBase(CP, None).offset)
+      self.CS.stock_can = StockCanObservations(profile, self.can_parsers, CanBusBase(CP, None).offset, car_state=self.CS)
 
     dbc_names = {bus: cp.dbc_name for bus, cp in self.can_parsers.items()}
     self.CC: CarControllerBase = self.CarController(dbc_names, CP)

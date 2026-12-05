@@ -93,3 +93,43 @@ def test_independent_features_on_another_fingerprint(monkeypatch, feature):
     assert hud_parser is None
   assert 0x162 not in ci.can_parsers[Bus.alt].addresses
   assert 0x362 not in ci.can_parsers[Bus.alt].addresses
+
+
+def test_k8_pe_curve_tracker_integrates_through_car_interface_without_affecting_1st_gen(monkeypatch):
+  pe = vehicle_interface(monkeypatch, CAR.KIA_K8_HEV_PE, hda2=False)
+  gen1 = vehicle_interface(monkeypatch, CAR.KIA_K8_HEV_1ST_GEN, hda2=False)
+  for ci in (pe, gen1):
+    ci.CS.controls_ready_count = 122
+    for cp in ci.can_parsers.values():
+      if cp is not None:
+        cp.controls_ready = True
+  packer = CANPacker(pe.can_parsers[Bus.pt].dbc_name)
+  bus = pe.can_parsers[Bus.pt].bus
+  seg_raw = (8 << 13) | (1 << 22)
+  seg_vals = {f"BYTE_{i + 1}": (seg_raw >> (i * 8)) & 0xFF for i in range(8)}
+  def gear(cnt):
+    return packer.make_can_msg("GEAR_SHIFTER", bus, {"GEAR": 4, "COUNTER": cnt % 16})  # D
+
+  hda_msg = packer.make_can_msg("HDA_INFO_4A3", bus, {"LinkClass": 2, "Frwinfo": 0})
+  seg_msg = packer.make_can_msg("NEW_MSG_4B9", bus, seg_vals)
+  pos_msg = (0x4B4, (8 << 13).to_bytes(8, "little"), bus)
+  curve_bits = 120 | (8 << 13) | (60 << 23) | (531 << 33) | (1 << 53)  # offset=120m, span=120m, code=531
+  curve_msg = (0x4BA, curve_bits.to_bytes(8, "little"), bus)
+  t0 = 10_000_000_000
+
+  # First tick runs controls_ready_count 122 -> 123 (caches HDA/navi messages); second tick evaluates them.
+  pe.update([(t0 - 10_000_000, [gear(0), hda_msg, pos_msg])])
+  gen1.update([(t0 - 10_000_000, [gear(0), hda_msg, pos_msg])])
+  pe_s0 = pe.update([(t0, [gear(1), hda_msg, seg_msg, pos_msg, curve_msg])])
+  gen1_s0 = gen1.update([(t0, [gear(1), hda_msg, seg_msg, pos_msg, curve_msg])])
+  assert pe_s0.vehicleNaviCurveCurvature == pytest.approx(1.0 / (3.8 * 20.0))
+  assert gen1_s0.vehicleNaviCurveCurvature == pytest.approx(1.0 / (4.4 * 20.0))
+
+  # 5 seconds later with 0x4B4 + 0x4A3 fresh and no new 0x4B9: PE stays active, 1st gen keeps upstream 2 s timeout.
+  for i in range(1, 11):
+    ti = t0 + i * 500_000_000
+    pe_si = pe.update([(ti, [gear(i + 1), hda_msg, pos_msg])])
+    gen1_si = gen1.update([(ti, [gear(i + 1), hda_msg, pos_msg])])
+  assert pe_si.vehicleNaviCurveRouteState == 1 and pe_si.vehicleNaviCurveSpeed > 0.0
+  assert gen1_si.vehicleNaviCurveRouteState == 3 and gen1_si.vehicleNaviCurveSpeed == 0.0
+

@@ -6,12 +6,13 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus
 from opendbc.car.stock_can.display_icons import StockDisplayIcons
 from opendbc.car.stock_can.lane_geometry import StockLaneGeometry
-from opendbc.car.stock_can.navi_curves import StockNaviCurves
+from opendbc.car.stock_can.navi_curves import StockNaviCurves, StockNaviCurveTracker
 from opendbc.car.stock_can.profiles import StockCanProfile
 
 
 class StockCanObservations:
-  def __init__(self, profile: StockCanProfile, parsers, panda_offset: int):
+  def __init__(self, profile: StockCanProfile, parsers, panda_offset: int, car_state=None):
+    self.car_state = car_state
     self.passive_parsers: dict[tuple[int, str], CANParser] = {}
 
     def shared_input(physical_bus, message):
@@ -43,10 +44,13 @@ class StockCanObservations:
       self.icons = StockDisplayIcons(icons, self.icon_parser.dbc, CANDefine(self.icon_parser.dbc_name).dv[icons.message])
 
     self.curves = None
+    self.curve_tracker = None
     if profile.navi_curves is not None:
       self.navi_bus = panda_offset + profile.navi_curves.bus
       source = shared_input(self.navi_bus, profile.navi_curves.message) or parsers[Bus.pt]
       self.curves = StockNaviCurves(profile.navi_curves, source.dbc)
+      if profile.navi_curves.apply_to_curve_control:
+        self.curve_tracker = StockNaviCurveTracker(profile.navi_curves)
 
     self.hud_lane_parser = None
     if profile.hud_lanes is not None:
@@ -75,3 +79,13 @@ class StockCanObservations:
       samples = self.curves.samples(now)
       if samples:
         state.stockNaviCurves = samples
+      if self.curve_tracker is not None:
+        cs = self.car_state
+        self.curve_tracker.update(
+          state, self.curves, batches, self.navi_bus, now,
+          ramp_control_enabled=bool(getattr(cs, "vehicleNaviRampCurveControl", True)),
+          speed_factor=float(getattr(cs, "vehicleNaviCurveSpeedFactor", 1.0)),
+          lower_limit=float(getattr(cs, "vehicleNaviCurveLowerLimit", 30.0)),
+          decel_rate=float(getattr(cs, "vehicleNaviCurveDecelRate", 1.2)),
+          ctrl_end=float(getattr(cs, "vehicleNaviCurveControlEnd", 3.0)),
+        )

@@ -1,10 +1,12 @@
 from dataclasses import replace
+import math
+from types import SimpleNamespace
 
 import pytest
 
 from opendbc.can.dbc import DBC
 from opendbc.car.hyundai.values import CAR
-from opendbc.car.stock_can.navi_curves import StockNaviCurves
+from opendbc.car.stock_can.navi_curves import StockNaviCurves, StockNaviCurveTracker
 from opendbc.car.stock_can.profiles import get_stock_can_profile
 
 
@@ -98,3 +100,165 @@ def test_multiplexed_paths_are_independent_and_keep_configured_order():
   receive(TIME + profile.max_age_ns + 2, MAIN)
   receive(TIME + profile.max_age_ns + 3, with_field(ALTERNATIVE, 33, 10, 511))
   assert [r["pathIndex"] for r in reader.samples(TIME + profile.max_age_ns + 3)] == [8]
+
+
+def _seg_frame(calc_route, *, path=8, offset=0):
+  bits = (offset & 0x1FFF) | ((path & 0x3F) << 13) | ((calc_route & 0x3) << 22)
+  return 0x4B9, bits.to_bytes(8, "little"), 0
+
+
+def _pos_frame(*, path=8, offset=0):
+  bits = (offset & 0x1FFF) | ((path & 0x3F) << 13)
+  return 0x4B4, bits.to_bytes(8, "little"), 0
+
+
+def _stub_exit_frame(offset, turn_angle_raw, *, path=8):
+  bits = (offset & 0x1FFF) | ((path & 0x3F) << 13) | (0x49 << 24) | ((turn_angle_raw & 0xFF) << 40)
+  return 0x4BF, bits.to_bytes(8, "little"), 0
+
+
+def _curve_frame(address, offset, span_m, code, *, path=8):
+  bits = (offset & 0x1FFF) | ((path & 0x3F) << 13) | (((span_m // 2) & 0x3FF) << 23) | ((code & 0x3FF) << 33) | (1 << 53)
+  return address, bits.to_bytes(8, "little"), 0
+
+
+def _tracker_state(*, v_ego=20.0, road_allowed=True, frw_info=0, left_blinker=False, right_blinker=False,
+                   can_valid=True, gear="drive", jtype=0, jside=0, jdist=0.0):
+  return SimpleNamespace(
+    vEgo=v_ego, canValid=can_valid, gearShifter=gear,
+    leftBlinker=left_blinker, rightBlinker=right_blinker,
+    vehicleNaviCurveRoadAllowed=road_allowed,
+    vehicleNaviCurveRouteState=3, vehicleNaviCurveRouteActive=False,
+    vehicleNaviFrwInfo=frw_info,
+    vehicleNaviJunctionType=jtype, vehicleNaviJunctionSide=jside, vehicleNaviJunctionDistance=jdist,
+    vehicleNaviCurveDistance=0.0, vehicleNaviCurveSpeed=0.0,
+    vehicleNaviCurveTargetSpeed=0.0, vehicleNaviCurveCurvature=0.0, vehicleNaviCurveIsRamp=False,
+  )
+
+
+def test_tracker_holds_full_curve_span_and_survives_sparse_segment_with_position_heartbeat():
+  dbc = DBC("hyundai_canfd_generated")
+  reader = StockNaviCurves(PROFILE, dbc)
+  tracker = StockNaviCurveTracker(PROFILE)
+
+  # Route active (state=1) + sharp left curve R=3.8*20=76m at offset=100m, span=120m.
+  t = TIME
+  frames = [_seg_frame(1), _pos_frame(path=40), _curve_frame(0x4BA, 100, 120, 531, path=8)]
+  reader.update([(t, frames)], bus=0)
+  st = _tracker_state(v_ego=20.0)
+  tracker.update(st, reader, [(t, frames)], 0, t)
+  expected_kph = math.sqrt(1.9 * 76.0) * 3.6
+  assert st.vehicleNaviCurveRouteState == 1 and st.vehicleNaviCurveRouteActive is True
+  assert st.vehicleNaviCurveDistance == pytest.approx(100.0)
+  assert st.vehicleNaviCurveSpeed == pytest.approx(expected_kph)
+  assert st.vehicleNaviCurveCurvature == pytest.approx(1.0 / 76.0)
+  assert st.vehicleNaviCurveIsRamp is False
+
+  # Drive 10 s (200 m) with 0x4B4 heartbeat at 2 Hz and NO further 0x4B9 segment frames.
+  # Curve starts at 100 m and spans 120 m -> ends at 220 m.
+  for i in range(1, 21):
+    t = TIME + i * 500_000_000
+    beat = [_pos_frame(path=8 if i % 2 == 0 else 40)]
+    reader.update([(t, beat)], bus=0)
+    st = _tracker_state(v_ego=20.0)
+    tracker.update(st, reader, [(t, beat)], 0, t)
+  # At 200 m (inside [100, 220] m span): distance holds at 0.0 and speed stays active!
+  assert st.vehicleNaviCurveRouteState == 1
+  assert st.vehicleNaviCurveDistance == 0.0
+  assert st.vehicleNaviCurveSpeed == pytest.approx(expected_kph)
+
+  # Drive past 220 m (to 230 m) -> curve expires cleanly after exiting span.
+  for i in range(21, 24):
+    t = TIME + i * 500_000_000
+    beat = [_pos_frame(path=8)]
+    reader.update([(t, beat)], bus=0)
+    st = _tracker_state(v_ego=20.0)
+    tracker.update(st, reader, [(t, beat)], 0, t)
+  assert st.vehicleNaviCurveSpeed == 0.0
+
+  # Position heartbeat timeout (>2s) revokes sparse route authority cleanly.
+  t_stale = t + 2_100_000_000
+  st_stale = _tracker_state(v_ego=20.0)
+  tracker.update(st_stale, reader, [(t_stale, [])], 0, t_stale)
+  assert st_stale.vehicleNaviCurveRouteState == 3
+  assert st_stale.vehicleNaviCurveRouteActive is False
+
+
+def test_tracker_ramp_0x4dc_requires_frwinfo_matching_exit_and_single_blinker():
+  dbc = DBC("hyundai_canfd_generated")
+  reader = StockNaviCurves(PROFILE, dbc)
+  tracker = StockNaviCurveTracker(PROFILE)
+
+  # Route MPP (state=0), right exit stub at 200 m (+10 raw angle -> right=2), 0x4DC path=9 sharp ramp R=76m.
+  t = TIME
+  init_frames = [
+    _seg_frame(0), _pos_frame(),
+    _stub_exit_frame(200, 10),
+    _curve_frame(0x4DC, 220, 140, 491, path=9),
+  ]
+  reader.update([(t, init_frames)], bus=0)
+
+  # 1. Straight driving (no blinker) -> 0x4DC must stay suppressed!
+  st = _tracker_state(v_ego=20.0, frw_info=2)
+  tracker.update(st, reader, [(t, init_frames)], 0, t)
+  assert st.vehicleNaviCurveSpeed == 0.0 and st.vehicleNaviCurveIsRamp is False
+  assert st.vehicleNaviJunctionType == 1 and st.vehicleNaviJunctionSide == 2
+
+  # 2. Hazard lights, left blinker, Frwinfo=0, or ramp toggle disabled -> suppressed!
+  for kw in (
+    dict(frw_info=2, left_blinker=True, right_blinker=True),
+    dict(frw_info=2, left_blinker=True, right_blinker=False),
+    dict(frw_info=0, left_blinker=False, right_blinker=True),
+  ):
+    t += 100_000_000
+    st = _tracker_state(v_ego=20.0, **kw)
+    tracker.update(st, reader, [(t, [_pos_frame()])], 0, t)
+    assert st.vehicleNaviCurveSpeed == 0.0 and st.vehicleNaviCurveIsRamp is False
+
+  t += 100_000_000
+  st_disabled = _tracker_state(v_ego=20.0, frw_info=2, right_blinker=True)
+  tracker.update(st_disabled, reader, [(t, [_pos_frame()])], 0, t, ramp_control_enabled=False)
+  assert st_disabled.vehicleNaviCurveSpeed == 0.0
+
+  # 3. Single right blinker matching right exit + Frwinfo=2 -> 0x4DC ramp arms cleanly!
+  t += 100_000_000
+  st_armed = _tracker_state(v_ego=20.0, frw_info=2, right_blinker=True)
+  tracker.update(st_armed, reader, [(t, [_pos_frame()])], 0, t, ramp_control_enabled=True)
+  assert st_armed.vehicleNaviCurveIsRamp is True
+  assert st_armed.vehicleNaviCurveSpeed == pytest.approx(math.sqrt(1.9 * 76.0) * 3.6)
+  assert st_armed.vehicleNaviCurveCurvature == pytest.approx(-1.0 / 76.0)
+
+
+@pytest.mark.parametrize("fault", ["recalc", "straight_replace", "road_blocked", "motion_gap", "reverse", "can_invalid"])
+def test_tracker_safety_resets_and_invalidation(fault):
+  dbc = DBC("hyundai_canfd_generated")
+  reader = StockNaviCurves(PROFILE, dbc)
+  tracker = StockNaviCurveTracker(PROFILE)
+
+  t = TIME
+  init_frames = [_seg_frame(1), _pos_frame(), _curve_frame(0x4BA, 120, 80, 531, path=8)]
+  reader.update([(t, init_frames)], bus=0)
+  st = _tracker_state(v_ego=20.0)
+  tracker.update(st, reader, [(t, init_frames)], 0, t)
+  assert st.vehicleNaviCurveSpeed > 0.0
+
+  t2 = t + (700_000_000 if fault == "motion_gap" else 100_000_000)
+  frames2 = [_pos_frame()]
+  st2_kw = dict(v_ego=20.0)
+  if fault == "recalc":
+    frames2.append(_seg_frame(2, path=0))
+  elif fault == "straight_replace":
+    frames2.append(_curve_frame(0x4BA, 118, 80, 511, path=8))
+  elif fault == "road_blocked":
+    st2_kw["road_allowed"] = False
+  elif fault == "reverse":
+    st2_kw["gear"] = "reverse"
+  elif fault == "can_invalid":
+    st2_kw["can_valid"] = False
+
+  reader.update([(t2, frames2)], bus=0)
+  st2 = _tracker_state(**st2_kw)
+  tracker.update(st2, reader, [(t2, frames2)], 0, t2)
+  assert st2.vehicleNaviCurveSpeed == 0.0
+  assert st2.vehicleNaviCurveTargetSpeed == 0.0
+

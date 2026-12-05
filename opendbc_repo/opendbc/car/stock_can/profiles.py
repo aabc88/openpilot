@@ -30,6 +30,16 @@ class NaviCurveProfile:
   min_radius_m: float
   copy_window_ns: int = 200_000_000
   max_age_ns: int = 2_000_000_000
+  main_path: int = 8
+  ramp_paths: tuple[int, ...] = (9,)
+  segment_address: int | None = None  # optional 8-byte ADASIS SEGMENT address for sparse route tracking
+  position_address: int | None = None  # optional 8-byte ADASIS POSITION heartbeat validating sparse route
+  stub_address: int | None = None  # optional 8-byte ADASIS STUB address for exit direction
+  route_timeout_ns: int = 240_000_000_000
+  position_timeout_ns: int = 2_000_000_000
+  profile_timeout_ns: int = 240_000_000_000
+  target_lat_accel: float = 1.9
+  apply_to_curve_control: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -81,7 +91,8 @@ STOCK_CAN_PROFILES: dict[str, StockCanProfile] = {
     display_icons=CCNC_DISPLAY_ICONS,
     navi_curves=NaviCurveProfile(bus=0, message="NEW_MSG_4BA", sources=((0x4BA, 8), (0x4DC, 9)),
                                 span_scale_m=2, radius_center=511, radius_scale_m=3.8,
-                                max_offset_m=2500, min_span_m=10, max_span_m=500, min_radius_m=25),
+                                max_offset_m=2500, min_span_m=10, max_span_m=500, min_radius_m=25,
+                                segment_address=0x4B9, position_address=0x4B4, stub_address=0x4BF),
     hud_lanes=HudLaneProfile(bus=1, message_name="CAM_0x362"),
     lane_geometry=LaneGeometryProfile(bus=0, message="CCNC_0x1B5", counter_signal="COUNTER", quality_signals=("LEFT_QUAL", "RIGHT_QUAL"),
                                       position_signals=("LEFT_POSITION", "RIGHT_POSITION"), valid_qualities=(2, 3),

@@ -16,7 +16,7 @@ STOCK_CAN_PROFILES["YOUR_CAR_FINGERPRINT"] = StockCanProfile(
 | 기능 | 차량 로그와 DBC에서 확인할 값 |
 | --- | --- |
 | 물체 | 메시지 이름과 버스, 구역별 종류·앞뒤 거리·좌우 거리 신호. 거리 신호는 미터이며, 다른 종류 표기는 `kind_overrides`로 연결합니다. 결과는 `carState.stockDisplayIcons`에서 0.1m 단위로 읽습니다. |
-| 순정 내비 곡률 | PROSHORT 레이아웃의 DBC 메시지, 수신 주소와 경로 번호, 구간 길이 단위, 반경 환산식과 검증 범위를 지정합니다. `carState.stockNaviCurves`의 거리 오프셋은 수신 당시 값입니다. 분기 후보와 안내 경로의 일치 여부는 별도 확인이 필요합니다. |
+| 순정 내비 곡률 | PROSHORT 레이아웃의 DBC 메시지, 수신 주소와 경로 번호, 구간 길이 단위, 반경 환산식과 검증 범위를 지정합니다. `carState.stockNaviCurves`에 수신 원본을 기록하고, 등록된 차량은 `VehicleNaviCurveControl` 경로에 환산된 반경·전체 구간 유지·조건부 분기 램프 곡률을 연결합니다. 희소 세그먼트(`0x4B9` 등)를 쓰는 차량은 `segment_address`·`position_address`·`stub_address`를 함께 지정할 수 있습니다. |
 | HUD 차선 | 기존 현대·기아·제네시스 ccNC 표시 경로를 사용하는 차량에서 차선 메시지·버스·판정값·표시 코드를 지정합니다. 당근웹의 **CCNC 계기판 순정형 표시**로 사용하고, 앞유리에 그려지는 모양은 해당 차량에서 확인하세요. |
 | 순정 카메라 차선 위치 | `lane_geometry`에 물리 버스, DBC 메시지와 카운터, 좌우 품질·위치 신호, 허용 품질값과 센서의 측정 한계를 지정합니다. `carState.stockLaneGeometry`는 차체 부근 차선의 횡방향 위치를 미터 단위로 제공합니다. 왼쪽은 음수, 오른쪽은 양수이며 각 측면의 `leftValid`와 `rightValid`를 확인합니다. 수신 시각 `receivedMonoTime`이 0이면 데이터가 없거나 만료된 상태입니다. |
 
