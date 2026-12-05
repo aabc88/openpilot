@@ -501,3 +501,86 @@ def test_junction_accel_uses_navigation_priority_and_live_service(fault):
                                     vehicleNaviJunctionDistance=100))
   planner._update_vehicle_navi_junction_assist(sm, cs)
   assert planner.vehicle_navi_junction_accel_limited == (fault == 'none')
+
+
+def test_ej_stock_navi_curve_toggle_start_dist_and_non_profile_isolation():
+  serv = _make_serv(1)
+  serv.vehicleNaviCurveControl = False
+  serv.vehicleNaviCurveMppControl = True
+  serv.vehicleNaviRampCurveControl = True
+  serv.vehicleNaviCurveSpeedFactor = 1.0
+  serv.vehicleNaviCurveControlEnd = 3.0
+  serv.autoCurveSpeedLowerLimit = 30
+  serv.external_navigation_active = False
+
+  serv.stockNaviCurveProfileActive = True
+  serv.stockNaviCurveEnable = False
+  serv.stockNaviCurveStartDist = 200.0
+  serv.stockNaviCurveSpeedFactor = 1.0
+  serv.stockNaviCurveDecelRate = 1.2
+  serv.stockNaviCurveControlEnd = 3.0
+  serv.stockNaviCurveMppEnable = True
+  serv.stockNaviCurveRampEnable = True
+  serv._stock_curve_approach = None
+
+  CS = _serv_cs(v_ego=25.0)  # 90 kph
+  CS.vehicleNaviCurveRoadAllowed = True
+  CS.vehicleNaviCurveRouteState = 1
+  CS.vehicleNaviCurveRouteActive = True
+  CS.vehicleNaviCurveDistance = 260.0
+  CS.vehicleNaviCurveSpeed = 40.0
+  CS.vehicleNaviCurveCurvature = 1.0 / 65.0
+  CS.vehicleNaviCurveIsRamp = False
+
+  # 1. Master EJ toggle OFF -> no deceleration
+  assert serv._vehicle_navi_curve_speed(CS) == 250.0
+
+  # 2. Master EJ toggle ON, but still outside StartDist (260 m > 200 m) -> holds off deceleration
+  serv.stockNaviCurveEnable = True
+  assert serv._vehicle_navi_curve_speed(CS) == 250.0
+  assert serv._vehicle_navi_curve_display_speed(CS) == 0.0
+
+  # 3. Entering StartDist (200 m) at 90 kph -> zero cliff drop, smooth ramp down to 40 kph by d_end
+  CS.vehicleNaviCurveDistance = 200.0
+  v200 = serv._vehicle_navi_curve_speed(CS)
+  assert v200 == pytest.approx(90.0, abs=0.5)
+  prev_v = v200
+  for d in (175.0, 150.0, 125.0, 100.0, 75.0, 50.0):
+    CS.vehicleNaviCurveDistance = d
+    vd = serv._vehicle_navi_curve_speed(CS)
+    assert 40.0 < vd < prev_v
+    prev_v = vd
+  CS.vehicleNaviCurveDistance = 30.0  # <= d_end (40/3.6 * 3 = 33.3 m)
+  assert serv._vehicle_navi_curve_speed(CS) == pytest.approx(40.0)
+  CS.vehicleNaviCurveDistance = 0.0  # inside curve span
+  assert serv._vehicle_navi_curve_speed(CS) == pytest.approx(40.0)
+
+  # 4. SpeedFactor, MPP, Ramp, External nav gates
+  serv.stockNaviCurveSpeedFactor = 1.15
+  assert serv._vehicle_navi_curve_speed(CS) == pytest.approx(46.0)
+  serv.stockNaviCurveSpeedFactor = 1.0
+
+  CS.vehicleNaviCurveRouteActive = False
+  CS.vehicleNaviCurveRouteState = 0
+  serv.stockNaviCurveMppEnable = False
+  assert serv._vehicle_navi_curve_speed(CS) == 250.0
+  serv.stockNaviCurveMppEnable = True
+  assert serv._vehicle_navi_curve_speed(CS) == pytest.approx(40.0)
+
+  CS.vehicleNaviCurveIsRamp = True
+  serv.stockNaviCurveRampEnable = False
+  assert serv._vehicle_navi_curve_speed(CS) == 250.0
+  serv.stockNaviCurveRampEnable = True
+  assert serv._vehicle_navi_curve_speed(CS) == pytest.approx(40.0)
+
+  serv.external_navigation_active = True
+  assert serv._vehicle_navi_curve_speed(CS) == 250.0
+  serv.external_navigation_active = False
+
+  # 5. Non-profile vehicle ignores EJ StockNaviCurveEnable and follows legacy VehicleNaviCurveControl
+  serv.stockNaviCurveProfileActive = False
+  serv.vehicleNaviCurveControl = False
+  assert serv._vehicle_navi_curve_speed(CS) == 250.0
+  serv.vehicleNaviCurveControl = True
+  assert serv._vehicle_navi_curve_speed(CS) == pytest.approx(40.0)
+

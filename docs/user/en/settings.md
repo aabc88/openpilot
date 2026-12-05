@@ -122,7 +122,7 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **228 parameters**. The driver-monitoring exception and `NNFF` are search only; the remaining entries appear in these menus:
+The current `carrot_settings.json` contains **235 parameters**. The driver-monitoring exception and `NNFF` are search only; the remaining entries appear in these menus:
 
 | Category | Count | Groups |
 |---|---:|---|
@@ -130,7 +130,7 @@ The current `carrot_settings.json` contains **228 parameters**. The driver-monit
 | Vehicle and hardware | 32 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
 | Display | 34 | Information, path, brightness/on-road view, external HUD |
 | System | 9 | Recording/power, network/map, sound, software |
-| ej | 5 | Minimum-distance clamp |
+| ej | 12 | Minimum-distance clamp, Stock navi curve deceleration |
 
 ### ej > Minimum-distance clamp
 
@@ -147,6 +147,20 @@ When you first enable the clamp, it uses the defaults registered for the current
 | Minimum lane-line distance (`ClampMinDistLane`) | 135 cm | Adjust from 60 to 200 cm in steps of 5 cm. A higher value increases the target clearance from a lane line. |
 | Minimum road-edge distance (`ClampMinDistEdge`) | 115 cm | Adjust from 40 to 180 cm in steps of 5 cm. A higher value increases the target clearance from a road edge. |
 | Clamp steering gain (`ClampSteerGain`) | 10 (1.0×) | Adjust from 0 to 20. Zero disables the added steering correction. Turning the clamp off also disables path correction. |
+
+### ej > Stock navi curve deceleration
+
+Enables and tunes profile-calibrated stock-navigation curve pre-deceleration on vehicles with a `navi_curves` entry in `STOCK_CAN_PROFILES` (such as K8 Hybrid PE). It operates only when external navigation is disconnected and holds the target speed across the full curve span (`[start, start + span]`). Vehicles without a registered `navi_curves` profile ignore this group and keep the existing `VehicleNaviCurveControl` settings under `Driving control > Speed and deceleration > Curves and turns`.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| Enable stock-navi curve deceleration (`StockNaviCurveEnable`) | Off | Enables profile-calibrated stock-navigation curve pre-deceleration immediately without restarting. |
+| Curve deceleration start distance (`StockNaviCurveStartDist`) | 0 (Auto) | `0` starts at the kinematic braking distance for the current speed and deceleration strength. Setting `50–500 m` (in 10 m steps) begins slowing smoothly from the entry speed to the curve target speed once within that distance. |
+| Curve target speed ratio (`StockNaviCurveSpeedFactor`) | 100% | Adjust from 70 to 150% in 5% steps. Lower values slow more; higher values pass faster while keeping the `AutoCurveSpeedLowerLimit` floor. |
+| Curve deceleration strength (`StockNaviCurveDecelRate`) | 120 (1.20 m/s²) | Adjust from 60 to 200 (0.60–2.00 m/s²) in steps of 10. Used for the deceleration curve in Auto (`0`) start-distance mode, independent of the speed-camera deceleration rate. |
+| Deceleration completion lead time (`StockNaviCurveCtrlEnd`) | 3 s | Adjust from 0 to 6 s before curve entry for finishing deceleration to the target speed. |
+| Include predicted path without destination (`StockNaviCurveMppEnable`) | On | Allows curve slowing on the predicted path without a destination (MPP). Off restricts control to an active guided route. |
+| Exit ramp pre-deceleration (`StockNaviCurveRampEnable`) | On | Allows branch exit-ramp curves (such as `0x4DC`) when a nearby exit and a single matching turn signal are confirmed. Off uses main-path curves only. |
 
 ## Driving control
 

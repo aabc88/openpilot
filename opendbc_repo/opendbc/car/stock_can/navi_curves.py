@@ -213,7 +213,8 @@ class StockNaviCurveTracker:
 
   def update(self, state, curves: StockNaviCurves, batches, bus: int, now_ns: int, *,
              ramp_control_enabled: bool = True, speed_factor: float = 1.0,
-             lower_limit: float = 30.0, decel_rate: float = 1.2, ctrl_end: float = 3.0) -> None:
+             lower_limit: float = 30.0, decel_rate: float = 1.2, ctrl_end: float = 3.0,
+             start_dist: float = 0.0) -> None:
     profile = self.profile
     self._clear_outputs(state)
     motion_ok = self._update_motion(now_ns, state)
@@ -327,8 +328,10 @@ class StockNaviCurveTracker:
     floor = max(5.0, float(lower_limit)) if math.isfinite(lower_limit) else 30.0
     decel = max(0.01, float(decel_rate)) if math.isfinite(decel_rate) else 1.2
     lead_s = max(0.0, float(ctrl_end)) if math.isfinite(ctrl_end) else 3.0
+    window_m = max(0.0, float(start_dist)) if math.isfinite(start_dist) else 0.0
 
-    best = None
+    best_in_window = None
+    best_any = None
     for curve, is_ramp in candidates_raw:
       if curve["speed"] >= NO_LIMIT_KPH:
         continue
@@ -337,9 +340,14 @@ class StockNaviCurveTracker:
       safe_ms = target_speed / 3.6
       decel_distance = max(0.0, distance - safe_ms * lead_s)
       preview_speed = math.sqrt(safe_ms ** 2 + 2.0 * decel * decel_distance) * 3.6
-      if best is None or preview_speed < best[0]:
-        best = (preview_speed, distance, target_speed, curve, is_ramp)
+      cand = (preview_speed, distance, target_speed, curve, is_ramp)
+      if window_m > 0.0 and distance <= window_m:
+        if best_in_window is None or preview_speed < best_in_window[0]:
+          best_in_window = cand
+      if best_any is None or preview_speed < best_any[0]:
+        best_any = cand
 
+    best = best_in_window if best_in_window is not None else best_any
     if best is not None:
       _, distance, target_speed, curve, is_ramp = best
       state.vehicleNaviCurveDistance = distance

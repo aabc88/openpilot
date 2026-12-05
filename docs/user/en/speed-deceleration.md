@@ -291,7 +291,7 @@ There are three distinct sources:
 
 ### Stock-navigation curve, ramp and junction assistance
 
-Shared by vehicles receiving the supported Hyundai/Kia/Genesis CAN-FD stock-navigation formats. External navigation takes priority. Curve control releases on route recalculation, expiry or loss of road information, and operates only on highways and ramps. A model name alone does not establish support. Vehicles registered with a navigation-curve entry in `STOCK_CAN_PROFILES` (such as K8 Hybrid PE) apply their profile's calibrated radius scale, branch-ramp source (e.g., `0x4DC`), full curve-span hold, and position-heartbeat route freshness while keeping the same `VehicleNaviCurve*` switches and authority gates.
+Shared by vehicles receiving the supported Hyundai/Kia/Genesis CAN-FD stock-navigation formats. External navigation takes priority. Curve control releases on route recalculation, expiry or loss of road information, and operates only on highways and ramps. A model name alone does not establish support. Vehicles registered with a navigation-curve entry in `STOCK_CAN_PROFILES` (such as K8 Hybrid PE) apply their profile's calibrated radius scale, branch-ramp source (e.g., `0x4DC`), full curve-span hold, and position-heartbeat route freshness, and are enabled and tuned under Carrot Web `ej > Stock navi curve deceleration` (`StockNaviCurve*`, including optional pre-curve start distance in metres).
 
 | Setting | Behavior |
 |---|---|

@@ -9,10 +9,35 @@ from opendbc.car.stock_can.lane_geometry import StockLaneGeometry
 from opendbc.car.stock_can.navi_curves import StockNaviCurves, StockNaviCurveTracker
 from opendbc.car.stock_can.profiles import StockCanProfile
 
+CURVE_PARAMS_REFRESH_NS = 1_000_000_000
+
+
+def _read_raw_bool(params, key: str, fallback: bool) -> bool:
+  raw = params.get(key)
+  if raw in (True, "1", b"1"):
+    return True
+  if raw in (False, "0", b"0"):
+    return False
+  return fallback
+
+
+def _read_raw_int(params, key: str, fallback: int) -> int:
+  raw = params.get(key)
+  if raw is None or raw == "" or raw == b"":
+    return fallback
+  try:
+    return int(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+  except (AttributeError, TypeError, ValueError):
+    return fallback
+
 
 class StockCanObservations:
   def __init__(self, profile: StockCanProfile, parsers, panda_offset: int, car_state=None):
     self.car_state = car_state
+    self._params_checked = False
+    self._curve_params = None
+    self._curve_params_ns = 0
+    self._cached_curve_cfg = (True, 1.0, 30.0, 1.2, 3.0, 0.0)
     self.passive_parsers: dict[tuple[int, str], CANParser] = {}
 
     def shared_input(physical_bus, message):
@@ -64,6 +89,55 @@ class StockCanObservations:
       source = shared_input(bus, geometry.message) or parsers[Bus.pt]
       self.lane_geometry = StockLaneGeometry(geometry, source.dbc_name, bus)
 
+  def _resolve_curve_params(self):
+    op_params = getattr(self.car_state, "op_params", None)
+    if op_params is not None:
+      return op_params
+    if not self._params_checked:
+      self._params_checked = True
+      try:
+        from openpilot.common.params import Params
+        self._curve_params = Params()
+      except Exception:
+        self._curve_params = None
+    return self._curve_params
+
+  def _curve_control_cfg(self, now_ns: int) -> tuple[bool, float, float, float, float, float]:
+    cs = self.car_state
+    ramp = bool(getattr(cs, "vehicleNaviRampCurveControl", True))
+    factor = float(getattr(cs, "vehicleNaviCurveSpeedFactor", 1.0))
+    lower = float(getattr(cs, "vehicleNaviCurveLowerLimit", 30.0))
+    decel = float(getattr(cs, "vehicleNaviCurveDecelRate", 1.2))
+    ctrl_end = float(getattr(cs, "vehicleNaviCurveControlEnd", 3.0))
+    start_dist = 0.0
+
+    params = self._resolve_curve_params()
+    if params is None:
+      return ramp, factor, lower, decel, ctrl_end, start_dist
+    if self._curve_params_ns > 0 and 0 <= now_ns - self._curve_params_ns < CURVE_PARAMS_REFRESH_NS:
+      return self._cached_curve_cfg
+    self._curve_params_ns = now_ns
+    try:
+      ramp = _read_raw_bool(params, "StockNaviCurveRampEnable", ramp)
+      raw_factor = _read_raw_int(params, "StockNaviCurveSpeedFactor", 0)
+      if raw_factor > 0:
+        factor = min(1.5, max(0.7, raw_factor * 0.01))
+      raw_lower = _read_raw_int(params, "AutoCurveSpeedLowerLimit", 0)
+      if raw_lower > 0:
+        lower = float(max(10, min(200, raw_lower)))
+      raw_decel = _read_raw_int(params, "StockNaviCurveDecelRate", 0)
+      if raw_decel > 0:
+        decel = min(2.0, max(0.6, raw_decel * 0.01))
+      raw_end = _read_raw_int(params, "StockNaviCurveCtrlEnd", -1)
+      if raw_end >= 0:
+        ctrl_end = float(min(6, max(0, raw_end)))
+      raw_start = _read_raw_int(params, "StockNaviCurveStartDist", 0)
+      start_dist = 0.0 if raw_start <= 0 else float(min(500, max(50, raw_start)))
+    except Exception:
+      pass
+    self._cached_curve_cfg = (ramp, factor, lower, decel, ctrl_end, start_dist)
+    return self._cached_curve_cfg
+
   def publish(self, state, can_packets):
     # panda_runner supplies one unwrapped batch; card supplies a list of batches.
     batches = can_packets if isinstance(can_packets[0], (tuple, list)) else [can_packets]
@@ -80,12 +154,13 @@ class StockCanObservations:
       if samples:
         state.stockNaviCurves = samples
       if self.curve_tracker is not None:
-        cs = self.car_state
+        ramp, factor, lower, decel, ctrl_end, start_dist = self._curve_control_cfg(now)
         self.curve_tracker.update(
           state, self.curves, batches, self.navi_bus, now,
-          ramp_control_enabled=bool(getattr(cs, "vehicleNaviRampCurveControl", True)),
-          speed_factor=float(getattr(cs, "vehicleNaviCurveSpeedFactor", 1.0)),
-          lower_limit=float(getattr(cs, "vehicleNaviCurveLowerLimit", 30.0)),
-          decel_rate=float(getattr(cs, "vehicleNaviCurveDecelRate", 1.2)),
-          ctrl_end=float(getattr(cs, "vehicleNaviCurveControlEnd", 3.0)),
+          ramp_control_enabled=ramp,
+          speed_factor=factor,
+          lower_limit=lower,
+          decel_rate=decel,
+          ctrl_end=ctrl_end,
+          start_dist=start_dist,
         )

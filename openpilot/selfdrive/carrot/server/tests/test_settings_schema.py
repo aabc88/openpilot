@@ -65,6 +65,40 @@ def test_ej_clamp_web_defaults_match_new_device_params(settings):
   assert all(by_name[name]["display_unit"] == "distanceCm" for name in ("ClampMinDistLane", "ClampMinDistEdge"))
 
 
+def test_ej_navi_curve_web_defaults_match_new_device_params(settings):
+  from openpilot.selfdrive.carrot.server.services.params import clamp_numeric
+  _, by_name, _ = group_index(settings)
+  category = next(c for c in build_menu_categories(settings, by_name) if c["id"] == "EJ")
+  group = next(g for g in category["groups"] if g["id"] == "EJ_NAVI_CURVE")
+  expected = {
+    "StockNaviCurveEnable": ("BOOL", 0, 1, 1, 0),
+    "StockNaviCurveStartDist": ("INT", 0, 500, 10, 0),
+    "StockNaviCurveSpeedFactor": ("INT", 70, 150, 5, 100),
+    "StockNaviCurveDecelRate": ("INT", 60, 200, 10, 120),
+    "StockNaviCurveCtrlEnd": ("INT", 0, 6, 1, 3),
+    "StockNaviCurveMppEnable": ("BOOL", 0, 1, 1, 1),
+    "StockNaviCurveRampEnable": ("BOOL", 0, 1, 1, 1),
+  }
+  assert group["sections"][0]["items"] == list(expected)
+  keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  for name, (kind, low, high, step, default) in expected.items():
+    item = by_name[name]
+    assert (item["min"], item["max"], item["unit"], item["default"]) == (low, high, step, default)
+    assert f'{{"{name}", {{PERSISTENT, {kind}, "{default}"}}}}' in keys
+  assert all(by_name[name]["control"] == "toggle" for name in (
+    "StockNaviCurveEnable", "StockNaviCurveMppEnable", "StockNaviCurveRampEnable",
+  ))
+  start_dist = by_name["StockNaviCurveStartDist"]
+  assert start_dist["display_unit"] == "distanceM"
+  assert start_dist["nonzero_min"] == 50
+  assert set(start_dist["zero_label"]) == {"ko", "en", "zh"}
+  for raw, clamped in ((0, 0), (10, 50), (50, 50), (200, 200), (600, 500)):
+    assert clamp_numeric(raw, start_dist) == clamped
+  assert by_name["StockNaviCurveSpeedFactor"]["display_unit"] == "percent"
+  assert by_name["StockNaviCurveCtrlEnd"]["display_unit"] == "timeSec"
+  assert all(by_name[name]["risk"] == "high" for name in ("StockNaviCurveEnable", "StockNaviCurveStartDist"))
+
+
 def test_tesla_switches_have_a_dedicated_browser_group(settings):
   _, by_name, _ = group_index(settings)
   categories = build_menu_categories(settings, by_name)

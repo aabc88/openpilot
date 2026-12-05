@@ -262,3 +262,26 @@ def test_tracker_safety_resets_and_invalidation(fault):
   assert st2.vehicleNaviCurveSpeed == 0.0
   assert st2.vehicleNaviCurveTargetSpeed == 0.0
 
+
+def test_tracker_start_dist_prioritizes_curve_inside_window(reader):
+  tracker = StockNaviCurveTracker(PROFILE)
+  t0 = 1_000_000_000
+  # Two main curves: milder curve at 120 m (inside 200 m window), sharper curve at 280 m (outside window).
+  frames = [
+    _pos_frame(offset=0, path=8),
+    _seg_frame(1, path=8),
+    _curve_frame(0x4BA, 120, 60, 545, path=8),  # R ~ 129 m
+    _curve_frame(0x4BA, 280, 80, 522, path=8),  # R ~ 42 m
+  ]
+  reader.update([(t0, frames)], 0)
+  st = _tracker_state(v_ego=25.0)
+  tracker.update(st, reader, [(t0, frames)], 0, t0, start_dist=200.0)
+  assert st.vehicleNaviCurveDistance == pytest.approx(120.0, abs=1.0)
+  # Once the car advances 100 m (near curve at 20 m, sharp curve now at 180 m <= 200 m), both are eligible.
+  for i in range(1, 9):
+    ti = t0 + i * 500_000_000
+    st2 = _tracker_state(v_ego=25.0)
+    tracker.update(st2, reader, [(ti, [_pos_frame(offset=int(12.5 * i), path=8)])], 0, ti, start_dist=200.0)
+  assert st2.vehicleNaviCurveSpeed > 0.0
+
+

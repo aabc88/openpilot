@@ -202,6 +202,8 @@ class CarrotServ:
     self.source_last = "none"
     self.school_zone_gas_override_started_at = None
     self.school_zone_suppressed = False
+    self.stockNaviCurveProfileActive = False
+    self._stock_curve_approach = None
 
     self.carrot_navi_session_id = ""
     self.carrot_navi_speed_sequence = -1
@@ -242,6 +244,21 @@ class CarrotServ:
     self.vehicleNaviCurveSpeedFactor = min(2.0, max(0.5, raw_curve_factor * 0.01))
     self.vehicleNaviCurveControlEnd = max(0.0, float(self._get_int_param("VehicleNaviCurveCtrlEnd", 3)))
     self.vehicleNaviJunctionAssist = self._get_bool_param("VehicleNaviJunctionAssist", False)
+    self.stockNaviCurveProfileActive = self._has_stock_navi_curve_profile(self.params)
+    self.stockNaviCurveEnable = self._get_bool_param("StockNaviCurveEnable", False)
+    raw_stock_start_dist = self._get_int_param("StockNaviCurveStartDist", 0)
+    self.stockNaviCurveStartDist = 0.0 if raw_stock_start_dist <= 0 else float(min(500, max(50, raw_stock_start_dist)))
+    raw_stock_factor = self._get_int_param("StockNaviCurveSpeedFactor", 100)
+    if raw_stock_factor <= 0:
+      raw_stock_factor = 100
+    self.stockNaviCurveSpeedFactor = min(1.5, max(0.7, raw_stock_factor * 0.01))
+    raw_stock_decel = self._get_int_param("StockNaviCurveDecelRate", 120)
+    if raw_stock_decel <= 0:
+      raw_stock_decel = 120
+    self.stockNaviCurveDecelRate = min(2.0, max(0.6, raw_stock_decel * 0.01))
+    self.stockNaviCurveControlEnd = min(6.0, max(0.0, float(self._get_int_param("StockNaviCurveCtrlEnd", 3))))
+    self.stockNaviCurveMppEnable = self._get_bool_param("StockNaviCurveMppEnable", True)
+    self.stockNaviCurveRampEnable = self._get_bool_param("StockNaviCurveRampEnable", True)
     self.vehicleSpeedCameraControlMode = min(3, max(0, self.params.get_int("VehicleSpeedCameraControlMode")))
     self.autoNaviSpeedSafetyFactor = float(self.params.get_int("AutoNaviSpeedSafetyFactor")) * 0.01
     self.autoNaviSpeedDecelRate = float(self.params.get_int("AutoNaviSpeedDecelRate")) * 0.01
@@ -449,6 +466,85 @@ class CarrotServ:
             self._speed_bump_control_active(CS.speedBumpDistance))
 
   @staticmethod
+  def _has_stock_navi_curve_profile(params):
+    if params is None:
+      return False
+    fingerprint = ""
+    try:
+      cp_bytes = params.get("CarParams") or params.get("CarParamsPersistent")
+      if cp_bytes:
+        from openpilot.cereal import car
+        with car.CarParams.from_bytes(cp_bytes) as cp:
+          fingerprint = str(cp.carFingerprint or "").strip()
+    except Exception:
+      fingerprint = ""
+    if not fingerprint:
+      try:
+        raw_name = params.get("CarName")
+        if isinstance(raw_name, bytes):
+          fingerprint = raw_name.decode("utf-8", errors="ignore").strip()
+        elif raw_name:
+          fingerprint = str(raw_name).strip()
+      except Exception:
+        fingerprint = ""
+    if not fingerprint:
+      return False
+    try:
+      from opendbc.car.stock_can.profiles import get_stock_can_profile
+      profile = get_stock_can_profile(fingerprint)
+      return bool(profile is not None and profile.navi_curves is not None and profile.navi_curves.apply_to_curve_control)
+    except Exception:
+      return False
+
+  def _use_stock_navi_curve_profile(self):
+    return bool(getattr(self, "stockNaviCurveProfileActive", False))
+
+  def _calculate_distance_limited_curve_speed(self, distance_m, target_speed_kph, v_ego_ms,
+                                              start_dist_m, ctrl_end_s, decel_rate, *, update_latch=True):
+    if start_dist_m <= 0.0:
+      if update_latch:
+        self._stock_curve_approach = None
+      return self.calculate_current_speed(distance_m, target_speed_kph, ctrl_end_s, decel_rate)
+
+    approach = getattr(self, "_stock_curve_approach", None) if update_latch else None
+    if distance_m > start_dist_m and (approach is None or distance_m > start_dist_m + 20.0):
+      if update_latch:
+        self._stock_curve_approach = None
+      return 0.0
+
+    safe_ms = max(0.0, target_speed_kph) / 3.6
+    if not update_latch:
+      return self.calculate_current_speed(distance_m, target_speed_kph, ctrl_end_s, decel_rate)
+    v_ego_clean = max(0.0, v_ego_ms)
+    if approach is None:
+      if v_ego_clean <= safe_ms:
+        return target_speed_kph
+      entry_dist_m = min(start_dist_m, max(0.0, distance_m))
+      entry_speed_ms = v_ego_clean
+      self._stock_curve_approach = (entry_speed_ms, entry_dist_m, distance_m, target_speed_kph)
+    elif abs(distance_m - approach[2]) > 30.0 or target_speed_kph < approach[3] - 3.0:
+      if v_ego_clean <= safe_ms:
+        self._stock_curve_approach = None
+        return target_speed_kph
+      entry_dist_m = min(start_dist_m, max(0.0, distance_m))
+      entry_speed_ms = v_ego_clean
+      self._stock_curve_approach = (entry_speed_ms, entry_dist_m, distance_m, target_speed_kph)
+    else:
+      entry_speed_ms, entry_dist_m, _, prev_target = approach
+      entry_dist_m = min(entry_dist_m, start_dist_m)
+      self._stock_curve_approach = (entry_speed_ms, entry_dist_m, distance_m, prev_target)
+
+    d_end = min(safe_ms * ctrl_end_s, 0.5 * entry_dist_m)
+    if distance_m <= d_end or entry_dist_m <= d_end:
+      return target_speed_kph
+
+    remaining = min(entry_dist_m, max(0.0, distance_m))
+    span_m = max(1.0, entry_dist_m - d_end)
+    a_req = max(0.0, entry_speed_ms ** 2 - safe_ms ** 2) / (2.0 * span_m)
+    speed_mps = math.sqrt(safe_ms ** 2 + 2.0 * a_req * max(0.0, remaining - d_end))
+    return max(target_speed_kph, min(250.0, speed_mps * 3.6))
+
+  @staticmethod
   def _vehicle_navi_curve_available(CS):
     if CS is None:
       return False
@@ -462,31 +558,63 @@ class CarrotServ:
   def _vehicle_navi_curve_enabled(self, CS):
     if self.external_navigation_active or not self._vehicle_navi_curve_available(CS):
       return False
-    if not self.vehicleNaviCurveControl:
+    use_profile = self._use_stock_navi_curve_profile()
+    enabled = bool(getattr(self, "stockNaviCurveEnable", False)) if use_profile else self.vehicleNaviCurveControl
+    if not enabled:
       return False
-    if bool(getattr(CS, "vehicleNaviCurveIsRamp", False)) and not self.vehicleNaviRampCurveControl:
+    ramp_enabled = bool(getattr(self, "stockNaviCurveRampEnable", True)) if use_profile else self.vehicleNaviRampCurveControl
+    if bool(getattr(CS, "vehicleNaviCurveIsRamp", False)) and not ramp_enabled:
       return False
+    mpp_enabled = bool(getattr(self, "stockNaviCurveMppEnable", True)) if use_profile else self.vehicleNaviCurveMppControl
     route_active = bool(getattr(CS, "vehicleNaviCurveRouteActive", False))
     route_state = int(getattr(CS, "vehicleNaviCurveRouteState", 1 if route_active else 3))
-    return route_active or (self.vehicleNaviCurveMppControl and route_state == 0)
+    return route_active or (mpp_enabled and route_state == 0)
 
-  def _vehicle_navi_curve_calculated_speed(self, CS):
+  def _vehicle_navi_curve_calculated_speed(self, CS, *, update_latch=True):
     if self.external_navigation_active or not self._vehicle_navi_curve_available(CS):
+      if update_latch:
+        self._stock_curve_approach = None
       return 0.0
-    if bool(getattr(CS, "vehicleNaviCurveIsRamp", False)) and not self.vehicleNaviRampCurveControl:
+    use_profile = self._use_stock_navi_curve_profile()
+    ramp_enabled = bool(getattr(self, "stockNaviCurveRampEnable", True)) if use_profile else self.vehicleNaviRampCurveControl
+    if bool(getattr(CS, "vehicleNaviCurveIsRamp", False)) and not ramp_enabled:
+      if update_latch:
+        self._stock_curve_approach = None
       return 0.0
+    if use_profile:
+      mpp_enabled = bool(getattr(self, "stockNaviCurveMppEnable", True))
+      route_active = bool(getattr(CS, "vehicleNaviCurveRouteActive", False))
+      route_state = int(getattr(CS, "vehicleNaviCurveRouteState", 1 if route_active else 3))
+      if not (route_active or (mpp_enabled and route_state == 0)):
+        if update_latch:
+          self._stock_curve_approach = None
+        return 0.0
     reference_speed = float(getattr(CS, "vehicleNaviCurveSpeed", 0.0))
-    target_speed = max(self.autoCurveSpeedLowerLimit, reference_speed * self.vehicleNaviCurveSpeedFactor)
-    return self.calculate_current_speed(float(getattr(CS, "vehicleNaviCurveDistance", 0.0)),
-                                        target_speed, self.vehicleNaviCurveControlEnd, self.autoNaviSpeedDecelRate)
+    speed_factor = float(getattr(self, "stockNaviCurveSpeedFactor", 1.0)) if use_profile else self.vehicleNaviCurveSpeedFactor
+    ctrl_end = float(getattr(self, "stockNaviCurveControlEnd", 3.0)) if use_profile else self.vehicleNaviCurveControlEnd
+    decel_rate = float(getattr(self, "stockNaviCurveDecelRate", 1.2)) if use_profile else self.autoNaviSpeedDecelRate
+    start_dist = float(getattr(self, "stockNaviCurveStartDist", 0.0)) if use_profile else 0.0
+    target_speed = max(self.autoCurveSpeedLowerLimit, reference_speed * speed_factor)
+    distance_m = float(getattr(CS, "vehicleNaviCurveDistance", 0.0))
+    if start_dist > 0.0:
+      v_ego_ms = float(getattr(CS, "vEgo", 0.0))
+      return self._calculate_distance_limited_curve_speed(
+        distance_m, target_speed, v_ego_ms, start_dist, ctrl_end, decel_rate, update_latch=update_latch,
+      )
+    if update_latch:
+      self._stock_curve_approach = None
+    return self.calculate_current_speed(distance_m, target_speed, ctrl_end, decel_rate)
 
   def _vehicle_navi_curve_speed(self, CS):
     if not self._vehicle_navi_curve_enabled(CS):
+      self._stock_curve_approach = None
       return 250.0
-    return self._vehicle_navi_curve_calculated_speed(CS)
+    speed = self._vehicle_navi_curve_calculated_speed(CS, update_latch=True)
+    return speed if speed > 0.0 else 250.0
 
   def _vehicle_navi_curve_display_speed(self, CS):
-    return min(250.0, max(0.0, self._vehicle_navi_curve_calculated_speed(CS)))
+    use_latch = self._vehicle_navi_curve_enabled(CS)
+    return min(250.0, max(0.0, self._vehicle_navi_curve_calculated_speed(CS, update_latch=use_latch)))
 
   def _vehicle_navi_junction_display(self, CS):
     if self.external_navigation_active or CS is None:

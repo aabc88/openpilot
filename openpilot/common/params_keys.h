@@ -396,6 +396,13 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ClampMinDistLane", {PERSISTENT, INT, "135"}},
     {"ClampMinDistEdge", {PERSISTENT, INT, "115"}},
     {"ClampSteerGain", {PERSISTENT, INT, "10"}},
+    {"StockNaviCurveEnable", {PERSISTENT, BOOL, "0"}},
+    {"StockNaviCurveStartDist", {PERSISTENT, INT, "0"}},
+    {"StockNaviCurveSpeedFactor", {PERSISTENT, INT, "100"}},
+    {"StockNaviCurveDecelRate", {PERSISTENT, INT, "120"}},
+    {"StockNaviCurveCtrlEnd", {PERSISTENT, INT, "3"}},
+    {"StockNaviCurveMppEnable", {PERSISTENT, BOOL, "1"}},
+    {"StockNaviCurveRampEnable", {PERSISTENT, BOOL, "1"}},
 
     {"LateralTorqueCustom", {PERSISTENT, INT, "0"}},
     {"LateralTorqueAccelFactor", {PERSISTENT, INT, "2500"}},
