@@ -28,8 +28,11 @@ def test_received_length_crc_and_age(monkeypatch):
   result = read(STAMP, [(0x1B5, CLIPPED, 0)])
   assert result.receivedMonoTime == STAMP
   assert result.leftQuality == result.rightQuality == 3
-  assert not result.leftValid and result.leftPositionM == 0
+  assert not result.leftValid and result.leftPositionM == 0 and not result.leftShapeValid
   assert result.rightValid and result.rightPositionM == pytest.approx(366 * .0039625)
+  assert result.rightShapeValid
+  assert abs(result.rightHeadingRad) < PROFILE.heading_saturation_rad
+  assert abs(result.rightCurvatureInvM) < PROFILE.curvature_saturation_inv_m
   assert not read(STAMP - 1, []).receivedMonoTime
   assert read(STAMP + PROFILE.max_age_ns, []).receivedMonoTime == STAMP
   assert not read(STAMP + PROFILE.max_age_ns + 1, [(0x1B5, broken, 0)]).receivedMonoTime
@@ -81,3 +84,45 @@ def test_quality_and_range_independent_on_other_profile(monkeypatch, lq, lp, rq,
   assert (geometry.leftValid, geometry.rightValid) == valid
   assert geometry.leftPositionM == pytest.approx(lp if valid[0] else 0, abs=.002)
   assert geometry.rightPositionM == pytest.approx(rp if valid[1] else 0, abs=.002)
+
+
+def test_shape_heading_curvature_sign_saturation_and_position_only_fallback(monkeypatch):
+  # Opposite DBC sign convention on another vehicle profile verifies heading/curvature sign handling.
+  prof = replace(PROFILE, bus=1, positive_right=False)
+  monkeypatch.setitem(STOCK_CAN_PROFILES, CAR.KIA_EV6, StockCanProfile(lane_geometry=prof))
+  ci = vehicle_interface(monkeypatch, CAR.KIA_EV6)
+  packer = CANPacker(ci.CS.stock_can.lane_geometry.parser.dbc_name)
+  frame = packer.make_can_msg(prof.message, 1, {
+    "COUNTER": 1, "LEFT_QUAL": 3, "LEFT_POSITION": 1.6, "LEFT_HEADING": -0.02, "LEFT_CURVATURE": -0.005,
+    "RIGHT_QUAL": 3, "RIGHT_POSITION": -1.5, "RIGHT_HEADING": 0.03, "RIGHT_CURVATURE": 0.008,
+  })
+  geom = ci.update([(STAMP, [frame])]).stockLaneGeometry
+  assert geom.leftValid and geom.leftShapeValid
+  assert geom.leftPositionM == pytest.approx(-1.6, abs=.005)
+  assert geom.leftHeadingRad == pytest.approx(0.02, abs=.002)
+  assert geom.leftCurvatureInvM == pytest.approx(0.005, abs=1e-5)
+  assert geom.rightValid and geom.rightShapeValid
+  assert geom.rightPositionM == pytest.approx(1.5, abs=.005)
+  assert geom.rightHeadingRad == pytest.approx(-0.03, abs=.002)
+  assert geom.rightCurvatureInvM == pytest.approx(-0.008, abs=1e-5)
+
+  # Saturated heading or curvature drops only shape validity, preserving valid near-car position.
+  clipped = packer.make_can_msg(prof.message, 1, {
+    "COUNTER": 2, "LEFT_QUAL": 3, "LEFT_POSITION": 1.6, "LEFT_HEADING": 511 * 0.000976563, "LEFT_CURVATURE": 0.0,
+    "RIGHT_QUAL": 3, "RIGHT_POSITION": -1.5, "RIGHT_HEADING": 0.0, "RIGHT_CURVATURE": 32767 * 1e-6,
+  })
+  geom_clipped = ci.update([(STAMP + 50_000_000, [clipped])]).stockLaneGeometry
+  assert geom_clipped.leftValid and not geom_clipped.leftShapeValid
+  assert geom_clipped.rightValid and not geom_clipped.rightShapeValid
+
+  # Position-only profile leaves shape flags false without requiring heading/curvature signals.
+  pos_only = replace(PROFILE, heading_signals=None, curvature_signals=None)
+  monkeypatch.setitem(STOCK_CAN_PROFILES, CAR.KIA_EV6, StockCanProfile(lane_geometry=pos_only))
+  ci_pos = vehicle_interface(monkeypatch, CAR.KIA_EV6)
+  f_pos = CANPacker(ci_pos.CS.stock_can.lane_geometry.parser.dbc_name).make_can_msg(pos_only.message, 0, {
+    "COUNTER": 1, "LEFT_QUAL": 3, "LEFT_POSITION": -1.6, "RIGHT_QUAL": 3, "RIGHT_POSITION": 1.6,
+  })
+  geom_pos = ci_pos.update([(STAMP, [f_pos])]).stockLaneGeometry
+  assert geom_pos.leftValid and geom_pos.rightValid
+  assert not geom_pos.leftShapeValid and not geom_pos.rightShapeValid
+

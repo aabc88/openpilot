@@ -41,12 +41,28 @@ class StockLaneGeometry:
     left_quality, right_quality = (int(values[name]) for name in profile.quality_signals)
     sign = 1 if profile.positive_right else -1
     left, right = (sign * values[name] for name in profile.position_signals)
+    has_shape = profile.heading_signals is not None and profile.curvature_signals is not None
+    if has_shape:
+      left_heading, right_heading = (sign * values[name] for name in profile.heading_signals)
+      left_curvature, right_curvature = (sign * values[name] for name in profile.curvature_signals)
     geometry = state.init("stockLaneGeometry")
     geometry.receivedMonoTime = self.received_ns
     geometry.leftQuality, geometry.rightQuality = left_quality, right_quality
     if left_quality in profile.valid_qualities and -profile.saturation_m < left < 0:
       geometry.leftValid = True
       geometry.leftPositionM = left
+      if (has_shape and math.isfinite(left_heading) and math.isfinite(left_curvature)
+          and abs(left_heading) < profile.heading_saturation_rad
+          and abs(left_curvature) < profile.curvature_saturation_inv_m):
+        geometry.leftHeadingRad = left_heading
+        geometry.leftCurvatureInvM = left_curvature
+        geometry.leftShapeValid = True
     if right_quality in profile.valid_qualities and 0 < right < profile.saturation_m:
       geometry.rightValid = True
       geometry.rightPositionM = right
+      if (has_shape and math.isfinite(right_heading) and math.isfinite(right_curvature)
+          and abs(right_heading) < profile.heading_saturation_rad
+          and abs(right_curvature) < profile.curvature_saturation_inv_m):
+        geometry.rightHeadingRad = right_heading
+        geometry.rightCurvatureInvM = right_curvature
+        geometry.rightShapeValid = True

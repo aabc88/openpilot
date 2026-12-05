@@ -20,6 +20,7 @@ OUTSIDE_TOLERANCE = 0.30  # m beyond the observed boundary
 OEM_AGREE_M = 0.30
 OEM_DISAGREE_M = 0.55
 CONTEXT_CONFIRM_NS = 100_000_000
+CONTEXT_LOOKAHEAD_M = 10.0
 
 
 class Boundary(NamedTuple):
@@ -36,27 +37,45 @@ class LaneAgreement:
   last_agreed: int = 0
   agreed_stock_m: float = 0.
   agreed_model_m: float = 0.
+  agreed_ahead: bool = False
+  agreed_stock_ahead_m: float = 0.
+  agreed_model_ahead_m: float = 0.
   disagree_since: int = 0
 
-  def update(self, stamp, model_m, stock_m):
+  def update(self, stamp, model_m, stock_m, *, model_ahead_m=None, stock_ahead_m=None):
     """Both distances are signed outwards on this side of the car."""
     if stamp < self.stamp or stamp - self.stamp > MODEL_MAX_AGE_NS:
       self.agree_since = self.last_agreed = self.disagree_since = 0
+      self.agreed_ahead = False
     new_sample = stamp != self.stamp
     self.stamp = stamp
-    if abs(stock_m - model_m) <= OEM_AGREE_M:
+    has_ahead = (model_ahead_m is not None and stock_ahead_m is not None
+                 and isfinite(model_ahead_m) and isfinite(stock_ahead_m))
+    near_agree = abs(stock_m - model_m) <= OEM_AGREE_M
+    ahead_agree = not has_ahead or abs(stock_ahead_m - model_ahead_m) <= OEM_AGREE_M
+    if near_agree and ahead_agree:
       self.agree_since = self.agree_since or stamp
       if new_sample and stamp - self.agree_since >= 200_000_000:
         self.last_agreed = stamp
         self.agreed_stock_m, self.agreed_model_m = stock_m, model_m
+        self.agreed_ahead = has_ahead
+        if has_ahead:
+          self.agreed_stock_ahead_m, self.agreed_model_ahead_m = stock_ahead_m, model_ahead_m
     else:
       self.agree_since = 0
     # At a split either sensor can switch markings. Only an inward jump of the model
     # against a still-tracked stock boundary is evidence for dropping the model line.
-    if not (self.last_agreed and (self.disagree_since or stamp - self.last_agreed <= 800_000_000)
-            and stock_m - model_m >= OEM_DISAGREE_M
-            and self.agreed_model_m - model_m >= OEM_DISAGREE_M
-            and abs(stock_m - self.agreed_stock_m) <= OEM_AGREE_M):
+    armed = bool(self.last_agreed and (self.disagree_since or stamp - self.last_agreed <= 800_000_000))
+    near_jump = (armed and stock_m - model_m >= OEM_DISAGREE_M
+                 and self.agreed_model_m - model_m >= OEM_DISAGREE_M
+                 and abs(stock_m - self.agreed_stock_m) <= OEM_AGREE_M
+                 and not (has_ahead and abs(stock_ahead_m - model_ahead_m) <= OEM_AGREE_M))
+    ahead_jump = (armed and has_ahead and self.agreed_ahead
+                  and stock_ahead_m - model_ahead_m >= OEM_DISAGREE_M
+                  and self.agreed_model_ahead_m - model_ahead_m >= OEM_DISAGREE_M
+                  and abs(stock_ahead_m - self.agreed_stock_ahead_m) <= OEM_AGREE_M
+                  and abs(stock_m - self.agreed_stock_m) <= OEM_AGREE_M)
+    if not (near_jump or ahead_jump):
       self.disagree_since = 0
       return False
     if new_sample:
@@ -194,7 +213,19 @@ class LaneBoundaryClamp:
       if (fresh and lane is not None and lane[0][0] <= 0.0 <= lane[0][-1] and getattr(observation, prefix + 'Valid', False)
           and isinstance(stock_pos, (int, float)) and isfinite(stock_pos) and (stock_pos < 0 if side == 0 else stock_pos > 0)):
         outward = -1 if side == 0 else 1
-        conflict = self._agreements[side].update(stamp, outward * float(np.interp(0., *lane)), outward * stock_pos)
+        model_ahead = stock_ahead = None
+        if getattr(observation, prefix + 'ShapeValid', False) and lane[0][-1] >= CONTEXT_LOOKAHEAD_M:
+          stock_hdg = getattr(observation, prefix + 'HeadingRad', None)
+          stock_curv = getattr(observation, prefix + 'CurvatureInvM', None)
+          if (isinstance(stock_hdg, (int, float)) and isinstance(stock_curv, (int, float))
+              and isfinite(stock_hdg) and isfinite(stock_curv)):
+            x = CONTEXT_LOOKAHEAD_M
+            stock_ahead = outward * (stock_pos + stock_hdg * x + 0.5 * stock_curv * x * x)
+            model_ahead = outward * float(np.interp(x, *lane))
+        conflict = self._agreements[side].update(
+          stamp, outward * float(np.interp(0., *lane)), outward * stock_pos,
+          model_ahead_m=model_ahead, stock_ahead_m=stock_ahead,
+        )
       else:
         if self._agreements[side].stamp:
           self._agreements[side] = LaneAgreement()

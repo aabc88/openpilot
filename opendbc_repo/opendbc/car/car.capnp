@@ -327,6 +327,12 @@ struct CarState {
     rightPositionM @4 :Float32;
     leftQuality @5 :UInt8; # original OEM quality code; use the per-side validity flag for positions
     rightQuality @6 :UInt8;
+    leftHeadingRad @7 :Float32; # near-car lane heading dy/dx in radians, positive right
+    rightHeadingRad @8 :Float32;
+    leftCurvatureInvM @9 :Float32; # near-car lane curvature d2y/dx2 in 1/m, positive right
+    rightCurvatureInvM @10 :Float32;
+    leftShapeValid @11 :Bool; # heading and curvature are populated from validated, unsaturated signals
+    rightShapeValid @12 :Bool;
   }
 
   struct StockDisplayIcon @0xa138f27131867c06 {

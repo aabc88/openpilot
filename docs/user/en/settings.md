@@ -136,7 +136,7 @@ The current `carrot_settings.json` contains **228 parameters**. The driver-monit
 
 On vehicles with a registered clamp profile, the clamp moves the near-field path inward when it comes too close to a detected lane line or road edge. It corrects the planned path in lane-line and laneless modes. Laneless driving also adds a steering correction. Distances describe the clearance between the planned path and the boundary.
 
-On the K8 Hybrid PE, once the stock camera and the model have tracked the same marking, the clamp can pause correction from that line if the stock boundary stays stable and the model line moves at least 55 cm inward for 0.1 seconds. A blind-spot warning on that side keeps lane protection active. Reliable road edges still provide clearance.
+On the K8 Hybrid PE, once the stock camera and the model have tracked the same marking, the clamp can pause correction from that line if the stock boundary (near-car position and 10 m lookahead shape from heading and curvature) stays stable and the model line moves at least 55 cm inward for 0.1 seconds. If only the near-car offset differs while both sensors still agree at 10 m ahead, lane protection stays active. A blind-spot warning on that side keeps lane protection active. Reliable road edges still provide clearance.
 
 When you first enable the clamp, it uses the defaults registered for the current vehicle. The K8 Hybrid PE uses 135 cm for lane lines, 115 cm for road edges and 1.0× steering gain. To support another vehicle, add its fingerprint and these three tuning values to the [clamp profiles](../../../openpilot/selfdrive/controls/lib/lane_boundary_profiles.py). Switch on custom values to use the three settings below. Switching back to vehicle defaults preserves your saved settings.
 

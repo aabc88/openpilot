@@ -474,3 +474,80 @@ def test_stock_camera_switching_markings_cannot_drop_a_stable_model_boundary(sid
     assert observed == expected
     if i:
       assert observed[0] * side < 1.2 and observed[1] * side < 0.
+
+
+def stock_shape_state(now, *, left=-1.8, right=1.8, lh=0., rh=0., lc=0., rc=0., shape_valid=True):
+  geometry = SimpleNamespace(
+    receivedMonoTime=now, leftValid=True, rightValid=True, leftPositionM=left, rightPositionM=right,
+    leftHeadingRad=lh, rightHeadingRad=rh, leftCurvatureInvM=lc, rightCurvatureInvM=rc,
+    leftShapeValid=shape_valid, rightShapeValid=shape_valid,
+  )
+  return SimpleNamespace(stockLaneGeometry=geometry, leftBlindspot=False, rightBlindspot=False)
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_ahead_of_bumper_fork_divergence_releases_only_diverging_side_and_keeps_bsd_guard(side):
+  # At a fork tip, x=0 still matches while x=10m diverges >=0.55m inward against a stable stock line.
+  model, path = scene(path_y=1.35 * side, left=-2.4, right=2.4)
+  clamp = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  lane_idx = 1 if side < 0 else 2
+  x = model.laneLines[lane_idx].x
+  # Establish 0.45 s of clean agreement on both x=0 and x=10m.
+  for i in range(10):
+    t = START + i * FRAME
+    cs = stock_shape_state(t, left=-2.4, right=2.4)
+    y, curv = both_outputs(clamp, model, path, t, cs)
+  assert y * side < 1.35 and curv * side < 0.
+
+  # Model line bends inward ahead of bumper: at x=0 still 2.4m (0m diff), at x=10m -> 1.6m (0.8m inward jump!).
+  model.laneLines[lane_idx].y = side * np.maximum(1.6, 2.4 - 0.08 * x)
+  for i in range(10, 14):
+    t = START + i * FRAME
+    cs = stock_shape_state(t, left=-2.4, right=2.4)
+    y, curv = both_outputs(clamp, model, path, t, cs)
+    if i < 12:
+      assert y * side < 1.35 and curv * side < 0.
+    else:
+      assert y == pytest.approx(1.35 * side) and curv == 0.
+
+  # Blindspot on that side immediately restores lane protection.
+  t += 10_000_000
+  cs = stock_shape_state(t, left=-2.4, right=2.4)
+  setattr(cs, "leftBlindspot" if side < 0 else "rightBlindspot", True)
+  y, curv = both_outputs(clamp, model, path, t, cs, age=10_000_000)
+  assert y * side < 1.35 and curv * side < 0.
+
+
+def test_near_bumper_jitter_does_not_drop_lane_when_10m_lookahead_still_agrees():
+  model, path = scene(path_y=1.35, left=-2.4, right=2.4)
+  clamp = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  x = model.laneLines[2].x
+  for i in range(10):
+    t = START + i * FRAME
+    both_outputs(clamp, model, path, t, stock_shape_state(t, left=-2.4, right=2.4))
+  # Model dips by 0.65m ONLY right at x=0 while converging back to 2.4m by x=10m (both sensors agree at 10m).
+  model.laneLines[2].y = np.interp(x, [0., 10., 80.], [1.75, 2.35, 2.4])
+  for i in range(10, 16):
+    t = START + i * FRAME
+    y, curv = both_outputs(clamp, model, path, t, stock_shape_state(t, left=-2.4, right=2.4))
+    assert y < 1.35 and curv < 0.
+
+
+def test_tight_curved_lane_tracked_by_both_sensors_keeps_full_clamp_protection():
+  # R=70m right curve (curvature = +1/70 ~ +0.0143 1/m, heading = +0.02 rad).
+  x = np.linspace(0., 80., 33)
+  c = 1.0 / 70.0
+  h = 0.02
+  left_y = -1.8 + h * x + 0.5 * c * x**2
+  right_y = 1.6 + h * x + 0.5 * c * x**2
+  path_y = 0.55 + h * x + 0.5 * c * x**2  # close to right boundary (1.05m < 1.35m clearance)
+  model, path = scene(path_y=path_y)
+  model.laneLines[1].y = left_y
+  model.laneLines[2].y = right_y
+  clamp = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  for i in range(16):
+    t = START + i * FRAME
+    cs = stock_shape_state(t, left=-1.8, right=1.6, lh=h, rh=h, lc=c, rc=c)
+    y, curv = both_outputs(clamp, model, path, t, cs)
+  assert y < y_at(path, 10.) and curv < 0.
+
