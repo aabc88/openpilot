@@ -317,6 +317,17 @@ struct CarState {
   stockDisplayIconAgeMs @134 :UInt16;
   stockDisplayIcons @135 :List(StockDisplayIcon);
   stockNaviCurves @136 :List(StockNaviCurve); # latest observed curve profile per source
+  stockLaneGeometry @137 :StockLaneGeometry;
+
+  struct StockLaneGeometry {
+    receivedMonoTime @0 :UInt64; # exact CAN observation in boot nanoseconds, zero if missing or stale
+    leftValid @1 :Bool;
+    rightValid @2 :Bool;
+    leftPositionM @3 :Float32; # near-car lateral boundary, metres from vehicle centre, positive right
+    rightPositionM @4 :Float32;
+    leftQuality @5 :UInt8; # original OEM quality code; use the per-side validity flag for positions
+    rightQuality @6 :UInt8;
+  }
 
   struct StockDisplayIcon @0xa138f27131867c06 {
     zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear

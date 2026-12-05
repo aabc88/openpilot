@@ -5,6 +5,7 @@ import math
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus
 from opendbc.car.stock_can.display_icons import StockDisplayIcons
+from opendbc.car.stock_can.lane_geometry import StockLaneGeometry
 from opendbc.car.stock_can.navi_curves import StockNaviCurves
 from opendbc.car.stock_can.profiles import StockCanProfile
 
@@ -52,12 +53,21 @@ class StockCanObservations:
       hud = profile.hud_lanes
       self.hud_lane_parser = input_parser(hud.bus, hud.message_name, hud.dedicated_rx)
 
+    self.lane_geometry = None
+    if profile.lane_geometry is not None:
+      geometry = profile.lane_geometry
+      bus = panda_offset + geometry.bus
+      source = shared_input(bus, geometry.message) or parsers[Bus.pt]
+      self.lane_geometry = StockLaneGeometry(geometry, source.dbc_name, bus)
+
   def publish(self, state, can_packets):
     # panda_runner supplies one unwrapped batch; card supplies a list of batches.
     batches = can_packets if isinstance(can_packets[0], (tuple, list)) else [can_packets]
     now = batches[-1][0]
     for parser in self.passive_parsers.values():
       parser.update(batches)
+    if self.lane_geometry is not None:
+      self.lane_geometry.publish(state, batches, now)
     if self.icons is not None:
       self.icons.publish(state, self.icon_parser, now)
     if self.curves is not None:

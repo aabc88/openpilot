@@ -176,6 +176,7 @@ class LateralPlanner:
                 sm.all_checks(['modelV2', 'carState', 'carControl'])),
         lane_changing=clamp_maneuver_active(md.meta, cs, carrot.atc_active),
         model_time_ns=sm.logMonoTime['modelV2'], now_ns=time.monotonic_ns(),
+        car_state=cs,
       )
       if bounded is not self.path_xyz and self.lanelines_active:
         # The MPC heading must describe the same path as its lateral position.

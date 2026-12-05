@@ -46,7 +46,9 @@ def test_observations_through_vehicle_receive_path(monkeypatch, vehicle, hda2, p
   assert ci.update([1_000_000_000, [icon(1)]]).stockDisplayIconMonoTime == 0
   nav_bus = 4 * (panda_count - 1)
   stamp = 1_010_000_000
-  decoded = ci.update([(stamp, [icon(2), (0x4BA, bytes.fromhex("0d07f92f8c042060"), nav_bus),
+  # Physical bus 0, original PE frame from route 534/008.
+  lanes = (0x1B5, bytes.fromhex("9c7dc5a3c08f0000cb18ebc423318800bd192bcb000000000000000000000000"), nav_bus)
+  decoded = ci.update([(stamp, [icon(2), lanes, (0x4BA, bytes.fromhex("0d07f92f8c042060"), nav_bus),
                                 (0x4DC, bytes.fromhex("8927f911ae032064"), nav_bus)])])
   assert not camera.message_states[0x162].ignore_counter
   with structs.CarState.from_bytes(decoded.to_bytes()) as state:
@@ -54,13 +56,19 @@ def test_observations_through_vehicle_receive_path(monkeypatch, vehicle, hda2, p
       assert state.stockDisplayIconMonoTime == stamp
       assert [(obj.zone, str(obj.kind), obj.forwardDm) for obj in state.stockDisplayIcons] == [(2, "car", 123)]
       assert [(c.sourceCanId, c.pathIndex, c.offsetAtRxM) for c in state.stockNaviCurves] == [(0x4BA, 8, 1805), (0x4DC, 9, 1929)]
+      geometry = state.stockLaneGeometry
+      assert geometry.receivedMonoTime == stamp and geometry.leftValid and geometry.rightValid
+      assert geometry.leftPositionM == pytest.approx(-507 * .0039625)
+      assert geometry.rightPositionM == pytest.approx(393 * .0039625)
     else:
       assert getattr(ci.CS, "stock_can", None) is None
       assert state.stockDisplayIconMonoTime == 0
       assert not state.stockDisplayIcons and not state.stockNaviCurves
+      assert state.stockLaneGeometry.receivedMonoTime == 0
 
   empty = ci.update([])
   assert empty.stockDisplayIconMonoTime == 0 and not empty.stockDisplayIcons and not empty.stockNaviCurves
+  assert empty.stockLaneGeometry.receivedMonoTime == 0
 
 
 @pytest.mark.parametrize("feature", ["display_icons", "navi_curves", "hud_lanes"])

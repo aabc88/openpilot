@@ -12,8 +12,10 @@ class ClampProfile:
   lane_cm: int
   edge_cm: int
   steer_gain_tenths: int
+  # Compare the model line with the stock camera before applying its clearance margin.
+  check_boundary_context: bool = False
 
 
 VEHICLE_PROFILES: dict[str, ClampProfile] = {
-  "KIA_K8_HEV_PE": ClampProfile(lane_cm=135, edge_cm=115, steer_gain_tenths=10),
+  "KIA_K8_HEV_PE": ClampProfile(lane_cm=135, edge_cm=115, steer_gain_tenths=10, check_boundary_context=True),
 }

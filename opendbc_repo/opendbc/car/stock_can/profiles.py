@@ -45,10 +45,24 @@ class HudLaneProfile:
 
 
 @dataclass(frozen=True, kw_only=True)
+class LaneGeometryProfile:
+  bus: int
+  message: str
+  counter_signal: str
+  quality_signals: tuple[str, str]  # left, right
+  position_signals: tuple[str, str]  # left, right in metres
+  valid_qualities: tuple[int, ...]
+  saturation_m: float  # clipped value is excluded, even when quality is high
+  positive_right: bool = True
+  max_age_ns: int = 150_000_000
+
+
+@dataclass(frozen=True, kw_only=True)
 class StockCanProfile:
   display_icons: DisplayIconProfile | None = None
   navi_curves: NaviCurveProfile | None = None
   hud_lanes: HudLaneProfile | None = None
+  lane_geometry: LaneGeometryProfile | None = None
 
 
 CCNC_DISPLAY_ICONS = DisplayIconProfile(bus=2, message="CCNC_0x162", slots=(
@@ -69,6 +83,9 @@ STOCK_CAN_PROFILES: dict[str, StockCanProfile] = {
                                 span_scale_m=2, radius_center=511, radius_scale_m=3.8,
                                 max_offset_m=2500, min_span_m=10, max_span_m=500, min_radius_m=25),
     hud_lanes=HudLaneProfile(bus=1, message_name="CAM_0x362"),
+    lane_geometry=LaneGeometryProfile(bus=0, message="CCNC_0x1B5", counter_signal="COUNTER", quality_signals=("LEFT_QUAL", "RIGHT_QUAL"),
+                                      position_signals=("LEFT_POSITION", "RIGHT_POSITION"), valid_qualities=(2, 3),
+                                      saturation_m=511 * 0.0039625),
   ),
 }
 

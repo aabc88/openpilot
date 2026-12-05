@@ -14,10 +14,10 @@
 @@ -28,3 +28,7 @@
  <!-- CARROT:MANUAL:BEGIN ClampEnable -->
 -<!-- CARROT:REVIEW reviewed-for="" -->
-+<!-- CARROT:REVIEW reviewed-for="dda23782a9d55de076608a5d3514e154902b33bb0f40fd1ab0a13ebfa15a92c5" reviewed-at="2026-12-04T17:01:50Z" -->
++<!-- CARROT:REVIEW reviewed-for="3c21458826414a907ea323628516ae029406d9827ea2cf7795cb8049a7349bab" reviewed-at="2026-12-05T06:13:59Z" -->
 +
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
-+On vehicles with a registered clamp profile, the clamp moves the near-field path inward as it approaches a lane line or road edge. Laneless driving also adds steering correction. Correction pauses during a lane change.
++On vehicles with a registered clamp profile, the clamp moves the near-field path inward as it approaches a lane line or road edge. Laneless driving also adds steering correction. Correction pauses during a lane change. If the stock camera keeps tracking a marking and only the model line jumps inward, the clamp can temporarily set that line aside. It still uses a detected road edge.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
  <!-- CARROT:MANUAL:END ClampEnable -->
 --- a/EN-Minimum-lane-line-distance.md
@@ -91,10 +91,10 @@
 @@ -28,3 +28,7 @@
  <!-- CARROT:MANUAL:BEGIN ClampEnable -->
 -<!-- CARROT:REVIEW reviewed-for="" -->
-+<!-- CARROT:REVIEW reviewed-for="dda23782a9d55de076608a5d3514e154902b33bb0f40fd1ab0a13ebfa15a92c5" reviewed-at="2026-12-04T17:01:50Z" -->
++<!-- CARROT:REVIEW reviewed-for="3c21458826414a907ea323628516ae029406d9827ea2cf7795cb8049a7349bab" reviewed-at="2026-12-05T06:13:59Z" -->
 +
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
-+클램프 프로필이 등록된 차량에서 계획 경로가 차선이나 도로 경계에 가까워지면 차 앞쪽 경로를 안쪽으로 보정합니다. 레인리스에서는 조향 보정도 더하며 차로 변경 중에는 보정을 쉽니다.
++클램프 프로필이 등록된 차량에서 계획 경로가 차선이나 도로 경계에 가까워지면 차 앞쪽 경로를 안쪽으로 보정합니다. 레인리스에서는 조향 보정도 더하며 차로 변경 중에는 보정을 쉽니다. 순정 차선이 안정적으로 유지되고 모델 차선만 갑자기 안쪽으로 튀면 그쪽 차선 보정을 잠시 쉽니다. 감지된 도로 경계는 계속 사용합니다.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
  <!-- CARROT:MANUAL:END ClampEnable -->
 --- a/KO-클램프-조향-보정-강도.md
@@ -124,10 +124,10 @@
 @@ -28,3 +28,7 @@
  <!-- CARROT:MANUAL:BEGIN ClampEnable -->
 -<!-- CARROT:REVIEW reviewed-for="" -->
-+<!-- CARROT:REVIEW reviewed-for="dda23782a9d55de076608a5d3514e154902b33bb0f40fd1ab0a13ebfa15a92c5" reviewed-at="2026-12-04T17:01:50Z" -->
++<!-- CARROT:REVIEW reviewed-for="3c21458826414a907ea323628516ae029406d9827ea2cf7795cb8049a7349bab" reviewed-at="2026-12-05T06:13:59Z" -->
 +
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
-+在已注册最小距离配置的车型上，近处路径过于靠近车道线或道路边缘时，系统将路径向内修正。无车道线模式下还会叠加转向修正。变道期间暂停修正。
++在已注册最小距离配置的车型上，近处路径过于靠近车道线或道路边缘时，系统将路径向内修正。无车道线模式下还会叠加转向修正。变道期间暂停修正。当原车摄像头持续跟踪同一条车道线，而模型识别的线突然向内偏移时，会暂缓该侧车道线修正，仍使用已检测到的道路边缘。
 +<!-- CARROT:SECTION:END BEHAVIOR -->
  <!-- CARROT:MANUAL:END ClampEnable -->
 --- a/ZH-车道线最小距离.md

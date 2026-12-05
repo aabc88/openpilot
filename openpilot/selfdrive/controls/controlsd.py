@@ -208,6 +208,7 @@ class Controls:
                 CS.canValid and not CS.steeringPressed and self.sm.all_checks(['modelV2', 'carState'])),
         lane_changing=clamp_maneuver_active(model_v2.meta, CS, atc_active),
         model_time_ns=self.sm.logMonoTime['modelV2'], now_ns=time.monotonic_ns(),
+        car_state=CS,
       )
     if CC.latActive and len(lat_plan.curvatures) > 0 and (lat_plan.useLaneLines if self.is_vw_meb else self.lanefull_mode_enabled):
       lat_smooth_seconds = self.params.get_float("LatSmoothSec") * 0.01

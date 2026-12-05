@@ -28,7 +28,7 @@ def scene(path_y=0., left=-1.8, right=1.8, *, probs=(.95, .95), edge_y=(-4., 4.)
 
 
 def gate(now, *, age=0, active=True, changing=False):
-  return dict(active=active, lane_changing=changing, model_time_ns=now - age, now_ns=now)
+  return {"active": active, "lane_changing": changing, "model_time_ns": now - age, "now_ns": now}
 
 
 def offsets(clamp, model, speed=10., *, start=START, frames=21, **kwargs):
@@ -333,3 +333,144 @@ def test_older_model_within_freshness_window_cannot_replace_current_geometry():
   older = gate(now, age=2 * FRAME)
   assert clamp.curvature_offset(model, 10., **older) == 0.
   np.testing.assert_array_equal(clamp.apply_path(model, path, 10., **older), path)
+
+
+def stock_state(now, left=-1.8, right=1.8):
+  geometry = SimpleNamespace(receivedMonoTime=now, leftValid=True, rightValid=True, leftPositionM=left, rightPositionM=right)
+  return SimpleNamespace(stockLaneGeometry=geometry, leftBlindspot=False, rightBlindspot=False)
+
+
+def both_outputs(clamp, model, path, now, cs, age=0):
+  args = {**gate(now, age=age), "car_state": cs}
+  output = clamp.apply_path(model, path, 10., **args)
+  return y_at(output, 10.), clamp.curvature_offset(model, 10., **args)
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_model_switching_to_an_inner_marking_releases_only_that_line_and_rearms(side):
+  model, path = scene(path_y=1.5 * side)
+  other_model, other_path = scene(path_y=-1.5 * side)
+  clamp = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  lane = model.laneLines[1 if side < 0 else 2]
+  lane.y[:] = 2.65 * side
+  stock = {"left": -2.65} if side < 0 else {"right": 2.65}
+  for i in range(10):
+    t = START + i * FRAME
+    y, curvature = both_outputs(clamp, model, path, t, stock_state(t, **stock))
+  assert y * side < 1.5 and curvature * side < 0.
+  lane.y[:] = 1.8 * side
+  for i in range(10, 14):
+    t = START + i * FRAME
+    cs = stock_state(t, **stock)
+    y, curvature = both_outputs(clamp, model, path, t, cs)
+    if i < 12:
+      assert y * side < 1.5 and curvature * side < 0.
+    else:
+      assert y == pytest.approx(1.5 * side) and curvature == 0.
+  t += FRAME
+  cs.stockLaneGeometry.receivedMonoTime = t
+  y, curvature = both_outputs(clamp, other_model, other_path, t, cs)
+  assert abs(y) < 1.5 and curvature * side > 0.
+  lane.y[:] = 2.65 * side
+  for i in range(15, 21):
+    t = START + i * FRAME
+    y, curvature = both_outputs(clamp, model, path, t, stock_state(t, **stock))
+  assert y * side < 1.5 and curvature * side < 0.
+
+
+@pytest.mark.parametrize("bad", ["no_history", "duplicate", "stale", "invalid", "nan", "missing_position", "bad_time"])
+def test_new_context_cannot_drop_an_ordinary_clamp_on_unverified_evidence(bad):
+  clamp = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  model, path = scene(path_y=1.5)
+  for i in range(15):
+    t = START + i * FRAME
+    cs = stock_state(t, right=2.65)
+    model.laneLines[2].y[:] = 2.65
+    if i >= 7 or bad == "no_history":
+      g = cs.stockLaneGeometry
+      model.laneLines[2].y[:] = 1.8
+      if bad == "duplicate":
+        g.receivedMonoTime = START + 7 * FRAME
+      elif bad == "stale":
+        g.receivedMonoTime = t - 200_000_000
+      elif bad == "invalid":
+        g.rightValid = False
+      elif bad == "nan":
+        g.rightPositionM = np.nan
+      elif bad == "missing_position":
+        del g.rightPositionM
+      elif bad == "bad_time":
+        g.receivedMonoTime = None
+    y, curvature = both_outputs(clamp, model, path, t, cs)
+    assert y < 1.5
+    if i:
+      assert curvature < 0.
+
+
+def test_disputed_lane_still_clamps_to_observed_road_edge():
+  clamp = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  model, path = scene(path_y=1.5, edge_y=(-4., 2.45), edge_std=(1., .1))
+  for i in range(12):
+    t = START + i * FRAME
+    model.laneLines[2].y[:] = 2.65 if i < 7 else 1.8
+    y, curvature = both_outputs(clamp, model, path, t, stock_state(t, right=2.65))
+  assert y == pytest.approx(2.45 - 1.15 - .04)
+  assert curvature < 0.
+
+
+@pytest.mark.parametrize("reason", ["expired", "blindspot", "confirmed_model_line", "stock_switched"])
+def test_current_control_frame_rechecks_whether_to_keep_yielding(reason):
+  model, path = scene(path_y=1.5)
+  clamp = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  for i in range(13):
+    t = START + i * FRAME
+    model.laneLines[2].y[:] = 2.65 if i < 7 else 1.8
+    cs = stock_state(t - 145_000_000, right=2.65)
+    y, curvature = both_outputs(clamp, model, path, t, cs)
+  assert y == pytest.approx(1.5) and curvature == 0.
+  if reason == "blindspot":
+    cs.stockLaneGeometry.receivedMonoTime = t
+    cs.rightBlindspot = True
+  elif reason in ("confirmed_model_line", "stock_switched"):
+    cs.stockLaneGeometry.receivedMonoTime = t
+    cs.stockLaneGeometry.rightPositionM = 1.8 if reason == "confirmed_model_line" else 3.05
+  y, curvature = both_outputs(clamp, model, path, t + 10_000_000, cs, age=10_000_000)
+  assert y < 1.5 and curvature < 0.
+
+
+@pytest.mark.parametrize("delayed_switch", [False, True])
+def test_recent_reference_required_to_start_but_fresh_evidence_can_sustain_a_marking_switch(delayed_switch):
+  model, path = scene(path_y=1.5)
+  clamp = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  for i in range(48):
+    t = START + i * FRAME
+    # An intermediate shift breaks agreement without establishing a false inner line.
+    inner = i >= (28 if delayed_switch else 8)
+    model.laneLines[2].y[:] = 1.8 if inner else (2.25 if i >= 8 else 2.65)
+    y, curvature = both_outputs(clamp, model, path, t, stock_state(t, right=2.65))
+    if i >= 30:
+      if delayed_switch:
+        assert y < 1.5 and curvature < 0.
+      else:
+        assert y == 1.5 and curvature == 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+@pytest.mark.parametrize("stock_jump", [-.73, .73])
+def test_stock_camera_switching_markings_cannot_drop_a_stable_model_boundary(side, stock_jump):
+  # 528/027: the stock left boundary moved from ~1.63 to 0.92 m and back while the
+  # model stayed near 1.63 m. Place the path near that line to exercise both outputs.
+  model, path = scene(path_y=side * 1.2, left=-1.63, right=1.63)
+  clamp = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  reference = LaneBoundaryClamp(K8, {"ClampEnable": True})
+  for i in range(24):
+    t = START + i * FRAME
+    stable = stock_state(t, left=-1.63, right=1.63)
+    cs = stock_state(t, left=-1.63, right=1.63)
+    if 8 <= i < 18:
+      setattr(cs.stockLaneGeometry, "leftPositionM" if side < 0 else "rightPositionM", side * (1.63 + stock_jump))
+    observed = both_outputs(clamp, model, path, t, cs)
+    expected = both_outputs(reference, model, path, t, stable)
+    assert observed == expected
+    if i:
+      assert observed[0] * side < 1.2 and observed[1] * side < 0.
