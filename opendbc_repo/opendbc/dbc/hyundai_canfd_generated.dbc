@@ -931,6 +931,27 @@ BO_ 995 BLINKERS_ALT: 16 XXX
  SG_ NEW_SIGNAL_2 : 95|1@0+ (1,0) [0|1] "" XXX
  SG_ BLINKER_ACTIVE : 97|1@0+ (1,0) [0|1] "" XXX
 
+BO_ 1040 CGW_USM1: 8 XXX
+ SG_ CF_Gway_ATTurnRValue : 0|2@1+ (1,0) [0|3] "" XXX
+ SG_ CF_Gway_PTGMRValue : 2|2@1+ (1,0) [0|3] "" XXX
+ SG_ CF_Gway_EscortHLRValue : 4|2@1+ (1,0) [0|3] "" XXX
+ SG_ CF_Gway_TTUnlockRValue : 6|2@1+ (1,0) [0|3] "" XXX
+ SG_ CF_Gway_ADrLRValue : 8|3@1+ (1,0) [0|7] "" XXX
+ SG_ CF_Gway_ADrURValue : 11|3@1+ (1,0) [0|7] "" XXX
+ SG_ CF_Gway_SCMRValue : 14|2@1+ (1,0) [0|3] "" XXX
+ SG_ CF_Gway_WlightRValue : 16|2@1+ (1,0) [0|3] "" XXX
+ SG_ CF_Gway_PSMRValue : 18|3@1+ (1,0) [0|7] "" XXX
+ SG_ CF_Gway_OTTurnRValue : 21|3@1+ (1,0) [0|7] "" XXX
+ SG_ CF_Gway_DrLockSoundRValue : 24|3@1+ (1,0) [0|7] "" XXX
+ SG_ CF_Gway_HAnBRValue : 27|3@1+ (1,0) [0|7] "" XXX
+ SG_ CF_Gway_MoodLpRValue : 30|2@1+ (1,0) [0|3] "" XXX
+ SG_ CF_Gway_HfreeTrunkRValue : 32|3@1+ (1,0) [0|7] "" XXX
+ SG_ CF_Gway_AutoLightRValue : 35|3@1+ (1,0) [0|7] "" XXX
+ SG_ CF_Gway_RearWiperRValue : 38|2@1+ (1,0) [0|3] "" XXX
+ SG_ CF_Gway_PasSpkrLvRValue : 40|3@1+ (1,0) [0|7] "" XXX
+
+CM_ BO_ 1040 "k8: manually added to this generated DBC (not in generator/hyundai/hyundai_canfd.dbc); read-only mood-lamp monitor, no TX. Source: hyundai_kia_generic.dbc CGW_USM1.";
+
 BO_ 1041 DOORS_SEATBELTS: 8 XXX
  SG_ CHECKSUM_MAYBE : 7|8@0+ (1,0) [0|65535] "" XXX
  SG_ COUNTER_ALT : 15|4@0+ (1,0) [0|15] "" XXX

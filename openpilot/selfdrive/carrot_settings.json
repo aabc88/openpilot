@@ -745,6 +745,15 @@
             "StockNaviCurveMppEnable",
             "StockNaviCurveRampEnable"
           ]
+        },
+        {
+          "id": "EJ_MOODLAMP",
+          "ko": "무드램프",
+          "en": "Mood lamp",
+          "zh": "氛围灯",
+          "params": [
+            "MoodLampMonitorEnable"
+          ]
         }
       ]
     }
@@ -5160,6 +5169,23 @@
           "Speed automatic"
         ]
       }
+    },
+    {
+      "group": "ej",
+      "name": "MoodLampMonitorEnable",
+      "title": "무드램프 CAN 모니터 사용",
+      "descr": "순정 무드램프 CAN(0x410, BCM 현재값)을 읽어 값이 바뀔 때 기록합니다. 차 인포테인먼트에서 무드램프 색/밝기를 바꾸면 0x410 MoodLpRValue(0~3)가 어떻게 변하는지 확인할 수 있습니다. 읽기만 하고 무드램프를 직접 바꾸지는 않습니다. 0x515(클러스터 설정값)는 K8 CAN에 없어서(4개 로그 0프레임) 직접 제어는 아직 안 됩니다. 저장하면 재시작 없이 바로 적용됩니다.",
+      "egroup": "EJ",
+      "etitle": "Mood lamp CAN monitor",
+      "edescr": "Reads the stock mood lamp CAN (0x410, BCM current value) and logs it when it changes. Change the mood lamp color/brightness in the car infotainment and watch how 0x410 MoodLpRValue (0-3) moves. Read-only; it does not change the lamp. Direct control is not available yet because 0x515 (cluster setting) is absent on the K8 CAN (0 frames in 4 logs). Applies immediately without restarting.",
+      "cgroup": "ej",
+      "ctitle": "氛围灯 CAN 监测",
+      "cdescr": "读取原厂氛围灯 CAN（0x410，BCM 当前值），变化时记录。在车机里改氛围灯颜色/亮度，看 0x410 MoodLpRValue（0~3）如何变化。只读，不会改变灯光。直接控制暂不可用，因为 0x515（仪表设置）在 K8 CAN 上不存在（4 个日志均为 0 帧）。保存后立即生效，无需重启。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
     }
   ]
 }

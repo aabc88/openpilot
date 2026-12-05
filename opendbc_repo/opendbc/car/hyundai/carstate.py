@@ -314,6 +314,11 @@ class CarState(CarStateBase):
     self.left_stalk_prev = self.right_stalk_prev = False
     self.left_blinker_stalk_count = self.right_blinker_stalk_count = 0
     self.doors_seatbelts = None
+    # K8 무드램프 모니터 (read-only): 0x410 CGW_USM1의 CF_Gway_MoodLpRValue (BCM 현재값, 0~3).
+    # 기본값 OFF(MoodLampMonitorEnable=0)라 켜기 전에는 아무 동작도 없다.
+    self.cgw_usm1 = None
+    self.mood_lamp_monitor_enabled = False
+    self.mood_lamp_rvalue = None  # 마지막으로 본 RValue (None = 아직 수신 없음)
     self.cruise_buttons_alt2 = None
     self.blindspots_front_corner_1 = None
     self.brake_light_412 = None
@@ -660,6 +665,10 @@ class CarState(CarStateBase):
           # unrelated 24-byte frame with the same 0x3C1 id (Ioniq 5 PE, 2026-09-19 drive).
           add_and_cache(self.cp, "BLINKER_STALKS", "blinker_stalks", ignore_counter=True)
           add_and_cache(self.cp, "DOORS_SEATBELTS", "doors_seatbelts")
+          # K8 무드램프 모니터 (read-only): 0x410 CGW_USM1은 BCM이 보내는 무드램프 현재값.
+          # K8(1ST_GEN, 페리 PE 포함)에서만 등록한다. 0x515(CLU14 설정값)는 K8 CAN에 없어서 건드리지 않는다.
+          if self.CP.carFingerprint in (CAR.KIA_K8_HEV_1ST_GEN, CAR.KIA_K8_HEV_PE):
+            add_and_cache(self.cp, "CGW_USM1", "cgw_usm1")
           for parser in (self.cp, self.cp_cam):
             if add_and_cache(parser, "BLINDSPOTS_FRONT_CORNER_1", "blindspots_front_corner_1", ignore_counter=True):
               self.cp_bsm_front = parser
@@ -914,6 +923,8 @@ class CarState(CarStateBase):
       return False
 
     self.vehicleSpeedCameraParamsCounter = 0
+    # 무드램프 모니터 토글 (1Hz 재독: 당근 웹에서 켜고 끌 때 재시작 없이 반영).
+    self.mood_lamp_monitor_enabled = self.op_params.get_bool("MoodLampMonitorEnable")
     distance_time_tenths = self.op_params.get_int("VehicleSpeedCameraDistanceTime")
     distance_time = self._vehicle_speed_camera_distance_time(distance_time_tenths)
     changed = distance_time != self.vehicleSpeedCameraDistanceTime
@@ -2591,6 +2602,16 @@ class CarState(CarStateBase):
     ret.vCluRatio = (ret.vEgo / vEgoClu) if (vEgoClu > 3. and ret.vEgo > 3.) else 1.0
 
     distance_time_changed = self._update_vehicle_speed_camera_params()
+    # K8 무드램프 모니터 (read-only): 0x410 CGW_USM1의 CF_Gway_MoodLpRValue (BCM 현재값, 0~3).
+    # MoodLampMonitorEnable이 켜져 있을 때만, 값이 바뀔 때 carlog로 기록한다. CAN 송신 없음.
+    if self.mood_lamp_monitor_enabled and self.cgw_usm1 is not None:
+      mood_rvalue = int(self.cgw_usm1["CF_Gway_MoodLpRValue"])
+      if self.mood_lamp_rvalue is None:
+        self.mood_lamp_rvalue = mood_rvalue
+        carlog.info(f"MoodLamp RValue first seen: {mood_rvalue} (0x410 CGW_USM1)")
+      elif mood_rvalue != self.mood_lamp_rvalue:
+        carlog.info(f"MoodLamp RValue {self.mood_lamp_rvalue} -> {mood_rvalue}")
+        self.mood_lamp_rvalue = mood_rvalue
     speedcam_warning_active, speedcam_warning_speed = speed_limit_cam, ret.speedLimit
     speed_limit_cam = self._update_vehicle_navi_events(cp, ret, speed_limit_cam, cp_alt) or speed_limit_cam
     speedcam_accel_rising = self.cruise_buttons[-1] == Buttons.RES_ACCEL and prev_cruise_buttons != Buttons.RES_ACCEL
