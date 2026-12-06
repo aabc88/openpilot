@@ -8,7 +8,7 @@ from opendbc.car import Bus, interfaces, structs
 from opendbc.car.hyundai import carstate, hyundaicanfd
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
-from opendbc.car.stock_can.profiles import STOCK_CAN_PROFILES, StockCanProfile
+from opendbc.car.stock_can.profiles import HudLaneProfile, STOCK_CAN_PROFILES, StockCanProfile
 
 
 def vehicle_interface(monkeypatch, vehicle, hda2=False, panda_count=1):
@@ -74,9 +74,13 @@ def test_observations_through_vehicle_receive_path(monkeypatch, vehicle, hda2, p
 @pytest.mark.parametrize("feature", ["display_icons", "navi_curves", "hud_lanes"])
 def test_independent_features_on_another_fingerprint(monkeypatch, feature):
   # Synthetic profile; move the inputs to a different physical bus.
-  source = getattr(STOCK_CAN_PROFILES[CAR.KIA_K8_HEV_PE], feature)
-  options = {"bus": 0} if feature == "navi_curves" else {"bus": 0, "dedicated_rx": True}
-  monkeypatch.setitem(STOCK_CAN_PROFILES, CAR.KIA_EV6, StockCanProfile(**{feature: replace(source, **options)}))
+  if feature == "hud_lanes":
+    profile_feature = HudLaneProfile(bus=0, message_name="CAM_0x362", dedicated_rx=True)
+  else:
+    source = getattr(STOCK_CAN_PROFILES[CAR.KIA_K8_HEV_PE], feature)
+    options = {"bus": 0} if feature == "navi_curves" else {"bus": 0, "dedicated_rx": True}
+    profile_feature = replace(source, **options)
+  monkeypatch.setitem(STOCK_CAN_PROFILES, CAR.KIA_EV6, StockCanProfile(**{feature: profile_feature}))
   ci = vehicle_interface(monkeypatch, CAR.KIA_EV6, hda2=True, panda_count=2)
   assert ci.can_parsers[Bus.alt].bus == 4
   packer = CANPacker(ci.can_parsers[Bus.pt].dbc_name)

@@ -36,7 +36,12 @@ def hud(monkeypatch):
     lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=None,
     is_metric=True, paddle_button_prev=0, softHoldActive=0,
   )
-  cp = SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC, carFingerprint=CAR.KIA_K8_HEV_PE, notCar=False)
+  # Register a synthetic hud_lanes profile on a test fingerprint so the generic
+  # HudLaneProfile path stays fully tested while K8 PE keeps solid lines by default.
+  base_pe = get_stock_can_profile(CAR.KIA_K8_HEV_PE)
+  synthetic_car = 'TEST_HUD_DASHED_CAR'
+  monkeypatch.setitem(STOCK_CAN_PROFILES, synthetic_car, replace(base_pe, hud_lanes=HudLaneProfile(bus=1, message_name='CAM_0x362')))
+  cp = SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC, carFingerprint=synthetic_car, notCar=False)
   can = SimpleNamespace(ECAN=0, CAM=2, ACAN=1)
   control = structs.CarControl(enabled=True, latActive=True)
   control.hudControl.leftLaneVisible = control.hudControl.rightLaneVisible = True
@@ -65,13 +70,19 @@ def hud(monkeypatch):
 @pytest.mark.parametrize('vehicle,data,expected', [
   (CAR.KIA_K8_HEV_1ST_GEN, LEFT_DASH, (2, 2)),
   (CAR.KIA_K8_HEV_1ST_GEN, RIGHT_DASH, (2, 2)),
-  (CAR.KIA_K8_HEV_PE, LEFT_DASH, (8, 2)),
-  (CAR.KIA_K8_HEV_PE, RIGHT_DASH, (2, 8)),
+  (CAR.KIA_K8_HEV_PE, LEFT_DASH, (2, 2)),
+  (CAR.KIA_K8_HEV_PE, RIGHT_DASH, (2, 2)),
+  ('TEST_HUD_DASHED_CAR', LEFT_DASH, (8, 2)),
+  ('TEST_HUD_DASHED_CAR', RIGHT_DASH, (2, 8)),
 ])
 def test_recorded_sides_and_legacy_switch(hud, data, expected, vehicle):
   hud.cp.carFingerprint = vehicle
   hud.receive(data)
   assert hud.send() == expected
+  if vehicle == CAR.KIA_K8_HEV_PE:
+    hud.state.modelV2.meta.laneChangeAvailableLeft = True
+    assert hud.send() == (6, 2)
+    hud.state.modelV2.meta.laneChangeAvailableLeft = False
   hud.keys['CcncClusterDisplay'] = 0
   assert hud.send(frame=100) == (2, 2)
 

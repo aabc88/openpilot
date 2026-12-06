@@ -91,13 +91,14 @@ CCNC_DISPLAY_ICONS = DisplayIconProfile(bus=2, message="CCNC_0x162", slots=(
 # Add one entry per validated vehicle. Omit features that the car does not support.
 STOCK_CAN_PROFILES: dict[str, StockCanProfile] = {
   # The 2026 PE logs were recorded with the 2023 K8 selected manually.
+  # hud_lanes is intentionally omitted: K8 PE's stock camera only sends 0/2 in 0x161,
+  # and in-vehicle testing confirmed non-DBC dashed codes 8/10 hide the lane on the PE HUD.
   "KIA_K8_HEV_PE": StockCanProfile(
     display_icons=CCNC_DISPLAY_ICONS,
     navi_curves=NaviCurveProfile(bus=0, message="NEW_MSG_4BA", sources=((0x4BA, 8), (0x4DC, 9)),
                                 span_scale_m=2, radius_center=511, radius_scale_m=3.8,
                                 max_offset_m=2500, min_span_m=10, max_span_m=500, min_radius_m=25,
                                 segment_address=0x4B9, position_address=0x4B4, stub_address=0x4BF),
-    hud_lanes=HudLaneProfile(bus=1, message_name="CAM_0x362"),
     lane_geometry=LaneGeometryProfile(bus=0, message="CCNC_0x1B5", counter_signal="COUNTER", quality_signals=("LEFT_QUAL", "RIGHT_QUAL"),
                                       position_signals=("LEFT_POSITION", "RIGHT_POSITION"), valid_qualities=(2, 3),
                                       saturation_m=511 * 0.0039625,
