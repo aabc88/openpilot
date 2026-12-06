@@ -1679,6 +1679,10 @@ class CarrotServ:
     sdi_source = ("cam" if rear_camera_holding else "bump" if self.xSpdType == 22 else "section" if self.xSpdType == 4 else
                   "police" if self.xSpdType == 100 else
                   "waze" if self.xSpdType == 101 else "cam")
+    vehicle_curve_source = (
+      "cturn" if self._use_stock_navi_curve_profile()
+      else ("hda_ramp" if vehicle_curve_is_ramp else "hda_curve")
+    )
     speed_n_sources = [
       (atc_desired, "atc"),
       (atc_desired_next, "atc2"),
@@ -1686,7 +1690,7 @@ class CarrotServ:
       (vehicle_section_zone_speed, "hda_section"),
       (vehicle_camera_speed, "hda"),
       (vehicle_bump_speed, "hda_bump"),
-      (vehicle_curve_speed, "hda_ramp" if vehicle_curve_is_ramp else "hda_curve"),
+      (vehicle_curve_speed, vehicle_curve_source),
       (vehicle_school_zone_speed, "school"),
       (limit_speed, "road"),
     ]

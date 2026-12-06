@@ -710,6 +710,92 @@ def test_conditional_curve_ramp_and_junction_hud_draws(
     assert badge_draw[1:5] == (390, 465, 24, module.COLORS.VEHICLE_NAVI_LAVENDER)
 
 
+def test_can_curve_cturn_draws_blue_and_replaces_vturn_on_both_huds(hud_module, monkeypatch):
+  module, fake_ui_state = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  renderer._set_speed_override = module.SetSpeedOverride()
+  renderer._txt_speed_bg = object()
+  renderer._font_display = object()
+  renderer._debug_speed_panel = False
+  renderer._engaged = True
+  renderer.is_cruise_set = True
+  renderer.speed = 92.0
+  renderer.set_speed = 100.0
+  renderer._cruise_speed_text_last = None
+  renderer._cruise_speed_animation_text = ""
+  renderer._cruise_speed_animation_time = 0
+  renderer._draw_texture_rect = lambda *args, **kwargs: None
+  fake_ui_state.is_metric = True
+  fake_ui_state.sm = {
+    "carState": SimpleNamespace(),
+    "carrotMan": SimpleNamespace(
+      desiredSpeed=74.0,
+      desiredSource="cturn",
+      vehicleNaviCurveCurrentSpeed=74.0,
+      vehicleNaviCurveIsRamp=False,
+      vehicleNaviJunctionType=0,
+      vehicleNaviJunctionSide=0,
+      vehicleNaviJunctionDistance=0,
+    ),
+    "longitudinalPlan": SimpleNamespace(cruiseTarget=100.0),
+  }
+  draws = []
+  monkeypatch.setattr(module, "draw_text_ui_style", lambda *args, **kwargs: draws.append(args))
+
+  renderer._draw_carrot_speed_panel(140, 600)
+
+  cturn_label = next(args for args in draws if args[0] == "cTurn")
+  cturn_speed = next(args for args in draws if args[0] == "74")
+  assert cturn_label[4] == module.COLORS.CAN_CURVE_BLUE
+  assert cturn_speed[4] == module.COLORS.CAN_CURVE_BLUE
+  assert not any(args[0] in ("vturn", "curve", "ramp") for args in draws)
+
+  # Also verify mici (comma 4) HUD draws blue cTurn and suppresses duplicate lavender preview
+  mici_path = Path(__file__).parents[1] / "mici" / "onroad" / "hud_renderer.py"
+  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.ui.mici.onroad", SimpleNamespace(blend_colors=lambda *a, **k: a[0]))
+  monkeypatch.setitem(sys.modules, "openpilot.common.filter_simple", SimpleNamespace(FirstOrderFilter=object))
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", SimpleNamespace(Params=object))
+  monkeypatch.setitem(sys.modules, "openpilot.cereal", SimpleNamespace(log=SimpleNamespace(OnroadEvent=SimpleNamespace(EventName=SimpleNamespace()))))
+  monkeypatch.setitem(sys.modules, "opendbc.car", SimpleNamespace(ACCELERATION_DUE_TO_GRAVITY=9.81))
+  spec = importlib.util.spec_from_file_location("test_mici_hud_renderer_cturn", mici_path)
+  mici_mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mici_mod)
+
+  mici_renderer = object.__new__(mici_mod.HudRenderer)
+  mici_renderer._set_speed_override = mici_mod.SetSpeedOverride()
+  mici_renderer._txt_speed_bg = SimpleNamespace(width=350, height=150)
+  mici_renderer._font_display = object()
+  mici_renderer._font_semi_bold = object()
+  mici_renderer._debug_speed_panel = False
+  mici_renderer._engaged = True
+  mici_renderer.is_cruise_set = True
+  mici_renderer.speed = 92.0
+  mici_renderer.set_speed = 100.0
+  mici_renderer._get_driving_mode_text_and_color = lambda: ("", mici_mod.rl.WHITE)
+  mici_renderer._get_cruise_gap = lambda: 2
+  mici_renderer._get_gear_text = lambda: "D"
+  fake_ui_state.sm["carrotMan"].vehicleNaviAvailable = True
+  fake_ui_state.sm["carrotMan"].remote = ""
+  fake_ui_state.sm = type("FakeSM", (dict,), {
+    "alive": {"carrotNavi": False},
+    "valid": {"carrotNavi": False},
+  })(fake_ui_state.sm)
+
+  mici_draws = []
+  monkeypatch.setattr(mici_mod.rl, "draw_texture", lambda *args, **kwargs: None, raising=False)
+  monkeypatch.setattr(mici_mod, "draw_text_ui_style", lambda *args, **kwargs: mici_draws.append(args))
+  monkeypatch.setattr(mici_mod, "measure_text_cached", lambda font, text, size: SimpleNamespace(x=len(text) * 12, y=size))
+
+  mici_renderer._draw_set_speed(mici_mod.rl.Rectangle(0, 0, 480, 240))
+
+  mici_label = next(args for args in mici_draws if args[0] == "cTurn")
+  mici_speed = next(args for args in mici_draws if args[0] == "74")
+  expected_blue = mici_mod.rl.Color(38, 132, 255, 230)
+  assert mici_label[4] == expected_blue
+  assert mici_speed[4] == expected_blue
+  assert not any(args[0] in ("vturn", "curve", "ramp") for args in mici_draws)
+
+
 def test_turn_info_hud_uses_cjk_display_font_for_road_and_sdi_texts(hud_module, monkeypatch):
   module, _ = hud_module
   renderer = object.__new__(module.HudRenderer)

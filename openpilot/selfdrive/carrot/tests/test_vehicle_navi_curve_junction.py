@@ -584,3 +584,43 @@ def test_ej_stock_navi_curve_toggle_start_dist_and_non_profile_isolation():
   serv.vehicleNaviCurveControl = True
   assert serv._vehicle_navi_curve_speed(CS) == pytest.approx(40.0)
 
+
+def test_stock_navi_curve_cturn_source_and_cluster_blue_render():
+  assert deceleration_source_presentation("cturn") == ("cTurn", 5)
+  assert deceleration_source_presentation("cTurn") == ("cTurn", 5)
+  assert deceleration_source_presentation("cturn:v") == ("cTurn", 5)
+  assert deceleration_source_presentation("vturn") == ("vturn", 2)
+  assert deceleration_source_presentation("hda_curve") == ("curve", 3)
+  assert deceleration_source_presentation("hda_ramp") == ("ramp", 3)
+
+  renderer = object.__new__(cluster_renderer.ClusterUiRenderer)
+  renderer._current_theme = lambda: LIGHT_CLUSTER_THEME
+  renderer._speed_bg_texture = None
+  renderer.is_metric = True
+  draws = []
+  renderer._draw_text_with_stroke = lambda *args, **kwargs: draws.append(args)
+
+  # Active cTurn override renders in blue and suppresses the duplicate lavender curve preview
+  renderer._draw_speed_block(_cluster_state(
+    cruise_kph=100,
+    cruise_display_state="engaged",
+    cruise_override_kph=68.0,
+    cruise_override_label="cTurn",
+    cruise_override_color_mode=5,
+    vehicle_navi_curve_speed_kph=68.0,
+    vehicle_navi_curve_is_ramp=False,
+  ))
+  cturn_label = next(d for d in draws if d[0] == "cTurn")
+  cturn_speed = next(d for d in draws if d[0] == "68")
+  assert cturn_label[4] == cluster_renderer.BLUE
+  assert cturn_speed[4] == cluster_renderer.BLUE
+  assert not any(d[0] in ("curve", "ramp") for d in draws)
+
+  # Source selection in CarrotServ: profiled car emits "cturn", non-profiled keeps "hda_curve"/"hda_ramp"
+  serv = _make_serv(1)
+  serv.stockNaviCurveProfileActive = True
+  assert ("cturn" if serv._use_stock_navi_curve_profile() else "hda_curve") == "cturn"
+  serv.stockNaviCurveProfileActive = False
+  assert ("cturn" if serv._use_stock_navi_curve_profile() else "hda_curve") == "hda_curve"
+
+

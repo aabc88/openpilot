@@ -473,7 +473,7 @@ CLEAN_TTC_RED_S = 2.5
 # EV6 HUD patch v22: signal assist chip, see ClusterUiRenderer._ev6_draw_signal_assist_chip
 CLEAN_CAMERA_SHOW_M = 1000  # speed camera chip appears this far before the camera
 CLEAN_SLOWDOWN_LABELS_KO = {
-    "turn": "커브", "vturn": "커브", "atc": "커브", "atc2": "커브", "cam": "카메라", "section": "구간단속",
+    "turn": "커브", "vturn": "커브", "cturn": "cTurn", "atc": "커브", "atc2": "커브", "cam": "카메라", "section": "구간단속",
     "bump": "방지턱", "school": "어린이", "police": "경찰", "road": "도로제한", "route": "경로",
     "model": "모델", "gas": "가속", "eco": "에코", "apply": "감속", "waze": "waze",
 }
@@ -8333,6 +8333,8 @@ class ClusterUiRenderer:
             override_color = (
                 GREEN
                 if state.cruise_override_color_mode == 1
+                else BLUE
+                if state.cruise_override_color_mode == 5
                 else AMBER
                 if state.cruise_override_color_mode == 4
                 else VEHICLE_NAVI
@@ -8368,7 +8370,11 @@ class ClusterUiRenderer:
                 anchor="center",
             )
 
-        if state.vehicle_navi_curve_speed_kph is not None and 0.0 < state.vehicle_navi_curve_speed_kph < 250.0:
+        if (
+            state.vehicle_navi_curve_speed_kph is not None
+            and 0.0 < state.vehicle_navi_curve_speed_kph < 250.0
+            and state.cruise_override_color_mode != 5
+        ):
             curve_label = "ramp" if state.vehicle_navi_curve_is_ramp else "curve"
             curve_speed_text = str(int(round(display_speed(state.vehicle_navi_curve_speed_kph, self.is_metric))))
             self._draw_text_with_stroke(
@@ -8497,10 +8503,19 @@ class ClusterUiRenderer:
         value = None
         color = AMBER
         if self._cruise_set_visible(state) and state.cruise_override_kph is not None:
-            source = (state.cruise_override_label or "").strip().lower()
-            label = CLEAN_SLOWDOWN_LABELS_KO.get(source, source[:6]) if self.language == CLUSTER_LANGUAGE_KO else source[:8]
+            raw_label = (state.cruise_override_label or "").strip()
+            source = raw_label.lower()
+            label = CLEAN_SLOWDOWN_LABELS_KO.get(source, raw_label[:6]) if self.language == CLUSTER_LANGUAGE_KO else raw_label[:8]
             value = str(int(round(display_speed(state.cruise_override_kph, self.is_metric))))
-            color = GREEN if state.cruise_override_color_mode == 1 else (196, 160, 255) if state.cruise_override_color_mode == 3 else AMBER
+            color = (
+                GREEN
+                if state.cruise_override_color_mode == 1
+                else BLUE
+                if state.cruise_override_color_mode == 5
+                else (196, 160, 255)
+                if state.cruise_override_color_mode == 3
+                else AMBER
+            )
         elif state.longitudinal_plan_should_stop and state.speed_kph > 3.0:
             label = "정지 예정" if self.language == CLUSTER_LANGUAGE_KO else "STOP"
         if not label:

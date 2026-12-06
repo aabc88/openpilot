@@ -71,6 +71,7 @@ class Colors:
   GREEN_200 = rl.Color(0, 255, 0, 200)
   GREEN_210 = rl.Color(0, 255, 0, 210)
   BLUE_210 = rl.Color(0, 120, 255, 210)
+  CAN_CURVE_BLUE = rl.Color(38, 132, 255, 230)
   VEHICLE_NAVI_LAVENDER = rl.Color(199, 125, 255, 230)
   RED_200 = rl.Color(255, 0, 0, 200)
   RED_210 = rl.Color(255, 0, 0, 210)
@@ -93,7 +94,7 @@ class SetSpeedOverrideState:
   active: bool
   speed_kph: float
   label: str
-  speed_color_mode: int # 0: white, 1: eco green, 2: orange, 3: vehicle-navigation blue, 4: external-navigation green
+  speed_color_mode: int # 0: white, 1: eco green, 2: orange, 3: vehicle-navigation lavender, 4: external-navigation orange, 5: CAN curve blue
   force_persist: bool
 
 
@@ -728,6 +729,8 @@ class HudRenderer(Widget):
         ov_color = COLORS.VEHICLE_NAVI_LAVENDER
       elif ov.speed_color_mode == 4:
         ov_color = COLORS.EXTERNAL_NAVI_ORANGE
+      elif ov.speed_color_mode == 5:
+        ov_color = COLORS.CAN_CURVE_BLUE
       else:
         ov_color = rl.GREEN
 
@@ -765,7 +768,7 @@ class HudRenderer(Widget):
       curve_is_ramp = False
       junction_badge = ""
 
-    if 0.0 < curve_speed < 250.0:
+    if 0.0 < curve_speed < 250.0 and not (ov.active and ov.speed_color_mode == 5):
       disp_curve = curve_speed if ui_state.is_metric else curve_speed * KM_TO_MILE
       curve_label = "ramp" if curve_is_ramp else "curve"
       draw_text_ui_style(
