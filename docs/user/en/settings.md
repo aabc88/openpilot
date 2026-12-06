@@ -164,6 +164,14 @@ Enables and tunes profile-calibrated stock-navigation curve pre-deceleration (`c
 | Allow curve deceleration on all roads (`StockNaviCurveAllRoads`) | On | Allows main-path `cTurn` deceleration on arterials and local roads in addition to highways and IC/JC ramps. Off restricts control to highways and ramps. Exit-ramp arming and junction badges remain highway-only. |
 | Replace vision vTurn with stock-navi cTurn (`StockNaviCurveReplaceVTurn`) | On | Suppresses vision curve slowing (`vturn`) when stock-navi curve control is enabled and the current road and route are valid. Automatically falls back to `vturn` on route reset/loss, external navigation, or disallowed roads. |
 
+### ej > Lead-2 predictive assist
+
+When multi-object front/corner radar tracks (`liveTracks`) detect a verified moving vehicle ahead of the primary lead (`leadOne`) in the same lane decelerating sharply, this assist softly caps unnecessary acceleration (`+0.15` down to `-0.25 m/s²`) and adds a small following-time margin (`+0.15–0.35 s` to `T_FOLLOW`) before `leadOne` starts braking. To block stationary clutter, tracks must show continuous moving history above 15 km/h (`>= 0.4 s`), physical deceleration (`<= -1.2 m/s²`) cross-checked with velocity slope (`dv/dt <= -0.5 m/s²`), and 0.25 s debounce. It never hard-brakes on Lead-2 alone and releases immediately on gas override, turn signals, lane changes, or below 30 km/h.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| Lead-2 braking predictive assist (`Lead2PreDecelEnable`) | Off | Enables gentle acceleration capping and a small `T_FOLLOW` buffer when a confirmed in-lane Lead-2 vehicle brakes sharply. Applies immediately without restarting. |
+
 ## Driving control
 
 These 137 settings can affect driving behavior. Change one item at a time.

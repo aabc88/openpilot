@@ -749,6 +749,15 @@
           ]
         },
         {
+          "id": "EJ_LEAD2_ASSIST",
+          "ko": "앞의 앞차 선행 대응",
+          "en": "Lead-2 predictive assist",
+          "zh": "前前车预判辅助",
+          "params": [
+            "Lead2PreDecelEnable"
+          ]
+        },
+        {
           "id": "EJ_MOODLAMP",
           "ko": "무드램프",
           "en": "Mood lamp",
@@ -1003,6 +1012,24 @@
       "min": 0,
       "max": 1,
       "default": 1,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "ej",
+      "name": "Lead2PreDecelEnable",
+      "title": "앞의 앞차 감속 선행 대응 사용",
+      "descr": "전방·코너 레이더(liveTracks)에서 주행 중이던 앞의 앞차(L2)가 같은 경로에서 급감속하는 것이 확인되면, 급제동 없이 재가속을 억제하고 목표 차간시간(T_FOLLOW)을 일시적으로 +0.15~+0.35초 넓혀 미리 여유를 확보합니다. 정지 클러터는 이동 이력 필터로 제외하며 가속 페달·깜빡이 시 즉시 해제됩니다. 기본값은 꺼짐이며 저장 즉시 적용됩니다.",
+      "egroup": "ej",
+      "etitle": "Enable Lead-2 braking predictive assist",
+      "edescr": "When multi-object radar tracks (liveTracks) confirm a previously moving vehicle ahead of leadOne (L2) braking sharply along the predicted path, gently caps acceleration and temporarily adds +0.15 to +0.35 s to T_FOLLOW without hard braking. Static clutter is rejected via moving-track history, and gas or turn signals release immediately. Off by default; applies without restarting.",
+      "cgroup": "ej",
+      "ctitle": "启用前前车减速预判辅助",
+      "cdescr": "当多目标雷达(liveTracks)确认同路径上前前车(L2)由行驶转入明显减速时，不触发急刹，而是温和限制再加速并临时增加 +0.15~+0.35 秒跟车时距(T_FOLLOW)以提前留出余量。静止杂波由行驶历史过滤，踩油门或打转向灯立即解除。默认关闭，保存后立即生效。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
       "unit": 1,
       "control": "toggle",
       "risk": "high"

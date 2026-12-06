@@ -824,3 +824,17 @@ def test_declared_nonzero_min_and_zero_labels_are_well_formed(params):
       assert item['min'] == item['default'] == 0
       assert 0 < item['nonzero_min'] <= item['max']
       assert set(item['zero_label']) == {'ko', 'en', 'zh'}
+
+
+def test_ej_lead2_assist_web_defaults_match_new_device_params(settings, params):
+  by_name = {p["name"]: p for p in params}
+  entry = by_name["Lead2PreDecelEnable"]
+  assert (entry["min"], entry["max"], entry["default"], entry["unit"]) == (0, 1, 0, 1)
+  assert entry["control"] == "toggle"
+  assert entry["risk"] == "high"
+  assert all(entry[key].strip() for key in ("title", "etitle", "ctitle", "descr", "edescr", "cdescr"))
+  assert '{"Lead2PreDecelEnable", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+
+  ej = next(category for category in settings["menu"] if category["id"] == "EJ")
+  group = next(item for item in ej["groups"] if item["id"] == "EJ_LEAD2_ASSIST")
+  assert group["params"] == ["Lead2PreDecelEnable"]
