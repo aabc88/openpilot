@@ -285,3 +285,38 @@ def test_tracker_start_dist_prioritizes_curve_inside_window(reader):
   assert st2.vehicleNaviCurveSpeed > 0.0
 
 
+def test_tracker_all_roads_allows_main_curves_while_keeping_ramp_and_stub_highway_only(reader):
+  tracker = StockNaviCurveTracker(PROFILE)
+  t0 = TIME
+  frames = [
+    _seg_frame(0, path=8),
+    _pos_frame(offset=0, path=8),
+    _stub_exit_frame(180, +10),
+    _curve_frame(0x4BA, 120, 60, 540, path=8),  # main curve R = 3.8 * 29 = 110.2 m
+    _curve_frame(0x4DC, 150, 80, 491, path=9),  # sharper ramp R = 3.8 * 20 = 76.0 m
+  ]
+  reader.update([(t0, frames)], bus=0)
+
+  # Local road (road_allowed=False) with all_roads=False -> blocked
+  st_blocked = _tracker_state(v_ego=20.0, road_allowed=False, frw_info=2, right_blinker=True)
+  tracker.update(st_blocked, reader, [(t0, frames)], 0, t0, ramp_control_enabled=True, all_roads=False)
+  assert st_blocked.vehicleNaviCurveSpeed == 0.0
+  assert st_blocked.vehicleNaviJunctionType == 0
+
+  # Same local road with all_roads=True -> main curve active, but STUB junction badge & branch ramp remain highway-only
+  t1 = t0 + 100_000_000
+  st_local = _tracker_state(v_ego=20.0, road_allowed=False, frw_info=2, right_blinker=True)
+  tracker.update(st_local, reader, [(t1, [_pos_frame(offset=2, path=8)])], 0, t1, ramp_control_enabled=True, all_roads=True)
+  assert st_local.vehicleNaviCurveIsRamp is False
+  assert st_local.vehicleNaviCurveSpeed == pytest.approx(math.sqrt(1.9 * 110.2) * 3.6)
+  assert st_local.vehicleNaviJunctionType == 0
+
+  # Route recalc still clears geometry even when all_roads=True
+  t2 = t1 + 100_000_000
+  st_recalc = _tracker_state(v_ego=20.0, road_allowed=False)
+  tracker.update(st_recalc, reader, [(t2, [_pos_frame(offset=4, path=8), _seg_frame(2, path=0)])], 0, t2, all_roads=True)
+  assert st_recalc.vehicleNaviCurveSpeed == 0.0
+  assert st_recalc.vehicleNaviCurveRouteState == 2
+
+
+

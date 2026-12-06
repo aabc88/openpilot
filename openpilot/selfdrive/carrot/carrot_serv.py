@@ -203,6 +203,8 @@ class CarrotServ:
     self.school_zone_gas_override_started_at = None
     self.school_zone_suppressed = False
     self.stockNaviCurveProfileActive = False
+    self.stockNaviCurveAllRoads = True
+    self.stockNaviCurveReplaceVTurn = True
     self._stock_curve_approach = None
 
     self.carrot_navi_session_id = ""
@@ -259,6 +261,8 @@ class CarrotServ:
     self.stockNaviCurveControlEnd = min(6.0, max(0.0, float(self._get_int_param("StockNaviCurveCtrlEnd", 3))))
     self.stockNaviCurveMppEnable = self._get_bool_param("StockNaviCurveMppEnable", True)
     self.stockNaviCurveRampEnable = self._get_bool_param("StockNaviCurveRampEnable", True)
+    self.stockNaviCurveAllRoads = self._get_bool_param("StockNaviCurveAllRoads", True)
+    self.stockNaviCurveReplaceVTurn = self._get_bool_param("StockNaviCurveReplaceVTurn", True)
     self.vehicleSpeedCameraControlMode = min(3, max(0, self.params.get_int("VehicleSpeedCameraControlMode")))
     self.autoNaviSpeedSafetyFactor = float(self.params.get_int("AutoNaviSpeedSafetyFactor")) * 0.01
     self.autoNaviSpeedDecelRate = float(self.params.get_int("AutoNaviSpeedDecelRate")) * 0.01
@@ -544,11 +548,31 @@ class CarrotServ:
     speed_mps = math.sqrt(safe_ms ** 2 + 2.0 * a_req * max(0.0, remaining - d_end))
     return max(target_speed_kph, min(250.0, speed_mps * 3.6))
 
+  def _stock_navi_curve_all_roads_active(self):
+    return (self._use_stock_navi_curve_profile() and
+            bool(getattr(self, "stockNaviCurveEnable", False)) and
+            bool(getattr(self, "stockNaviCurveAllRoads", False)))
+
+  def _stock_navi_curve_replaces_vturn(self, CS):
+    if (CS is None or self.external_navigation_active or
+        not self._use_stock_navi_curve_profile() or
+        not bool(getattr(self, "stockNaviCurveEnable", False)) or
+        not bool(getattr(self, "stockNaviCurveReplaceVTurn", False))):
+      return False
+    road_allowed = (bool(getattr(CS, "vehicleNaviCurveRoadAllowed", False)) or
+                    bool(getattr(self, "stockNaviCurveAllRoads", False)))
+    if not road_allowed:
+      return False
+    mpp_enabled = bool(getattr(self, "stockNaviCurveMppEnable", True))
+    route_active = bool(getattr(CS, "vehicleNaviCurveRouteActive", False))
+    route_state = int(getattr(CS, "vehicleNaviCurveRouteState", 1 if route_active else 3))
+    return route_active or (mpp_enabled and route_state == 0)
+
   @staticmethod
-  def _vehicle_navi_curve_available(CS):
+  def _vehicle_navi_curve_available(CS, *, all_roads=False):
     if CS is None:
       return False
-    road_allowed = bool(getattr(CS, "vehicleNaviCurveRoadAllowed", False))
+    road_allowed = bool(getattr(CS, "vehicleNaviCurveRoadAllowed", False)) or bool(all_roads)
     reference_speed = float(getattr(CS, "vehicleNaviCurveSpeed", 0.0))
     curvature = float(getattr(CS, "vehicleNaviCurveCurvature", 0.0))
     route_active = bool(getattr(CS, "vehicleNaviCurveRouteActive", False))
@@ -556,7 +580,7 @@ class CarrotServ:
     return road_allowed and (route_active or route_state in (0, 1)) and reference_speed > 0.0 and abs(curvature) >= 1e-7
 
   def _vehicle_navi_curve_enabled(self, CS):
-    if self.external_navigation_active or not self._vehicle_navi_curve_available(CS):
+    if self.external_navigation_active or not self._vehicle_navi_curve_available(CS, all_roads=self._stock_navi_curve_all_roads_active()):
       return False
     use_profile = self._use_stock_navi_curve_profile()
     enabled = bool(getattr(self, "stockNaviCurveEnable", False)) if use_profile else self.vehicleNaviCurveControl
@@ -571,7 +595,7 @@ class CarrotServ:
     return route_active or (mpp_enabled and route_state == 0)
 
   def _vehicle_navi_curve_calculated_speed(self, CS, *, update_latch=True):
-    if self.external_navigation_active or not self._vehicle_navi_curve_available(CS):
+    if self.external_navigation_active or not self._vehicle_navi_curve_available(CS, all_roads=self._stock_navi_curve_all_roads_active()):
       if update_latch:
         self._stock_curve_approach = None
       return 0.0
@@ -1694,7 +1718,7 @@ class CarrotServ:
       (vehicle_school_zone_speed, "school"),
       (limit_speed, "road"),
     ]
-    if self.turnSpeedControlMode in [1,2]:
+    if self.turnSpeedControlMode in [1,2] and not self._stock_navi_curve_replaces_vturn(CS):
       speed_n_sources.append((max(abs(vturn_speed), self.autoCurveSpeedLowerLimit), "vturn"))
 
     route_speed = max(route_speed * self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit)

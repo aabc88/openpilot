@@ -624,3 +624,92 @@ def test_stock_navi_curve_cturn_source_and_cluster_blue_render():
   assert ("cturn" if serv._use_stock_navi_curve_profile() else "hda_curve") == "hda_curve"
 
 
+def test_stock_navi_curve_all_roads_and_vturn_replacement_with_safe_fallback():
+  serv = _make_serv(1)
+  serv.vehicleNaviCurveControl = False
+  serv.external_navigation_active = False
+  serv.autoCurveSpeedLowerLimit = 30
+  serv.turnSpeedControlMode = 1
+  serv.stockNaviCurveProfileActive = True
+  serv.stockNaviCurveEnable = True
+  serv.stockNaviCurveStartDist = 200.0
+  serv.stockNaviCurveSpeedFactor = 1.0
+  serv.stockNaviCurveDecelRate = 1.2
+  serv.stockNaviCurveControlEnd = 3.0
+  serv.stockNaviCurveMppEnable = True
+  serv.stockNaviCurveRampEnable = True
+  serv.stockNaviCurveAllRoads = True
+  serv.stockNaviCurveReplaceVTurn = True
+  serv._stock_curve_approach = None
+
+  CS = _serv_cs(v_ego=20.0)  # 72 kph on local/arterial road (LinkClass=0 or 5 -> RoadAllowed=False)
+  CS.vehicleNaviCurveRoadAllowed = False
+  CS.vehicleNaviCurveRouteState = 0
+  CS.vehicleNaviCurveRouteActive = False
+  CS.vehicleNaviCurveDistance = 150.0
+  CS.vehicleNaviCurveSpeed = 52.0
+  CS.vehicleNaviCurveCurvature = 1.0 / 110.2
+  CS.vehicleNaviCurveIsRamp = False
+
+  # 1. All-roads ON on local road -> cTurn smoothly ramps from entry speed (72 kph) down toward 52 kph & replaces vTurn
+  spd_entry = serv._vehicle_navi_curve_speed(CS)
+  assert spd_entry == pytest.approx(72.0, abs=0.5)
+  CS.vehicleNaviCurveDistance = 125.0
+  spd = serv._vehicle_navi_curve_speed(CS)
+  assert 52.0 < spd < 72.0
+  assert serv._vehicle_navi_curve_display_speed(CS) == pytest.approx(spd)
+  assert serv._stock_navi_curve_replaces_vturn(CS) is True
+
+  # 2. All-roads OFF on local road -> cTurn blocked and vTurn automatically resumes
+  serv.stockNaviCurveAllRoads = False
+  assert serv._vehicle_navi_curve_speed(CS) == 250.0
+  assert serv._vehicle_navi_curve_display_speed(CS) == 0.0
+  assert serv._stock_navi_curve_replaces_vturn(CS) is False
+  # On highway (RoadAllowed=True), cTurn still replaces vTurn even when AllRoads=False
+  CS.vehicleNaviCurveRoadAllowed = True
+  assert serv._stock_navi_curve_replaces_vturn(CS) is True
+  CS.vehicleNaviCurveRoadAllowed = False
+  serv.stockNaviCurveAllRoads = True
+
+  # 3. Safe fallbacks to vTurn when stock navi cannot cover the road/route
+  # 3a. Route recalc / unavailable (route_state 2 or 3)
+  CS.vehicleNaviCurveRouteState = 2
+  assert serv._stock_navi_curve_replaces_vturn(CS) is False
+  CS.vehicleNaviCurveRouteState = 3
+  assert serv._stock_navi_curve_replaces_vturn(CS) is False
+  CS.vehicleNaviCurveRouteState = 0
+
+  # 3b. MPP disabled while without destination
+  serv.stockNaviCurveMppEnable = False
+  assert serv._stock_navi_curve_replaces_vturn(CS) is False
+  CS.vehicleNaviCurveRouteState = 1
+  CS.vehicleNaviCurveRouteActive = True
+  assert serv._stock_navi_curve_replaces_vturn(CS) is True
+  serv.stockNaviCurveMppEnable = True
+
+  # 3c. External navigation active -> yields to external nav & vTurn
+  serv.external_navigation_active = True
+  assert serv._stock_navi_curve_replaces_vturn(CS) is False
+  assert serv._vehicle_navi_curve_speed(CS) == 250.0
+  serv.external_navigation_active = False
+
+  # 3d. ReplaceVTurn toggle OFF -> both cTurn and vTurn may coexist
+  serv.stockNaviCurveReplaceVTurn = False
+  assert serv._stock_navi_curve_replaces_vturn(CS) is False
+  CS.vehicleNaviCurveDistance = 0.0  # inside curve span
+  assert serv._vehicle_navi_curve_speed(CS) == pytest.approx(52.0)
+  serv.stockNaviCurveReplaceVTurn = True
+
+  # 3e. Master toggle OFF -> no local-road preview and vTurn stays active
+  serv.stockNaviCurveEnable = False
+  assert serv._stock_navi_curve_replaces_vturn(CS) is False
+  assert serv._vehicle_navi_curve_display_speed(CS) == 0.0
+  serv.stockNaviCurveEnable = True
+
+  # 3f. Non-profile vehicle ignores all StockNaviCurve* switches
+  serv.stockNaviCurveProfileActive = False
+  assert serv._stock_navi_curve_replaces_vturn(CS) is False
+  assert serv._vehicle_navi_curve_speed(CS) == 250.0
+
+
+

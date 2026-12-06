@@ -244,7 +244,7 @@ class StockNaviCurveTracker:
   def update(self, state, curves: StockNaviCurves, batches, bus: int, now_ns: int, *,
              ramp_control_enabled: bool = True, speed_factor: float = 1.0,
              lower_limit: float = 30.0, decel_rate: float = 1.2, ctrl_end: float = 3.0,
-             start_dist: float = 0.0) -> None:
+             start_dist: float = 0.0, all_roads: bool = False) -> None:
     motion_ok = self.prepare_motion(now_ns, state)
     self._update_context_frames(batches, bus, now_ns)
     self.finish_update(
@@ -255,12 +255,13 @@ class StockNaviCurveTracker:
       decel_rate=decel_rate,
       ctrl_end=ctrl_end,
       start_dist=start_dist,
+      all_roads=all_roads,
     )
 
   def finish_update(self, state, curves: StockNaviCurves, now_ns: int, motion_ok: bool, *,
                     ramp_control_enabled: bool = True, speed_factor: float = 1.0,
                     lower_limit: float = 30.0, decel_rate: float = 1.2, ctrl_end: float = 3.0,
-                    start_dist: float = 0.0) -> None:
+                    start_dist: float = 0.0, all_roads: bool = False) -> None:
     profile = self.profile
 
     # Resolve route state: sparse segment profiles keep authority while the position heartbeat is fresh.
@@ -339,35 +340,36 @@ class StockNaviCurveTracker:
     if self._exits and any(e["end"] < odo or not 0 <= now_ns - e["ns"] <= timeout for e in self._exits):
       self._exits = [e for e in self._exits if e["end"] >= odo and 0 <= now_ns - e["ns"] <= timeout]
 
-    road_allowed = bool(getattr(state, "vehicleNaviCurveRoadAllowed", False))
-    if not road_allowed or route_state not in (0, 1):
+    highway_road_allowed = bool(getattr(state, "vehicleNaviCurveRoadAllowed", False))
+    if not (highway_road_allowed or all_roads) or route_state not in (0, 1):
       return
 
-    # Supply nearby STUB exit direction across sparse segment intervals when CarState lacks a directional exit.
-    nearby_exits = [e for e in self._exits if e["start"] - odo <= EXIT_LOOKAHEAD_M] if self._exits else None
-    if nearby_exits and (int(getattr(state, "vehicleNaviJunctionType", 0)) == 0 or
-                         (int(getattr(state, "vehicleNaviJunctionType", 0)) == 1 and int(getattr(state, "vehicleNaviJunctionSide", 0)) == 0)):
-      best_exit = min(nearby_exits, key=lambda e: max(0.0, e["start"] - odo))
-      state.vehicleNaviJunctionType = 1
-      state.vehicleNaviJunctionSide = int(best_exit["side"])
-      state.vehicleNaviJunctionDistance = max(0.0, best_exit["start"] - odo)
-
+    # Supply nearby STUB exit direction and branch-ramp arming only on highway/IC-JC roads.
     ramp_armed = False
-    if self._ramp_curves and ramp_control_enabled:
-      left_blinker = bool(getattr(state, "leftBlinker", False))
-      right_blinker = bool(getattr(state, "rightBlinker", False))
-      if left_blinker != right_blinker:
-        frw_info = int(getattr(state, "vehicleNaviFrwInfo", 0))
-        if frw_info in RAMP_FRWINFO_VALUES:
-          blinker_side = 1 if left_blinker else 2
-          expected_exit_side = 0
-          if (int(getattr(state, "vehicleNaviJunctionType", 0)) == 1 and
-              float(getattr(state, "vehicleNaviJunctionDistance", EXIT_LOOKAHEAD_M + 1.0)) <= EXIT_LOOKAHEAD_M and
-              int(getattr(state, "vehicleNaviJunctionSide", 0)) in (1, 2)):
-            expected_exit_side = int(state.vehicleNaviJunctionSide)
-          elif nearby_exits:
-            expected_exit_side = int(next((e["side"] for e in nearby_exits if e["side"] in (1, 2)), 0))
-          ramp_armed = expected_exit_side in (1, 2) and blinker_side == expected_exit_side
+    if highway_road_allowed:
+      nearby_exits = [e for e in self._exits if e["start"] - odo <= EXIT_LOOKAHEAD_M] if self._exits else None
+      if nearby_exits and (int(getattr(state, "vehicleNaviJunctionType", 0)) == 0 or
+                           (int(getattr(state, "vehicleNaviJunctionType", 0)) == 1 and int(getattr(state, "vehicleNaviJunctionSide", 0)) == 0)):
+        best_exit = min(nearby_exits, key=lambda e: max(0.0, e["start"] - odo))
+        state.vehicleNaviJunctionType = 1
+        state.vehicleNaviJunctionSide = int(best_exit["side"])
+        state.vehicleNaviJunctionDistance = max(0.0, best_exit["start"] - odo)
+
+      if self._ramp_curves and ramp_control_enabled:
+        left_blinker = bool(getattr(state, "leftBlinker", False))
+        right_blinker = bool(getattr(state, "rightBlinker", False))
+        if left_blinker != right_blinker:
+          frw_info = int(getattr(state, "vehicleNaviFrwInfo", 0))
+          if frw_info in RAMP_FRWINFO_VALUES:
+            blinker_side = 1 if left_blinker else 2
+            expected_exit_side = 0
+            if (int(getattr(state, "vehicleNaviJunctionType", 0)) == 1 and
+                float(getattr(state, "vehicleNaviJunctionDistance", EXIT_LOOKAHEAD_M + 1.0)) <= EXIT_LOOKAHEAD_M and
+                int(getattr(state, "vehicleNaviJunctionSide", 0)) in (1, 2)):
+              expected_exit_side = int(state.vehicleNaviJunctionSide)
+            elif nearby_exits:
+              expected_exit_side = int(next((e["side"] for e in nearby_exits if e["side"] in (1, 2)), 0))
+            ramp_armed = expected_exit_side in (1, 2) and blinker_side == expected_exit_side
 
     if not self._main_curves and not ramp_armed:
       return

@@ -150,7 +150,7 @@ When you first enable the clamp, it uses the defaults registered for the current
 
 ### ej > Stock navi curve deceleration
 
-Enables and tunes profile-calibrated stock-navigation curve pre-deceleration on vehicles with a `navi_curves` entry in `STOCK_CAN_PROFILES` (such as K8 Hybrid PE). It operates only when external navigation is disconnected and holds the target speed across the full curve span (`[start, start + span]`). Vehicles without a registered `navi_curves` profile ignore this group and keep the existing `VehicleNaviCurveControl` settings under `Driving control > Speed and deceleration > Curves and turns`.
+Enables and tunes profile-calibrated stock-navigation curve pre-deceleration (`cTurn`) on vehicles with a `navi_curves` entry in `STOCK_CAN_PROFILES` (such as K8 Hybrid PE). It operates only when external navigation is disconnected and holds the target speed across the full curve span (`[start, start + span]`). By default, main-path curves are allowed on all roads (`StockNaviCurveAllRoads`) and replace vision curve slowing (`vturn`) whenever the stock-navigation road and route are valid (`StockNaviCurveReplaceVTurn`), automatically falling back to `vturn` on route reset/loss or external navigation. Vehicles without a registered `navi_curves` profile ignore this group and keep the existing `VehicleNaviCurveControl` settings under `Driving control > Speed and deceleration > Curves and turns`.
 
 | Setting | Default | Behavior |
 |---|---|---|
@@ -161,6 +161,8 @@ Enables and tunes profile-calibrated stock-navigation curve pre-deceleration on 
 | Deceleration completion lead time (`StockNaviCurveCtrlEnd`) | 3 s | Adjust from 0 to 6 s before curve entry for finishing deceleration to the target speed. |
 | Include predicted path without destination (`StockNaviCurveMppEnable`) | On | Allows curve slowing on the predicted path without a destination (MPP). Off restricts control to an active guided route. |
 | Exit ramp pre-deceleration (`StockNaviCurveRampEnable`) | On | Allows branch exit-ramp curves (such as `0x4DC`) when a nearby exit and a single matching turn signal are confirmed. Off uses main-path curves only. |
+| Allow curve deceleration on all roads (`StockNaviCurveAllRoads`) | On | Allows main-path `cTurn` deceleration on arterials and local roads in addition to highways and IC/JC ramps. Off restricts control to highways and ramps. Exit-ramp arming and junction badges remain highway-only. |
+| Replace vision vTurn with stock-navi cTurn (`StockNaviCurveReplaceVTurn`) | On | Suppresses vision curve slowing (`vturn`) when stock-navi curve control is enabled and the current road and route are valid. Automatically falls back to `vturn` on route reset/loss, external navigation, or disallowed roads. |
 
 ## Driving control
 

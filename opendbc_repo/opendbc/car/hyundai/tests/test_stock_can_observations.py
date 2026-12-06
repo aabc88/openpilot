@@ -161,3 +161,46 @@ def test_cached_lane_geometry_and_navi_curves_reuse_and_expiry(monkeypatch):
   assert not ci.update([(t0 + curve_age + 1, [])]).stockNaviCurves
 
 
+def test_k8_pe_all_roads_curve_tracking_respects_ej_params_without_affecting_1st_gen(monkeypatch):
+  pe = vehicle_interface(monkeypatch, CAR.KIA_K8_HEV_PE, hda2=False)
+  gen1 = vehicle_interface(monkeypatch, CAR.KIA_K8_HEV_1ST_GEN, hda2=False)
+  param_values = {"StockNaviCurveEnable": "1", "StockNaviCurveAllRoads": "1"}
+  for ci in (pe, gen1):
+    ci.CS.controls_ready_count = 122
+    ci.CS.op_params.get.side_effect = lambda key, default=None: param_values.get(key, default)
+    for cp in ci.can_parsers.values():
+      if cp is not None:
+        cp.controls_ready = True
+  packer = CANPacker(pe.can_parsers[Bus.pt].dbc_name)
+  bus = pe.can_parsers[Bus.pt].bus
+  seg_raw = (8 << 13) | (0 << 22)  # MPP
+  seg_vals = {f"BYTE_{i + 1}": (seg_raw >> (i * 8)) & 0xFF for i in range(8)}
+
+  def gear(cnt):
+    return packer.make_can_msg("GEAR_SHIFTER", bus, {"GEAR": 4, "COUNTER": cnt % 16})
+
+  hda_local = packer.make_can_msg("HDA_INFO_4A3", bus, {"LinkClass": 5, "Frwinfo": 0})
+  seg_msg = packer.make_can_msg("NEW_MSG_4B9", bus, seg_vals)
+  pos_msg = (0x4B4, (8 << 13).to_bytes(8, "little"), bus)
+  curve_bits = 120 | (8 << 13) | (30 << 23) | (540 << 33) | (1 << 53)  # R = 3.8 * 29 = 110.2 m
+  curve_msg = (0x4BA, curve_bits.to_bytes(8, "little"), bus)
+  t0 = 10_000_000_000
+
+  pe.update([(t0 - 10_000_000, [gear(0), hda_local, pos_msg])])
+  gen1.update([(t0 - 10_000_000, [gear(0), hda_local, pos_msg])])
+  pe_s0 = pe.update([(t0, [gear(1), hda_local, seg_msg, pos_msg, curve_msg])])
+  gen1_s0 = gen1.update([(t0, [gear(1), hda_local, seg_msg, pos_msg, curve_msg])])
+
+  assert pe_s0.vehicleNaviCurveRoadAllowed is False
+  assert pe_s0.vehicleNaviCurveSpeed == pytest.approx((1.9 * 110.2) ** 0.5 * 3.6)
+  assert gen1_s0.vehicleNaviCurveRoadAllowed is False
+  assert gen1_s0.vehicleNaviCurveSpeed == 0.0
+
+  # Turning StockNaviCurveAllRoads OFF restricts PE back to highway/IC-JC after param refresh.
+  param_values["StockNaviCurveAllRoads"] = "0"
+  t1 = t0 + 1_100_000_000
+  pe_s1 = pe.update([(t1, [gear(2), hda_local, pos_msg])])
+  assert pe_s1.vehicleNaviCurveSpeed == 0.0
+
+
+

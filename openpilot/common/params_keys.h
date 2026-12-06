@@ -405,6 +405,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"StockNaviCurveCtrlEnd", {PERSISTENT, INT, "3"}},
     {"StockNaviCurveMppEnable", {PERSISTENT, BOOL, "1"}},
     {"StockNaviCurveRampEnable", {PERSISTENT, BOOL, "1"}},
+    {"StockNaviCurveAllRoads", {PERSISTENT, BOOL, "1"}},
+    {"StockNaviCurveReplaceVTurn", {PERSISTENT, BOOL, "1"}},
 
     {"LateralTorqueCustom", {PERSISTENT, INT, "0"}},
     {"LateralTorqueAccelFactor", {PERSISTENT, INT, "2500"}},

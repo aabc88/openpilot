@@ -37,7 +37,7 @@ class StockCanObservations:
     self._params_checked = False
     self._curve_params = None
     self._curve_params_ns = 0
-    self._cached_curve_cfg = (True, 1.0, 30.0, 1.2, 3.0, 0.0)
+    self._cached_curve_cfg = (True, 1.0, 30.0, 1.2, 3.0, 0.0, False)
     self.passive_parsers: dict[tuple[int, str], CANParser] = {}
 
     def shared_input(physical_bus, message):
@@ -116,7 +116,7 @@ class StockCanObservations:
         self._curve_params = None
     return self._curve_params
 
-  def _curve_control_cfg(self, now_ns: int) -> tuple[bool, float, float, float, float, float]:
+  def _curve_control_cfg(self, now_ns: int) -> tuple[bool, float, float, float, float, float, bool]:
     if self._curve_params_ns > 0 and 0 <= now_ns - self._curve_params_ns < CURVE_PARAMS_REFRESH_NS:
       return self._cached_curve_cfg
 
@@ -127,12 +127,15 @@ class StockCanObservations:
     decel = float(getattr(cs, "vehicleNaviCurveDecelRate", 1.2))
     ctrl_end = float(getattr(cs, "vehicleNaviCurveControlEnd", 3.0))
     start_dist = 0.0
+    all_roads = False
 
     params = self._resolve_curve_params()
     if params is None:
-      return ramp, factor, lower, decel, ctrl_end, start_dist
+      return ramp, factor, lower, decel, ctrl_end, start_dist, all_roads
     self._curve_params_ns = now_ns
     try:
+      enabled = _read_raw_bool(params, "StockNaviCurveEnable", False)
+      all_roads = enabled and _read_raw_bool(params, "StockNaviCurveAllRoads", True)
       ramp = _read_raw_bool(params, "StockNaviCurveRampEnable", ramp)
       raw_factor = _read_raw_int(params, "StockNaviCurveSpeedFactor", 0)
       if raw_factor > 0:
@@ -150,7 +153,7 @@ class StockCanObservations:
       start_dist = 0.0 if raw_start <= 0 else float(min(500, max(50, raw_start)))
     except Exception:
       pass
-    self._cached_curve_cfg = (ramp, factor, lower, decel, ctrl_end, start_dist)
+    self._cached_curve_cfg = (ramp, factor, lower, decel, ctrl_end, start_dist, all_roads)
     return self._cached_curve_cfg
 
   def publish(self, state, can_packets):
@@ -211,7 +214,7 @@ class StockCanObservations:
             self._curves_cache_min_ns = 0
             self._curves_cache_max_ns = -1
       if tracker is not None:
-        ramp, factor, lower, decel, ctrl_end, start_dist = self._curve_control_cfg(now)
+        ramp, factor, lower, decel, ctrl_end, start_dist, all_roads = self._curve_control_cfg(now)
         tracker.finish_update(
           state, curves, now, motion_ok,
           ramp_control_enabled=ramp,
@@ -220,4 +223,5 @@ class StockCanObservations:
           decel_rate=decel,
           ctrl_end=ctrl_end,
           start_dist=start_dist,
+          all_roads=all_roads,
         )

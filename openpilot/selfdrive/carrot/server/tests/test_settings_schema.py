@@ -78,6 +78,8 @@ def test_ej_navi_curve_web_defaults_match_new_device_params(settings):
     "StockNaviCurveCtrlEnd": ("INT", 0, 6, 1, 3),
     "StockNaviCurveMppEnable": ("BOOL", 0, 1, 1, 1),
     "StockNaviCurveRampEnable": ("BOOL", 0, 1, 1, 1),
+    "StockNaviCurveAllRoads": ("BOOL", 0, 1, 1, 1),
+    "StockNaviCurveReplaceVTurn": ("BOOL", 0, 1, 1, 1),
   }
   assert group["sections"][0]["items"] == list(expected)
   keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
@@ -87,6 +89,7 @@ def test_ej_navi_curve_web_defaults_match_new_device_params(settings):
     assert f'{{"{name}", {{PERSISTENT, {kind}, "{default}"}}}}' in keys
   assert all(by_name[name]["control"] == "toggle" for name in (
     "StockNaviCurveEnable", "StockNaviCurveMppEnable", "StockNaviCurveRampEnable",
+    "StockNaviCurveAllRoads", "StockNaviCurveReplaceVTurn",
   ))
   start_dist = by_name["StockNaviCurveStartDist"]
   assert start_dist["display_unit"] == "distanceM"
@@ -96,7 +99,9 @@ def test_ej_navi_curve_web_defaults_match_new_device_params(settings):
     assert clamp_numeric(raw, start_dist) == clamped
   assert by_name["StockNaviCurveSpeedFactor"]["display_unit"] == "percent"
   assert by_name["StockNaviCurveCtrlEnd"]["display_unit"] == "timeSec"
-  assert all(by_name[name]["risk"] == "high" for name in ("StockNaviCurveEnable", "StockNaviCurveStartDist"))
+  assert all(by_name[name]["risk"] == "high" for name in (
+    "StockNaviCurveEnable", "StockNaviCurveStartDist", "StockNaviCurveAllRoads", "StockNaviCurveReplaceVTurn",
+  ))
 
 
 def test_tesla_switches_have_a_dedicated_browser_group(settings):
