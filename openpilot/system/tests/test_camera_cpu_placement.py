@@ -51,7 +51,7 @@ def test_ui_updates_onroad_policy_even_without_a_render(big_ui, device_type):
   def scheduler(core, *, enabled, include_little, extra_onroad_cores):
     assert core == 6 and enabled
     assert include_little == (device_type in ('tici', 'tizi'))
-    assert extra_onroad_cores == ((7,) if device_type in ('tici', 'tizi') else ())
+    assert extra_onroad_cores == (7,)
     return SimpleNamespace(update=lambda onroad, **kw: calls.append(onroad))
   main = load_function("openpilot/selfdrive/ui/ui.py", "main", {
     "TICI": True, "BIG_UI": big_ui, "DisplayScheduler": scheduler,
@@ -69,14 +69,14 @@ def test_ui_updates_onroad_policy_even_without_a_render(big_ui, device_type):
 
 
 def test_camera_isolated_from_card_and_planner_without_priority_changes():
-  # Separate card/radard and planner/radarcan; share camera with short controls.
+  # Dedicate core5 to card, group radarcan/radard/planner on core4, and share camera with short controls.
   placements = {
     "openpilot/selfdrive/car/card.py": (5, "Priority.CTRL_HIGH"),
     "openpilot/selfdrive/controls/controlsd.py": (6, "Priority.CTRL_HIGH"),
     "openpilot/selfdrive/selfdrived/selfdrived.py": (6, "Priority.CTRL_HIGH"),
     "openpilot/selfdrive/controls/plannerd.py": (4, "Priority.CTRL_LOW"),
     "openpilot/selfdrive/carrot/radar/radarcan.py": (4, "Priority.CTRL_LOW"),
-    "openpilot/selfdrive/carrot/radar/radard_dpath.py": (5, "Priority.CTRL_LOW"),
+    "openpilot/selfdrive/carrot/radar/radard_dpath.py": (4, "Priority.CTRL_LOW"),
     "openpilot/selfdrive/modeld/modeld.py": (7, "54"),
   }
   for path, (core, priority) in placements.items():

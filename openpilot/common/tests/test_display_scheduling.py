@@ -142,3 +142,17 @@ def test_c3_checks_each_big_core_independently(fake_scheduler, monkeypatch, onli
   assert all(w == {'aff': {0, 1, 2, 3} | online, 'nice': 19, 'policy': 0} for w in f.workers.values())
   f.scheduler.update(False)
   assert all(w == {'aff': {0, 1, 2, 3}, 'nice': 0, 'policy': 0} for w in f.workers.values())
+
+
+@pytest.mark.parametrize('online', [{6}, {7}, {6, 7}, set()])
+def test_c4_big_core_pair_checks_each_core_independently(fake_scheduler, monkeypatch, online):
+  f = fake_scheduler
+  f.scheduler.include_little = False
+  f.scheduler.extra_onroad_cores = (7,)
+  monkeypatch.setattr(ds, 'core_online', lambda core: core in online)
+  f.scheduler.update(True)
+  expected_aff = online or {0, 1, 2, 3}
+  expected_nice = 19 if online else 0
+  assert all(w == {'aff': expected_aff, 'nice': expected_nice, 'policy': 0} for w in f.workers.values())
+  f.scheduler.update(False)
+  assert all(w == {'aff': {0, 1, 2, 3}, 'nice': 0, 'policy': 0} for w in f.workers.values())

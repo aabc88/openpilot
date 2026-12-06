@@ -1,4 +1,4 @@
-"""UI normal-scheduler contract; C3 shares little/core6/core7, C4 retains core6."""
+"""UI normal-scheduler contract; C3 shares little/core6/core7, C4 shares core6/core7."""
 import ast
 import os
 import sys

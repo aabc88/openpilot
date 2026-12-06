@@ -166,7 +166,9 @@ class DPathRadarD:
 
 
 def main() -> None:
-  config_realtime_process(5, Priority.CTRL_LOW)
+  # Run on core4/FIFO51 with radarcan and plannerd so core5 stays dedicated to
+  # FIFO53 card and cannot starve 20 Hz radarState under heavy CAN/radar loads.
+  config_realtime_process(4, Priority.CTRL_LOW)
 
   cloudlog.info("dPath radard is waiting for CarParams")
   CP = messaging.log_from_bytes(

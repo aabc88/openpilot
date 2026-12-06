@@ -627,7 +627,7 @@ class Car:
       t.join()
     
 def main():
-  # Share core5 with lower-priority radard, leaving isolated core6 for camera work.
+  # Dedicate core5 to FIFO53 card, leaving core4 for radar/planner and core6 for camera/controls.
   config_realtime_process(5, Priority.CTRL_HIGH)
   car = Car()
   car.card_thread()

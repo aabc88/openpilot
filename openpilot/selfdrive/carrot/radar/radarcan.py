@@ -35,8 +35,8 @@ def _rebuild_radar_interface(radar_interface, CP, previous=None):
 
 
 def main():
-  # Share core4/FIFO51 with planner. Card/radard use core5; short control/state
-  # work shares core6 with camera; model/DM remain on core7.
+  # Share core4/FIFO51 with radard and plannerd so card runs solo on core5;
+  # short control/state work shares core6 with camera; model/DM remain on core7.
   config_realtime_process(4, Priority.CTRL_LOW)
   poller = messaging.Poller()
   can_sock = messaging.sub_sock('can', poller=poller, conflate=False)
