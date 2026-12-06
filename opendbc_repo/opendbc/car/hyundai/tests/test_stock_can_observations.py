@@ -137,3 +137,27 @@ def test_k8_pe_curve_tracker_integrates_through_car_interface_without_affecting_
   assert pe_si.vehicleNaviCurveRouteState == 1 and pe_si.vehicleNaviCurveSpeed > 0.0
   assert gen1_si.vehicleNaviCurveRouteState == 3 and gen1_si.vehicleNaviCurveSpeed == 0.0
 
+
+def test_cached_lane_geometry_and_navi_curves_reuse_and_expiry(monkeypatch):
+  ci = vehicle_interface(monkeypatch, CAR.KIA_K8_HEV_PE, hda2=False)
+  t0 = 10_000_000_000
+  lanes = (0x1B5, bytes.fromhex("9c7dc5a3c08f0000cb18ebc423318800bd192bcb000000000000000000000000"), 0)
+  curve = (0x4BA, bytes.fromhex("0d07f92f8c042060"), 0)
+  s0 = ci.update([(t0, [lanes, curve])])
+  # Subsequent frames with no new CAN frames must reuse cached readers identically until max_age_ns.
+  s1 = ci.update([(t0 + 50_000_000, [])])
+  assert s1.stockLaneGeometry.receivedMonoTime == t0
+  assert s1.stockLaneGeometry.leftPositionM == pytest.approx(s0.stockLaneGeometry.leftPositionM)
+  assert s1.stockLaneGeometry.rightPositionM == pytest.approx(s0.stockLaneGeometry.rightPositionM)
+  assert [(c.sourceCanId, c.offsetAtRxM) for c in s1.stockNaviCurves] == [(0x4BA, 1805)]
+  # Backwards timestamp must not leak cached stale/future values.
+  s_back = ci.update([(t0 - 1, [])])
+  assert s_back.stockLaneGeometry.receivedMonoTime == 0
+  assert not s_back.stockNaviCurves
+  # Expiry past max_age_ns must clear both cached outputs.
+  lane_age = STOCK_CAN_PROFILES[CAR.KIA_K8_HEV_PE].lane_geometry.max_age_ns
+  curve_age = STOCK_CAN_PROFILES[CAR.KIA_K8_HEV_PE].navi_curves.max_age_ns
+  assert ci.update([(t0 + lane_age + 1, [])]).stockLaneGeometry.receivedMonoTime == 0
+  assert not ci.update([(t0 + curve_age + 1, [])]).stockNaviCurves
+
+

@@ -89,6 +89,20 @@ class StockCanObservations:
       source = shared_input(bus, geometry.message) or parsers[Bus.pt]
       self.lane_geometry = StockLaneGeometry(geometry, source.dbc_name, bus)
 
+    # Precompute a single address filter so publish() scans each 100 Hz CAN batch once instead of 3 times.
+    self._lane_addr = self.lane_geometry.address if self.lane_geometry is not None else -1
+    self._curve_addrs = self.curves.addresses if self.curves is not None else frozenset()
+    self._tracker_addrs = self.curve_tracker.context_addresses if self.curve_tracker is not None else frozenset()
+    self._navi_bus = self.navi_bus if self.curves is not None else -1
+    watch = set(self._curve_addrs) | set(self._tracker_addrs)
+    if self._lane_addr >= 0:
+      watch.add(self._lane_addr)
+    self._watch_addrs = frozenset(watch)
+    self._curves_cache_ver = -1
+    self._curves_cache_min_ns = 0
+    self._curves_cache_max_ns = -1
+    self._curves_cache_reader = None
+
   def _resolve_curve_params(self):
     op_params = getattr(self.car_state, "op_params", None)
     if op_params is not None:
@@ -103,6 +117,9 @@ class StockCanObservations:
     return self._curve_params
 
   def _curve_control_cfg(self, now_ns: int) -> tuple[bool, float, float, float, float, float]:
+    if self._curve_params_ns > 0 and 0 <= now_ns - self._curve_params_ns < CURVE_PARAMS_REFRESH_NS:
+      return self._cached_curve_cfg
+
     cs = self.car_state
     ramp = bool(getattr(cs, "vehicleNaviRampCurveControl", True))
     factor = float(getattr(cs, "vehicleNaviCurveSpeedFactor", 1.0))
@@ -114,8 +131,6 @@ class StockCanObservations:
     params = self._resolve_curve_params()
     if params is None:
       return ramp, factor, lower, decel, ctrl_end, start_dist
-    if self._curve_params_ns > 0 and 0 <= now_ns - self._curve_params_ns < CURVE_PARAMS_REFRESH_NS:
-      return self._cached_curve_cfg
     self._curve_params_ns = now_ns
     try:
       ramp = _read_raw_bool(params, "StockNaviCurveRampEnable", ramp)
@@ -142,21 +157,63 @@ class StockCanObservations:
     # panda_runner supplies one unwrapped batch; card supplies a list of batches.
     batches = can_packets if isinstance(can_packets[0], (tuple, list)) else [can_packets]
     now = batches[-1][0]
-    for parser in self.passive_parsers.values():
-      parser.update(batches)
+    if self.passive_parsers:
+      for parser in self.passive_parsers.values():
+        parser.update(batches)
+
+    tracker = self.curve_tracker
+    motion_ok = tracker.prepare_motion(now, state) if tracker is not None else False
+
+    watch = self._watch_addrs
+    if watch:
+      lane = self.lane_geometry
+      lane_addr = self._lane_addr
+      curves = self.curves
+      curve_addrs = self._curve_addrs
+      tracker_addrs = self._tracker_addrs
+      navi_bus = self._navi_bus
+      for stamp, frames in batches:
+        for addr, data, src in frames:
+          if addr not in watch:
+            continue
+          if lane is not None and addr == lane_addr:
+            lane.ingest_packet(stamp, addr, data, src, now)
+          if curves is not None and addr in curve_addrs:
+            curves.ingest_packet(stamp, addr, data, src, navi_bus)
+          if tracker is not None and addr in tracker_addrs:
+            tracker.ingest_context_packet(stamp, addr, data, src, navi_bus, now)
+
     if self.lane_geometry is not None:
-      self.lane_geometry.publish(state, batches, now)
+      self.lane_geometry.publish_state(state, now)
     if self.icons is not None:
       self.icons.publish(state, self.icon_parser, now)
     if self.curves is not None:
-      self.curves.update(batches, self.navi_bus)
-      samples = self.curves.samples(now)
-      if samples:
-        state.stockNaviCurves = samples
-      if self.curve_tracker is not None:
+      curves = self.curves
+      if (curves._version == self._curves_cache_ver and
+          self._curves_cache_min_ns <= now <= self._curves_cache_max_ns):
+        if self._curves_cache_reader is not None:
+          state.stockNaviCurves = self._curves_cache_reader
+      else:
+        samples = curves.samples(now)
+        self._curves_cache_ver = curves._version
+        if samples:
+          state.stockNaviCurves = samples
+          self._curves_cache_reader = state.as_reader().stockNaviCurves if hasattr(state, "as_reader") else None
+          # Valid until either time goes before the newest sample or the oldest sample expires.
+          self._curves_cache_min_ns = max(s["receivedMonoTime"] for s in samples)
+          self._curves_cache_max_ns = min(s["receivedMonoTime"] for s in samples) + curves.profile.max_age_ns
+        else:
+          self._curves_cache_reader = None
+          if not curves.latest:
+            self._curves_cache_min_ns = 0
+            self._curves_cache_max_ns = 1 << 62
+          else:
+            self._curves_cache_min_ns = 0
+            self._curves_cache_max_ns = -1
+      if tracker is not None:
         ramp, factor, lower, decel, ctrl_end, start_dist = self._curve_control_cfg(now)
-        self.curve_tracker.update(
-          state, self.curves, batches, self.navi_bus, now,
+        tracker.finish_update(
+          state, curves, now, motion_ok,
           ramp_control_enabled=ramp,
           speed_factor=factor,
           lower_limit=lower,

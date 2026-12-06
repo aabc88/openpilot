@@ -600,3 +600,73 @@ def test_active_kick_stops_on_invalid_stock_contract(output, counter, corrupt):
   gate.owner.renewed = 10.02
   gate.observe_driver([(10_020_000_000, [packet]), lever_frame(0, 10.02)], NS(canValid=True), 10.02)
   assert not gate.update(True, 10.02)
+
+
+def test_held_owner_renews_at_10hz_and_releases_immediately_when_disabled(output):
+  gate, values = output
+  acquires = []
+  orig_acquire = gate.owner.acquire
+  def track(ready):
+    acquires.append(ready)
+    return orig_acquire(ready)
+  gate.owner.acquire = track
+  gate.update(True, 10.0)
+  for i in range(1, 10):
+    gate.update(True, 10.0 + i * 0.01)
+  assert acquires == [True]
+  gate.update(True, 10.10)
+  assert acquires == [True, True]
+  values['CanfdBlinkerKick'] = False
+  gate.update(True, 10.11)
+  assert acquires == [True, True, False] and not gate.owner.held
+
+
+def test_worker_poll_is_rate_limited_without_delaying_toggle_close(source_output):
+  gate, values, record, _, cs = source_output
+  polls = []
+  gate.request(cs, 10.0, True, True)
+  gate.worker.process.poll = lambda: (polls.append(1), None)[1]
+  for i in range(1, 10):
+    hold_record(record, 10.0 + i * 0.01)
+    gate.request(cs, 10.0 + i * 0.01, True, True)
+  assert len(polls) == 1
+  hold_record(record, 10.12)
+  gate.request(cs, 10.12, True, True)
+  assert len(polls) == 2
+  values['CanfdBlinkerKick'] = False
+  assert gate.request(cs, 10.13, True, False) == 0 and gate.worker is None
+
+
+def test_process_latest_decodes_only_last_queued_packet():
+  import json
+  from tools.jetlink.blink_protocol import Process
+  queue = [json.dumps({'n': 1}).encode(), json.dumps({'n': 2}).encode(), json.dumps({'n': 3}).encode()]
+  class FakeSocket:
+    def recv(self, _):
+      if not queue:
+        raise BlockingIOError()
+      return queue.pop(0)
+  proc = object.__new__(Process)
+  proc.socket = FakeSocket()
+  assert proc.latest() == {'n': 3}
+  assert proc.latest() is None
+
+
+def test_card_cached_bool_params_serves_cache_and_delegates():
+  import ast
+  from pathlib import Path
+  path = Path(__file__).parents[1] / 'card.py'
+  cls = next(n for n in ast.walk(ast.parse(path.read_text(encoding='utf-8')))
+             if isinstance(n, ast.ClassDef) and n.name == '_CachedBoolParams')
+  ns = {'Params': object}
+  exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), 'exec'), ns)
+  calls = []
+  base = NS(get_bool=lambda k: (calls.append(k), True)[1], get_int=lambda k: 42)
+  cache = {'CanfdBlinkerKick': True, 'IsOnroad': True}
+  wrapped = ns['_CachedBoolParams'](base, cache)
+  assert wrapped.get_bool('CanfdBlinkerKick') is True and calls == []
+  cache['CanfdBlinkerKick'] = False
+  assert wrapped.get_bool('CanfdBlinkerKick') is False and calls == []
+  assert wrapped.get_bool('OtherBool') is True and calls == ['OtherBool']
+  assert wrapped.get_int('OtherInt') == 42
+

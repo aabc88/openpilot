@@ -5,8 +5,16 @@ import math
 
 from opendbc.can.dbc import DBC
 from opendbc.can.parser import get_raw_value
+from opendbc.car import structs as _car_structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.stock_can.profiles import NaviCurveProfile
+
+_INVALID_GEARS = frozenset((
+  _car_structs.CarState.GearShifter.reverse,
+  _car_structs.CarState.GearShifter.park,
+  _car_structs.CarState.GearShifter.unknown,
+  "reverse", "park", "unknown",
+))
 
 MOTION_GAP_NS = 600_000_000
 MAX_STORED_CURVES = 64
@@ -22,23 +30,33 @@ class StockNaviCurves:
   def __init__(self, profile: NaviCurveProfile, dbc: DBC):
     self.profile = profile
     self.message = dbc.name_to_msg[profile.message]
-    self.addresses = {address for address, _ in profile.sources}
+    self._sigs = self.message.sigs
+    self._msg_size = self.message.size
+    self.addresses = frozenset(address for address, _ in profile.sources)
+    self._sources = frozenset(profile.sources)
     self.last_frame: dict[tuple[int, int], tuple[int, bytes]] = {}
     self.latest: dict[tuple[int, int], dict[str, float | int]] = {}
     self.cleared: dict[tuple[int, int], tuple[int, int]] = {}
     self._events: deque[tuple[str, tuple[int, int], dict[str, float | int] | tuple[int, int]]] = deque(maxlen=64)
+    self._version: int = 0
+
+  def ingest_packet(self, timestamp: int, address: int, data: bytes, src: int, bus: int) -> None:
+    if src == bus and address in self.addresses and len(data) == self._msg_size:
+      self._read_profile(timestamp, address, data)
 
   def update(self, can_packets: list[tuple[int, list[CanData]]], bus: int) -> None:
+    addrs = self.addresses
+    size = self._msg_size
     for timestamp, frames in can_packets:
       for address, data, src in frames:
-        if src == bus and address in self.addresses and len(data) == self.message.size:
+        if src == bus and address in addrs and len(data) == size:
           self._read_profile(timestamp, address, data)
 
   def _read_profile(self, timestamp: int, address: int, data: bytes) -> None:
-    sigs = self.message.sigs
+    sigs = self._sigs
     path = get_raw_value(data, sigs["PROSHORT_PATH_INDEX"])
     source = (address, path)
-    if get_raw_value(data, sigs["PROSHORT_PROFILE_TYPE"]) != 1 or source not in self.profile.sources:
+    if get_raw_value(data, sigs["PROSHORT_PROFILE_TYPE"]) != 1 or source not in self._sources:
       return
 
     previous = self.last_frame.get(source)
@@ -55,7 +73,8 @@ class StockNaviCurves:
     signed_radius = self.profile.radius_scale_m * (code - self.profile.radius_center)
     if (offset > self.profile.max_offset_m or not self.profile.min_span_m <= span <= self.profile.max_span_m
         or not 0 < code < 1023 or signed_radius == 0 or abs(signed_radius) < self.profile.min_radius_m):
-      self.latest.pop(source, None)
+      if self.latest.pop(source, None) is not None:
+        self._version += 1
       if offset <= self.profile.max_offset_m:
         self.cleared[source] = (timestamp, offset)
         self._events.append(("clear", source, (timestamp, offset)))
@@ -68,6 +87,7 @@ class StockNaviCurves:
       "curvatureInvM": 1.0 / signed_radius, "radiusM": abs(signed_radius),
     }
     self.latest[source] = sample
+    self._version += 1
     self._events.append(("sample", source, sample))
 
   def drain_events(self) -> list[tuple[str, tuple[int, int], dict[str, float | int] | tuple[int, int]]]:
@@ -86,6 +106,10 @@ class StockNaviCurveTracker:
 
   def __init__(self, profile: NaviCurveProfile):
     self.profile = profile
+    self._seg_addr = profile.segment_address
+    self._pos_addr = profile.position_address
+    self._stub_addr = profile.stub_address
+    self.context_addresses = frozenset(a for a in (self._seg_addr, self._pos_addr, self._stub_addr) if a is not None)
     self._last_ingested: dict[tuple[int, int], int] = {}
     self._last_cleared: dict[tuple[int, int], int] = {}
     self._last_stub: tuple[int, bytes] | None = None
@@ -111,9 +135,9 @@ class StockNaviCurveTracker:
 
   def _update_motion(self, now_ns: int, state) -> bool:
     speed = float(getattr(state, "vEgo", 0.0))
-    gear = str(getattr(state, "gearShifter", "unknown"))
+    gear = getattr(state, "gearShifter", "unknown")
     valid = bool(getattr(state, "canValid", False)) and math.isfinite(speed) and -0.01 <= speed <= 100.0
-    if now_ns <= 0 or not valid or gear in ("reverse", "park", "unknown"):
+    if now_ns <= 0 or not valid or gear in _INVALID_GEARS:
       self._reset_motion()
       return False
     if self._last_motion_ns > 0:
@@ -130,55 +154,57 @@ class StockNaviCurveTracker:
     lag_s = max(0.0, (now_ns - rx_ns) * 1e-9)
     return self._odometer - self._last_speed * lag_s + offset_m
 
-  def _update_context_frames(self, batches, bus: int, now_ns: int) -> None:
+  def ingest_context_packet(self, stamp: int, address: int, data: bytes, src: int, bus: int, now_ns: int) -> None:
+    if src != bus or len(data) != 8 or not 0 < stamp <= now_ns or data == PADDING_8:
+      return
     profile = self.profile
-    seg_addr = profile.segment_address
-    pos_addr = profile.position_address
-    stub_addr = profile.stub_address
-    if seg_addr is None and pos_addr is None and stub_addr is None:
+    if address == self._pos_addr:
+      bits = int.from_bytes(data, "little")
+      offset, path = bits & 8191, (bits >> 13) & 63
+      if offset != 8191 and (path & 31) == profile.main_path:
+        self._position_ns = max(self._position_ns, stamp)
+    elif address == self._seg_addr:
+      bits = int.from_bytes(data, "little")
+      offset, path, calc_route = bits & 8191, (bits >> 13) & 63, (bits >> 22) & 3
+      if offset == 8191:
+        return
+      if calc_route in (0, 1) and path == profile.main_path:
+        if self._route_state != calc_route:
+          self._clear_geometry()
+        self._route_state = calc_route
+        self._route_ns = max(self._route_ns, stamp)
+      elif calc_route in (2, 3):
+        self._route_state = calc_route
+        self._route_ns = max(self._route_ns, stamp)
+        self._reset_ns = max(self._reset_ns, stamp)
+        self._clear_geometry()
+    elif address == self._stub_addr:
+      prev = self._last_stub
+      if prev is not None and stamp < prev[0]:
+        return
+      if prev is not None and data == prev[1] and stamp - prev[0] <= profile.copy_window_ns:
+        return
+      self._last_stub = (stamp, data)
+      if stamp <= self._reset_ns:
+        return
+      bits = int.from_bytes(data, "little")
+      offset, path, btype = bits & 8191, (bits >> 13) & 63, (bits >> 24) & 0xFF
+      if offset <= profile.max_offset_m and path == profile.main_path and btype == STUB_EXIT_BRANCH_TYPE:
+        raw_angle = data[5] - 256 if data[5] >= 128 else data[5]
+        side = 2 if raw_angle > 0 else (1 if raw_angle < 0 else 0)
+        start = self._anchor_at(stamp, now_ns, float(offset))
+        self._add_exit(start, side, stamp)
+
+  def _update_context_frames(self, batches, bus: int, now_ns: int) -> None:
+    addrs = self.context_addresses
+    if not addrs:
       return
     for stamp, frames in batches:
       if not 0 < stamp <= now_ns:
         continue
       for address, data, src in frames:
-        if src != bus or len(data) != 8 or data == PADDING_8:
-          continue
-        if address == pos_addr:
-          bits = int.from_bytes(data, "little")
-          offset, path = bits & 8191, (bits >> 13) & 63
-          if offset != 8191 and (path & 31) == profile.main_path:
-            self._position_ns = max(self._position_ns, stamp)
-        elif address == seg_addr:
-          bits = int.from_bytes(data, "little")
-          offset, path, calc_route = bits & 8191, (bits >> 13) & 63, (bits >> 22) & 3
-          if offset == 8191:
-            continue
-          if calc_route in (0, 1) and path == profile.main_path:
-            if self._route_state != calc_route:
-              self._clear_geometry()
-            self._route_state = calc_route
-            self._route_ns = max(self._route_ns, stamp)
-          elif calc_route in (2, 3):
-            self._route_state = calc_route
-            self._route_ns = max(self._route_ns, stamp)
-            self._reset_ns = max(self._reset_ns, stamp)
-            self._clear_geometry()
-        elif address == stub_addr:
-          prev = self._last_stub
-          if prev is not None and stamp < prev[0]:
-            continue
-          if prev is not None and data == prev[1] and stamp - prev[0] <= profile.copy_window_ns:
-            continue
-          self._last_stub = (stamp, data)
-          if stamp <= self._reset_ns:
-            continue
-          bits = int.from_bytes(data, "little")
-          offset, path, btype = bits & 8191, (bits >> 13) & 63, (bits >> 24) & 0xFF
-          if offset <= profile.max_offset_m and path == profile.main_path and btype == STUB_EXIT_BRANCH_TYPE:
-            raw_angle = data[5] - 256 if data[5] >= 128 else data[5]
-            side = 2 if raw_angle > 0 else (1 if raw_angle < 0 else 0)
-            start = self._anchor_at(stamp, now_ns, float(offset))
-            self._add_exit(start, side, stamp)
+        if address in addrs:
+          self.ingest_context_packet(stamp, address, data, src, bus, now_ns)
 
   def _add_exit(self, start: float, side: int, stamp: int) -> None:
     nearby = [e for e in self._exits if abs(e["start"] - start) <= 50.0]
@@ -211,14 +237,31 @@ class StockNaviCurveTracker:
     state.vehicleNaviCurveCurvature = 0.0
     state.vehicleNaviCurveIsRamp = False
 
+  def prepare_motion(self, now_ns: int, state) -> bool:
+    self._clear_outputs(state)
+    return self._update_motion(now_ns, state)
+
   def update(self, state, curves: StockNaviCurves, batches, bus: int, now_ns: int, *,
              ramp_control_enabled: bool = True, speed_factor: float = 1.0,
              lower_limit: float = 30.0, decel_rate: float = 1.2, ctrl_end: float = 3.0,
              start_dist: float = 0.0) -> None:
-    profile = self.profile
-    self._clear_outputs(state)
-    motion_ok = self._update_motion(now_ns, state)
+    motion_ok = self.prepare_motion(now_ns, state)
     self._update_context_frames(batches, bus, now_ns)
+    self.finish_update(
+      state, curves, now_ns, motion_ok,
+      ramp_control_enabled=ramp_control_enabled,
+      speed_factor=speed_factor,
+      lower_limit=lower_limit,
+      decel_rate=decel_rate,
+      ctrl_end=ctrl_end,
+      start_dist=start_dist,
+    )
+
+  def finish_update(self, state, curves: StockNaviCurves, now_ns: int, motion_ok: bool, *,
+                    ramp_control_enabled: bool = True, speed_factor: float = 1.0,
+                    lower_limit: float = 30.0, decel_rate: float = 1.2, ctrl_end: float = 3.0,
+                    start_dist: float = 0.0) -> None:
+    profile = self.profile
 
     # Resolve route state: sparse segment profiles keep authority while the position heartbeat is fresh.
     if profile.segment_address is not None:
@@ -238,7 +281,7 @@ class StockNaviCurveTracker:
       self._prev_external_route_state = route_state
 
     # Always drain queued curve events so stale events never replay after motion resumes.
-    queued_events = curves.drain_events()
+    queued_events = curves.drain_events() if curves._events else ()
     if not motion_ok:
       return
 
@@ -283,46 +326,51 @@ class StockNaviCurveTracker:
       elif path in profile.ramp_paths:
         self._add_curve(self._ramp_curves, entry)
 
+    if not self._main_curves and not self._ramp_curves and not self._exits:
+      return
+
     # Prune passed and timed-out geometry; retain each curve through its full [start, end] span.
-    self._main_curves = [c for c in self._main_curves
-                         if c["end"] >= self._odometer and 0 <= now_ns - c["ns"] <= profile.profile_timeout_ns]
-    self._ramp_curves = [c for c in self._ramp_curves
-                         if c["end"] >= self._odometer and 0 <= now_ns - c["ns"] <= profile.profile_timeout_ns]
-    self._exits = [e for e in self._exits
-                   if e["end"] >= self._odometer and 0 <= now_ns - e["ns"] <= profile.profile_timeout_ns]
+    odo = self._odometer
+    timeout = profile.profile_timeout_ns
+    if self._main_curves and any(c["end"] < odo or not 0 <= now_ns - c["ns"] <= timeout for c in self._main_curves):
+      self._main_curves = [c for c in self._main_curves if c["end"] >= odo and 0 <= now_ns - c["ns"] <= timeout]
+    if self._ramp_curves and any(c["end"] < odo or not 0 <= now_ns - c["ns"] <= timeout for c in self._ramp_curves):
+      self._ramp_curves = [c for c in self._ramp_curves if c["end"] >= odo and 0 <= now_ns - c["ns"] <= timeout]
+    if self._exits and any(e["end"] < odo or not 0 <= now_ns - e["ns"] <= timeout for e in self._exits):
+      self._exits = [e for e in self._exits if e["end"] >= odo and 0 <= now_ns - e["ns"] <= timeout]
 
     road_allowed = bool(getattr(state, "vehicleNaviCurveRoadAllowed", False))
     if not road_allowed or route_state not in (0, 1):
       return
 
     # Supply nearby STUB exit direction across sparse segment intervals when CarState lacks a directional exit.
-    nearby_exits = [e for e in self._exits if e["start"] - self._odometer <= EXIT_LOOKAHEAD_M]
+    nearby_exits = [e for e in self._exits if e["start"] - odo <= EXIT_LOOKAHEAD_M] if self._exits else None
     if nearby_exits and (int(getattr(state, "vehicleNaviJunctionType", 0)) == 0 or
                          (int(getattr(state, "vehicleNaviJunctionType", 0)) == 1 and int(getattr(state, "vehicleNaviJunctionSide", 0)) == 0)):
-      best_exit = min(nearby_exits, key=lambda e: max(0.0, e["start"] - self._odometer))
+      best_exit = min(nearby_exits, key=lambda e: max(0.0, e["start"] - odo))
       state.vehicleNaviJunctionType = 1
       state.vehicleNaviJunctionSide = int(best_exit["side"])
-      state.vehicleNaviJunctionDistance = max(0.0, best_exit["start"] - self._odometer)
+      state.vehicleNaviJunctionDistance = max(0.0, best_exit["start"] - odo)
 
-    candidates_raw = [(curve, False) for curve in self._main_curves]
-    left_blinker = bool(getattr(state, "leftBlinker", False))
-    right_blinker = bool(getattr(state, "rightBlinker", False))
-    single_blinker = left_blinker != right_blinker
-    blinker_side = 1 if left_blinker else (2 if right_blinker else 0)
-    frw_info = int(getattr(state, "vehicleNaviFrwInfo", 0))
+    ramp_armed = False
+    if self._ramp_curves and ramp_control_enabled:
+      left_blinker = bool(getattr(state, "leftBlinker", False))
+      right_blinker = bool(getattr(state, "rightBlinker", False))
+      if left_blinker != right_blinker:
+        frw_info = int(getattr(state, "vehicleNaviFrwInfo", 0))
+        if frw_info in RAMP_FRWINFO_VALUES:
+          blinker_side = 1 if left_blinker else 2
+          expected_exit_side = 0
+          if (int(getattr(state, "vehicleNaviJunctionType", 0)) == 1 and
+              float(getattr(state, "vehicleNaviJunctionDistance", EXIT_LOOKAHEAD_M + 1.0)) <= EXIT_LOOKAHEAD_M and
+              int(getattr(state, "vehicleNaviJunctionSide", 0)) in (1, 2)):
+            expected_exit_side = int(state.vehicleNaviJunctionSide)
+          elif nearby_exits:
+            expected_exit_side = int(next((e["side"] for e in nearby_exits if e["side"] in (1, 2)), 0))
+          ramp_armed = expected_exit_side in (1, 2) and blinker_side == expected_exit_side
 
-    expected_exit_side = 0
-    if (int(getattr(state, "vehicleNaviJunctionType", 0)) == 1 and
-        float(getattr(state, "vehicleNaviJunctionDistance", EXIT_LOOKAHEAD_M + 1.0)) <= EXIT_LOOKAHEAD_M and
-        int(getattr(state, "vehicleNaviJunctionSide", 0)) in (1, 2)):
-      expected_exit_side = int(state.vehicleNaviJunctionSide)
-    elif nearby_exits:
-      expected_exit_side = int(next((e["side"] for e in nearby_exits if e["side"] in (1, 2)), 0))
-
-    ramp_armed = bool(ramp_control_enabled and frw_info in RAMP_FRWINFO_VALUES and
-                      single_blinker and expected_exit_side in (1, 2) and blinker_side == expected_exit_side)
-    if ramp_armed:
-      candidates_raw.extend((curve, True) for curve in self._ramp_curves)
+    if not self._main_curves and not ramp_armed:
+      return
 
     factor = min(2.0, max(0.5, float(speed_factor))) if math.isfinite(speed_factor) else 1.0
     floor = max(5.0, float(lower_limit)) if math.isfinite(lower_limit) else 30.0
@@ -332,20 +380,22 @@ class StockNaviCurveTracker:
 
     best_in_window = None
     best_any = None
-    for curve, is_ramp in candidates_raw:
-      if curve["speed"] >= NO_LIMIT_KPH:
-        continue
-      distance = max(0.0, float(curve["start"]) - self._odometer)
-      target_speed = max(floor, float(curve["speed"]) * factor)
-      safe_ms = target_speed / 3.6
-      decel_distance = max(0.0, distance - safe_ms * lead_s)
-      preview_speed = math.sqrt(safe_ms ** 2 + 2.0 * decel * decel_distance) * 3.6
-      cand = (preview_speed, distance, target_speed, curve, is_ramp)
-      if window_m > 0.0 and distance <= window_m:
-        if best_in_window is None or preview_speed < best_in_window[0]:
-          best_in_window = cand
-      if best_any is None or preview_speed < best_any[0]:
-        best_any = cand
+    groups = ((self._main_curves, False), (self._ramp_curves, True)) if ramp_armed else ((self._main_curves, False),)
+    for group, is_ramp in groups:
+      for curve in group:
+        spd = curve["speed"]
+        if spd >= NO_LIMIT_KPH:
+          continue
+        distance = max(0.0, float(curve["start"]) - odo)
+        target_speed = max(floor, float(spd) * factor)
+        safe_ms = target_speed / 3.6
+        decel_distance = max(0.0, distance - safe_ms * lead_s)
+        preview_speed = math.sqrt(safe_ms * safe_ms + 2.0 * decel * decel_distance) * 3.6
+        if window_m > 0.0 and distance <= window_m:
+          if best_in_window is None or preview_speed < best_in_window[0]:
+            best_in_window = (preview_speed, distance, target_speed, curve, is_ramp)
+        if best_any is None or preview_speed < best_any[0]:
+          best_any = (preview_speed, distance, target_speed, curve, is_ramp)
 
     best = best_in_window if best_in_window is not None else best_any
     if best is not None:

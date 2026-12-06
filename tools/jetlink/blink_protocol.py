@@ -92,17 +92,22 @@ class Process:
       return False
 
   def latest(self):
-    value = None
+    last_raw = None
     for _ in range(64):
       try:
         raw = self.socket.recv(LIMIT+1)
         if not raw:
           break
         if len(raw) <= LIMIT:
-          value = json.loads(raw)
-      except (OSError, ValueError):
+          last_raw = raw
+      except OSError:
         break
-    return value
+    if last_raw is None:
+      return None
+    try:
+      return json.loads(last_raw)
+    except ValueError:
+      return None
 
   def close(self, *, wait=True):
     self.socket.close()  # EOF revokes the worker's guard and CAN lease.

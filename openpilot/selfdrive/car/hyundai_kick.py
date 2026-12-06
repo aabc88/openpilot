@@ -2,6 +2,7 @@
 from collections import deque
 from openpilot.common.tbt_signal import lane_request
 
+from opendbc.car import structs as _car_structs
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.stalk_trial import crc
@@ -9,6 +10,10 @@ from opendbc.car.hyundai.spas import Session, SPAS
 from openpilot.selfdrive.carrot.bluetooth.model import atomic_json, read_json, RUNTIME
 from tools.jetlink.blink_owner import Owner  # noqa: TID251 -- shared physical output lease
 from tools.jetlink.blink_protocol import Process, fresh  # noqa: TID251 -- common indicator policy worker
+
+_SPAS_ADDRS = frozenset(SPAS)
+_OBSERVE_ADDRS = frozenset((*SPAS, 0x3C1))
+_GEAR_DRIVE = _car_structs.CarState.GearShifter.drive
 
 
 class KickOutput:
@@ -28,7 +33,7 @@ class KickOutput:
     self.driver_counts = [0, 0]
     self.source_counts = None
     self.worker = None
-    self.worker_retry = self.feedback_at = 0.
+    self.worker_retry = self.feedback_at = self._next_poll = 0.
     self.record = {}
     self.seen = deque(maxlen=256)
     self.request_id = None
@@ -60,20 +65,28 @@ class KickOutput:
     if not exclusive or not 0 <= now - self.driver_stamp < .35:
       self.driver_direction = None
     if exclusive:
+      target_bus = self.bus
+      observe_addrs = _OBSERVE_ADDRS
+      spas_addrs = _SPAS_ADDRS
       for stamp, packets in frames:
+        stamp_s = None
         for address, data, bus in packets:
-          if address in SPAS and bus == self.bus:
-            if 0 <= now - stamp / 1e9 < .1:
-              self.contract.observe(address, bus, data, stamp / 1e9)
+          if address not in observe_addrs or bus != target_bus:
+            continue
+          if stamp_s is None:
+            stamp_s = stamp / 1e9
+          if address in spas_addrs:
+            if 0 <= now - stamp_s < .1:
+              self.contract.observe(address, bus, data, stamp_s)
               if self.contract.stock[address].consecutive == 0 or (
                   self.request_id is not None and self.contract.stock[address].consecutive < 2):
                 self.contract_admitted = False
             else:
               self.contract.stock[address].consecutive = 0
               self.contract_admitted = False
-          if address != 0x3C1 or bus != self.bus:
+          if address != 0x3C1:
             continue
-          if len(data) != 8 or data[0] != crc(data[1:]) or not 0 <= now - stamp / 1e9 < .35:
+          if len(data) != 8 or data[0] != crc(data[1:]) or not 0 <= now - stamp_s < .35:
             self.driver_direction, self.driver_stamp = None, -1.
             continue
           direction = int(bool(data[3] & 0x40)) | (int(bool(data[4] & 1)) << 1)
@@ -87,7 +100,7 @@ class KickOutput:
             self.driver_direction = direction
           elif direction == 0:
             self.driver_direction = 0
-          self.driver_stamp = stamp / 1e9
+          self.driver_stamp = stamp_s
     cs.turnSignalDriverValid = exclusive and self.driver_direction is not None and 0 <= now - self.driver_stamp < .35
     cs.turnSignalDriverDirection = self.driver_direction if cs.turnSignalDriverValid else 0
     cs.leftBlinkerStalkCount, cs.rightBlinkerStalkCount = self.driver_counts
@@ -96,7 +109,8 @@ class KickOutput:
     enabled = self.configured and valid and self.params.get_bool('IsOnroad') and self.params.get_bool('CanfdBlinkerKick')
     if not enabled or now >= self.next_update:
       self.owner.acquire(enabled)
-      self.next_update = now + .05
+      # Once held, 10 Hz renewal stays well under the 0.2 s freshness window and 0.9 s GRACE while halving shm I/O.
+      self.next_update = now + (.1 if self.owner.held else .05)
     if not enabled or not self.owner.held:
       self.contract = Session(self.bus)
       self.contract_admitted = False
@@ -113,11 +127,17 @@ class KickOutput:
   def request(self, cs, now, initialized, ready, *, clock=None):
     """Translate the existing source's fresh hold/tap into a leased SPAS direction."""
     enabled = self.configured and self.params.get_bool('IsOnroad') and self.params.get_bool('CanfdBlinkerKick')
-    if self.worker is not None and (not enabled or self.worker.process.poll() is not None):
-      self.worker.close(wait=False)
-      self.worker = None
-      self.record = {}
-      self.worker_retry = now + 1.
+    if self.worker is not None:
+      exited = not enabled
+      if not exited and now >= self._next_poll:
+        self._next_poll = now + .1
+        exited = self.worker.process.poll() is not None
+      if exited:
+        self.worker.close(wait=False)
+        self.worker = None
+        self.record = {}
+        self.worker_retry = now + 1.
+        self._next_poll = 0.
     if enabled and initialized and self.worker is None and now >= self.worker_retry:
       try:
         self.worker = Process('blink_source.py', 'kick')
@@ -131,7 +151,9 @@ class KickOutput:
     if isinstance(record, dict):
       self.record = record
     record = self.record
-    self.ready = bool(enabled and ready and initialized and cs.canValid and str(cs.gearShifter) == 'drive' and
+    gear = cs.gearShifter
+    is_drive = gear == _GEAR_DRIVE or gear == 'drive'
+    self.ready = bool(enabled and ready and initialized and cs.canValid and is_drive and
                       not cs.blinkerLever and not (cs.leftBlinker and cs.rightBlinker))
     healthy = self.ready and fresh(record.get('stamp'), now, .2) and record.get('ok') is True
     hold = record.get('hold')
@@ -206,8 +228,15 @@ class KickOutput:
   def isolate(self, frames, model, now):
     if not self.configured:
       return frames
-    directions = {data[16] >> 5 for addr, data, _ in frames if addr == 0x16A and len(data) == 32}
-    direction = 1 if 3 in directions else 2 if 4 in directions else 0
+    direction = 0
+    for addr, data, _ in frames:
+      if addr == 0x16A and len(data) == 32:
+        side = data[16] >> 5
+        if side == 3:
+          direction = 1
+          break
+        if side == 4:
+          direction = 2
     if not direction:
       return frames
     if self.owner.held:

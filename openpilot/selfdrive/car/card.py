@@ -44,6 +44,24 @@ REPLAY = "REPLAY" in os.environ
 XIAOGE_LANE_ERROR_LOG_INTERVAL_NS = 5_000_000_000
 XIAOGE_SOURCE_HEARTBEAT_NS = 1_000_000_000
 
+
+class _CachedBoolParams:
+  """Read-through cache for hot-loop boolean params refreshed off-thread by card."""
+  __slots__ = ("_params", "_cache")
+
+  def __init__(self, params: Params, cache: dict[str, bool]):
+    self._params = params
+    self._cache = cache
+
+  def get_bool(self, key: str) -> bool:
+    cached = self._cache.get(key)
+    if cached is not None:
+      return cached
+    return self._params.get_bool(key)
+
+  def __getattr__(self, name: str):
+    return getattr(self._params, name)
+
 EventName = log.OnroadEvent.EventName
 ButtonType = car.CarState.ButtonEvent.Type
 
@@ -150,7 +168,12 @@ class Car:
     stock_signal = native_indicator(self.CP)
     self.native_voice_indicator = NativeVoiceIndicator(stock_signal) if stock_signal else None
     self.spas_signals = SpasSignals(self.CP, self.params)
-    self.kick_output = KickOutput(self.CP, self.params, event=cloudlog.event)
+    self.impact_reboot = self.params.get_bool("ImpactDashcamReboot")
+    self._kick_params_cache = {
+      "CanfdBlinkerKick": self.params.get_bool("CanfdBlinkerKick"),
+      "IsOnroad": self.params.get_bool("IsOnroad"),
+    }
+    self.kick_output = KickOutput(self.CP, _CachedBoolParams(self.params, self._kick_params_cache), event=cloudlog.event)
     self.spas_signal_status = None
     self.spas_signal_log_at = 0.
 
@@ -426,7 +449,7 @@ class Car:
 
     if self.sm.all_alive(['carControl']):
       # Guard the final application boundary, including a queued pre-reboot CC.
-      impact_reboot = self.params.get_bool("ImpactDashcamReboot")
+      impact_reboot = self.impact_reboot if hasattr(self, "impact_reboot") else self.params.get_bool("ImpactDashcamReboot")
       if impact_reboot:
         CC = CC.as_builder()
         CC.enabled = CC.latActive = CC.longActive = False
@@ -572,9 +595,20 @@ class Car:
     )
 
   def params_thread(self, evt):
+    # Move background param file reads off realtime core5 so flash I/O never stalls card/radard.
+    try:
+      if hasattr(os, "sched_setaffinity") and (os.cpu_count() or 0) >= 8:
+        os.sched_setaffinity(0, {0, 1, 2, 3})
+      if hasattr(os, "sched_setscheduler"):
+        os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+    except OSError:
+      pass
     while not evt.is_set():
       self.is_metric = self.params.get_bool("IsMetric")
       self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
+      self.impact_reboot = self.params.get_bool("ImpactDashcamReboot")
+      self._kick_params_cache["CanfdBlinkerKick"] = self.params.get_bool("CanfdBlinkerKick")
+      self._kick_params_cache["IsOnroad"] = self.params.get_bool("IsOnroad")
       time.sleep(0.1)
 
   def card_thread(self):
