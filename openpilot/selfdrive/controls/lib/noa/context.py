@@ -8,8 +8,28 @@ from openpilot.selfdrive.controls.lib.noa.config import NoaConfig
 from openpilot.selfdrive.controls.lib.noa.profiles import DEFAULT_NOA_PROFILE, NoaVehicleProfile
 from openpilot.selfdrive.controls.lib.noa.types import NoaInputs, NoaSensorSnapshot
 
+try:
+  from capnp.lib.capnp import _DynamicStructBuilder, _DynamicStructReader
+  _CAPNP_STRUCT_TYPES: Tuple[type, ...] = (_DynamicStructReader, _DynamicStructBuilder)
+except Exception:
+  _CAPNP_STRUCT_TYPES = ()
+
+
+def _safe_get(obj: Any, field: str, default: Any = None) -> Any:
+  """Read an optional field without triggering pycapnp's ~730 us C++ KjException."""
+  if obj is None:
+    return default
+  if _CAPNP_STRUCT_TYPES and isinstance(obj, _CAPNP_STRUCT_TYPES):
+    if field not in obj.schema.fieldnames:
+      return default
+    return getattr(obj, field)
+  return getattr(obj, field, default)
+
 
 def _finite(val: Any, default: float = 0.0) -> float:
+  if type(val) in (float, int):
+    f = float(val)
+    return f if math.isfinite(f) else default
   try:
     f = float(val)
     return f if math.isfinite(f) else default
@@ -129,15 +149,21 @@ def classify_road_category(
   road_limit_kph = int(getattr(carrot_man, "nRoadLimitSpeed", 0)) if carrot_man is not None else 0
   road_name = str(getattr(carrot_man, "szPosRoadName", "") or "") if carrot_man is not None else ""
   stock_junc = int(getattr(carrot_man, "vehicleNaviJunctionType", 0)) == 1 if carrot_man is not None else False
-  # Stock navi LinkClass (if available on carState.stockNaviCurves: linkClass 1=highway, 2=ramp/expressway)
+  # Stock navi highway cue (uses _safe_get to avoid pycapnp KjException on optional fields)
   stock_hwy_curve = False
   if carstate is not None:
-    if bool(getattr(carstate, "highway", False)):
+    if bool(_safe_get(carstate, "highway", False)):
       stock_hwy_curve = True
-    for curve in (getattr(carstate, "stockNaviCurves", None) or ()):
-      if int(getattr(curve, "linkClass", 0)) in (1, 2):
-        stock_hwy_curve = True
-        break
+    else:
+      curves = _safe_get(carstate, "stockNaviCurves", None)
+      if curves:
+        for curve in curves:
+          if int(_safe_get(curve, "linkClass", 0)) in (1, 2):
+            stock_hwy_curve = True
+            break
+          # Stop after first item if schema has no linkClass field
+          if _CAPNP_STRUCT_TYPES and isinstance(curve, _CAPNP_STRUCT_TYPES) and "linkClass" not in curve.schema.fieldnames:
+            break
 
   name_upper = road_name.upper()
   name_is_hwy = any(tok.upper() in name_upper for tok in cfg.highway_road_name_tokens)

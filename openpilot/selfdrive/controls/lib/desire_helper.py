@@ -139,6 +139,9 @@ class DesireHelper:
     self._noa_dry_run = False
     self._noa_active_blinker = BLINKER_NONE
     self._noa_last_mode = "OFF"
+    self._noa_ipc_ts = -1e9
+    self._noa_ipc_sig = None
+    self._noa_ipc_v_kph = -999.0
 
     # keep pulse
     self.keep_pulse_timer = 0.0
@@ -1056,23 +1059,42 @@ class DesireHelper:
     )
 
     if noa_out.mode != "OFF" or self._noa_last_mode != "OFF" or self._noa_enabled or self._noa_nod_enabled:
-      write_noa_shared_state(
-        active=(noa_out.mode != "OFF"),
-        mode=noa_out.mode,
-        state=noa_out.state.value,
-        v_target_kph=noa_out.v_target_ms * 3.6,
-        speed_limit_active=noa_out.speed_limit_active,
-        dry_run=noa_out.dry_run,
-        reason=noa_out.reason,
-        badge_text=guidance.badge_text,
-        status_text=guidance.status_text,
-        alert_text1=guidance.alert_text1,
-        alert_text2=guidance.alert_text2,
-        alert_sound=guidance.alert_sound,
-        alert_id=guidance.alert_id,
-        severity=guidance.severity,
-        now_monotonic=now_s,
+      v_target_kph = noa_out.v_target_ms * 3.6
+      ipc_sig = (
+        noa_out.mode,
+        noa_out.state.value,
+        noa_out.speed_limit_active,
+        noa_out.dry_run,
+        guidance.alert_id,
+        guidance.badge_text,
+        guidance.status_text,
+        guidance.severity,
       )
+      if (
+        ipc_sig != self._noa_ipc_sig
+        or abs(v_target_kph - self._noa_ipc_v_kph) >= 0.5
+        or (now_s - self._noa_ipc_ts) >= 0.25
+      ):
+        self._noa_ipc_sig = ipc_sig
+        self._noa_ipc_v_kph = v_target_kph
+        self._noa_ipc_ts = now_s
+        write_noa_shared_state(
+          active=(noa_out.mode != "OFF"),
+          mode=noa_out.mode,
+          state=noa_out.state.value,
+          v_target_kph=v_target_kph,
+          speed_limit_active=noa_out.speed_limit_active,
+          dry_run=noa_out.dry_run,
+          reason=noa_out.reason,
+          badge_text=guidance.badge_text,
+          status_text=guidance.status_text,
+          alert_text1=guidance.alert_text1,
+          alert_text2=guidance.alert_text2,
+          alert_sound=guidance.alert_sound,
+          alert_id=guidance.alert_id,
+          severity=guidance.severity,
+          now_monotonic=now_s,
+        )
     self._noa_last_mode = noa_out.mode
 
     if noa_out.mode == "OFF":

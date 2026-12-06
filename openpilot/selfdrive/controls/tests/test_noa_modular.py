@@ -416,3 +416,91 @@ def test_mutual_exclusion_and_cached_reader(tmp_path: Path):
   assert reader.read(now_monotonic=100.05) is not None
   # Refreshed after 0.10 s -> None
   assert reader.read(now_monotonic=100.15) is None
+
+
+def test_capnp_context_avoids_missing_field_exception_overhead():
+  """Guard against pycapnp's ~730 us C++ KjException on missing fields (highway/linkClass)."""
+  import time
+  from openpilot.cereal import car
+
+  cs_msg = car.CarState.new_message()
+  cs_msg.vEgo = 25.0
+  cs_msg.vCruise = 90.0
+  cs_msg.init("stockNaviCurves", 2)
+  cs_reader = cs_msg.as_reader()
+  cm = SimpleNamespace(
+      xTurnInfo=-1, xDistToTurn=0.0, vehicleNaviJunctionType=0, vehicleNaviJunctionSide=0,
+      vehicleNaviJunctionDistance=0.0, externalRouteActive=False, activeCarrot=0,
+      nRoadLimitSpeed=100, szPosRoadName="고속도로", trafficState=0,
+  )
+  # Warmup + measure 100 calls: missing-field KjException would take > 70 ms (700 us/call)
+  classify_road_category(cm, cs_reader, None, DEFAULT_NOA_CONFIG)
+  t0 = time.perf_counter()
+  for _ in range(100):
+    rc, is_hwy = classify_road_category(cm, cs_reader, None, DEFAULT_NOA_CONFIG)
+  per_call_us = (time.perf_counter() - t0) / 100.0 * 1e6
+  assert rc == 0 and is_hwy is True
+  assert per_call_us < 150.0, f"pycapnp missing-field overhead regression: {per_call_us:.1f} us/call"
+
+
+def test_desire_helper_noa_ipc_throttling(monkeypatch):
+  """Verify steady cruise throttles /dev/shm IPC to ~4 Hz while state transitions write immediately."""
+  import openpilot.common.noa_mutual_exclusion as nme
+  from openpilot.cereal import log
+  from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+
+  writes = []
+  monkeypatch.setattr(nme, "write_noa_shared_state", lambda **kw: writes.append(kw))
+
+  dh = DesireHelper(fingerprint="KIA_K8_HEV_1ST_GEN", kick_supported=True, boundary_indicator_supported=True)
+  dh._noa_cfg_ts = 1e12
+  dh._noa_enabled = True
+
+  model_msg = log.ModelDataV2.new_message()
+  model_msg.position.x = [0.0, 20.0, 40.0]
+  model_msg.position.y = [0.0, 0.0, 0.0]
+  model_msg.orientationRate.z = [0.0] * 33
+  model_msg.laneLines = [log.XYZTData.new_message(y=[v] * 33) for v in (-5.0, -1.8, 1.8, 5.0)]
+  model_msg.laneLineProbs = [0.5, 0.9, 0.9, 0.5]
+  model_msg.roadEdges = [log.XYZTData.new_message(y=[-6.0] * 33), log.XYZTData.new_message(y=[6.0] * 33)]
+  model_msg.meta.desireState = [0.0] * 8
+
+  cs = SimpleNamespace(
+      vEgo=27.8, aEgo=0.0, vCruise=100.0, cruiseState=SimpleNamespace(speedCluster=0.0, speed=0.0),
+      canValid=True, trailerConnected=False, steeringPressed=False, steeringTorque=0.0,
+      steeringAngleDeg=0.0, leftBlinker=False, rightBlinker=False,
+      leftBlindspot=False, rightBlindspot=False, leftLaneLine=10, rightLaneLine=10,
+      gearShifter="drive", turnSignalDriverValid=True, turnSignalDriverDirection=0,
+      leftBlinkerStalkCount=0, rightBlinkerStalkCount=0, blinkerLever=0, blinkerLamp=0,
+      stockDisplayIconMonoTime=0, stockLaneGeometry=SimpleNamespace(receivedMonoTime=0),
+      stockNaviCurves=[],
+  )
+  cm = SimpleNamespace(
+      atcType="none", carrotCmd="", carrotCmdIndex=0, xTurnInfo=-1, xDistToTurn=0.0,
+      vehicleNaviJunctionType=0, vehicleNaviJunctionSide=0, vehicleNaviJunctionDistance=0.0,
+      externalRouteActive=False, activeCarrot=0, nRoadLimitSpeed=100, szPosRoadName="고속도로", trafficState=0,
+  )
+  rs = SimpleNamespace(
+      leadOne=SimpleNamespace(status=False, dRel=200.0, vLeadK=27.8, vLead=27.8),
+      leadLeft=SimpleNamespace(status=False), leadRight=SimpleNamespace(status=False),
+      leadCutInRisk=SimpleNamespace(status=False), leadsLeft=[], leadsRight=[],
+  )
+
+  # 10 consecutive ticks within 0.05 s total (identical steady CRUISE_KEEP) -> should write only ONCE!
+  t_fake = [1000.0]
+  import openpilot.selfdrive.controls.lib.desire_helper as dh_mod
+  monkeypatch.setattr(dh_mod.time, "monotonic", lambda: t_fake[0])
+  for _ in range(10):
+    dh.update(cs, model_msg, True, 0.0, cm, rs, indicator_valid=True)
+    t_fake[0] += 0.005
+  assert len(writes) == 1
+
+  # Advance 0.30 s (>= 0.25 s heartbeat) -> writes heartbeat
+  t_fake[0] += 0.30
+  dh.update(cs, model_msg, True, 0.0, cm, rs, indicator_valid=True)
+  assert len(writes) == 2
+
+  # Immediate state change (lat_active=False -> OFF) -> writes IMMEDIATELY even 0.01 s later!
+  t_fake[0] += 0.01
+  dh.update(cs, model_msg, False, 0.0, cm, rs, indicator_valid=True)
+  assert len(writes) == 3 and writes[-1]["active"] is False

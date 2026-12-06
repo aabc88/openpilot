@@ -19,8 +19,27 @@ from openpilot.selfdrive.controls.lib.noa.types import (
     NoaTrack,
 )
 
+try:
+  from capnp.lib.capnp import _DynamicStructBuilder, _DynamicStructReader
+  _CAPNP_STRUCT_TYPES: Tuple[type, ...] = (_DynamicStructReader, _DynamicStructBuilder)
+except Exception:
+  _CAPNP_STRUCT_TYPES = ()
+
+
+def _safe_get(obj: Any, field: str, default: Any = None) -> Any:
+  if obj is None:
+    return default
+  if _CAPNP_STRUCT_TYPES and isinstance(obj, _CAPNP_STRUCT_TYPES):
+    if field not in obj.schema.fieldnames:
+      return default
+    return getattr(obj, field)
+  return getattr(obj, field, default)
+
 
 def _finite(val: Any, default: float = 0.0) -> float:
+  if type(val) in (float, int):
+    f = float(val)
+    return f if math.isfinite(f) else default
   try:
     f = float(val)
     return f if math.isfinite(f) else default
@@ -29,7 +48,8 @@ def _finite(val: Any, default: float = 0.0) -> float:
 
 
 def _source_name(point: Any) -> str:
-  return str(getattr(point, "radarSource", "")).rsplit(".", 1)[-1]
+  s = str(getattr(point, "radarSource", ""))
+  return s.rsplit(".", 1)[-1] if "." in s else s
 
 
 def _extract_model_xy(model_msg: Any) -> Tuple[List[float], List[float]]:
@@ -42,13 +62,13 @@ def _extract_model_xy(model_msg: Any) -> Tuple[List[float], List[float]]:
   ys = getattr(pos, "y", None)
   if xs is None or ys is None:
     return [], []
+  isfinite = math.isfinite
   ox: List[float] = []
   oy: List[float] = []
   for x, y in zip(xs, ys):
-    fx, fy = _finite(x, math.nan), _finite(y, math.nan)
-    if math.isfinite(fx) and math.isfinite(fy):
-      ox.append(fx)
-      oy.append(fy)
+    if isfinite(x) and isfinite(y):
+      ox.append(x)
+      oy.append(y)
   return ox, oy
 
 
@@ -184,40 +204,55 @@ class NoaSensorFusion:
     has_path = len(model_x) >= 2
     yaw_rate = _extract_model_yaw_rate(model_msg)
     allowed = set(self.profile.live_tracks_allowed_sources)
+    isfinite = math.isfinite
+    max_yaw_off = self.cfg.direct_yvrel_max_yaw_offset_ms
+    yv_weight = self.cfg.direct_yvrel_blend_weight
+    track_stale_s = self.cfg.track_stale_s
+    has_yv_checked = False
+    has_yv_field = True
     added = False
     for p in pts:
       src = _source_name(p)
       if allowed and src not in allowed:
         continue
-      d_rel = _finite(getattr(p, "dRel", math.nan), math.nan)
-      y_rel = _finite(getattr(p, "yRel", math.nan), math.nan)
-      v_rel = _finite(getattr(p, "vRel", math.nan), math.nan)
-      if not (math.isfinite(d_rel) and math.isfinite(y_rel) and math.isfinite(v_rel)):
+      d_rel = float(p.dRel)
+      y_rel = float(p.yRel)
+      v_rel = float(p.vRel)
+      if not (isfinite(d_rel) and isfinite(y_rel) and isfinite(v_rel)):
         continue
       # Curve-compensated lateral offset relative to predicted path (+left):
       # modelV2.position.y is +right while radar yRel is +left -> d_path = yRel + model_y
       d_path = (y_rel + _interp_1d(d_rel, model_x, model_y)) if (has_path and d_rel >= 0.0) else y_rel
-      tid = int(getattr(p, "trackId", -1))
+      tid = int(p.trackId)
       key = (src, tid)
       prev = self._live_hist.get(key)
       lat_spd_fd = 0.0
       has_fd = False
-      if prev is not None and 1e-3 < (now_s - prev.last_t) <= self.cfg.track_stale_s:
+      if prev is not None and 1e-3 < (now_s - prev.last_t) <= track_stale_s:
         dt = now_s - prev.last_t
         inst_lat = max(-6.0, min(6.0, (d_path - prev.last_lat) / dt))
         alpha = min(1.0, dt / 0.25)
         lat_spd_fd = prev.lat_speed_ms + alpha * (inst_lat - prev.lat_speed_ms)
         has_fd = True
 
+      if not has_yv_checked:
+        has_yv_checked = True
+        if _CAPNP_STRUCT_TYPES and isinstance(p, _CAPNP_STRUCT_TYPES):
+          has_yv_field = "yvRel" in p.schema.fieldnames
+        else:
+          has_yv_field = hasattr(p, "yvRel")
+
       # Fuse direct radar yvRel when finite & low-curvature (avoids ego-yaw bias on tight curves
       # while removing yRel quantization noise on straight/gentle highway segments).
-      yv_raw = _finite(getattr(p, "yvRel", math.nan), math.nan)
+      if has_yv_field:
+        yv_raw = _finite(p.yvRel, math.nan)
+      else:
+        yv_raw = math.nan
       yaw_lat_bias = abs(yaw_rate * max(0.0, d_rel))
-      if math.isfinite(yv_raw) and abs(yv_raw) > 1e-4 and yaw_lat_bias <= self.cfg.direct_yvrel_max_yaw_offset_ms:
+      if isfinite(yv_raw) and abs(yv_raw) > 1e-4 and yaw_lat_bias <= max_yaw_off:
         yv_clamped = max(-6.0, min(6.0, yv_raw))
         if has_fd:
-          w = self.cfg.direct_yvrel_blend_weight
-          lat_spd = w * yv_clamped + (1.0 - w) * lat_spd_fd
+          lat_spd = yv_weight * yv_clamped + (1.0 - yv_weight) * lat_spd_fd
         else:
           lat_spd = yv_clamped
       else:
@@ -370,8 +405,12 @@ class NoaSensorFusion:
     right_ys = getattr(edges[1], "y", None) or ()
 
     # modelV2 roadEdges.y is +right: left edge is negative (-y = clearance left), right edge is positive (+y = clearance right)
-    l_near = [max(0.0, -_finite(y, math.nan)) for y in list(left_ys)[:self.ROAD_EDGE_NEAR_POINTS] if math.isfinite(_finite(y, math.nan))]
-    r_near = [max(0.0, _finite(y, math.nan)) for y in list(right_ys)[:self.ROAD_EDGE_NEAR_POINTS] if math.isfinite(_finite(y, math.nan))]
+    isfinite = math.isfinite
+    n_pts = self.ROAD_EDGE_NEAR_POINTS
+    l_len = min(len(left_ys), n_pts)
+    r_len = min(len(right_ys), n_pts)
+    l_near = [max(0.0, -float(left_ys[i])) for i in range(l_len) if isfinite(left_ys[i])]
+    r_near = [max(0.0, float(right_ys[i])) for i in range(r_len) if isfinite(right_ys[i])]
     if l_near:
       left_raw = min(l_near)
     if r_near:
