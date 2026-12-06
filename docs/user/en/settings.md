@@ -172,6 +172,18 @@ When multi-object front/corner radar tracks (`liveTracks`) detect a verified mov
 |---|---|---|
 | Lead-2 braking predictive assist (`Lead2PreDecelEnable`) | Off | Enables gentle acceleration capping and a small `T_FOLLOW` buffer when a confirmed in-lane Lead-2 vehicle brakes sharply. Applies immediately without restarting. |
 
+### ej > NOA/NOD auto-drive
+
+Vehicle-agnostic modular NOA/NOD planner fusing standard openpilot streams (`liveTracks`, `radarState`, `modelV2.roadEdges`, `carState`, `carrotMan`) with validated OEM signals (`stockDisplayIcons`, `stockLaneGeometry`, stock-navi junctions) when present. Mutually exclusive with legacy `AutoTurnControl`, and yields immediately on driver steering, turn-signal stalk, or manual lane-change input.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| Highway Auto-Drive (`NoaHighwayEnabled`) | Off | Performs proactive exit-lane positioning (1.2 km ahead), smooth 600 m ramp deceleration, and 5-layer guarded overtaking on highways and expressways. |
+| Auto-return right after overtake (`NoaOvertakeReturn`) | On | Automatically returns to the right cruising lane after a left NOA overtake once the right lane is continuously clear for 1.25 s (22 m+ rear, 45 m+ forward, no slow traffic). |
+| City/Arterial Auto-Drive (`NoaCityExperimental`) | Off | Experimental. Performs proactive 300 m pre-turn lane positioning, traffic-light stopping, and intersection turns when Carrot Navi TBT is active. |
+| NOA Map Guidance (`NoaNavMapMode`) | Off | OFF (default) masks nav_map for pure planner control; ON keeps live nav_map guidance for N16 hybrid E2E models (eGPU/Jetson). |
+| NOA Test Mode (`NoaDryRun`) | Off | Runs full perception and planning with on-screen badges and logs without emitting steering desires, speed clamps, or turn signals. |
+
 ## Driving control
 
 These 137 settings can affect driving behavior. Change one item at a time.

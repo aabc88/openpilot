@@ -838,3 +838,26 @@ def test_ej_lead2_assist_web_defaults_match_new_device_params(settings, params):
   ej = next(category for category in settings["menu"] if category["id"] == "EJ")
   group = next(item for item in ej["groups"] if item["id"] == "EJ_LEAD2_ASSIST")
   assert group["params"] == ["Lead2PreDecelEnable"]
+
+
+def test_ej_noa_web_defaults_match_new_device_params(settings, params):
+  by_name = {p["name"]: p for p in params}
+  expected = {
+    "NoaHighwayEnabled": ("BOOL", 0, "medium"),
+    "NoaOvertakeReturn": ("BOOL", 1, "medium"),
+    "NoaCityExperimental": ("BOOL", 0, "high"),
+    "NoaNavMapMode": ("BOOL", 0, "medium"),
+    "NoaDryRun": ("BOOL", 0, None),
+  }
+  keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  for name, (kind, default, risk) in expected.items():
+    entry = by_name[name]
+    assert (entry["min"], entry["max"], entry["default"], entry["unit"]) == (0, 1, default, 1)
+    assert entry["control"] == "toggle"
+    assert entry.get("risk") == risk
+    assert all(entry[key].strip() for key in ("title", "etitle", "ctitle", "descr", "edescr", "cdescr"))
+    assert f'{{"{name}", {{PERSISTENT, {kind}, "{default}"}}}}' in keys
+
+  ej = next(category for category in settings["menu"] if category["id"] == "EJ")
+  group = next(item for item in ej["groups"] if item["id"] == "EJ_NOA")
+  assert group["params"] == list(expected)

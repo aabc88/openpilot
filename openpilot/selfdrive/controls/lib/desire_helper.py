@@ -37,6 +37,7 @@ class DesireHelper:
   def __init__(self, tesla_auto_signals=False, boundary_indicator_supported=False, *, fingerprint='', native_voice_signal=False,
                kick_supported=False):
     self.params = Params()
+    self._car_fingerprint = str(fingerprint or "")
     self.external_indicator_supported = boundary_indicator_supported
     self.boundary_indicator_supported = boundary_indicator_supported or kick_supported
     self.boundary_indicator_enabled = False
@@ -120,6 +121,24 @@ class DesireHelper:
     self._manual_signal_direction = BLINKER_NONE
     self._manual_signal_grace = 0.0
     self.auto_turn_journey = TeslaTurnJourney()
+
+    # Modular vehicle-agnostic NOA/NOD state
+    self._noa_profile = None
+    self._noa_fusion = None
+    self._noa_planner = None
+    self._noa_guidance = None
+    self._noa_crossing = LaneCrossing()
+    self._noa_crossing_dir = "none"
+    self._noa_cfg_ts = 0.0
+    self._noa_road_ctx_ts = 0.0
+    self._noa_road_ctx = None
+    self._noa_enabled = False
+    self._noa_overtake_return = True
+    self._noa_nod_enabled = False
+    self._noa_nav_map = False
+    self._noa_dry_run = False
+    self._noa_active_blinker = BLINKER_NONE
+    self._noa_last_mode = "OFF"
 
     # keep pulse
     self.keep_pulse_timer = 0.0
@@ -415,7 +434,7 @@ class DesireHelper:
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *,
              indicator_valid=False, indicator_curvature=None, assistant_valid=False, turn_hold_allowed=False, turn_pose=None,
-             indicator_yaw_rate=None, atc_valid=False):
+             indicator_yaw_rate=None, atc_valid=False, live_tracks=None):
     self.frame += 1
     self._update_params_periodic()
     if self.boundary_indicator_supported:
@@ -903,7 +922,211 @@ class DesireHelper:
       elif self.lane_change_state == LaneChangeState.laneChangeStarting and atc_lane_change_only:
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
+    self._update_noa(
+      carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState,
+      live_tracks=live_tracks,
+      driver_st=driver_st,
+      driver_enabled=driver_enabled,
+      physical_stalk_press=physical_stalk_press,
+    )
     return self.desire
+
+  def _update_noa(self, carstate, modeldata, lateral_active, lane_change_prob, carrot_man, radar_state, *,
+                  live_tracks=None, driver_st=BLINKER_NONE, driver_enabled=False, physical_stalk_press=BLINKER_NONE):
+    now_s = time.monotonic()
+    if (now_s - self._noa_cfg_ts) >= 1.0:
+      self._noa_cfg_ts = now_s
+      try:
+        from openpilot.common.noa_mutual_exclusion import (
+          KEY_DRY_RUN, KEY_NAV_MAP_MODE, KEY_NOA, KEY_NOD, KEY_OVERTAKE_RETURN, safe_get_bool,
+        )
+        self._noa_enabled = safe_get_bool(self.params, KEY_NOA, False)
+        self._noa_overtake_return = safe_get_bool(self.params, KEY_OVERTAKE_RETURN, True)
+        self._noa_nod_enabled = safe_get_bool(self.params, KEY_NOD, False)
+        self._noa_nav_map = safe_get_bool(self.params, KEY_NAV_MAP_MODE, False)
+        self._noa_dry_run = safe_get_bool(self.params, KEY_DRY_RUN, False)
+      except Exception:
+        self._noa_enabled = False
+        self._noa_overtake_return = True
+        self._noa_nod_enabled = False
+        self._noa_nav_map = False
+        self._noa_dry_run = False
+
+    if not (self._noa_enabled or self._noa_nod_enabled) and self._noa_planner is None:
+      return
+
+    from openpilot.common.noa_mutual_exclusion import read_road_context, write_noa_shared_state
+    from openpilot.selfdrive.controls.lib.noa import (
+      NoaDriverGuidanceTracker,
+      NoaNodPlanner,
+      NoaSensorFusion,
+      NoaState,
+      build_noa_inputs,
+      get_noa_vehicle_profile,
+    )
+
+    if self._noa_profile is None:
+      self._noa_profile = get_noa_vehicle_profile(self._car_fingerprint)
+    if self._noa_fusion is None:
+      self._noa_fusion = NoaSensorFusion(self._noa_profile)
+    if self._noa_planner is None:
+      self._noa_planner = NoaNodPlanner(self._noa_profile.config)
+    if self._noa_guidance is None:
+      self._noa_guidance = NoaDriverGuidanceTracker()
+
+    # Track physical lane crossing while NOA executes a single lane change
+    if self._noa_planner.state == NoaState.EXECUTE_LANE_CHANGE and self._noa_planner._pending_dir in ("left", "right"):
+      if self._noa_crossing_dir != self._noa_planner._pending_dir:
+        self._noa_crossing = LaneCrossing()
+        self._noa_crossing_dir = self._noa_planner._pending_dir
+      crossed_since_s = self._noa_crossing.update(modeldata, self._noa_crossing_dir == "left")
+    else:
+      self._noa_crossing = LaneCrossing()
+      self._noa_crossing_dir = "none"
+      crossed_since_s = -1.0
+
+    if (now_s - self._noa_road_ctx_ts) >= 0.25:
+      self._noa_road_ctx_ts = now_s
+      self._noa_road_ctx = read_road_context(now_monotonic=now_s)
+
+    sensors = self._noa_fusion.update(
+      now_s=now_s,
+      v_ego_ms=float(getattr(carstate, "vEgo", 0.0)),
+      carstate=carstate,
+      radar_state=radar_state,
+      live_tracks=live_tracks,
+      model_msg=modeldata,
+    )
+
+    lc_phase = {
+      LaneChangeState.off: "off",
+      LaneChangeState.preLaneChange: "preLaneChange",
+      LaneChangeState.laneChangeStarting: "laneChangeStarting",
+      LaneChangeState.laneChangeFinishing: "laneChangeFinishing",
+    }.get(self.lane_change_state, "off")
+
+    # Separate driver stalk presses from NOA's own physical blinker echo:
+    # - With CanfdBlinkerKick (kick_supported), boundary_indicator.own() isolates our kicked lamp,
+    #   so driver_enabled/driver_st reflect only verified physical driver stalk input.
+    # - Without Kick (e.g. legacy SPAS), avoid treating our own same-side lamp echo as driver override,
+    #   while still yielding immediately to any physical stalk press or opposite blinker.
+    own_echo_same_side = (not self.kick_supported) and (self._noa_active_blinker != BLINKER_NONE) and (driver_st == self._noa_active_blinker)
+    driver_override = bool(
+      physical_stalk_press != BLINKER_NONE
+      or (driver_enabled and not own_echo_same_side)
+    )
+    manual_lc_active = bool(
+      driver_override
+      or (self.lane_change_state != LaneChangeState.off and not own_echo_same_side)
+    )
+
+    inp = build_noa_inputs(
+      now_s=now_s,
+      carstate=carstate,
+      lateral_active=bool(lateral_active),
+      lane_change_state_str=lc_phase,
+      manual_lane_change_active=manual_lc_active,
+      carrot_man=carrot_man,
+      radar_state=radar_state,
+      sensors=sensors,
+      road_ctx=self._noa_road_ctx,
+      profile=self._noa_profile,
+      left_blinker_override=(driver_st == BLINKER_LEFT),
+      right_blinker_override=(driver_st == BLINKER_RIGHT),
+      driver_blinker_override=driver_override,
+      lane_change_prob=lane_change_prob,
+      lane_crossed_since_s=crossed_since_s,
+    )
+
+    noa_out = self._noa_planner.update(
+      inp,
+      noa_enabled=self._noa_enabled,
+      nod_experimental_enabled=self._noa_nod_enabled,
+      dry_run=self._noa_dry_run,
+      hybrid_nav_map=self._noa_nav_map,
+      overtake_return_enabled=self._noa_overtake_return,
+    )
+
+    guidance = self._noa_guidance.update(
+      inp,
+      noa_out,
+      noa_on=self._noa_enabled,
+      nod_on=self._noa_nod_enabled,
+      hybrid_nav_map=self._noa_nav_map,
+    )
+
+    if noa_out.mode != "OFF" or self._noa_last_mode != "OFF" or self._noa_enabled or self._noa_nod_enabled:
+      write_noa_shared_state(
+        active=(noa_out.mode != "OFF"),
+        mode=noa_out.mode,
+        state=noa_out.state.value,
+        v_target_kph=noa_out.v_target_ms * 3.6,
+        speed_limit_active=noa_out.speed_limit_active,
+        dry_run=noa_out.dry_run,
+        reason=noa_out.reason,
+        badge_text=guidance.badge_text,
+        status_text=guidance.status_text,
+        alert_text1=guidance.alert_text1,
+        alert_text2=guidance.alert_text2,
+        alert_sound=guidance.alert_sound,
+        alert_id=guidance.alert_id,
+        severity=guidance.severity,
+        now_monotonic=now_s,
+      )
+    self._noa_last_mode = noa_out.mode
+
+    if noa_out.mode == "OFF":
+      self._noa_active_blinker = BLINKER_NONE
+      return
+
+    if noa_out.debug_summary:
+      self.desireLog = noa_out.debug_summary
+
+    # Dry-run or driver-priority yield: preserve openpilot's manual blinker/lane-change output untouched
+    if noa_out.dry_run or noa_out.intent == "driver_yield" or manual_lc_active:
+      self._noa_active_blinker = BLINKER_NONE
+      return
+
+    desire_map = {
+      "none": log.Desire.none,
+      "laneChangeLeft": log.Desire.laneChangeLeft,
+      "laneChangeRight": log.Desire.laneChangeRight,
+      "turnLeft": log.Desire.turnLeft,
+      "turnRight": log.Desire.turnRight,
+    }
+    blinker_map = {
+      "none": LaneChangeDirection.none,
+      "left": LaneChangeDirection.left,
+      "right": LaneChangeDirection.right,
+    }
+    blinker_bit = {
+      "none": BLINKER_NONE,
+      "left": BLINKER_LEFT,
+      "right": BLINKER_RIGHT,
+    }.get(noa_out.blinker_req, BLINKER_NONE)
+
+    self.atc_type = "none"
+    self.desire = desire_map.get(noa_out.desire, log.Desire.none)
+    self.auto_turn_signal = blinker_map.get(noa_out.blinker_req, LaneChangeDirection.none)
+
+    # Physical blinker kick integration:
+    # - With CanfdBlinkerKick (kick_supported), reserve lamp ownership BEFORE emitting
+    #   auto_turn_signal_lane_change=True starting in PRE_BLINK_CHECK (1.3s early pre-blink!).
+    # - Without Kick, emit auto_turn_signal_lane_change during active desire execution.
+    if self.kick_supported and blinker_bit != BLINKER_NONE:
+      self.boundary_indicator.own(now_s, blinker_bit)
+      self.auto_turn_signal_lane_change = True
+    else:
+      self.auto_turn_signal_lane_change = noa_out.desire in ("laneChangeLeft", "laneChangeRight", "turnLeft", "turnRight")
+
+    self._noa_active_blinker = blinker_bit if self.auto_turn_signal_lane_change else BLINKER_NONE
+
+    if noa_out.desire in ("laneChangeLeft", "turnLeft") or (noa_out.state == NoaState.PRE_BLINK_CHECK and noa_out.blinker_req == "left"):
+      self.lane_change_direction = LaneChangeDirection.left
+    elif noa_out.desire in ("laneChangeRight", "turnRight") or (noa_out.state == NoaState.PRE_BLINK_CHECK and noa_out.blinker_req == "right"):
+      self.lane_change_direction = LaneChangeDirection.right
+    else:
+      self.lane_change_direction = LaneChangeDirection.none
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,
                           turn_hold_allowed, turn_pose):

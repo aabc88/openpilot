@@ -384,7 +384,7 @@ def main(demo=False):
   # messaging
   pm = PubMaster(["modelV2", "drivingModelData", "cameraOdometry"])
   sm = SubMaster(["deviceState", "carState", "roadCameraState", "liveCalibration", "driverMonitoringState", "carControl",
-                  "selfdriveState", "livePose", "liveDelay", "carrotMan", "radarState", "navInstructionCarrot", "navRoute"])
+                  "selfdriveState", "livePose", "liveDelay", "carrotMan", "radarState", "liveTracks", "navInstructionCarrot", "navRoute"])
 
   publish_state = PublishState()
   params = Params()
@@ -607,7 +607,8 @@ def main(demo=False):
                 0 <= indicator_now-sm.recv_time['radarState'] < .35,
                 atc_valid=indicator_valid and all(sm.valid[k] and sm.alive[k] and
                   0 <= indicator_now-sm.recv_time[k] < .35 for k in ('carrotMan', 'radarState')),
-                turn_hold_allowed=turn_hold_allowed, turn_pose=turn_pose)
+                turn_hold_allowed=turn_hold_allowed, turn_pose=turn_pose,
+                live_tracks=sm['liveTracks'] if sm.seen['liveTracks'] and sm.alive['liveTracks'] else None)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       modelv2_send.modelV2.meta.desireLog = DH.desireLog #carrot

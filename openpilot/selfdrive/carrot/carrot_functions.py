@@ -118,6 +118,8 @@ class CarrotPlanner:
     self.lane_change_active = False
     self.lane_change_gap = LaneChangeGapPlan()
     self._lane_change_tracker = LaneChangeGapTracker()
+    from openpilot.common.noa_mutual_exclusion import CachedNoaStateReader
+    self._noa_state_reader = CachedNoaStateReader(min_interval_s=0.10)
     self._lane_change_model_ns = 0
 
     self.startSignCount = 0
@@ -446,6 +448,19 @@ class CarrotPlanner:
       self.activeCarrot = 0
       self.xDistToTurn = 0
       self.atcType = ""
+
+    # Universal NOA/NOD conservative speed merge (only clamps when speed_limit_active and not dry_run)
+    try:
+      noa_state = self._noa_state_reader.read()
+      if noa_state and noa_state.get("active") and not noa_state.get("dry_run"):
+        atc_active = False
+        self.atcType = "none"
+        if noa_state.get("speed_limit_active"):
+          noa_v_kph = float(noa_state.get("v_target_kph", 250.0))
+          if 0.0 <= noa_v_kph < 250.0:
+            v_cruise_kph = min(v_cruise_kph, noa_v_kph)
+    except Exception:
+      pass
 
     return v_cruise_kph, atc_active
 

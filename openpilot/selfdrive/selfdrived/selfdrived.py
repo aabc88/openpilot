@@ -165,6 +165,11 @@ class SelfdriveD:
     self.atc_lane_change_state_last = None
     self.atc_turn_start = 0
     self.atc_turn_direction = LaneChangeDirection.none
+    from openpilot.common.noa_mutual_exclusion import CachedNoaStateReader
+    self._noa_state_reader = CachedNoaStateReader(min_interval_s=0.10)
+    self._noa_last_alert_id = 0
+    self._noa_alert_until = 0.0
+    self._noa_sound_pending = "none"
 
 
     # some comma three with NVMe experience NVMe dropouts mid-drive that
@@ -783,6 +788,36 @@ class SelfdriveD:
     ss.alertType = self.AM.current_alert.alert_type
     ss.alertSound = self.AM.current_alert.audible_alert
     ss.alertHudVisual = self.AM.current_alert.visual_alert
+
+    # Universal NOA/NOD driver popup & audio guidance (10 Hz cached read; yields to any higher-priority alert)
+    try:
+      if not ss.alertText1 and ss.alertSound == car.CarControl.HUDControl.AudibleAlert.none:
+        now_mono = time.monotonic()
+        noa_st = self._noa_state_reader.read(now_monotonic=now_mono)
+        if noa_st and int(noa_st.get("alert_id", 0)) > 0 and noa_st.get("alert_text1"):
+          aid = int(noa_st["alert_id"])
+          if aid != self._noa_last_alert_id:
+            self._noa_last_alert_id = aid
+            self._noa_alert_until = now_mono + 2.5
+            self._noa_sound_pending = str(noa_st.get("alert_sound", "none"))
+          if now_mono <= self._noa_alert_until:
+            ss.alertText1 = str(noa_st.get("alert_text1", ""))
+            ss.alertText2 = str(noa_st.get("alert_text2", ""))
+            ss.alertSize = log.SelfdriveState.AlertSize.small
+            sev = str(noa_st.get("severity", "normal"))
+            ss.alertStatus = (
+              log.SelfdriveState.AlertStatus.userPrompt
+              if sev in ("warning", "caution")
+              else log.SelfdriveState.AlertStatus.normal
+            )
+            ss.alertType = "noa_guidance"
+            if self._noa_sound_pending and self._noa_sound_pending != "none":
+              snd_enum = getattr(car.CarControl.HUDControl.AudibleAlert, self._noa_sound_pending, None)
+              if snd_enum is not None:
+                ss.alertSound = snd_enum
+              self._noa_sound_pending = "none"
+    except Exception:
+      pass
 
     ss.distanceTraveled = float(self.distance_traveled)
     ss.atcTurnStartMonoTime = self.atc_turn_start
