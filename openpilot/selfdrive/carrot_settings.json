@@ -778,6 +778,15 @@
           "params": [
             "MoodLampMonitorEnable"
           ]
+        },
+        {
+          "id": "EJ_ATC_SHADOW",
+          "ko": "ATC 그림자 모드",
+          "en": "ATC shadow mode",
+          "zh": "ATC 影子模式",
+          "params": [
+            "K8AtcShadowEnable"
+          ]
         }
       ]
     }
@@ -5348,6 +5357,23 @@
       "cgroup": "ej",
       "ctitle": "氛围灯 CAN 监测",
       "cdescr": "读取原厂氛围灯 CAN（0x410，BCM 当前值），变化时记录。在车机里改氛围灯颜色/亮度，看 0x410 MoodLpRValue（0~3）如何变化。只读，不会改变灯光。直接控制暂不可用，因为 0x515（仪表设置）在 K8 CAN 上不存在（4 个日志均为 0 帧）。保存后立即生效，无需重启。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
+      "group": "ej",
+      "name": "K8AtcShadowEnable",
+      "title": "K8 ATC 그림자 모드 사용",
+      "descr": "순정 내비 ADASIS 0x4BF 스텁으로 교차로 회전·분기 예고를 재구성해 판단만 기록합니다. 목적지 길안내 중인 후보만 ATC 준비 완료로 표시하고, MPP 후보는 기록만 합니다. 조향과 속도 제어에는 연결하지 않으며 기본값은 꺼짐입니다. 저장하면 재시작 없이 바로 적용됩니다.",
+      "egroup": "EJ",
+      "etitle": "K8 ATC shadow mode",
+      "edescr": "Reconstructs intersection turn and fork previews from the stock-navigation ADASIS 0x4BF stub and only logs the decision. Only destination-guidance candidates are marked ready; MPP candidates are record-only. It does not affect steering or speed control and is off by default. Applies immediately without restarting.",
+      "cgroup": "ej",
+      "ctitle": "K8 ATC 影子模式",
+      "cdescr": "根据原车导航 ADASIS 0x4BF 信号重构路口转弯和分岔预览，仅记录判断。只有目的地引导中的候选才标记为就绪，MPP 候选仅记录。不影响转向和速度控制，默认关闭。保存后立即生效，无需重启。",
       "min": 0,
       "max": 1,
       "default": 0,

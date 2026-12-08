@@ -402,6 +402,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ClampMinDistEdge", {PERSISTENT, INT, "115"}},
     {"ClampSteerGain", {PERSISTENT, INT, "10"}},
     {"MoodLampMonitorEnable", {PERSISTENT, BOOL, "0"}},
+    {"K8AtcShadowEnable", {PERSISTENT, BOOL, "0"}},
 
     {"StockNaviCurveEnable", {PERSISTENT, BOOL, "0"}},
     {"StockNaviCurveStartDist", {PERSISTENT, INT, "0"}},

@@ -16,6 +16,7 @@ from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
 from opendbc.car.hyundai.canfd_signals import SteeringRateSign, fresh_values, front_bsd
 from opendbc.car.hyundai.lane_line_time import lane_line_time
 from opendbc.car.hyundai.vehicle_gps import VehicleGPS, register_vehicle_gps
+from opendbc.car.hyundai.atc_shadow import AtcShadowTracker
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams, CAMERA_SCC_CAR, HyundaiExtFlags, \
                                        HyundaiSafetyFlags, EV_MODE_ACTIVE_VALUES, EV_MODE_STATUS_ADDR, EV_MODE_STATUS_DLC, EV_MODE_STATUS_MSG, \
                                        EV_MODE_STATUS_SIGNAL
@@ -318,6 +319,9 @@ class CarState(CarStateBase):
     # 기본값 OFF(MoodLampMonitorEnable=0)라 켜기 전에는 아무 동작도 없다.
     self.cgw_usm1 = None
     self.mood_lamp_monitor_enabled = False
+    # K8 ATC 그림자 모드 (read-only): 0x4BF 판단만 기록하고 조향·속도에는 연결하지 않는다.
+    self.atc_shadow_enabled = False
+    self.atc_shadow_tracker = AtcShadowTracker()
     self.mood_lamp_rvalue = None  # 마지막으로 본 RValue (None = 아직 수신 없음)
     self.cruise_buttons_alt2 = None
     self.blindspots_front_corner_1 = None
@@ -925,6 +929,11 @@ class CarState(CarStateBase):
     self.vehicleSpeedCameraParamsCounter = 0
     # 무드램프 모니터 토글 (1Hz 재독: 당근 웹에서 켜고 끌 때 재시작 없이 반영).
     self.mood_lamp_monitor_enabled = self.op_params.get_bool("MoodLampMonitorEnable")
+    atc_shadow_enabled = self.op_params.get_bool("K8AtcShadowEnable")
+    if atc_shadow_enabled != self.atc_shadow_enabled:
+      self.atc_shadow_enabled = atc_shadow_enabled
+      self.atc_shadow_tracker.clear()
+      carlog.info(f"K8AtcShadow {'enabled' if atc_shadow_enabled else 'disabled'}")
     distance_time_tenths = self.op_params.get_int("VehicleSpeedCameraDistanceTime")
     distance_time = self._vehicle_speed_camera_distance_time(distance_time_tenths)
     changed = distance_time != self.vehicleSpeedCameraDistanceTime
@@ -1435,6 +1444,10 @@ class CarState(CarStateBase):
       if timestamp > self.vehicleNaviStubTimestamp:
         self.vehicleNaviStubTimestamp = timestamp
         if timestamp > self.vehicleNaviRouteResetTimestamp:
+          if self.atc_shadow_enabled:
+            shadow_log = self.atc_shadow_tracker.observe(self.navi_stub_09a, self.totalDistance)
+            if shadow_log is not None:
+              carlog.info(shadow_log)
           stub = self._decode_vehicle_navi_stub(self.navi_stub_09a)
           if stub is not None and (self.vehicleNaviCurvePathIndex is None or stub["path_index"] == self.vehicleNaviCurvePathIndex):
             self._add_vehicle_navi_junction(stub)
@@ -2235,6 +2248,10 @@ class CarState(CarStateBase):
   def update_speed_limit(self, ret, speed_limit_cam, distance_time_changed=None):
     if distance_time_changed is None:
       distance_time_changed = self._update_vehicle_speed_camera_params()
+    if self.atc_shadow_enabled:
+      shadow_log = self.atc_shadow_tracker.advance(self.totalDistance)
+      if shadow_log is not None:
+        carlog.info(shadow_log)
     if self._vehicle_navi_is_controlled_access_road() and ret.speedLimit == 30:
       speed_limit_cam = False
     self.totalDistance += ret.vEgo * DT_CTRL
