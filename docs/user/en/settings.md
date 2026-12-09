@@ -129,7 +129,7 @@ The current `carrot_settings.json` contains **234 parameters**. The driver-monit
 | Vehicle and hardware | 32 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
 | Display | 34 | Information, path, brightness/on-road view, external HUD |
 | System | 9 | Recording/power, network/map, sound, software |
-| ej | 5 | Minimum-distance clamp |
+| ej | 6 | Minimum-distance clamp, Lead-2 predictive assist |
 
 ## ej
 
@@ -148,6 +148,14 @@ When you first enable the clamp, it uses the defaults registered for the current
 | Minimum lane-line distance (`ClampMinDistLane`) | 135 cm | Adjust from 60 to 200 cm in steps of 5 cm. A higher value increases the target clearance from a lane line. |
 | Minimum road-edge distance (`ClampMinDistEdge`) | 115 cm | Adjust from 40 to 180 cm in steps of 5 cm. A higher value increases the target clearance from a road edge. |
 | Clamp steering gain (`ClampSteerGain`) | 10 (1.0×) | Adjust from 0 to 20. Zero disables the added steering correction. Turning the clamp off also disables path correction. |
+
+### ej > Lead-2 predictive assist
+
+When multi-object front/corner radar tracks (`liveTracks`) detect a verified moving vehicle ahead of the primary lead (`leadOne`) in the same lane decelerating sharply, this assist softly caps unnecessary acceleration (`+0.15` down to `-0.25 m/s²`) and adds a small following-time margin (`+0.15–0.35 s` to `T_FOLLOW`) before `leadOne` starts braking. To block stationary clutter, tracks must show continuous moving history above 15 km/h (`>= 0.4 s`), physical deceleration (`<= -1.2 m/s²`) cross-checked with velocity slope (`dv/dt <= -0.5 m/s²`), and 0.25 s debounce. It never hard-brakes on Lead-2 alone and releases immediately on gas override, turn signals, lane changes, or below 30 km/h.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| Lead-2 braking predictive assist (`Lead2PreDecelEnable`) | Off | Enables gentle acceleration capping and a small `T_FOLLOW` buffer when a confirmed in-lane Lead-2 vehicle brakes sharply. Applies immediately without restarting. |
 
 ## ATC · Auto Turn
 
