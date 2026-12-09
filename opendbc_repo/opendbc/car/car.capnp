@@ -323,6 +323,24 @@ struct CarState {
   vehicleNaviExitPoints @140 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
   vehicleNaviTurnSource @141 :UInt8; # 0 unavailable/older producer, 1 explicit TBT, 2 ADASIS receiver (including inactive)
 
+  stockLaneGeometry @142 :StockLaneGeometry;
+
+  struct StockLaneGeometry {
+    receivedMonoTime @0 :UInt64; # exact CAN observation in boot nanoseconds, zero if missing or stale
+    leftValid @1 :Bool;
+    rightValid @2 :Bool;
+    leftPositionM @3 :Float32; # near-car lateral boundary, metres from vehicle centre, positive right
+    rightPositionM @4 :Float32;
+    leftQuality @5 :UInt8; # original OEM quality code; use the per-side validity flag for positions
+    rightQuality @6 :UInt8;
+    leftHeadingRad @7 :Float32; # near-car lane heading dy/dx in radians, positive right
+    rightHeadingRad @8 :Float32;
+    leftCurvatureInvM @9 :Float32; # near-car lane curvature d2y/dx2 in 1/m, positive right
+    rightCurvatureInvM @10 :Float32;
+    leftShapeValid @11 :Bool; # heading and curvature are populated from validated, unsaturated signals
+    rightShapeValid @12 :Bool;
+  }
+
   struct VehicleNaviExitPoint {
     source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)
     side @1 :UInt8; # stubs: 0 unknown, 1 left, 2 right; tapers: 0

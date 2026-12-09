@@ -5,7 +5,7 @@ import numpy as np
 import ast
 
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs, DT_CTRL
+from opendbc.car import Bus, CanBusBase, create_button_events, structs, DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
@@ -43,6 +43,8 @@ from opendbc.car.hyundai.navi_defs import (
   CANFD_NAVI_CAMERA_ACTIVE_BIT,
   CANFD_NAVI_STATUS_TIMEOUT_NS,
 )
+from opendbc.car.stock_can.lane_geometry import StockLaneGeometry
+from opendbc.car.stock_can.profiles import get_stock_can_profile
 from opendbc.car.hyundai.navi_fork import ForkObserver
 from opendbc.car.hyundai.navi_horizon import NaviHorizon
 from opendbc.car.hyundai.navi_profiles import profile_for
@@ -293,6 +295,11 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     self.adrv_0x1ea = None
     self.adrv_0x160 = None
     self.ccnc_0x162 = None
+    self.stock_lane_geometry = None
+    stock = get_stock_can_profile(CP.carFingerprint)
+    if stock is not None and stock.lane_geometry is not None:
+      lane = stock.lane_geometry
+      self.stock_lane_geometry = StockLaneGeometry(lane, DBC[CP.carFingerprint][Bus.pt], CanBusBase(CP, None).offset + lane.bus)
     self.navi_profile = profile_for(CP.carFingerprint)
     self.navi_fork = None
     self.navi_profile.configure(self)

@@ -14,6 +14,7 @@ from openpilot.common.params import Params
 #from openpilot.selfdrive.controls.lib.lane_planner import LanePlanner
 from openpilot.selfdrive.controls.lib.lane_planner_2 import LanePlanner
 from openpilot.selfdrive.controls.lib.lane_model_speed import LaneModelSpeedGuard
+from openpilot.selfdrive.controls.lib.lane_boundary_clamp import LaneBoundaryClamp, clamp_maneuver_active
 from collections import deque
 
 TRAJECTORY_SIZE = 33
@@ -54,6 +55,7 @@ class LateralPlanner:
     self.debug_mode = debug
 
     self.params = Params()
+    self.boundary_clamp = LaneBoundaryClamp.for_vehicle(CP.carFingerprint, self.params)
 
     self.latDebugText = ""
     # lane_mode
@@ -166,6 +168,20 @@ class LateralPlanner:
     #self.lanelines_active = True if self.LP.d_prob > 0.3 and self.LP.lanefull_mode else False
 
     self.path_xyz[:, 1] += self.pathOffset
+    if self.boundary_clamp is not None:
+      cs = sm['carState']
+      bounded = self.boundary_clamp.apply_path(
+        md, self.path_xyz, cs.vEgo,
+        active=(model_active and cs.canValid and not cs.steeringPressed and sm['carControl'].latActive and
+                sm.all_checks(['modelV2', 'carState', 'carControl'])),
+        lane_changing=clamp_maneuver_active(md.meta, cs, carrot.atc_active),
+        model_time_ns=sm.logMonoTime['modelV2'], now_ns=time.monotonic_ns(),
+        car_state=cs,
+      )
+      if bounded is not self.path_xyz and self.lanelines_active:
+        # The MPC heading must describe the same path as its lateral position.
+        self.plan_yaw, self.plan_yaw_rate = yaw_from_path_no_scipy(bounded, self.v_plan)
+      self.path_xyz = bounded
 
     self.lat_mpc.set_weights(self.lateralPathCost, self.lateralMotionCost,
                              LATERAL_ACCEL_COST, LATERAL_JERK_COST,

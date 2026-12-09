@@ -44,6 +44,27 @@ def test_the_catalogue_is_readable_and_populated(params):
   assert all(isinstance(p.get("name"), str) and p["name"] for p in params)
 
 
+def test_ej_clamp_web_defaults_match_new_device_params(settings):
+  _, by_name, _ = group_index(settings)
+  category = next(c for c in build_menu_categories(settings, by_name) if c["id"] == "EJ")
+  group = next(g for g in category["groups"] if g["id"] == "EJ_CLAMP")
+  expected = {
+    "ClampEnable": ("BOOL", 0, 1, 1, 0),
+    "ClampCustomTuning": ("BOOL", 0, 1, 1, 0),
+    "ClampMinDistLane": ("INT", 60, 200, 5, 135),
+    "ClampMinDistEdge": ("INT", 40, 180, 5, 115),
+    "ClampSteerGain": ("INT", 0, 20, 1, 10),
+  }
+  assert group["sections"][0]["items"] == list(expected)
+  keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  for name, (kind, low, high, step, default) in expected.items():
+    item = by_name[name]
+    assert (item["min"], item["max"], item["unit"], item["default"]) == (low, high, step, default)
+    assert f'{{"{name}", {{PERSISTENT, {kind}, "{default}"}}}}' in keys
+  assert all(by_name[name]["control"] == "toggle" for name in ("ClampEnable", "ClampCustomTuning"))
+  assert all(by_name[name]["display_unit"] == "distanceCm" for name in ("ClampMinDistLane", "ClampMinDistEdge"))
+
+
 def test_tesla_switches_have_a_dedicated_browser_group(settings):
   _, by_name, _ = group_index(settings)
   categories = build_menu_categories(settings, by_name)

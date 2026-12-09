@@ -33,6 +33,11 @@ class CarInterface(CarInterfaceBase):
 
   def update(self, can_packets):
     ret = super().update(can_packets)
+    # Passive geometry has independent freshness and never participates in CAN health.
+    geometry = getattr(self.CS, "stock_lane_geometry", None)
+    if geometry is not None and can_packets:
+      batches = can_packets if isinstance(can_packets[0], (list, tuple)) else (can_packets,)
+      geometry.publish(ret, batches, batches[-1][0])
     observer = self.CS.navi_fork
     if observer is not None:
       # Never pass a writable CarState or an ATC object into the observer.
