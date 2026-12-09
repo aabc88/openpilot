@@ -70,7 +70,13 @@ class VehicleNaviGuidance:
     turn_info = int(getattr(CS, "vehicleNaviTurnInfo", -1))
     turn_dist = float(getattr(CS, "vehicleNaviTurnDistance", 0.0))
     display_type = int(getattr(CS, "vehicleNaviTurnDisplayType", 0))
-    horizon_turn = int(getattr(CS, "vehicleNaviTurnSource", 0)) == 2
+    source = int(getattr(CS, "vehicleNaviTurnSource", 0))
+    horizon_turn = source in (2, 3)
+    if source == 3 and not (getattr(self, "vehicleNaviForkAtc", False) and turn_info in (3, 4) and
+                            0 < turn_dist <= 2000 and CS.canValid and not CS.canTimeout and str(CS.gearShifter) == "drive" and
+                            CS.vEgo >= 15 / 3.6 and CS.vehicleNaviCurveRoadAllowed and CS.vehicleNaviCurveRouteActive and
+                            CS.vehicleNaviCurveRouteState == 1 and display_type == 0):
+      turn_info = -1
     if horizon_turn:
       # ADASIS owns its bounded intersection hold and route-reset lifecycle.
       # Never extend an old explicit TBT across this source transition.

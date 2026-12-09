@@ -148,3 +148,71 @@ def test_interface_logs_without_modifying_car_state(monkeypatch):
   assert ci.update(packets) is state
   assert snapshot() == before
   assert ci.CS.navi_fork.reported[1] == "right"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fork_atc_live_interface(monkeypatch, reverse):
+  ci = CarInterface.__new__(CarInterface)
+  ci.can_parsers = {Bus.pt: SimpleNamespace(bus=0)}
+  ci.CS = SimpleNamespace(navi_fork=ForkObserver(P), navi_fork_atc=True, navi_fork_log=False,
+                          navi_turn=SimpleNamespace(explicit_tbt_seen=False), totalDistance=0, vehicleNaviCurvePathIndex=8)
+  def receive(_, packets):
+    return structs.CarState(canValid=True, gearShifter="drive", vEgo=18., vehicleNaviTurnSource=2, vehicleNaviTurnInfo=-1,
+                            vehicleNaviCurveRouteState=1, vehicleNaviCurveRouteActive=True, vehicleNaviCurveRoadAllowed=True)
+  monkeypatch.setattr(CarInterfaceBase, "update", receive)
+  assert ci.update([(SEC, live() + fork(reverse=reverse))]).vehicleNaviTurnInfo == -1
+  ci.CS.totalDistance = 21
+  ret = ci.update([(2 * SEC, live())])
+  assert (ret.vehicleNaviTurnSource, ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance) == (3, 3 if reverse else 4, 479)
+  assert ret.vehicleNaviTurnDisplayType == 0
+  assert ci.CS.navi_fork.reported is None
+  ci.CS.navi_turn.explicit_tbt_seen = True
+  assert ci.update([(3 * SEC, live())]).vehicleNaviTurnInfo == -1
+  ci.CS.navi_turn.explicit_tbt_seen = False
+  assert ci.update([(4 * SEC, live() + [frame(P.segment, 8 << 13)])]).vehicleNaviTurnInfo == -1
+
+
+def test_fork_settings_are_independent_and_do_not_promote_shadow_cache(monkeypatch):
+  enabled = {"VehicleNaviForkShadow"}
+  for car in (CAR.KIA_K8_HEV_1ST_GEN, CAR.KIA_K8_HEV_PE):
+    state, _ = _make_real_canfd_navi(monkeypatch, car)
+    state.op_params.get_bool.side_effect = enabled.__contains__
+    state._read_vehicle_navi_curve_params()
+    initial = state.navi_fork
+    enabled.add("VehicleNaviForkAtc")
+    state._read_vehicle_navi_curve_params()
+    assert not state.navi_fork_atc
+    enabled.add("VehicleNaviRouteDrive")
+    state._read_vehicle_navi_curve_params()
+    assert state.navi_fork_atc == (car == CAR.KIA_K8_HEV_PE)
+    if car == CAR.KIA_K8_HEV_PE:
+      assert state.navi_fork is not None and state.navi_fork is not initial
+    else:
+      assert state.navi_fork is None
+    enabled.difference_update(("VehicleNaviForkAtc", "VehicleNaviRouteDrive"))
+
+
+def test_fork_atc_no_late_or_ambiguous_guidance():
+  obs = ForkObserver(P)
+  assert not step(obs, fork()).atc_eligible
+  assert step(obs, [], 2 * SEC).atc_eligible
+  assert not step(obs, [], 3 * SEC, distance=500).atc_eligible
+  obs = ForkObserver(P)
+  step(obs, fork() + fork(545, True))
+  assert not step(obs, [], 2 * SEC).atc_eligible
+  obs = ForkObserver(P)
+  step(obs, fork())
+  for t in range(2, 123):
+    got = step(obs, [], t * SEC)
+  assert not got.atc_eligible
+  for bit in (40, 48):
+    frames = fork()
+    # Both branches point left, or the road type is outside the validated profile.
+    if bit == 40:
+      frames[2] = frame(P.stub, int.from_bytes(frames[2][1], "little") ^ (0xff << 40))
+    else:
+      for index, shift in ((2, 48), (0, 32)):
+        frames[index] = frame(frames[index][0], int.from_bytes(frames[index][1], "little") ^ (1 << shift))
+    obs = ForkObserver(P)
+    step(obs, frames)
+    assert not step(obs, [], 2 * SEC).atc_eligible

@@ -164,7 +164,7 @@ Open either card directly under **ATC · Auto Turn** at the top of the first set
 | Menu | Settings |
 |---|---|
 | General ATC | `AutoTurnControl`, `AutoTurnControlSpeedTurn`, `AutoTurnControlTurnEnd`, `AutoTurnMapChange`, `AtcPreLaneChange`; `AutoTurnControlRightLaneChange` remains in the `AutoTurnControl` detail screen |
-| Stock Navi ATC | `VehicleNaviRouteDrive`, `VehicleNaviForkShadow`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
+| Stock Navi ATC | `VehicleNaviRouteDrive`, `VehicleNaviForkAtc`, `VehicleNaviForkShadow`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
 
 With **ATC Settings Source** off, stock navigation follows General ATC values; with it on, dedicated stock-navigation values apply. Ordinary lane-change torque, delay, lane-line and BSD settings remain under **Driving → Steering → Lane Change**. See [ATC behavior and limits](lane-change.md).
 
@@ -290,6 +290,8 @@ Stock-navigation curve deceleration and junction acceleration assistance default
 `VehicleSpeedCameraControlMode=2` treats a new accelerator press after vehicle-received camera deceleration has actually begun as a request to ignore the current event. It keeps the highest speed reached while accelerating as the floor until the event ends; an accelerator held from before deceleration began does not start the override.
 
 **Stock navigation fork logging** (`VehicleNaviForkShadow`) defaults to off. With K8 Hybrid PE selected manually, it logs the estimated branch side, distance and both available radii in Drive at 15 km/h or above when both branches of a guided route match. Unguided predictions or explicit turn guidance clear the candidate. The original K8 is excluded. This setting is independent of route driving and never commands steering, braking or indicators.
+
+**Stock navigation fork ATC (experimental)** (`VehicleNaviForkAtc`) defaults to off. On the K8 Hybrid PE, enable it together with `VehicleNaviRouteDrive` to send the estimated side and distance of a guided fork to ATC. The original K8 is excluded. Fork logging is independent. Mode 2 can request lane changes and slowing. The current lane and need to exit may be unknown, so incorrect lane changes or unnecessary slowing are possible.
 
 `VehicleNaviRouteDrive` is the **vNAVI Route Driving** switch and defaults to off. It enables stock-navigation and CarPlay turn guidance for the route map and ATC. Camera, section-limit and speed-bump control follow their own settings. With `VehicleNaviAtcSeparateSettings` off, stock ATC reuses the Carrot navigation ATC settings (`AutoTurnControl*`, `AtcPreLaneChange`); with it on, the dedicated `VehicleNaviAtc*` settings apply. `VehicleNaviAtcHighwaySpeed` sets the ATC turn/fork target on confirmed motorways and expressways (`0` keeps adaptive speed). `UseHiPass` defaults to off; enabling it disables forced ATC deceleration at tollgates (`TG`) so speed is left to lead following, curve control, and the driver. `AtcPreLaneChange` / `VehicleNaviAtcPreLaneChange` performs automatic pre-lane moves within 2 km of motorway forks and enables automatic left ATC lane changes on surface roads under the usual lane-change safety gates.
 

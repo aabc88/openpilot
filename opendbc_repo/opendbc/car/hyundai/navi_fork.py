@@ -1,4 +1,4 @@
-"""Passive ADASIS fork observations. No vehicle state writer or actuator API."""
+"""Decode paired ADASIS branches and qualify optional stock navigation guidance."""
 import math
 from collections import deque
 from dataclasses import dataclass
@@ -7,6 +7,9 @@ SEC = 1_000_000_000
 MAX_OFFSET = 2500
 PAIR_WINDOW = 8 * SEC
 NODE_MARGIN = 20.0
+ATC_MIN_AGE = SEC  # let nearby and contradictory records arrive
+ATC_MAX_AGE = 120 * SEC
+ATC_MAX_DISTANCE = 2000.0
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,7 @@ class ForkProtocol:
   alt_curve: int
   path: int
   alt_path: int
+  atc_fow: int | None = None  # validated form of way for both branches
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,7 @@ class Observation:
   delta: float
   selected_radius: float | None
   other_radius: float | None
+  atc_eligible: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,13 +88,18 @@ class ForkObserver:
     delta = a.angle - b.angle
     if max(abs(a.angle), abs(b.angle)) > 60 or not 5 <= abs(delta) <= 75:
       return
-    for idx, (node, prev, stamp) in enumerate(self.points):
+    # A relative angle alone can describe two bends on the same side. Only
+    # use a shallow split straddling straight ahead on the verified road type.
+    eligible = ((a.road & 15) == (b.road & 15) == self.p.atc_fow and a.angle * b.angle < 0 and abs(delta) < 45)
+    for idx, (node, prev, stamp, _) in enumerate(self.points):
       if abs(node - a.node) < NODE_MARGIN:
         # Repetition cannot drag a target forward or restore a conflicted direction.
         if delta * prev <= 0:
-          self.points[idx] = (node, 0.0, stamp)
+          self.points[idx] = (node, 0.0, stamp, False)
+        elif not eligible:
+          self.points[idx] = (node, prev, stamp, False)
         return
-    self.points.append((a.node, delta, part.stamp))
+    self.points.append((a.node, delta, part.stamp, eligible))
 
   def _frame(self, stamp, addr, data):
     p = self.p
@@ -178,13 +188,23 @@ class ForkObserver:
     best = min((pt for pt in self.points if pt[0] >= self.distance - 30 and now - pt[2] <= 600 * SEC), default=None)
     if best is None or not best[1]:
       return None
-    node, delta, _ = best
+    node, delta, stamp, eligible = best
+    eligible = (eligible and ATC_MIN_AGE <= now - stamp <= ATC_MAX_AGE and 0 < node - self.distance <= ATC_MAX_DISTANCE
+                and not any(0 < abs(pt[0] - node) < 60 for pt in self.points))
 
     def radius(path):
       return min((r for goal, p, r, ts in self.curves if p == path and -30 <= goal - node < 190 and now - ts <= 600 * SEC),
                  key=abs, default=None)
 
-    return Observation(node, node - self.distance, "right" if delta > 0 else "left", delta, radius(self.p.path), radius(self.p.alt_path))
+    return Observation(node, node - self.distance, "right" if delta > 0 else "left", delta, radius(self.p.path), radius(self.p.alt_path), eligible)
+
+  def atc_turn(self, obs, state, route_path):
+    """Only fill an otherwise empty horizon instruction. No synthetic exit icon or lane index."""
+    if (obs is None or not obs.atc_eligible or route_path != self.p.path or not state.vehicleNaviCurveRoadAllowed or
+        not state.vehicleNaviCurveRouteActive or state.vehicleNaviCurveRouteState != 1 or
+        state.vehicleNaviTurnSource != 2 or state.vehicleNaviTurnInfo != -1):
+      return None
+    return (3 if obs.side == "left" else 4), obs.distance
 
   def transition(self, obs):
     """Only log a new node, direction or radius, not a 100 Hz stream."""

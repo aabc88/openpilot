@@ -290,6 +290,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.vehicleNaviCurveControlEnd = max(0.0, float(self._get_int_param("VehicleNaviCurveCtrlEnd", 3)))
     self.vehicleNaviJunctionAssist = self._get_bool_param("VehicleNaviJunctionAssist", False)
     self.vehicleNaviRouteDrive = self._get_bool_param("VehicleNaviRouteDrive", False)
+    self.vehicleNaviForkAtc = self._get_bool_param("VehicleNaviForkAtc", False)
     self.vehicleSpeedCameraControlMode = min(3, max(0, self.params.get_int("VehicleSpeedCameraControlMode")))
     self.autoNaviSpeedSafetyFactor = float(self.params.get_int("AutoNaviSpeedSafetyFactor")) * 0.01
     self.autoNaviSpeedDecelRate = float(self.params.get_int("AutoNaviSpeedDecelRate")) * 0.01
@@ -1455,7 +1456,12 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       self.roadcate = 8
       self.nGoPosDist = 0
     self.update_nav_instruction(sm)
-    self._apply_vehicle_navi_tbt(CS, delta_dist)
+    guidance_state = CS
+    if getattr(CS, "vehicleNaviTurnSource", 0) == 3:
+      received = getattr(sm, "recv_time", {}).get("carState", 0.)
+      if not (self.vehicleNaviForkAtc and sm.valid["carState"] and received > 0 and 0 <= time.monotonic() - received < .35):
+        guidance_state = None
+    self._apply_vehicle_navi_tbt(guidance_state, delta_dist)
 
     rear_camera_speed, rear_camera_remaining = self._rear_camera_speed(CS, delta_dist)
     if self.xSpdType < 0 or (self.xSpdType not in [100,101] and self.xSpdDist <= 0) or (self.xSpdType in [100,101] and self.xSpdDist < -250):

@@ -714,3 +714,49 @@ def test_stock_active_route_uses_path8_curve_for_highway_fork_and_carplay_0x42_s
   serv.vehicle_navi_tbt_active = True
   serv.vehicle_navi_tbt_display_type = 0x42
   assert serv.update_auto_turn(55., sm, 2, 100, True)[2] == 40
+
+
+@pytest.mark.parametrize("source_mode", [0, 1, 2, 3])
+@pytest.mark.parametrize("turn", [3, 4])
+def test_inferred_fork_uses_existing_mode_and_clears_on_loss(navigation, source_mode, turn):
+  serv, sm, values, update = navigation
+  values.update(VehicleNaviForkAtc=1, VehicleNaviRouteDrive=1, VehicleNaviAtcSeparateSettings=1,
+                VehicleNaviAtcMode=source_mode, VehicleNaviAtcTurnEnd=6)
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
+  sm.recv_time = {'carState': carrot_serv.time.monotonic()}
+  cs = sm['carState']
+  cs.canValid = cs.vehicleNaviCurveRoadAllowed = cs.vehicleNaviCurveRouteActive = True
+  cs.vehicleNaviCurveRouteState, cs.gearShifter, cs.speedLimit = 1, 'drive', 40
+  cs.vehicleNaviTurnSource, cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDistance = 3, turn, 100.
+  result, _ = update()
+  assert result.vehicleNaviAtcActive and result.xTurnInfo == turn
+  assert result.atcType == ({3: 'fork left', 4: 'fork right'}[turn] if source_mode in (1, 2) else 'none')
+  assert (result.desiredSource == 'hda_atc') == (source_mode in (2, 3))
+  sm.recv_time['carState'] -= 1.
+  result, _ = update()
+  assert not result.vehicleNaviAtcActive and result.atcType == 'none' and result.desiredSource != 'hda_atc'
+  sm.recv_time['carState'] = carrot_serv.time.monotonic()
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = True
+  result, _ = update()
+  assert not result.vehicleNaviAtcActive and result.xTurnInfo == 2  # existing Mapbox input
+
+
+@pytest.mark.parametrize("field,value", [
+  ("vehicleNaviCurveRouteState", 0), ("vehicleNaviCurveRouteActive", False), ("vehicleNaviCurveRoadAllowed", False),
+  ("vehicleNaviTurnInfo", 1), ("vehicleNaviTurnDistance", 0.), ("vehicleNaviTurnDistance", -1.),
+  ("vehicleNaviTurnDistance", 2001.), ("vehicleNaviTurnDistance", float("nan")), ("vehicleNaviTurnDisplayType", 17),
+  ("canValid", False), ("canTimeout", True), ("gearShifter", "park"), ("vEgo", 3.),
+])
+def test_inferred_fork_invalid_inputs(navigation, field, value):
+  serv, sm, values, update = navigation
+  values.update(VehicleNaviRouteDrive=1, VehicleNaviForkAtc=1)
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
+  sm.recv_time = {'carState': carrot_serv.time.monotonic()}
+  cs = sm['carState']
+  cs.canValid = cs.vehicleNaviCurveRoadAllowed = cs.vehicleNaviCurveRouteActive = True
+  cs.vehicleNaviCurveRouteState, cs.gearShifter, cs.speedLimit = 1, 'drive', 40
+  cs.vehicleNaviTurnSource, cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDistance = 3, 4, 100.
+  assert update()[0].vehicleNaviAtcActive
+  setattr(cs, field, value)
+  result, _ = update()
+  assert not result.vehicleNaviAtcActive and result.atcType == 'none' and result.desiredSource != 'hda_atc'

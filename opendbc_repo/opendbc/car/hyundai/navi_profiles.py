@@ -42,7 +42,7 @@ DEFAULT = NaviProfile()
 WRAPPED = NaviProfile(wrapped=True)
 MIXED = NaviProfile(wrapped=True, legacy_segment=True)
 LEGACY_FORK = ForkProtocol(hda=0x4A3, position=0x4B4, segment=0x4B9, alt_segment=0x4C1, stub=0x4BF,
-                           curve=0x4BA, alt_curve=0x4DC, path=8, alt_path=9)
+                           curve=0x4BA, alt_curve=0x4DC, path=8, alt_path=9, atc_fow=5)
 PROFILES = {
   "KIA_EV4": WRAPPED,
   "KIA_PV5": MIXED,

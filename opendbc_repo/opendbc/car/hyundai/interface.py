@@ -44,9 +44,18 @@ class CarInterface(CarInterfaceBase):
       observation = observer.update(can_packets, bus=self.can_parsers[Bus.pt].bus, distance=self.CS.totalDistance,
                                     speed=ret.vEgo, driving=ret.gearShifter == structs.CarState.GearShifter.drive,
                                     valid=ret.canValid and not ret.canTimeout, explicit_tbt=ret.vehicleNaviTurnSource == 1)
-      message = observer.transition(observation)
-      if message is not None:
-        cloudlog.info(message)
+      if getattr(self.CS, "navi_fork_log", True):
+        message = observer.transition(observation)
+        if message is not None:
+          cloudlog.info(message)
+      # Publish last, after the original TBT, curve and lane data are final.
+      # A dropped explicit TBT stream must never fall back to inferred guidance.
+      if getattr(self.CS, "navi_fork_atc", False) and not self.CS.navi_turn.explicit_tbt_seen:
+        turn = observer.atc_turn(observation, ret, self.CS.vehicleNaviCurvePathIndex)
+        if turn is not None:
+          ret.vehicleNaviTurnSource = 3
+          ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
+          ret.vehicleNaviTurnDisplayType = 0
     return ret
 
   @staticmethod
