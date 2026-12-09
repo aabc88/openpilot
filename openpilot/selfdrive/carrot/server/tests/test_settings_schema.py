@@ -469,7 +469,10 @@ def test_atc_is_directly_accessible_and_stock_settings_source_is_first(settings)
     "AutoTurnMapChange", "AtcPreLaneChange",
   }
   assert by_name["AutoTurnControlRightLaneChange"]["detail_parent"] == "AutoTurnControl"
-  assert (general["count"], stock["count"]) == (5, 10)
+  assert (general["count"], stock["count"]) == (5, 11)
+  assert "VehicleNaviForkShadow" in tbt["items"]
+  assert by_name["VehicleNaviForkShadow"]["default"] == 0
+  assert '{"VehicleNaviForkShadow", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   assert "UseHiPass" in tbt["items"]
   assert "UseHiPass" not in lane_change["items"]
   assert by_name["UseHiPass"]["default"] == 0

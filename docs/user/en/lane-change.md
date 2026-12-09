@@ -237,6 +237,8 @@ A TBT hold with confirmed transmission and illumination continues through a rece
 
 ## Stock navigation routes and automatic lane preparation
 
+**Stock navigation fork logging** (`VehicleNaviForkShadow`) defaults to off. With K8 Hybrid PE selected manually, it logs the estimated branch side, distance and both available radii in Drive at 15 km/h or above when both branches of a guided route match. Unguided predictions or explicit turn guidance clear the candidate. The original K8 is excluded. This setting is independent of route driving and never commands steering, braking or indicators.
+
 `VehicleNaviRouteDrive` (vNAVI Route Driving) is OFF by default. It uses compatible stock TBT turn/fork guidance for ATC and builds a local route from map roads and the current instruction. It does not recover the entire stock route; ambiguous nearby parallel roads or branches suppress route synthesis. Connected external navigation and external destination guidance take priority.
 
 On Hyundai/Kia CAN-FD without explicit TBT, compatible ADASIS guidance can also supply clear left/right turns. Both an active calculated route and the matching selected-route turn flag are required; unguided most-probable paths (MPP) are excluded. Recalculation, route cancellation and expired reception discard old candidates. Support depends on the message protocol rather than a model whitelist.

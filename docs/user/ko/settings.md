@@ -137,7 +137,7 @@ Carrot Web 설정 화면에서는 다음 기능을 사용할 수 있습니다.
 | 메뉴 | 설정 |
 |---|---|
 | 공통 ATC | `AutoTurnControl`, `AutoTurnControlSpeedTurn`, `AutoTurnControlTurnEnd`, `AutoTurnMapChange`, `AtcPreLaneChange`; 우회전 전 차로변경 거리는 `AutoTurnControl` 상세의 `AutoTurnControlRightLaneChange` |
-| 순정 내비 ATC | `VehicleNaviRouteDrive`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
+| 순정 내비 ATC | `VehicleNaviRouteDrive`, `VehicleNaviForkShadow`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
 
 순정 내비의 **ATC 설정 출처**를 끄면 공통 ATC 값을 따르고, 켜면 순정 내비 전용 값을 사용합니다. 일반 차로변경의 토크·지연·차선·BSD 조건은 **주행 제어 → 차량 조향 → 차로 변경**에 있습니다. [ATC 동작과 제한](lane-change.md)을 확인하세요.
 
@@ -255,6 +255,8 @@ VW MEB(ID.4 포함)에도 수동 조향비와 학습 비율이 적용됩니다. 
 | [커브·램프·분기](speed-deceleration.md#curve-turn) | `VehicleNaviCurveControl`, `VehicleNaviCurveMppControl`, `VehicleNaviRampCurveControl`, `VehicleNaviCurveSpeedFactor`, `VehicleNaviCurveCtrlEnd`, `VehicleNaviJunctionAssist` | 순정 내비 본선 커브·조건부 진출 램프 사전 감속 및 분기·합류 보조 |
 
 외부 내비 연결 중에는 감속·카운트다운·내비 속도 표시에 외부 내비만 사용합니다. 외부 내비의 안내 항목이 없어도 순정 내비는 제외하며, 연결 종료 또는 수신 시간 초과가 확인되면 순정 내비 설정을 다시 적용합니다.
+
+**순정 내비 분기 판단 기록**(`VehicleNaviForkShadow`)은 기본 꺼짐입니다. K8 하이브리드 PE를 수동 선택한 뒤 켜면 D단 시속 15 km 이상에서 안내 경로와 다른 갈래가 함께 확인될 때 방향·거리와 양쪽 곡률 반경 후보를 기록합니다. 예상 경로만 수신하거나 명시적인 회전 안내가 들어오면 기록 후보를 지웁니다. 초기형 K8에는 적용되지 않습니다. 이 설정은 경로주행과 독립적이며 조향·감속·방향지시등을 바꾸지 않습니다.
 
 `VehicleNaviRouteDrive`는 명시적인 TBT가 없는 차량에서도 호환되는 ADASIS의 실제 안내 경로에 포함된 뚜렷한 좌·우회전을 ATC에 전달할 수 있습니다. 목적지 없는 예상 경로는 제외하며, 재탐색·안내 종료·수신 만료 때 후보를 버립니다. 지원 범위와 회전 판정 제한은 [ATC 상세 설명](lane-change.md)을 참고하세요.
 

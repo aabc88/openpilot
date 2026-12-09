@@ -1,0 +1,198 @@
+"""Passive ADASIS fork observations. No vehicle state writer or actuator API."""
+import math
+from collections import deque
+from dataclasses import dataclass
+
+SEC = 1_000_000_000
+MAX_OFFSET = 2500
+PAIR_WINDOW = 8 * SEC
+NODE_MARGIN = 20.0
+
+
+@dataclass(frozen=True)
+class ForkProtocol:
+  hda: int
+  position: int
+  segment: int
+  alt_segment: int
+  stub: int
+  curve: int
+  alt_curve: int
+  path: int
+  alt_path: int
+
+
+@dataclass(frozen=True)
+class Observation:
+  node: float
+  distance: float
+  side: str
+  delta: float
+  selected_radius: float | None
+  other_radius: float | None
+
+
+@dataclass(frozen=True)
+class Part:
+  stamp: int
+  node: float
+  kind: str
+  road: int  # FOW and lane count, packed in the same order in SEGMENT and STUB
+  angle: float = 0.0
+
+
+class ForkObserver:
+  """Match two branches against their own segment records in travelled metres."""
+
+  def __init__(self, protocol: ForkProtocol):
+    self.p = protocol
+    self.addresses = frozenset((protocol.hda, protocol.position, protocol.segment, protocol.alt_segment,
+                                protocol.stub, protocol.curve, protocol.alt_curve))
+    self.last_time = self.hda = self.position = 0
+    self.distance = 0.0
+    self.parts = deque(maxlen=64)
+    self.points = deque(maxlen=16)
+    self.curves = deque(maxlen=192)
+    self.seen = {}
+    self.reported = None
+    self._clear()
+
+  def _clear(self):
+    self.route = 0
+    self.parts.clear()
+    self.points.clear()
+    self.curves.clear()
+    self.seen.clear()
+
+  def _pair(self, part):
+    self.parts.append(part)
+    pieces = {}
+    for old in reversed(self.parts):
+      if part.stamp - old.stamp > PAIR_WINDOW:
+        break
+      if abs(old.node - part.node) < NODE_MARGIN:
+        pieces.setdefault(old.kind, old)
+    if len(pieces) != 4 or not self.route:
+      return
+    a, b = pieces["selected"], pieces["other"]
+    if any(x.road >> 4 in (0, 15) or x.road & 15 == 15 for x in pieces.values()):
+      return
+    if (max(x.node for x in pieces.values()) - min(x.node for x in pieces.values()) >= NODE_MARGIN or
+        a.road != pieces["segment"].road or b.road != pieces["alt_segment"].road):
+      return
+    delta = a.angle - b.angle
+    if max(abs(a.angle), abs(b.angle)) > 60 or not 5 <= abs(delta) <= 75:
+      return
+    for idx, (node, prev, stamp) in enumerate(self.points):
+      if abs(node - a.node) < NODE_MARGIN:
+        # Repetition cannot drag a target forward or restore a conflicted direction.
+        if delta * prev <= 0:
+          self.points[idx] = (node, 0.0, stamp)
+        return
+    self.points.append((a.node, delta, part.stamp))
+
+  def _frame(self, stamp, addr, data):
+    p = self.p
+    if len(data) != 8:
+      self._clear()
+      self.hda = self.position = 0
+      return
+    raw = int.from_bytes(data, "little")
+    offset, path = raw & 8191, (raw >> 13) & 63
+    if addr == p.hda:
+      self.hda = stamp if raw & 7 != 7 else 0
+      if not self.hda:
+        self._clear()
+      return
+    if addr == p.position:
+      self.position = stamp if offset != 8191 and (raw >> 21) & 511 < 510 else 0
+      if not self.position:
+        self._clear()
+      return
+    if raw == 0xffffffffffffffff:  # padding, never evidence of route liveness
+      return
+    if addr == p.segment:
+      if (raw >> 22) & 3 != 1 or path != p.path or offset == 8191:
+        self._clear()
+        return
+      self.route = stamp
+    if offset > MAX_OFFSET:
+      return
+    key = (addr, raw)
+    if key in self.seen and stamp - self.seen[key] < SEC // 5:
+      return
+    if len(self.seen) >= 128:
+      self.seen.pop(next(iter(self.seen)))
+    self.seen[key] = stamp
+    node = self.distance + offset
+    if addr == p.segment:
+      self._pair(Part(stamp, node, "segment", data[4]))
+    elif addr == p.alt_segment and path == p.alt_path and (raw >> 22) & 3 == 0:
+      self._pair(Part(stamp, node, "alt_segment", data[4]))
+    elif addr == p.stub and path == p.path:
+      kind = {(169, 0): "selected", (73, 1): "other"}.get((data[3], (raw >> 21) & 7))
+      if kind is None:
+        return
+      if not data[4] & 8:
+        self._clear()
+        return
+      angle = ((data[5] ^ 128) - 128) * 1.40625
+      self._pair(Part(stamp, node, kind, data[6], angle))
+    elif (addr, path) in ((p.curve, p.path), (p.alt_curve, p.alt_path)) and (raw >> 53) & 31 == 1:
+      code, span = (raw >> 33) & 1023, ((raw >> 23) & 1023) * 2
+      radius = round((code - 511) * 3.8, 1)
+      if 0 < code < 1023 and 10 <= span <= 500 and 25 <= abs(radius) <= 1800:
+        self.curves.append((node, path, radius, stamp))
+
+  def update(self, packets, *, bus, distance, speed, driving, valid, explicit_tbt):
+    if not (valid and driving and math.isfinite(distance) and math.isfinite(speed)) or explicit_tbt or not packets:
+      self._clear()
+      self.hda = self.position = 0
+      return None
+    if not isinstance(packets[0], (list, tuple)):
+      packets = (packets,)
+    now = packets[-1][0]
+    if now <= 0 or now < self.last_time or now - self.last_time > SEC or distance + 1 < self.distance:
+      self._clear()
+      self.hda = self.position = self.last_time = 0
+      self.distance = distance
+    self.distance = max(self.distance, distance)
+    for stamp, frames in packets:
+      if stamp < self.last_time or not 0 < stamp <= now or now - stamp > SEC:
+        self._clear()
+        self.hda = self.position = 0
+        return None
+      self.last_time = stamp
+      if (self.hda and stamp - self.hda > 2 * SEC) or (self.position and stamp - self.position > SEC):
+        self._clear()
+      for addr, data, src in frames:
+        if src == bus and addr in self.addresses:
+          self._frame(stamp, addr, data)
+    if not (self.hda and self.position and now - self.hda <= 2 * SEC and now - self.position <= SEC):
+      self._clear()
+      return None
+    if self.route and now - self.route > 600 * SEC:
+      self._clear()
+    if speed < 15 / 3.6 or not self.route or not self.points:
+      return None
+    best = min((pt for pt in self.points if pt[0] >= self.distance - 30 and now - pt[2] <= 600 * SEC), default=None)
+    if best is None or not best[1]:
+      return None
+    node, delta, _ = best
+
+    def radius(path):
+      return min((r for goal, p, r, ts in self.curves if p == path and -30 <= goal - node < 190 and now - ts <= 600 * SEC),
+                 key=abs, default=None)
+
+    return Observation(node, node - self.distance, "right" if delta > 0 else "left", delta, radius(self.p.path), radius(self.p.alt_path))
+
+  def transition(self, obs):
+    """Only log a new node, direction or radius, not a 100 Hz stream."""
+    key = (obs.node, obs.side, obs.selected_radius, obs.other_radius) if obs else None
+    if key != self.reported:
+      self.reported = key
+      if obs is None:
+        return "VehicleNaviForkShadow cleared"
+      return (f"VehicleNaviForkShadow side={obs.side} distance_m={obs.distance:.1f} delta_deg={obs.delta:.2f} "
+              f"selected_radius_m={obs.selected_radius} other_radius_m={obs.other_radius}")
+    return None

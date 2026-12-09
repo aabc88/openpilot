@@ -15,6 +15,7 @@ from opendbc.car.hyundai.values import PEDAL_INTERCEPTOR_PARAMS, get_pedal_inter
 from opendbc.car.pedal_interceptor import PEDAL_INTERCEPTOR_SENSOR_ADDR, PEDAL_INTERCEPTOR_BUS
 
 from openpilot.common.params import Params
+from openpilot.common.swaglog import cloudlog
 
 ButtonType = structs.CarState.ButtonEvent.Type
 Ecu = structs.CarParams.Ecu
@@ -29,6 +30,19 @@ class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
   RadarInterface = RadarInterface
+
+  def update(self, can_packets):
+    ret = super().update(can_packets)
+    observer = self.CS.navi_fork
+    if observer is not None:
+      # Never pass a writable CarState or an ATC object into the observer.
+      observation = observer.update(can_packets, bus=self.can_parsers[Bus.pt].bus, distance=self.CS.totalDistance,
+                                    speed=ret.vEgo, driving=ret.gearShifter == structs.CarState.GearShifter.drive,
+                                    valid=ret.canValid and not ret.canTimeout, explicit_tbt=ret.vehicleNaviTurnSource == 1)
+      message = observer.transition(observation)
+      if message is not None:
+        cloudlog.info(message)
+    return ret
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
