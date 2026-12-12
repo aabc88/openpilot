@@ -59,6 +59,7 @@ class CarInterface(CarInterfaceBase):
         turn = observer.atc_turn(observation, ret, self.CS.vehicleNaviCurvePathIndex)
         if turn is not None:
           ret.vehicleNaviTurnSource = 3
+          ret.vehicleNaviTurnAngle = 0.
           ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
           ret.vehicleNaviTurnDisplayType = 0
     return ret

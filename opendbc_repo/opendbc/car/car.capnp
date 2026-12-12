@@ -329,6 +329,7 @@ struct CarState {
   stockDisplayIconAgeMs @144 :UInt16;
   stockDisplayIcons @145 :List(StockDisplayIcon);
   rearLamps @146 :RearLamps; # fresh physical lamp phases for the external display
+  vehicleNaviTurnAngle @147 :Float32; # selected city turn for advance indication, deg (-left / +right), 0 if unavailable or obscured
 
   struct RearLamps {
     available @0 :Bool;

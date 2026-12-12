@@ -14,6 +14,7 @@ from blink_protocol import LIMIT, encode, finite, fresh
 from blink_policy import Policy, AutomaticSignals
 from blink_voice import VoiceLaneSignal
 from openpilot.selfdrive.controls.lib.desire_lib.assistant_lane import ROOT as ASSISTANT_LANE_ROOT
+from blink_city_turn import CityTurnLead
 from blink_tbt import TbtBlinker, right_front_clear
 from blink_turn_location import observations as turn_observations, navigation_cancelled
 from blink_boundary import BoundaryEvents, vehicle_allowed as boundary_vehicle_allowed
@@ -113,6 +114,7 @@ def main(fd, ble=False, kick=False):
   policy, params = Policy(), Params()
   automatic = AutomaticSignals()
   city = CityLaneSignal()
+  turn_lead = CityTurnLead()
   voice, voice_tap = VoiceLaneSignal(), ObservationFeedback()
   tbt = TbtBlinker()
   boundary = BoundaryEvents(read_json(RUNTIME/'boundary-indicator.json', {}))
@@ -258,6 +260,15 @@ def main(fd, ble=False, kick=False):
       busy=(auto is not None or bool(commands) or not peer_fresh or feedback.get('state') == 'driver_override'))
     if voice_auto:
       auto = voice_auto
+    # Lowest priority, Kick only. Never synthesize an ATC cue, lane permission or model input.
+    if kick:
+      advance = turn_lead.update(now, params, cs, sm['carrotMan'] if auto_fresh else None, meta, travelled,
+        allowed=(auto_valid and nav_allowed and mode in (1, 2) and atc_mode in (1, 2) and not commands and
+                 not auto and not params.get_bool('CanfdBlinkerControl') and fresh(sm.recv_time['carrotMan'], now, .35) and
+                 peer_fresh and feedback.get('state') != 'driver_override' and turn_heading(sm, now) is not None),
+        hold=policy.hold, peer_ready=feedback.get('state') == 'ready' and not feedback.get('accepted_id'))
+      if advance is not None:
+        auto = advance
     local_observation = (auto is not None and auto[0] == 'observation') or (auto is None and (policy.hold is None or policy.hold['source'] == 'observation'))
     policy_valid = (not auto_paused and ok and model_fresh) if local_observation else auto_valid
     commands, hold = policy.update(now, mode, ok, commands, cs.vEgo, cs.steeringAngleDeg,

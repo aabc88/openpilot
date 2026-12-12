@@ -2124,6 +2124,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
         ret.vehicleNaviTurnSource = 2
         if turn is not None:
           ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
+          ret.vehicleNaviTurnAngle = turn_receiver.angle
     return camera_active
 
   def _update_vehicle_navi_events_and_speed(self, cp, ret, speed_limit_cam, cp_alt=None):
@@ -2154,6 +2155,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     ret.vehicleNaviTurnNextDistance = 0.0
     ret.vehicleNaviTurnDisplayType = 0
     ret.vehicleNaviTurnSource = 0
+    ret.vehicleNaviTurnAngle = 0.
     now_ns = getattr(cp, "_last_update_nanos", 0)
     link_class, frw_info, hda_fresh = self._vehicle_navi_hda_state(cp)
     hda_map_cam = hda_fresh and self.hda_info_4a3 is not None and int(self.hda_info_4a3.get("MapSource", 0)) == 2

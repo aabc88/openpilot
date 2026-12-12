@@ -490,7 +490,13 @@ def test_atc_is_directly_accessible_and_stock_settings_source_is_first(settings)
     "AutoTurnMapChange", "AtcPreLaneChange",
   }
   assert by_name["AutoTurnControlRightLaneChange"]["detail_parent"] == "AutoTurnControl"
-  assert (general["count"], stock["count"]) == (5, 13)
+  assert (general["count"], stock["count"]) == (5, 17)
+  for suffix, default in (("AngleSignal", 0), ("SignalShallow", 70), ("SignalNormal", 85), ("SignalSharp", 100)):
+    key = "VehicleNaviAtc" + suffix
+    assert key in tbt["items"] and by_name[key]["default"] == default
+    assert by_name[key]["control"] == ("slider" if default else "toggle")
+    kind = "INT" if default else "BOOL"
+    assert f'{{"{key}", {{PERSISTENT, {kind}, "{default}"}}}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   assert "VehicleNaviAtcRequireLongActive" in tbt["items"]
   assert by_name["VehicleNaviAtcRequireLongActive"]["default"] == 0
   assert by_name["VehicleNaviAtcRequireLongActive"]["control"] == "toggle"
