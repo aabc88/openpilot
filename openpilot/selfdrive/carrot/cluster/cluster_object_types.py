@@ -1,4 +1,4 @@
-"""Match one current K8 stock icon to one current display target, in metres."""
+"""Associate stock display icons with HUD targets and stabilize vehicle meshes."""
 from dataclasses import dataclass, replace
 import math
 
@@ -88,3 +88,88 @@ def classify_targets(detections, points, icons, icon_t, now, radar_t, radar_id_s
                 continue
             updated_detections[j] = replace(detections[j], object_kind=icon.kind)
     return tuple(updated_detections), tuple(updated_points)
+
+
+@dataclass(slots=True)
+class _VehicleShape:
+    x: float
+    y: float
+    measured_at: float
+    candidate: str = ""
+    evidence_at: float = -math.inf
+    confirmed: str = ""
+    radar_owner: tuple | None = None
+
+
+class VehicleShapeMemory:
+    """Keep a confirmed car/truck mesh only while its HUD target is observed."""
+
+    MAX_GAP_S = .30  # Allow two independent observations even at the 5 FPS HUD rate.
+
+    def __init__(self):
+        self.tracks = {}
+        self.last_frame = -math.inf
+
+    def clear(self):
+        self.tracks.clear()
+        self.last_frame = -math.inf
+
+    def update(self, detections, points, icon_t, now, radar_t, radar_ids, zone_times):
+        previous = self.tracks if 0 <= now - self.last_frame <= self.MAX_GAP_S else {}
+        self.tracks = {}
+        self.last_frame = now
+
+        def resolve(target, key, measured_at, *, zone=False, owner=None):
+            kind = target.object_kind
+            if (measured_at is None or not 0 <= now - measured_at <= self.MAX_GAP_S
+                or kind not in ("", "car", "truck")):
+                return target
+            x, y = target.longitudinal_m, target.lateral_m
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return target
+            track = previous.get(key)
+            if track is not None:
+                dt = measured_at - track.measured_at
+                # Zones have a position but no vehicle ID. Require adjacent samples
+                # to stay close; never carry an RF/RR shape across a new occupant's jump.
+                max_x, max_y = (.65 + 12 * dt, .35 + 3 * dt) if zone else (3., 1.)
+                owner_changed = owner is not None and track.radar_owner is not None and owner != track.radar_owner
+                if owner_changed or not (0 <= dt <= self.MAX_GAP_S and abs(x - track.x) <= max_x and abs(y - track.y) <= max_y):
+                    track = None
+            if track is None:
+                if not kind:
+                    return target
+                track = _VehicleShape(x, y, measured_at)
+            track.x, track.y, track.measured_at = x, y, measured_at
+            if owner is not None:
+                track.radar_owner = owner
+            if not track.confirmed and kind and icon_t > track.evidence_at:
+                if kind == track.candidate and icon_t - track.evidence_at <= self.MAX_GAP_S:
+                    track.confirmed = kind
+                track.candidate, track.evidence_at = kind, icon_t
+            self.tracks[key] = track
+            return target if kind == track.confirmed else replace(target, object_kind=track.confirmed)
+
+        vehicles = []
+        for vehicle in detections:
+            if vehicle.source == "radarState" and vehicle.radar_track_id in radar_ids:
+                track_id = vehicle.radar_track_id
+                vehicle = resolve(vehicle, ("lead", track_id, radar_ids[track_id]), radar_t)
+            elif vehicle.source in zone_times and vehicle.label in ZONE_LABELS:
+                key = (vehicle.source, vehicle.label)
+                if key in previous or vehicle.object_kind in ("car", "truck"):
+                    owners = [(p.source, p.label, p.identity_since) for p in points
+                              if p.valid == 1 and p.identity_since is not None and p.measured_at is not None
+                              and 0 <= now - p.measured_at <= .15 and p.longitudinal_m * vehicle.longitudinal_m > 0
+                              and abs(p.longitudinal_m - vehicle.longitudinal_m) <= 1.5
+                              and abs(p.lateral_m - vehicle.lateral_m) <= 1.]
+                    if len(owners) <= 1:
+                        vehicle = resolve(vehicle, key, zone_times[vehicle.source], zone=True,
+                                          owner=owners[0] if owners else None)
+            vehicles.append(vehicle)
+        radar = []
+        for point in points:
+            if point.valid == 1 and point.identity_since is not None:
+                point = resolve(point, ("point", point.source, point.label, point.identity_since), point.measured_at)
+            radar.append(point)
+        return tuple(vehicles), tuple(radar)

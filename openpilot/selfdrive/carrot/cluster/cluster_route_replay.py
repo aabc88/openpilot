@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 from typing import Any
-from cluster_object_types import CCNC_ICON_PLATFORMS, DisplayIcon, KINDS, ZONE_LABELS, classify_targets
+from cluster_object_types import CCNC_ICON_PLATFORMS, DisplayIcon, KINDS, ZONE_LABELS, VehicleShapeMemory, classify_targets
 
 from cluster_config import (
     BLUE,
@@ -1622,6 +1622,7 @@ class RouteLogParser:
         self.typed_icon_stamp = 0
         self.typed_icon_t = -999.0
         self.typed_icons = ()
+        self.vehicle_shapes = VehicleShapeMemory()
         self.adrv_corner_detections: dict[str, DetectedVehicle] = {}
         self.adrv_corner_message_t = -999.0
         self.adrv_lane_changing = 0
@@ -1798,6 +1799,12 @@ class RouteLogParser:
             now = event_t if display_time is None else display_time
             detected_vehicles, radar_points = classify_targets(detected_vehicles, radar_points, icons, icon_t, now,
                                                               self.radar_detection_t, self.radar_id_since)
+            detected_vehicles, radar_points = self.vehicle_shapes.update(
+                detected_vehicles, radar_points, icon_t, now, self.radar_detection_t, self.radar_id_since,
+                {"carState": event_t, "CAN 0x162": self.ccnc_corner_message_t, "CAN 0x1ea": self.adrv_corner_message_t},
+            )
+        elif self.vehicle_shapes.tracks:
+            self.vehicle_shapes.clear()
         tpms = tpms_info_from_car_state(car_state)
         ev_mode_valid = bool(safe_get(car_state, "evModeValid", False))
         ev_mode_active = ev_mode_valid and bool(safe_get(car_state, "evModeActive", False))
