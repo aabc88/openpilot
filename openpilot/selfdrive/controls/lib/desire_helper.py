@@ -5,7 +5,7 @@ from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
-from openpilot.common.tbt_signal import lane_request, bluetooth_lane_direction
+from openpilot.common.tbt_signal import lane_request, bluetooth_lane_direction, navigation_allowed
 from openpilot.selfdrive.carrot.bluetooth.model import CommandReader, RUNTIME, read_json
 from openpilot.selfdrive.carrot.bluetooth.physical import HOLD_PATH
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
@@ -502,7 +502,7 @@ class DesireHelper(AtcLanePolicy):
 
     # blinkers
     driver_input_valid = not self.kick_supported or indicator_valid and carstate.canValid
-    nav_allowed = not getattr(carrotMan, 'vehicleNaviAtcRequiresLong', False) or (indicator_valid and long_active)
+    nav_allowed = navigation_allowed(carrotMan, carstate, indicator_valid and long_active)
     stock_atc_settings = self.vehicleNaviAtcSeparateSettings and getattr(carrotMan, "vehicleNaviAtcActive", False)
     pre_lane_enabled = nav_allowed and (self.vehicleNaviAtcPreLaneChange if stock_atc_settings else self.atcPreLaneChange)
     stock_city_side = city_signal_direction(carstate, carrotMan, pre_lane_enabled) if nav_allowed and self.city_lane_signal_enabled else BLINKER_NONE
@@ -887,7 +887,8 @@ class DesireHelper(AtcLanePolicy):
                 self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.off
                 self.lane_change_direction = LaneChangeDirection.none
-              if (not physical_driver and not explicit_remote and not (torque_applied and not pending_city_signal) and
+              # Steering effort alone cannot stand in for a verified lever or an acknowledged city signal.
+              if (not physical_driver and not explicit_remote and
                   (pending_city_signal or (guidance_side and guidance_side == signal.blocked_direction) or
                    (stock_city_side and not assistant_direction and
                     self.carrot_lane_change_count == 0))):

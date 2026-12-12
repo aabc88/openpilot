@@ -23,7 +23,8 @@ from openpilot.selfdrive.carrot.signal_road_policy import ROAD_TIMEOUT, navi_mot
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
 from openpilot.selfdrive.carrot.vehicle_navi_guidance import VehicleNaviGuidance
 from openpilot.selfdrive.carrot.vehicle_navi_atc import (
-  VehicleNaviAtc, OBSTACLE_DECEL_LEAD_SEC, atc_city_turn_speed as atc_city_turn_speed, curve_speed_for_radius as curve_speed_for_radius,
+  StockTurnResumeGuard, VehicleNaviAtc, OBSTACLE_DECEL_LEAD_SEC, atc_city_turn_speed as atc_city_turn_speed,
+  curve_speed_for_radius as curve_speed_for_radius,
 )
 from openpilot.selfdrive.navigation.vehicle_navi_route import read_ramp_status, read_turn_status
 
@@ -202,6 +203,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.vehicleNaviRouteDrive = False
     self.vehicle_navi_tbt_active = False
     self.last_atc_from_stock = False
+    self.stock_turn_resume = StockTurnResumeGuard()
     self.vehicle_navi_guidance = None
     self.vehicle_navi_tbt_display_type = 0
     self.vehicle_navi_tbt_hold = None
@@ -1575,13 +1577,16 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     if self.vehicle_navi_tbt_active or self.xTurnInfo >= 0 or self.external_navigation_active:
       self.last_atc_from_stock = self.vehicle_navi_tbt_active
     requires_long = self.vehicleNaviAtcRequireLongActive and self.last_atc_from_stock
-    nav_steering_allowed = not requires_long or (
-      sm.valid.get('carControl', False) and sm.alive.get('carControl', False) and
-      0 <= time.monotonic() - sm.recv_time['carControl'] < .35 and sm['carControl'].longActive)
+    now = time.monotonic()
+    long_active = (requires_long and sm.valid.get('carControl', False) and sm.alive.get('carControl', False) and
+                   0 <= now - sm.recv_time['carControl'] < .35 and sm['carControl'].longActive and
+                   sm.valid.get('carState', False) and sm.alive.get('carState', False) and not sm['carState'].brakePressed)
+    nav_blocked = self.stock_turn_resume.blocked(
+      now, requires_long, long_active, self.xTurnInfo, self.xDistToTurn, sm['carState'].steeringAngleDeg if long_active else 0.)
     if atc_mode not in [2, 3]:    # auto turn speed control
       atc_desired = atc_desired_next = 250
 
-    if atc_mode not in [1, 2] or not nav_steering_allowed:
+    if atc_mode not in [1, 2] or nav_blocked:
       self.atcType = "none"
 
 
@@ -1664,6 +1669,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     msg.carrotMan.atcType = self.atcType
     msg.carrotMan.vehicleNaviAtcActive = self.vehicle_navi_tbt_active
     msg.carrotMan.vehicleNaviAtcRequiresLong = requires_long
+    msg.carrotMan.vehicleNaviAtcBlocked = nav_blocked
     msg.carrotMan.vTurnSpeed = int(vturn_speed)
     msg.carrotMan.szPosRoadName = f"{self.szPosRoadName} {self.debugText}".strip()
     msg.carrotMan.szTBTMainText = self.szTBTMainText

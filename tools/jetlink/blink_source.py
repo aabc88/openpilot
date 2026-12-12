@@ -8,6 +8,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from openpilot.common.atc_params import right_lane_change_distance
+from openpilot.common.tbt_signal import navigation_allowed
 from openpilot.selfdrive.carrot.signal_road_policy import signal_detection_suspended as confirmed_highway
 from blink_protocol import LIMIT, encode, finite, fresh
 from blink_policy import Policy, AutomaticSignals
@@ -171,7 +172,7 @@ def main(fd, ble=False, kick=False):
     auto_valid = auto_valid and not navigation_cancelled(sm, now)
     # TBT add-on reads direction/distance even when atcType is suppressed. Check the live
     # control state here too so an outstanding stock request cannot renew an indicator.
-    nav_allowed = not getattr(sm['carrotMan'], 'vehicleNaviAtcRequiresLong', False) or (ok and sm['carControl'].longActive)
+    nav_allowed = auto_fresh and navigation_allowed(sm['carrotMan'], cs, ok and sm['carControl'].longActive)
     auto = None
     if auto_fresh:
       meta, ss = sm['modelV2'].meta, sm['selfdriveState']
@@ -333,6 +334,9 @@ def main(fd, ble=False, kick=False):
               not (cc.enabled or cc.latActive or cc.longActive or ss.enabled or ss.active))
         commands = [trial] if ok and isinstance(trial, dict) and trial.get('id')==last_trial and fresh(trial.get('time'),now) else []
         hold = None
+    # Tag this precise lease, never a Bluetooth/voice command or an observed manual maneuver.
+    stock_hold = (kick and auto_fresh and hold and not voice_hold and hold['source'] in ('lane', 'turn', 'tbt_display') and
+                  getattr(sm['carrotMan'], 'vehicleNaviAtcRequiresLong', False))
     submitted = False
     try:
       sock.send(encode({'stamp': now, 'ok': bool(ok), 'events': commands, 'hold': wire_hold(hold), 'devices':devices,
@@ -345,6 +349,7 @@ def main(fd, ble=False, kick=False):
                         # observation holds remain isolated even with source=lane.
                         'tbt_lane_request': (hold['id'] if kick and hold and not voice_hold and
                           tbt_auto == ('lane', 'right') and hold['source'] == 'lane' and hold['direction'] == 'right' else None),
+                        'long_required_id': hold['id'] if stock_hold else None,
                         'indicator_origin':hold['source'] if hold else None}))
       submitted = True
     except BlockingIOError:
