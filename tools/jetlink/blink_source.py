@@ -169,13 +169,16 @@ def main(fd, ble=False, kick=False):
     auto_valid = not auto_paused and auto_fresh and ok and automatic_control_allowed(
       cs, sm['carControl'], sm['selfdriveState'], params.get_bool('AlwaysLateral'), automatic.direction is not None)
     auto_valid = auto_valid and not navigation_cancelled(sm, now)
+    # TBT add-on reads direction/distance even when atcType is suppressed. Check the live
+    # control state here too so an outstanding stock request cannot renew an indicator.
+    nav_allowed = not getattr(sm['carrotMan'], 'vehicleNaviAtcRequiresLong', False) or (ok and sm['carControl'].longActive)
     auto = None
     if auto_fresh:
       meta, ss = sm['modelV2'].meta, sm['selfdriveState']
       position, target = turn_observations(sm, now)
       lane = (str(meta.autoTurnSignal) if meta.autoTurnSignalLaneChange and sm['carControl'].latActive and
               not getattr(meta, 'cityLaneSignalRequestMonoTime', 0) else None)
-      auto = automatic.update(now, mode, auto_valid,
+      auto = automatic.update(now, mode, auto_valid and nav_allowed,
                               ss.atcTurnStartMonoTime / 1e9, str(ss.atcTurnDirection), sm['carrotMan'].atcType,
                               str(meta.desire), lane,
                               speed=cs.vEgo, angle=cs.steeringAngleDeg, heading=turn_heading(sm, now),
@@ -192,10 +195,10 @@ def main(fd, ble=False, kick=False):
                           params.get_bool('VehicleNaviAtcSeparateSettings'))
     atc_mode = params.get_int('VehicleNaviAtcMode' if stock_atc_settings else 'AutoTurnControl')
     tbt_distance = right_lane_change_distance(params, highway=confirmed_highway(sm, now), stock_navi=stock_atc_settings)
-    tbt_enabled = mode == 2 and atc_mode in (1, 2) and tbt_distance > 0
+    tbt_enabled = nav_allowed and mode == 2 and atc_mode in (1, 2) and tbt_distance > 0
     if kick:
       pre_lane = params.get_bool('VehicleNaviAtcPreLaneChange' if stock_atc_settings else 'AtcPreLaneChange')
-      native_city = mode == 2 and atc_mode in (1, 2) and auto_fresh and not params.get_bool('CanfdBlinkerControl')
+      native_city = nav_allowed and mode == 2 and atc_mode in (1, 2) and auto_fresh and not params.get_bool('CanfdBlinkerControl')
       city_side = city_signal_direction(cs, sm['carrotMan'], pre_lane) if native_city else 0
       meta = sm['modelV2'].meta if auto_fresh else None
       requested = getattr(meta, 'cityLaneSignalRequestMonoTime', 0)

@@ -46,6 +46,7 @@
                 "VehicleNaviForkShadow",
                 "VehicleNaviForkAtc",
                 "VehicleNaviAtcMode",
+                "VehicleNaviAtcRequireLongActive",
                 "VehicleNaviAtcTurnSpeed",
                 "VehicleNaviAtcHighwaySpeed",
                 "UseHiPass",
@@ -1961,6 +1962,23 @@
       "max": 3,
       "default": 0,
       "unit": 1
+    },
+    {
+      "group": "순정 내비 (vNAVI)",
+      "name": "VehicleNaviAtcRequireLongActive",
+      "title": "롱컨 사용 중에만 순정 내비 자동 차선변경·턴",
+      "descr": "켜면 당근이 가속·제동을 제어할 때만 순정 내비 안내로 방향지시등을 켜거나 차선변경·턴을 시작합니다. 조향 보조만 쓸 때도 길안내를 볼 수 있고 방향지시등 레버는 그대로 작동합니다. 끄면 기존 ATC 모드 설정을 따릅니다.",
+      "egroup": "Stock Navi (vNAVI)",
+      "etitle": "Require active longitudinal control for stock navigation maneuvers",
+      "edescr": "When on, stock navigation can request an indicator, lane change or turn only while openpilot controls acceleration and braking. Route guidance and manual indicators remain available during steering-only use. Off follows the existing ATC mode.",
+      "cgroup": "原车导航 (vNAVI)",
+      "ctitle": "仅在纵向控制开启时按原车导航变道和转弯",
+      "cdescr": "开启后，仅在 openpilot 控制加减速时允许原车导航请求转向灯、变道或转弯。仅使用转向辅助时仍可查看路线和手动打灯。关闭时沿用现有 ATC 模式。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
     },
     {
       "group": "순정 내비 (vNAVI)",

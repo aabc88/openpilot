@@ -278,6 +278,34 @@ def test_stock_atc_applies_separate_settings_only_to_stock_guidance(
     assert (result.carrotCmd == "DISPLAY" and result.carrotArg == "MAP") == separate
 
 
+@pytest.mark.parametrize("separate", [False, True])
+def test_stock_maneuver_requires_live_long_control_without_losing_guidance(navigation, separate):
+  _, sm, values, update = navigation
+  values.update(VehicleNaviRouteDrive=1, VehicleNaviAtcSeparateSettings=int(separate), VehicleNaviAtcMode=2,
+                VehicleNaviAtcRequireLongActive=1)
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
+  cs = sm['carState']
+  cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDistance = 2, 35
+  cs.cruiseState.available = True
+  sm['carControl'] = car.CarControl.new_message(latActive=True)
+  sm.alive['carControl'] = sm.valid['carControl'] = True
+  sm.recv_time = {'carControl': carrot_serv.time.monotonic()}
+  blocked, guide = update()
+  assert blocked.vehicleNaviAtcRequiresLong and blocked.atcType == 'none'
+  assert (blocked.xTurnInfo, blocked.xDistToTurn) == (2, 35) and guide.valid
+  sm['carControl'].longActive = True
+  active, _ = update()
+  assert active.atcType != 'none' and active.desiredSpeed == blocked.desiredSpeed
+  sm.recv_time['carControl'] -= 1
+  assert update()[0].atcType == 'none'
+  sm.valid['carControl'] = False
+  sm.recv_time['carControl'] = carrot_serv.time.monotonic()
+  assert update()[0].atcType == 'none'
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = True
+  external, _ = update()
+  assert not external.vehicleNaviAtcRequiresLong and external.atcType != 'none'
+
+
 @pytest.mark.parametrize("separate,stock_highway,stock_speed,expected", [
   (True, True, 70, 70),
   (True, True, 0, 57.6), # no fixed highway speed: adaptive, 80% of the 72 km/h approach (floor 50)

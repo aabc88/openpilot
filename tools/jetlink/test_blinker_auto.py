@@ -161,7 +161,7 @@ def test_city_lane_never_adopts_an_existing_request_or_hold(fault):
   assert city.select(10.15, meta, cs, peer, p, allowed=True, automatic=None) is None
 
 
-@pytest.mark.parametrize('late_first_peer, final_cancel', [(False, 'external'), (True, 'mode')])
+@pytest.mark.parametrize('late_first_peer, final_cancel', [(False, 'external'), (True, 'mode'), (False, 'long_off')])
 def test_city_source_and_mode_one_kick_through_repeated_lamp_cycles(monkeypatch, tmp_path, late_first_peer, final_cancel):
   import json
   from contextlib import nullcontext
@@ -198,6 +198,8 @@ def test_city_source_and_mode_one_kick_through_repeated_lamp_cycles(monkeypatch,
   sm['modelV2'], sm['carrotMan'] = NS(meta=meta), NS(atcType='atc left', xDistToTurn=150,
     xTurnInfo=1, vehicleNaviAtcActive=True, externalRouteActive=False)
   sm.services, sm.valid, sm.alive = list(sm), dict.fromkeys(sm, True), dict.fromkeys(sm, True)
+  sm['carrotMan'].vehicleNaviAtcRequiresLong = final_cancel == 'long_off'
+  sm['carControl'].longActive = True
   request, next_request = 10_300_000_000, 14_500_000_000
 
   def tick(_):
@@ -209,6 +211,8 @@ def test_city_source_and_mode_one_kick_through_repeated_lamp_cycles(monkeypatch,
     if i >= 145:  # Simulate a route/setting change before the model receives that update.
       if final_cancel == 'mode':
         values['VehicleNaviAtcMode'] = 3
+      elif final_cancel == 'long_off':
+        sm['carControl'].longActive = False
       else:
         sm['carrotMan'].externalRouteActive = True
     meta.autoTurnSignal = 'left' if meta.cityLaneSignalRequestMonoTime else 'none'

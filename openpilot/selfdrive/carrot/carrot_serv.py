@@ -201,6 +201,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.xDistToTurnNext = 0
     self.vehicleNaviRouteDrive = False
     self.vehicle_navi_tbt_active = False
+    self.last_atc_from_stock = False
     self.vehicle_navi_guidance = None
     self.vehicle_navi_tbt_display_type = 0
     self.vehicle_navi_tbt_hold = None
@@ -306,6 +307,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     self.autoTurnControlTurnEnd = self.params.get_int("AutoTurnControlTurnEnd")
     self.vehicleNaviAtcSeparateSettings = self._get_bool_param("VehicleNaviAtcSeparateSettings", False)
     self.vehicleNaviAtcMode = self._get_int_param("VehicleNaviAtcMode", 0)
+    self.vehicleNaviAtcRequireLongActive = self._get_bool_param("VehicleNaviAtcRequireLongActive", False)
     pre_lane_param = "VehicleNaviAtcPreLaneChange" if self.vehicleNaviAtcSeparateSettings else "AtcPreLaneChange"
     self.stock_city_pre_lane = self._get_bool_param(pre_lane_param, False)
     self.vehicleNaviAtcTurnSpeed = self._get_int_param("VehicleNaviAtcTurnSpeed", 20)
@@ -1569,10 +1571,17 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       pass
 
     atc_mode = self.vehicleNaviAtcMode if self._use_vehicle_navi_atc_settings() else self.autoTurnControl
+    # Indicator holds can outlive the last TBT packet. Keep its source until another owner takes over.
+    if self.vehicle_navi_tbt_active or self.xTurnInfo >= 0 or self.external_navigation_active:
+      self.last_atc_from_stock = self.vehicle_navi_tbt_active
+    requires_long = self.vehicleNaviAtcRequireLongActive and self.last_atc_from_stock
+    nav_steering_allowed = not requires_long or (
+      sm.valid.get('carControl', False) and sm.alive.get('carControl', False) and
+      0 <= time.monotonic() - sm.recv_time['carControl'] < .35 and sm['carControl'].longActive)
     if atc_mode not in [2, 3]:    # auto turn speed control
       atc_desired = atc_desired_next = 250
 
-    if atc_mode not in [1, 2]:    # auto turn control
+    if atc_mode not in [1, 2] or not nav_steering_allowed:
       self.atcType = "none"
 
 
@@ -1654,6 +1663,7 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
     msg.carrotMan.xTurnCountDown = int(left_tbt_sec)
     msg.carrotMan.atcType = self.atcType
     msg.carrotMan.vehicleNaviAtcActive = self.vehicle_navi_tbt_active
+    msg.carrotMan.vehicleNaviAtcRequiresLong = requires_long
     msg.carrotMan.vTurnSpeed = int(vturn_speed)
     msg.carrotMan.szPosRoadName = f"{self.szPosRoadName} {self.debugText}".strip()
     msg.carrotMan.szTBTMainText = self.szTBTMainText

@@ -253,6 +253,8 @@ This fallback covers 45–135-degree left/right turns on ordinary roads. Except 
 
 Hyundai/Kia CAN-FD can receive compatible 24-byte TBT without a model whitelist, checking length, bus, CRC, reserved fields and freshness. Existing 32-byte camera decoding is preserved. Synthetic CAN checks passed for Ioniq 5, EV6 and EV9; reception of this message on those actual vehicles is not confirmed. EV4 current/total lane decoding and empirical distance corrections remain vehicle-specific.
 
+Enable **Require active longitudinal control for stock navigation maneuvers** (`VehicleNaviAtcRequireLongActive`) to allow stock navigation to signal and initiate lane changes or turns only while openpilot controls acceleration and braking. Route guidance and manual indicators remain available during steering-only use. The switch defaults to off and applies with either shared or dedicated ATC settings.
+
 `AtcPreLaneChange` and `VehicleNaviAtcPreLaneChange` are both OFF by default. Freeway preparation moves one lane at a time within 2 km of a fork. City turn preparation requires verified current/total lane data (currently EV4) and a turn within 500 m. The setting also permits automatic left ATC lane changes. Both sides require fresh inputs, a known dashed boundary, front clearance, rear-side information and sustained confirmation. Recent solid lines, earlier exits and OEM blind-spot warnings block automatic starts. Repeated moves require a confirmed crossing and a new admission check.
 
 For a stock-navigation city turn without a verified ego lane, near-junction planning starts 3.5 seconds of travel at the posted speed earlier, up to 55 m. On a road posted at 50 km/h the preparation point moves from 200 m to about 249 m before the turn.
