@@ -53,14 +53,17 @@ from cluster_config import (
     CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
     CLUSTER_SCREEN_MODE_NAVI,
     CLUSTER_SCREEN_MODE_NAV_MODEL,
+    CLUSTER_SCREEN_MODE_SURROUND,
     CLUSTER_SCREEN_MODE_TRIP_REPORT,
     CLUSTER_SCREEN_MODE_DEFAULT,
     CLUSTER_SCREEN_MODE_DEBUG_SYSTEM,
     ClusterTheme,
+    DARK_CLUSTER_THEME,
     DESIGN_HEIGHT,
     DESIGN_WIDTH,
     EGO_FORWARD_M,
     GREEN,
+    LIGHT_CLUSTER_THEME,
     MAX_ACCEL_MPS2,
     MAX_SPEED_KPH,
     RADAR_TO_CAMERA_M,
@@ -94,17 +97,28 @@ from cluster_models import (
 )
 from cluster_scene import (
     ClusterScene,
+    EV6_EGO_HEIGHT_M,
+    EV6_EGO_LENGTH_M,
+    EV6_EGO_WIDTH_M,
     MeshStrip,
     RADAR_STATIC_OBJECT_SPEED_KPH,
     RadarPointMarker,
+    SURROUND_DRIVING_CAMERA,
     Vec3,
     VehicleBox,
     build_cluster_scene,
     clean_ui_enabled,
     cluster_scene_state_key,
+    glass_dome_sedan_geometry,
+    vehicle_box_with_road_heading,
 )
+from cluster_k8_lamps import K8RearLampAnimation, draw_k8_ground_lights, draw_k8_rear_lamps
+from cluster_k8_park_style import draw_k8_park_shadow, load_k8_park_shadow_texture
+from cluster_surround_blindspot import SurroundBlindSpotCue
+from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_system_monitor import SystemStats, SystemStatsSampler
-from cluster_vehicle_models import ego_model_name
+from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, draw_surround_hud
+from cluster_vehicle_models import K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
 from cluster_utils import blink_visible, clamp
 
 
@@ -116,7 +130,15 @@ KAIGEN_GOTHIC_KR_BOLD_FONT_PATH = OPENPILOT_FONT_DIR / "KaiGenGothicKR-Bold.ttf"
 JETBRAINS_MONO_FONT_PATH = OPENPILOT_FONT_DIR / "JetBrainsMono-Medium.ttf"
 VEHICLE_MODEL_PATH = CLUSTER_DIR / "assets" / "models" / "cybertruck" / "cybertruck_cluster.obj"
 PARK_VEHICLE_MODEL_PATH = CLUSTER_DIR / "assets" / "models" / "ev6" / "ev6_cluster.obj"
+K8_ASSET_DIR = CLUSTER_DIR / "assets" / "models" / "k8"
+K8_VEHICLE_MODEL_PATH = K8_ASSET_DIR / "k8_cluster.obj"
+K8_PARK_MODEL_PATH = K8_ASSET_DIR / "k8_park.obj"
+K8_PARK_SURFACE_PATH = K8_ASSET_DIR / "k8_park_surface.jpg"
+K8_PARK_PREVIEW_PATH = K8_ASSET_DIR / "k8_park_preview.png"
+# Fit the overhead image, including its transparent margin, to the reverse guide.
+K8_REVERSE_CAR_RECT = (436.5, 141.5, 465.8, 183.4)
 OTHER_VEHICLE_MODELS_DIR = CLUSTER_DIR / "assets" / "models" / "others"
+SURROUND_OBJECT_MODELS_DIR = CLUSTER_DIR / "assets" / "models" / "road_users"
 OTHER_VEHICLE_MODEL_PATH = CLUSTER_DIR / "assets" / "models" / "generic" / "generic_car_cluster.obj"
 TPMS_CAR_ICON_PATH = CLUSTER_DIR / "assets" / "images" / "tpms_toy_car.png"
 SPEED_BG_PATH = SELFDRIVE_DIR / "assets" / "images" / "speed_bg.png"
@@ -342,6 +364,7 @@ FULLSCREEN_3D_CLOCK_CENTER_X = DESIGN_WIDTH * 0.5
 FULLSCREEN_3D_TRAFFIC_PANEL_RIGHT = DESIGN_WIDTH - 28.0
 NAVI_MAP_BACKGROUND = (0, 0, 0, 255)
 TPMS_STATUS_CENTER_X = NAVI_LIVE_PANEL_X - 62.0
+
 TPMS_STATUS_VALUE_CENTER_Y = 429.5
 TPMS_STATUS_CAR_CENTER_Y = 429.5
 TPMS_STATUS_COLUMN_OFFSET = 29.5
@@ -487,6 +510,26 @@ GROUND_HALF_WIDTH_M = 160.0
 GROUND_Z_M = -0.03
 GROUND_ROWS_M = (-60.0, 0.0, 20.0, 40.0, 55.0, 70.0, 82.0, 92.0)
 GROUND_FADE = (0.0, 0.0, 0.0, 0.18, 0.42, 0.70, 0.90, 1.0)
+SURROUND_LIGHT_THEME = replace(
+    LIGHT_CLUSTER_THEME,
+    bg=(175, 172, 167),
+    road=(151, 148, 144),
+    road_edge=(161, 158, 154),
+    lane_marking_border=(150, 146, 142, 0),
+    path_body=(92, 166, 221, 158),
+)
+SURROUND_DARK_THEME = replace(
+    DARK_CLUSTER_THEME,
+    bg=(35, 36, 39),
+    road=(53, 53, 55),
+    road_edge=(69, 69, 73),
+    lane_marking_border=(44, 44, 47, 0),
+    path_body=(68, 131, 188, 146),
+)
+SURROUND_SHADOW_RING = tuple(
+    (math.cos(angle * math.tau / 12), math.sin(angle * math.tau / 12))
+    for angle in range(12)
+)
 OTHER_VEHICLE_PAINT_RGB = (128, 136, 146)  # EV6 HUD patch v4: gunmetal grey body (assets/models/others)
 SIDE_VEHICLE_MODEL_SOURCES = ("liveTracks", "cornerRadar")
 SIDE_VEHICLE_MODEL_MIN_CONFIDENCE = 0.80  # below this the original small marker box is kept
@@ -1037,6 +1080,7 @@ EV6_PARK_COLORS_LIGHT = {"bg_top": (246, 247, 249), "bg_bot": (222, 225, 230), "
                          "card": (255, 255, 255), "line": (214, 218, 224), "accent": (0, 122, 255)}
 EV6_PARK_COLORS_DARK = {"bg_top": (30, 33, 38), "bg_bot": (10, 11, 13), "text": (236, 238, 241), "muted": (140, 146, 155),
                         "card": (30, 33, 38), "line": (54, 58, 65), "accent": (80, 160, 255)}
+K8_PARK_COLORS_LIGHT = {**EV6_PARK_COLORS_LIGHT, "muted": SURROUND_LIGHT_MUTED_TEXT}
 
 # EV6 HUD patch v15: reverse screen (gear R). Kia EV6: wheelbase 2.90 m, steer ratio 16 (opendbc CarSpecs),
 # rear axle 1.44 m and rear bumper 2.34 m behind the body centre.
@@ -1218,6 +1262,7 @@ class ClusterUiRenderer:
     _other_vehicle_names = ()
     _other_vehicle_paint = ()
     _vehicle_shaders = ()
+    _k8_vehicle_model = None
     _cutin_hold = None
     panel_layout = CLUSTER_PANEL_LAYOUT_DRIVING_LEFT
 
@@ -1277,14 +1322,19 @@ class ClusterUiRenderer:
         self._nv12_dmabuf_pool_disabled = False
         self._vehicle_model = None
         self._vehicle_model_load_attempted = False
+        self._k8_vehicle_model = None
+        self._k8_vehicle_model_load_attempted = False
         self._park_vehicle_model = None
         self._park_vehicle_models_loaded = False
         self._other_vehicle_models: list[object] = []
+        self._surround_object_models: dict[str, object | None] = {}
         self._other_vehicle_names: list[str] = []
         self._park_model_texture = None
         self._park_model_key = None
+        self._k8_park_shadow_texture = None
         self._ev6_reverse_sprite = None
         self._ev6_reverse_sprite_key = None
+        self._k8_reverse_png_missing = False
         self._ev6_park_textures = None
         self._ev6_park_retry_t = 0.0
         self._cutin_hold: list[float] | None = None  # EV6 HUD patch v6: [colour until, x, long_m, model idx, model until]
@@ -1292,6 +1342,7 @@ class ClusterUiRenderer:
         self._vehicle_shaders: list[tuple[object, int]] = []
         self._scene_cache_key: tuple[object, ...] | None = None
         self._scene_cache: ClusterScene | None = None
+        self._surround_vehicle_poses: dict[tuple[str, int | str], tuple[float, Vec3, float]] = {}
         self._speed_bg_texture = None
         self._traffic_red_texture = None
         self._traffic_green_texture = None
@@ -1320,6 +1371,12 @@ class ClusterUiRenderer:
         self._left_turn_signal_started_at: float | None = None
         self._right_turn_signal_started_at: float | None = None
         self._hazard_signal_started_at: float | None = None
+        self._k8_rear_lamp_animation = K8RearLampAnimation()
+        self._k8_rear_lamp_levels: tuple[int, int, bool] = (0, 0, False)
+        self._surround_blindspot_cue = SurroundBlindSpotCue()
+        self._surround_cue_frame_time: float | None = None
+        self._lead_start_cue = LeadStartCue()
+        self._lead_start_age: float | None = None
         self._lane_highlight_side: str | None = None
         self._lane_highlight_started_at: float | None = None
         self._triangle_strip_point_cache: OrderedDict[
@@ -1691,12 +1748,20 @@ class ClusterUiRenderer:
         if self._vehicle_model is not None:
             rl.unload_model(self._vehicle_model)
             self._vehicle_model = None
+        if self._k8_vehicle_model is not None:
+            rl.unload_model(self._k8_vehicle_model)
+            self._k8_vehicle_model = None
+        self._k8_vehicle_model_load_attempted = False
         if self._park_vehicle_model is not None:
             rl.unload_model(self._park_vehicle_model)
             self._park_vehicle_model = None
         self._park_vehicle_models_loaded = False
         for other_model in self._other_vehicle_models:
             rl.unload_model(other_model)
+        for model in self._surround_object_models.values():
+            if model is not None:
+                rl.unload_model(model)
+        self._surround_object_models.clear()
         self._other_vehicle_models = []
         self._other_vehicle_names = []
         self._other_vehicle_paint = []
@@ -1705,6 +1770,7 @@ class ClusterUiRenderer:
         self._vehicle_model_load_attempted = False
         self._scene_cache_key = None
         self._scene_cache = None
+        self._surround_vehicle_poses.clear()
         self._camera_overlay_strip_points = None
         self._camera_overlay_strip_point_capacity = 0
         self._camera_overlay_strip_pair_visibility = bytearray()
@@ -1852,9 +1918,29 @@ class ClusterUiRenderer:
 
     def render(self, state: ClusterUiState, signal_lights: tuple[bool, bool] | None = None) -> None:
         """Draw one frame into the currently active raylib render target."""
-        if self._ev6_park_screen_active(state):  # EV6 HUD patch v13: parked screen replaces the road view in P
+        now = time.monotonic()
+        gear = (state.gear_text or "").strip().upper()
+        show_rear_lamps = (
+            state.onroad and ego_model_name(state.car_fingerprint) == "k8"
+            and self.screen_mode in (CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_SURROUND)
+            and not cluster_camera_view_is_road_camera(state.camera_view_mode)
+            and gear not in ("P", "R")
+        )
+        self._k8_rear_lamp_levels = self._k8_rear_lamp_animation.update(
+            state.rear_lamps if show_rear_lamps else None, now,
+        )
+        park_screen = self._ev6_park_screen_active(state)
+        reverse_screen = not park_screen and self._ev6_reverse_screen_active(state)
+        surround = not (park_screen or reverse_screen) and self._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
+        surround_drive = surround and state.onroad and gear in ("D", "B", "L", "1", "2", "3", "4", "5", "6", "7", "8")
+        self._surround_cue_frame_time = now if surround_drive else None
+        self._lead_start_age = self._lead_start_cue.update(state, now, enabled=surround_drive)
+        if not surround_drive:
+            self._surround_blindspot_cue.reset()
+
+        if park_screen:
             self._ev6_draw_park_screen(state)
-        elif self._ev6_reverse_screen_active(state):
+        elif reverse_screen:
             self._ev6_draw_reverse_screen(state)
         else:
             if signal_lights is None:
@@ -1868,10 +1954,12 @@ class ClusterUiRenderer:
             profile_stage = self._profile_start()
             self._draw_hud(state, signal_lights)
             self._profile_add("render.hud", profile_stage)
+        if not surround:
+            self._surround_vehicle_poses.clear()
         profile_stage = self._profile_start()
         from openpilot.common.indicator_display import draw as draw_indicator
         draw_indicator(530, 78, 460, self._korean_font or self._font, 24)
-        self._draw_alert_overlay(getattr(state, "alert", None))
+        self._draw_alert_overlay(getattr(state, "alert", None), full_width=surround)
         self._profile_add("render.alert", profile_stage)
 
     def _draw_nav_model_map(self):
@@ -1910,6 +1998,8 @@ class ClusterUiRenderer:
                             DESIGN_HEIGHT / 2, 24, (255, 255, 255), "center")
 
     def _ego_model(self, name: str):
+        if name == "k8" and self._k8_vehicle_model is not None:
+            return self._k8_vehicle_model, name
         names = getattr(self, "_other_vehicle_names", ())
         if name in names:
             index = names.index(name)
@@ -1917,19 +2007,31 @@ class ClusterUiRenderer:
             return self._other_vehicle_models[index], name
         return self._park_vehicle_model, "ev6"
 
+    @staticmethod
+    def _ego_model_scale(name: str) -> tuple[float, float, float]:
+        if name == "k8":
+            return K8_EGO_SCALE
+        if name == "ev6":
+            return EV6_EGO_WIDTH_M, EV6_EGO_LENGTH_M, EV6_EGO_HEIGHT_M
+        return 1.82, 4.35, 1.35
+
     def _close_park_textures(self) -> None:
         textures = list(self._ev6_park_textures or ())
         if self._park_model_texture is not None:
             textures.append(self._park_model_texture)
+        if self._k8_park_shadow_texture is not None:
+            textures.append(self._k8_park_shadow_texture)
         if self._ev6_reverse_sprite:
             textures.append(self._ev6_reverse_sprite[0])
         self._ev6_reverse_sprite = None
         self._ev6_reverse_sprite_key = None
+        self._k8_reverse_png_missing = False
         # Detach handles first: close is idempotent, including after an interrupted unload.
         self._ev6_park_textures = None
         self._ev6_park_retry_t = 0.0
         self._park_model_texture = None
         self._park_model_key = None
+        self._k8_park_shadow_texture = None
         self._park_model_retry_t = 0.0
         failure = None
         for texture in textures:
@@ -1940,12 +2042,62 @@ class ClusterUiRenderer:
         if failure is not None:
             raise failure
 
+    @staticmethod
+    def _load_k8_gear_texture(path: Path, *, mipmaps: bool = True):
+        if not path.is_file():
+            return None
+        image = texture = None
+        try:
+            image = rl.load_image(str(path))
+            if not rl.is_image_valid(image):
+                return None
+            texture = rl.load_texture_from_image(image)
+            if texture.id <= 0:
+                return None
+            if mipmaps:
+                rl.gen_texture_mipmaps(texture)
+                rl.set_texture_filter(texture, rl.TextureFilter.TEXTURE_FILTER_TRILINEAR)
+            else:
+                rl.set_texture_filter(texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+            result, texture = texture, None
+            return result
+        except Exception as exc:
+            print(f"K8 car PNG load failed ({path}): {exc}", flush=True)
+            return None
+        finally:
+            if texture is not None and texture.id > 0:
+                rl.unload_texture(texture)
+            if image is not None and rl.is_image_valid(image):
+                rl.unload_image(image)
+
+    def _prepare_k8_reverse_image(self) -> bool:
+        key = ("k8-png", self.width, self.height)
+        if self._ev6_reverse_sprite_key == key:
+            return True
+        if self._k8_reverse_png_missing:
+            return False
+        texture = self._load_k8_gear_texture(K8_ASSET_DIR / "k8_reverse.png")
+        if texture is None:
+            self._k8_reverse_png_missing = True
+            return False
+
+        # The reverse camera's vertical field of view is fixed and its projection is centered.
+        x, y, width, height = K8_REVERSE_CAR_RECT
+        scale = self.height / DESIGN_HEIGHT
+        rect = (self.width / 2 + (x - DESIGN_WIDTH / 2) * scale, y * scale, width * scale, height * scale)
+        if self._ev6_reverse_sprite:
+            rl.unload_texture(self._ev6_reverse_sprite[0])
+        self._ev6_reverse_sprite = (texture, rect)
+        self._ev6_reverse_sprite_key = key
+        return True
+
     def _prepare_park_model_texture(self, state: ClusterUiState) -> None:
         """Cache the selected car before binding the main frame's render target."""
         if not self._ev6_park_screen_active(state):
             return
-        model, key = self._ego_model(ego_model_name(state.car_fingerprint))
-        if model is None or key == self._park_model_key:
+        name = ego_model_name(state.car_fingerprint)
+        model, key = (None, "k8") if name == "k8" else self._ego_model(name)
+        if key == self._park_model_key or (model is None and name != "k8"):
             return
         now = time.monotonic()
         if now < getattr(self, "_park_model_retry_t", 0.0):
@@ -1953,21 +2105,45 @@ class ClusterUiRenderer:
         self._park_model_retry_t = now + EV6_PARK_IMAGE_RETRY_S
         if self._park_model_texture is not None:
             rl.unload_texture(self._park_model_texture)
-            self._park_model_texture = None
+        self._park_model_texture = None
         self._park_model_key = None
-        target = image = texture = None
+        target = image = texture = park_model = park_surface = None
         try:
-            from cluster_scene import EV6_EGO_HEIGHT_M, EV6_EGO_LENGTH_M, EV6_EGO_WIDTH_M
-
-            camera = rl.Camera3D(rl.Vector3(-6.5, 7.5, 4.0), rl.Vector3(0.0, 0.0, 0.75),
-                                 rl.Vector3(0.0, 0.0, 1.0), 32.0, rl.CameraProjection.CAMERA_PERSPECTIVE)
+            if key == "k8":
+                # The OBJ loader resolves the MTL and its surface together. Raylib
+                # changes directory while parsing relative material paths.
+                if not K8_PARK_MODEL_PATH.is_file() or not K8_PARK_SURFACE_PATH.is_file():
+                    raise FileNotFoundError("K8 parked OBJ or surface is missing")
+                cwd = os.getcwd()
+                try:
+                    park_model = rl.load_model(str(K8_PARK_MODEL_PATH))
+                finally:
+                    if os.getcwd() != cwd:
+                        os.chdir(cwd)
+                if park_model is None or not rl.is_model_valid(park_model) or park_model.materialCount != 1:
+                    raise RuntimeError("K8 parked OBJ did not load")
+                albedo = park_model.materials[0].maps[rl.MaterialMapIndex.MATERIAL_MAP_ALBEDO].texture
+                if not rl.is_texture_valid(albedo) or albedo.id == rl.rl_get_texture_id_default():
+                    raise RuntimeError("K8 parked OBJ surface did not load")
+                park_surface = albedo
+                rl.gen_texture_mipmaps(park_surface)
+                self._set_park_texture_filter(park_surface)
+                model = park_model
+                position, look_at = (-5.806969, 9.133412, 1.309627), (-0.020934, 0.002721, 0.713550)
+                fovy, render_size = 21.0, (1600, 900)
+            else:
+                position, look_at = (-6.5, 7.5, 4.0), (0.0, 0.0, 0.75)
+                fovy, render_size = 32.0, (800, 480)
+            camera = rl.Camera3D(rl.Vector3(*position), rl.Vector3(*look_at),
+                                 rl.Vector3(0.0, 0.0, 1.0), fovy, rl.CameraProjection.CAMERA_PERSPECTIVE)
             view = rl.ffi.new("float[]", [camera.position.x, camera.position.y, camera.position.z])
             for shader, loc in self._vehicle_shaders:
                 if loc >= 0:
                     rl.set_shader_value(shader, loc, view, rl.ShaderUniformDataType.SHADER_UNIFORM_VEC3)
-            scale = ((EV6_EGO_WIDTH_M, EV6_EGO_LENGTH_M, EV6_EGO_HEIGHT_M) if key == "ev6"
-                     else (1.82, 4.35, 1.35))
-            target = rl.load_render_texture(800, 480)
+            scale = self._ego_model_scale(key)
+            target = rl.load_render_texture(*render_size)
+            if key == "k8" and not rl.is_render_texture_valid(target):
+                raise RuntimeError(f"Invalid parked-car render target for {key}")
             rl.begin_texture_mode(target)
             try:
                 rl.clear_background(rl.BLANK)
@@ -1982,17 +2158,35 @@ class ClusterUiRenderer:
             finally:
                 rl.end_texture_mode()
             image = rl.load_image_from_texture(target.texture)
+            if key == "k8" and not rl.is_image_valid(image):
+                raise RuntimeError("K8 parked OBJ could not be read back")
             rl.image_flip_vertical(image)
-            if not self._crop_car_image(image):
+            cropped = self._crop_car_image(image)
+            if key == "k8" and (not cropped or (image.width, image.height) == render_size):
+                raise RuntimeError("K8 parked OBJ did not produce a transparent vehicle preview")
+            if not cropped:
                 return
             texture = rl.load_texture_from_image(image)
+            if key == "k8" and not rl.is_texture_valid(texture):
+                raise RuntimeError("K8 parked-car texture did not load")
             rl.gen_texture_mipmaps(texture)
-            rl.set_texture_filter(texture, rl.TextureFilter.TEXTURE_FILTER_TRILINEAR)
+            if key == "k8":
+                self._set_park_texture_filter(texture)
+            else:
+                rl.set_texture_filter(texture, rl.TextureFilter.TEXTURE_FILTER_TRILINEAR)
             self._park_model_texture, texture = texture, None
             self._park_model_key = key
             self._park_model_retry_t = 0.0
         except Exception as exc:
             print(f"Parked car preview unavailable: {exc}", flush=True)
+            if key == "k8":
+                # Same OBJ, material and camera rendered ahead of time, for
+                # systems where native OBJ or offscreen rendering fails.
+                fallback = self._load_k8_gear_texture(K8_PARK_PREVIEW_PATH, mipmaps=False)
+                if fallback is not None:
+                    self._park_model_texture = fallback
+                    self._park_model_key = key
+                    self._park_model_retry_t = 0.0
         finally:
             if texture is not None:
                 rl.unload_texture(texture)
@@ -2000,6 +2194,21 @@ class ClusterUiRenderer:
                 rl.unload_image(image)
             if target is not None:
                 rl.unload_render_texture(target)
+            if park_surface is not None and rl.is_texture_valid(park_surface):
+                rl.unload_texture(park_surface)
+            if park_model is not None:
+                rl.unload_model(park_model)
+        if self._window_open and self._park_model_key == "k8" and self._k8_park_shadow_texture is None:
+            try:
+                self._k8_park_shadow_texture = load_k8_park_shadow_texture()
+            except (ImportError, OSError, RuntimeError) as exc:
+                print(f"K8 parking shadow unavailable: {exc}", flush=True)
+
+    @staticmethod
+    def _set_park_texture_filter(texture) -> None:
+        mode = (rl.TextureFilter.TEXTURE_FILTER_TRILINEAR if texture.mipmaps > 1
+                else rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+        rl.set_texture_filter(texture, mode)
 
     @staticmethod
     def _crop_car_image(image) -> bool:
@@ -2153,16 +2362,35 @@ class ClusterUiRenderer:
             return f"{minutes // 60}시간 {minutes % 60:02d}분" if minutes >= 60 else f"{minutes}분"
         return f"{minutes // 60}h {minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
 
+    def _draw_k8_park_background(self, theme: ClusterTheme) -> None:
+        view = SURROUND_DRIVING_CAMERA
+        camera = rl.Camera3D(vec3(view.position), vec3(view.target), rl.Vector3(0.0, 0.0, 1.0),
+                             view.fovy_deg, rl.CameraProjection.CAMERA_PERSPECTIVE)
+        rl.clear_background(rl_color(theme.bg))
+        rl.begin_mode_3d(camera)
+        try:
+            self._draw_ground(theme)
+        finally:
+            rl.end_mode_3d()
+
     def _ev6_draw_park_screen(self, state: ClusterUiState) -> None:
         theme = self._current_theme()
         korean = self.language == CLUSTER_LANGUAGE_KO
+        name = ego_model_name(state.car_fingerprint)
+        k8 = name == "k8"
         colors = EV6_PARK_COLORS_DARK if theme.is_dark else EV6_PARK_COLORS_LIGHT
-        rl.clear_background(rl_color(colors["bg_bot"]))
+        if k8:
+            self._draw_k8_park_background(SURROUND_DARK_THEME if theme.is_dark else SURROUND_LIGHT_THEME)
+            if not theme.is_dark:
+                colors = K8_PARK_COLORS_LIGHT
+        else:
+            rl.clear_background(rl_color(colors["bg_bot"]))
         rl.rl_push_matrix()
         rl.rl_scalef(self.width / DESIGN_WIDTH, self.height / DESIGN_HEIGHT, 1.0)
         try:
-            rl.draw_rectangle_gradient_v(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT, rl_color(colors["bg_top"]),
-                                         rl_color(colors["bg_bot"]))
+            if not k8:
+                rl.draw_rectangle_gradient_v(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT, rl_color(colors["bg_top"]),
+                                             rl_color(colors["bg_bot"]))
 
             def text(value, x, y, size, color, anchor="left"):
                 self._draw_text(value, x, y, size, colors[color], anchor)
@@ -2189,16 +2417,25 @@ class ClusterUiRenderer:
 
             # centre: car photo on a soft floor shadow
             car_cx, car_bottom, car_h = 790.0, 412.0, 350.0
-            for i in range(12):
-                k = 1.0 - i * 0.045
-                rl.draw_ellipse(int(car_cx), int(car_bottom - 10), int(330 * k), int(30 * k),
-                                rl.Color(0, 0, 0, 8 if theme.is_dark else 7))
+            if not k8:
+                for i in range(12):
+                    k = 1.0 - i * 0.045
+                    rl.draw_ellipse(int(car_cx), int(car_bottom - 10), int(330 * k), int(30 * k),
+                                    rl.Color(0, 0, 0, 8 if theme.is_dark else 7))
             texture = self._park_model_texture
-            if ego_model_name(state.car_fingerprint) == "ev6":
+            if name == "ev6":
                 texture = self._ev6_park_car_texture(theme.is_dark) or texture
+            elif k8 and self._park_model_key != "k8":
+                texture = None
             if texture is not None:
-                car_w = car_h * texture.width / max(1, texture.height)
-                rl.draw_texture_pro(texture, rl.Rectangle(0, 0, texture.width, texture.height),
+                source = rl.Rectangle(0, 0, texture.width, texture.height)
+                car_w = car_h * source.width / max(1, abs(source.height))
+                if k8 and car_w > 700.0:
+                    car_h *= 700.0 / car_w
+                    car_w = 700.0
+                if k8 and self._k8_park_shadow_texture is not None:
+                    draw_k8_park_shadow(self._k8_park_shadow_texture)
+                rl.draw_texture_pro(texture, source,
                                     rl.Rectangle(car_cx - car_w / 2, car_bottom - car_h, car_w, car_h),
                                     rl.Vector2(0, 0), 0.0, rl.WHITE)
 
@@ -2248,10 +2485,11 @@ class ClusterUiRenderer:
         return not self._ev6_reverse_off
 
     @staticmethod
-    def ev6_reverse_path(steering_angle_deg: float) -> list[tuple[float, float, float]]:
+    def ev6_reverse_path(steering_angle_deg: float, kinematics: tuple[float, float] | None = None) -> list[tuple[float, float, float]]:
         # Rear-axle path while reversing (kinematic bicycle model): x right, y forward, heading clockwise from +y.
         # Positive steering angle = wheel turned left, which swings the rear to the car's left.
-        curvature = math.tan(math.radians(steering_angle_deg / EV6_REVERSE_STEER_RATIO)) / EV6_REVERSE_WHEELBASE_M
+        wheelbase, steer_ratio = kinematics or (EV6_REVERSE_WHEELBASE_M, EV6_REVERSE_STEER_RATIO)
+        curvature = math.tan(math.radians(steering_angle_deg / steer_ratio)) / wheelbase
         step = EV6_REVERSE_PATH_LENGTH_M / EV6_REVERSE_PATH_STEPS
         x, y, heading = 0.0, EV6_REVERSE_REAR_AXLE_Y_M, 0.0
         points = []
@@ -2274,15 +2512,15 @@ class ClusterUiRenderer:
         return camera
 
     def _ev6_draw_reverse_car_model(self, state: ClusterUiState) -> None:
-        from cluster_scene import EV6_EGO_HEIGHT_M, EV6_EGO_LENGTH_M, EV6_EGO_WIDTH_M
-
         model, key = self._ego_model(ego_model_name(state.car_fingerprint))
         if model is None:
             return
-        scale = ((EV6_EGO_WIDTH_M, EV6_EGO_LENGTH_M, EV6_EGO_HEIGHT_M) if key == "ev6" else (1.82, 4.35, 1.35))
+        scale = self._ego_model_scale(key)
+        # Align the drawn K8 rear bumper with the reverse guide's existing origin.
+        y = EV6_REVERSE_REAR_BUMPER_Y_M + scale[1] * 0.5 if key == "k8" else 0.0
         rl.rl_disable_backface_culling()
         try:
-            rl.draw_model_ex(model, rl.Vector3(0.0, 0.0, 0.035), rl.Vector3(0.0, 0.0, 1.0), 0.0,
+            rl.draw_model_ex(model, rl.Vector3(0.0, y, 0.035), rl.Vector3(0.0, 0.0, 1.0), 0.0,
                              rl.Vector3(*scale), rl.WHITE)
         finally:
             rl.rl_enable_backface_culling()
@@ -2360,7 +2598,7 @@ class ClusterUiRenderer:
         steering_deg = float(getattr(state, "steering_angle_deg", None) or 0.0)
         left_bsd = bool(getattr(state, "left_blindspot", False))
         right_bsd = bool(getattr(state, "right_blindspot", False))
-        points = self.ev6_reverse_path(steering_deg)
+        points = self.ev6_reverse_path(steering_deg, state.reverse_kinematics)
         accent = colors["accent"]
         warn = EV6_REVERSE_WARN
 
@@ -2375,7 +2613,7 @@ class ClusterUiRenderer:
             for tri in ((a, b, c), (a, c, d), (a, c, b), (a, d, c)):  # both windings: no culling surprises
                 rl.draw_triangle_3d(*tri, color)
 
-        half_w = EV6_REVERSE_HALF_WIDTH_M
+        half_w = K8_EGO_SCALE[0] / 2 if ego_model_name(state.car_fingerprint) == "k8" else EV6_REVERSE_HALF_WIDTH_M
         rl.begin_mode_3d(camera)
         try:
             fill = rl.Color(*accent, 46 if dark else 34)
@@ -2456,11 +2694,23 @@ class ClusterUiRenderer:
         return max(0, min(EV6_REVERSE_PATH_STEPS, int(round(travelled / EV6_REVERSE_PATH_LENGTH_M * EV6_REVERSE_PATH_STEPS))))
 
     def _prepare_trip_report_cache(self, state: ClusterUiState, now: float | None = None) -> None:
-        """Refresh the expensive trip-report panel outside the active frame target."""
-        if self._ev6_park_screen_active(state) or self._ev6_reverse_screen_active(state):
-            self._load_park_vehicle_models()
+        """Prepare vehicle models and cached panels outside the active frame target."""
+        park = self._ev6_park_screen_active(state)
+        reverse = not park and self._ev6_reverse_screen_active(state)
+        k8 = ego_model_name(getattr(state, "car_fingerprint", "")) == "k8"
+        k8_reverse_png = k8 and reverse and self._prepare_k8_reverse_image()
+        if k8 and not park and not k8_reverse_png:
+            self._load_k8_vehicle_model()
+        if park:
+            if not k8:
+                self._load_park_vehicle_models()
             self._prepare_park_model_texture(state)
-            self._ev6_prepare_reverse_sprite(state)
+            self._trip_report_cache_visible = False
+            return
+        if reverse:
+            if not k8_reverse_png:
+                self._load_park_vehicle_models()
+                self._ev6_prepare_reverse_sprite(state)
             self._trip_report_cache_visible = False
             return
         if self._effective_screen_mode(state) != CLUSTER_SCREEN_MODE_TRIP_REPORT:
@@ -2528,8 +2778,11 @@ class ClusterUiRenderer:
         if not cluster_camera_view_is_road_camera(state.camera_view_mode) or not state.onroad:
             self._close_live_road_camera()
         theme = self._current_theme()
+        surround = self._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
+        if surround:
+            theme = SURROUND_DARK_THEME if theme.is_dark else SURROUND_LIGHT_THEME
         profile_stage = self._profile_start()
-        scene = self._scene_for_state(state, self._highlight_lane_lit(state, signal_lights), theme)
+        scene = self._scene_for_state(state, self._highlight_lane_lit(state, signal_lights), theme, surround=surround)
         self._profile_add("render_world.build_scene", profile_stage)
         profile_stage = self._profile_start()
         rl.clear_background(rl_color(theme.bg))
@@ -2546,7 +2799,7 @@ class ClusterUiRenderer:
         else:
             self._camera_overlay_wide = False
             profile_stage = self._profile_start()
-            self._draw_scene(scene, state)
+            self._draw_scene(scene, state, surround_theme=theme if surround else None)
             self._profile_add("render_world.draw_scene", profile_stage)
 
     def _scene_for_state(
@@ -2554,8 +2807,17 @@ class ClusterUiRenderer:
         state: ClusterUiState,
         highlight_lane_lit: bool,
         theme: ClusterTheme,
+        *,
+        surround: bool = False,
     ) -> ClusterScene:
         cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, clean_ui_enabled())
+        if surround:
+            cache_key = (*cache_key, surround, state.lfa_active)
+        if ego_model_name(state.car_fingerprint) == "k8":
+            k8_available = self._k8_vehicle_model is not None
+            cache_key = (*cache_key, k8_available)
+            if not k8_available:
+                state = replace(state, car_fingerprint="")
         if self._scene_cache is not None and cache_key == self._scene_cache_key:
             return self._scene_cache
         scene = build_cluster_scene(
@@ -2563,6 +2825,7 @@ class ClusterUiRenderer:
             self._profile_add_elapsed if self.profile_enabled else None,
             highlight_lane_lit=highlight_lane_lit,
             theme=theme,
+            surround=surround,
         )
         self._scene_cache_key = cache_key
         self._scene_cache = scene
@@ -3832,17 +4095,34 @@ class ClusterUiRenderer:
         self._park_vehicle_models_loaded = True
         if PARK_VEHICLE_MODEL_PATH.exists():
             try:
-                mesh = self._load_obj_mesh(PARK_VEHICLE_MODEL_PATH, park_materials=True)
-                rl.upload_mesh(rl.ffi.addressof(mesh), False)
-                model = rl.load_model_from_mesh(mesh)
-                if rl.is_model_valid(model):
-                    self._park_vehicle_model = model
-                    self._attach_vehicle_shader(model)
-                else:
-                    rl.unload_model(model)
+                self._park_vehicle_model = self._load_shaded_vehicle_model(PARK_VEHICLE_MODEL_PATH)
             except Exception as exc:
                 print(f"Parked EV6 fallback model load failed: {exc}")
         self._other_vehicle_models = self._load_other_vehicle_models()
+
+    def _load_k8_vehicle_model(self) -> None:
+        if self._k8_vehicle_model_load_attempted:
+            return
+        self._k8_vehicle_model_load_attempted = True
+        try:
+            self._k8_vehicle_model = self._load_shaded_vehicle_model(K8_VEHICLE_MODEL_PATH)
+        except Exception as exc:
+            print(f"K8 vehicle model load failed: {exc}", flush=True)
+
+    def _load_shaded_vehicle_model(self, path: Path, *, attach_shading: bool = True, use_texcoords: bool = False):
+        mesh = self._load_obj_mesh(path, park_materials=True, use_texcoords=use_texcoords)
+        try:
+            rl.upload_mesh(rl.ffi.addressof(mesh), False)
+            model = rl.load_model_from_mesh(mesh)
+        except BaseException:
+            rl.unload_mesh(mesh)
+            raise
+        if not rl.is_model_valid(model):
+            rl.unload_model(model)
+            return None
+        if attach_shading:
+            self._attach_vehicle_shader(model)
+        return model
 
     def _load_other_vehicle_models(self) -> list[object]:
         # Lead / cut-in / confident side vehicles: every OBJ in assets/models/others (sorted), else the
@@ -4043,12 +4323,14 @@ class ClusterUiRenderer:
             if image is not None and rl.is_image_valid(image):
                 rl.unload_image(image)
 
-    def _load_obj_mesh(self, path: Path, *, park_materials: bool = False):
+    def _load_obj_mesh(self, path: Path, *, park_materials: bool = False, use_texcoords: bool = False):
         vertices: list[tuple[float, float, float]] = []
         normals: list[tuple[float, float, float]] = []
+        texcoords: list[tuple[float, float]] = []
         mesh_vertices: list[float] = []
         mesh_normals: list[float] = []
         mesh_colors: list[int] = []
+        mesh_texcoords: list[float] = []
         material_color = DEFAULT_VEHICLE_MATERIAL_COLOR
 
         def resolve_index(index_text: str, count: int) -> int:
@@ -4057,13 +4339,18 @@ class ClusterUiRenderer:
                 index = count + index + 1
             return index - 1
 
-        def parse_face_token(token: str) -> tuple[int, int | None]:
+        def parse_face_token(token: str) -> tuple[int, int | None, int | None]:
             parts = token.split("/")
             vertex_index = resolve_index(parts[0], len(vertices))
+            texcoord_index = None
+            if use_texcoords:
+                if len(parts) < 2 or not parts[1]:
+                    raise ValueError(f"Missing texture coordinates in {path}")
+                texcoord_index = resolve_index(parts[1], len(texcoords))
             normal_index = None
             if len(parts) >= 3 and parts[2]:
                 normal_index = resolve_index(parts[2], len(normals))
-            return vertex_index, normal_index
+            return vertex_index, normal_index, texcoord_index
 
         def face_normal(points: tuple[tuple[float, float, float], ...]) -> tuple[float, float, float]:
             ax, ay, az = points[0]
@@ -4088,6 +4375,8 @@ class ClusterUiRenderer:
                 vertices.append((float(parts[1]), float(parts[2]), float(parts[3])))
             elif tag == "vn" and len(parts) >= 4:
                 normals.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            elif use_texcoords and tag == "vt" and len(parts) >= 3:
+                texcoords.append((float(parts[1]), 1.0 - float(parts[2])))
             elif tag == "usemtl" and len(parts) >= 2:
                 material_color = (vehicle_material_color(parts[1]) if park_materials
                                   else VEHICLE_MATERIAL_COLORS.get(parts[1], DEFAULT_VEHICLE_MATERIAL_COLOR))
@@ -4095,14 +4384,16 @@ class ClusterUiRenderer:
                 face = [parse_face_token(token) for token in parts[1:]]
                 for index in range(1, len(face) - 1):
                     triangle = (face[0], face[index], face[index + 1])
-                    points = tuple(vertices[vertex_index] for vertex_index, _ in triangle)
+                    points = tuple(vertices[vertex_index] for vertex_index, _, _ in triangle)
                     fallback_normal = face_normal(points)
-                    for vertex_index, normal_index in triangle:
+                    for vertex_index, normal_index, texcoord_index in triangle:
                         vertex = vertices[vertex_index]
                         normal = normals[normal_index] if normal_index is not None else fallback_normal
                         mesh_vertices.extend(vertex)
                         mesh_normals.extend(normal)
                         mesh_colors.extend(material_color)
+                        if texcoord_index is not None:
+                            mesh_texcoords.extend(texcoords[texcoord_index])
 
         vertex_count = len(mesh_vertices) // 3
         if vertex_count < 3 or vertex_count % 3 != 0:
@@ -4114,6 +4405,8 @@ class ClusterUiRenderer:
         mesh.vertices = self._alloc_float_array(mesh_vertices)
         mesh.normals = self._alloc_float_array(mesh_normals)
         mesh.colors = self._alloc_uchar_array(mesh_colors)
+        if use_texcoords:
+            mesh.texcoords = self._alloc_float_array(mesh_texcoords)
         return mesh
 
     def _alloc_float_array(self, values: list[float]):
@@ -4128,7 +4421,33 @@ class ClusterUiRenderer:
         rl.ffi.memmove(data, raw, len(raw))
         return data
 
-    def _draw_scene(self, scene: ClusterScene, state: ClusterUiState) -> None:
+    def _surround_display_vehicles(self, vehicles: tuple[VehicleBox, ...], now: float | None = None) -> list[VehicleBox]:
+        now = time.monotonic() if now is None else now
+        current_poses = {}
+        displayed = []
+        for vehicle in vehicles:
+            track = vehicle.model_key if vehicle.model_key >= 0 else vehicle.label
+            if vehicle.road_aligned and track != "":
+                key = (vehicle.source, track)
+                heading = math.atan2(vehicle.forward_x, vehicle.forward_y)
+                previous = self._surround_vehicle_poses.get(key)
+                if previous is not None:
+                    last_time, last_center, last_heading = previous
+                    elapsed = now - last_time
+                    if (0.0 <= elapsed < 0.6
+                            and heading != last_heading
+                            and abs(vehicle.center.x - last_center.x) < 2.75
+                            and abs(vehicle.center.y - last_center.y) < 5.5):
+                        # Smooth consecutive poses without tying the response to the render frame rate.
+                        blend = -math.expm1(-elapsed / 0.16)
+                        heading = last_heading + (heading - last_heading) * blend
+                        vehicle = vehicle_box_with_road_heading(vehicle, heading)
+                current_poses[key] = (now, vehicle.center, heading)
+            displayed.append(vehicle)
+        self._surround_vehicle_poses = current_poses
+        return displayed
+
+    def _draw_scene(self, scene: ClusterScene, state: ClusterUiState, *, surround_theme: ClusterTheme | None = None) -> None:
         camera = rl.Camera3D(
             vec3(scene.camera.position),
             vec3(scene.camera.target),
@@ -4143,7 +4462,12 @@ class ClusterUiRenderer:
         scene_offset_x = driving_offset_x - view_shift_x
         if abs(scene_offset_x) > 0.001:
             rl.rl_viewport(int(round(scene_offset_x)), 0, self.width, self.height)
-        if clean_ui_enabled() and self._vehicle_shaders:
+        if surround_theme is not None and len(self._surround_object_models) < len(SURROUND_OBJECT_SIZES):
+            for vehicle in scene.vehicles:
+                if vehicle.source and vehicle.object_kind in SURROUND_OBJECT_SIZES:
+                    self._surround_object_model(vehicle.object_kind)
+        shade_k8 = self._k8_vehicle_model is not None and ego_model_name(state.car_fingerprint) == "k8"
+        if (shade_k8 or surround_theme is not None or clean_ui_enabled()) and self._vehicle_shaders:
             view_pos = rl.ffi.new("float[]", [float(camera.position.x), float(camera.position.y), float(camera.position.z)])
             for vehicle_shader, view_loc in self._vehicle_shaders:
                 if view_loc >= 0:
@@ -4155,8 +4479,10 @@ class ClusterUiRenderer:
         if abs(scene.scene_shift_x_m) > 0.0001:
             rl.rl_translatef(scene.scene_shift_x_m, 0.0, 0.0)
         try:
-            if clean_ui_enabled():
-                self._draw_ground()  # EV6 HUD patch v5
+            if surround_theme is not None or clean_ui_enabled():
+                self._draw_ground(surround_theme)
+            if surround_theme is not None and self._surround_cue_frame_time is not None:
+                self._surround_blindspot_cue.draw(scene, state, now=self._surround_cue_frame_time, ground_z=GROUND_Z_M)
             profile_stage = self._profile_start()
             for strip in scene.highlight_lanes:
                 self._draw_strip(strip)
@@ -4167,6 +4493,8 @@ class ClusterUiRenderer:
             self._profile_add("draw_scene.road_edges", profile_stage)
             profile_stage = self._profile_start()
             for strip in scene.lane_markings:
+                if surround_theme is not None and strip.color == surround_theme.lane_marking_border:
+                    continue
                 self._draw_strip(strip)
             self._profile_add("draw_scene.lane_markings", profile_stage)
             profile_stage = self._profile_start()
@@ -4180,13 +4508,19 @@ class ClusterUiRenderer:
                 self._draw_strip(strip)
             self._profile_add("draw_scene.planned_path", profile_stage)
             profile_stage = self._profile_start()
-            if not clean_ui_enabled():  # EV6 HUD patch v6
+            if surround_theme is None and not clean_ui_enabled():  # EV6 HUD patch v6
                 for point in scene.radar_points:
                     self._draw_radar_point(point)
             self._profile_add("draw_scene.radar_points", profile_stage)
             profile_stage = self._profile_start()
-            for vehicle in scene.vehicles:
-                self._draw_vehicle(vehicle)
+            vehicles = scene.vehicles if surround_theme is None else self._surround_display_vehicles(scene.vehicles)
+            if surround_theme is not None and self._lead_start_age is not None and state.lead_start_sample is not None:
+                lead = next((vehicle for vehicle in vehicles
+                             if vehicle.primary and vehicle.model_key == state.lead_start_sample.track_id), None)
+                if lead is not None:
+                    draw_lead_start_glow(lead, GROUND_Z_M, self._lead_start_age)
+            for vehicle in vehicles:
+                self._draw_vehicle(vehicle, surround=surround_theme is not None)
             self._profile_add("draw_scene.vehicles", profile_stage)
         finally:
             rl.rl_pop_matrix()
@@ -4195,6 +4529,11 @@ class ClusterUiRenderer:
         self._profile_add("draw_scene.end_mode_3d", profile_stage)
         if abs(scene_offset_x) > 0.001:
             rl.rl_viewport(0, 0, self.width, self.height)
+        if surround_theme is not None:
+            cut_ins = tuple(vehicle for vehicle in scene.vehicles if vehicle.cut_in)
+            self._draw_vehicle_badges(cut_ins, camera, scene.scene_shift_x_m, CLUSTER_RADAR_INFO_NONE)
+            return
+        if abs(scene_offset_x) > 0.001:
             rl.rl_push_matrix()
             rl.rl_translatef(scene_offset_x, 0.0, 0.0)
         try:
@@ -4219,10 +4558,10 @@ class ClusterUiRenderer:
             if abs(scene_offset_x) > 0.001:
                 rl.rl_pop_matrix()
 
-    def _draw_ground(self) -> None:
+    def _draw_ground(self, surround_theme: ClusterTheme | None = None) -> None:
         # Flat ground plane that fades into the background colour towards the horizon.
-        theme = self._current_theme()
-        near = GROUND_DARK_RGB if theme.is_dark else GROUND_LIGHT_RGB
+        theme = surround_theme or self._current_theme()
+        near = theme.road if surround_theme is not None else GROUND_DARK_RGB if theme.is_dark else GROUND_LIGHT_RGB
         far = tuple(theme.bg[:3])
         half_w = GROUND_HALF_WIDTH_M
         rl.rl_begin(rl.RL_TRIANGLES)
@@ -4492,36 +4831,80 @@ class ClusterUiRenderer:
             self._triangle_strip_point_cache.popitem(last=False)
         return points, point_count
 
-    def _draw_vehicle(self, vehicle: VehicleBox) -> None:
+    def _draw_vehicle(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
+        if surround and vehicle.source and vehicle.object_kind in SURROUND_OBJECT_SIZES:
+            if self._draw_surround_object(vehicle):
+                return
         source_marker = vehicle.source.startswith("modelV2") or vehicle.source in ("radarState", "radarPoint", "cornerRadar")
+        k8_ego = vehicle.model_name == "k8" and not vehicle.source and self._k8_vehicle_model is not None
         use_model = (
-            self._vehicle_model is not None
+            (k8_ego or self._vehicle_model is not None)
             and not source_marker
             and (not vehicle.source or vehicle.primary or vehicle.cut_in)
         )
         if use_model or self._uses_other_model(vehicle):  # EV6 HUD patch v3: realistic 3D cars
-            self._draw_vehicle_shadow(vehicle)
-            self._draw_vehicle_model(vehicle)
+            if surround and k8_ego and not vehicle.primary and not vehicle.cut_in and any(self._k8_rear_lamp_levels):
+                draw_k8_ground_lights(vehicle, self._k8_rear_lamp_levels, GROUND_Z_M)
+            self._draw_vehicle_shadow(vehicle, soft=surround)
+            self._draw_vehicle_model(vehicle, surround=surround)
             return
         if vehicle.source and (source_marker or (not vehicle.primary and not vehicle.cut_in)):
-            self._draw_vehicle_marker(vehicle)
+            self._draw_vehicle_marker(vehicle, surround=surround)
             return
-        self._draw_vehicle_box(vehicle)
+        self._draw_vehicle_sedan(vehicle, surround=surround)
 
-    def _draw_vehicle_marker(self, vehicle: VehicleBox) -> None:
+    def _surround_object_model(self, kind: str):
+        if kind not in self._surround_object_models:
+            try:
+                self._surround_object_models[kind] = self._load_shaded_vehicle_model(SURROUND_OBJECT_MODELS_DIR / f"{kind}.obj")
+            except Exception as exc:
+                print(f"Surround object model {kind} load failed: {exc}", flush=True)
+                self._surround_object_models[kind] = None
+        return self._surround_object_models[kind]
+
+    def _draw_surround_object(self, vehicle: VehicleBox) -> bool:
+        kind = vehicle.object_kind
+        model = self._surround_object_model(kind)
+        if model is None:
+            return False
+        width, length, height = SURROUND_OBJECT_SIZES[kind]
+        footprint = replace(vehicle, width_m=width, length_m=length, height_m=height)
+        self._draw_vehicle_shadow(footprint, soft=True)
+        # Models use local +Y forward. Preserve the existing traffic heading and
+        # warning colours while treating class dimensions as display estimates.
+        yaw = math.degrees(math.atan2(-vehicle.forward_x, vehicle.forward_y))
+        color = vehicle.body_color[:3]
+        if vehicle.cut_in:
+            color = VEHICLE_CUTIN_TINT
+        elif color not in (RED, AMBER):
+            color = WHITE
+        alpha = int(92 + 163 * clamp(vehicle.confidence, 0.0, 1.0))
+        rl.rl_disable_backface_culling()
+        try:
+            rl.draw_model_ex(model, rl.Vector3(vehicle.center.x, vehicle.center.y, 0.035),
+                             rl.Vector3(0.0, 0.0, 1.0), yaw, rl.Vector3(1.0, 1.0, 1.0), rl_color(color, alpha))
+        finally:
+            rl.rl_enable_backface_culling()
+        return True
+
+    def _draw_vehicle_marker(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
         alpha = int(80 + 150 * clamp(vehicle.confidence, 0.0, 1.0))
 
         def with_alpha(color: tuple[int, int, int] | tuple[int, int, int, int]) -> tuple[int, int, int, int]:
             return color[0], color[1], color[2], alpha
 
-        marker_height_m = max(0.42, vehicle.height_m * 0.45)
+        # 세단은 실차 크기로 그린다. 예전 마커 축소(0.68w×0.64l×0.45h)는
+        # 추상적인 AMBER 박스용이었는데, 세단 모양이 되자 작은 차가
+        # 장난감처럼 보여 자차 K8과 크기 차이가 이질감을 만든다.
+        # 크기는 그대로 두고 반투명(alpha)으로만 배경 차량임을 구분한다.
+        marker_height_m = vehicle.height_m
         marker_base_z = max(0.0, vehicle.center.z - vehicle.height_m * 0.5)
 
         marker_vehicle = replace(
             vehicle,
             center=Vec3(vehicle.center.x, vehicle.center.y, marker_base_z + marker_height_m * 0.5),
-            width_m=max(0.55, vehicle.width_m * 0.68),
-            length_m=max(1.05, vehicle.length_m * 0.64),
+            width_m=vehicle.width_m,
+            length_m=vehicle.length_m,
             height_m=marker_height_m,
             body_color=with_alpha(vehicle.body_color),
             side_color=with_alpha(vehicle.side_color),
@@ -4529,7 +4912,7 @@ class ClusterUiRenderer:
             top_highlight=with_alpha(vehicle.top_highlight),
             outline_color=with_alpha(vehicle.outline_color),
         )
-        self._draw_vehicle_box(marker_vehicle)
+        self._draw_vehicle_sedan(marker_vehicle, surround=surround)
 
     def _draw_radar_point(self, point: RadarPointMarker) -> None:
         side_m = max(0.16, point.radius_m * 1.75)
@@ -4651,9 +5034,10 @@ class ClusterUiRenderer:
         self._profile_add_elapsed("draw_scene.radar_labels.layout", layout_ms)
         self._profile_add_elapsed("draw_scene.radar_labels.text", text_ms)
 
-    def _draw_vehicle_shadow(self, vehicle: VehicleBox) -> None:
+    def _draw_vehicle_shadow(self, vehicle: VehicleBox, *, soft: bool = False) -> None:
         half_width = vehicle.width_m * 0.5
         half_length = vehicle.length_m * 0.5
+        alpha = int(18 + 34 * clamp(vehicle.confidence, 0.0, 1.0))
 
         def corner(local_x: float, local_y: float, z: float) -> Vec3:
             return Vec3(
@@ -4661,6 +5045,20 @@ class ClusterUiRenderer:
                 vehicle.center.y + vehicle.right_y * local_x + vehicle.forward_y * local_y,
                 z,
             )
+
+        if soft:
+            rim = tuple(corner(x * half_width * 1.45, y * half_length * 1.18, 0.018)
+                        for x, y in SURROUND_SHADOW_RING)
+            rl.rl_begin(rl.RL_TRIANGLES)
+            for index, point in enumerate(rim):
+                following = rim[(index + 1) % len(rim)]
+                rl.rl_color4ub(0, 0, 0, min(110, alpha * 2))
+                rl.rl_vertex3f(vehicle.center.x, vehicle.center.y, 0.018)
+                rl.rl_color4ub(0, 0, 0, 0)
+                rl.rl_vertex3f(point.x, point.y, point.z)
+                rl.rl_vertex3f(following.x, following.y, following.z)
+            rl.rl_end()
+            return
 
         shadow = (
             corner(-half_width * 1.12, -half_length * 1.08, 0.018),
@@ -4673,17 +5071,19 @@ class ClusterUiRenderer:
             shadow[1],
             shadow[2],
             shadow[3],
-            (0, 0, 0, int(18 + 34 * clamp(vehicle.confidence, 0.0, 1.0))),
+            (0, 0, 0, alpha),
         )
 
-    def _draw_vehicle_model(self, vehicle: VehicleBox) -> None:
-        if self._vehicle_model is None:
+    def _draw_vehicle_model(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
+        is_ego = not vehicle.source and not vehicle.primary and not vehicle.cut_in
+        k8_ego = is_ego and vehicle.model_name == "k8" and self._k8_vehicle_model is not None
+        model = self._k8_vehicle_model if k8_ego else self._vehicle_model
+        if model is None:
             return
         yaw_deg = math.degrees(math.atan2(-vehicle.forward_x, vehicle.forward_y))
         position = rl.Vector3(vehicle.center.x, vehicle.center.y, 0.035)
         rotation_axis = rl.Vector3(0.0, 0.0, 1.0)
         scale = rl.Vector3(vehicle.width_m, vehicle.length_m, vehicle.height_m)
-        is_ego = not vehicle.source and not vehicle.primary and not vehicle.cut_in
         if not is_ego and not vehicle.primary and not vehicle.cut_in and self._uses_other_model(vehicle):
             # side-lane vehicles: slightly smaller than lead vehicles (radar-only position)
             scale = rl.Vector3(vehicle.width_m * SIDE_VEHICLE_MODEL_SCALE, vehicle.length_m * SIDE_VEHICLE_MODEL_SCALE,
@@ -4691,8 +5091,7 @@ class ClusterUiRenderer:
         try:
             rl.rl_disable_backface_culling()
             alpha = int(92 + 163 * clamp(vehicle.confidence, 0.0, 1.0))
-            model = self._vehicle_model
-            if not clean_ui_enabled():
+            if k8_ego or not clean_ui_enabled():
                 tint = rl_color(vehicle.body_color) if vehicle.source == "radarPoint" else rl_color(WHITE, alpha)
             elif vehicle.source == "radarPoint":
                 tint = rl_color(vehicle.body_color)
@@ -4735,6 +5134,8 @@ class ClusterUiRenderer:
             rl.draw_model_ex(model, position, rotation_axis, yaw_deg, scale, tint)
         finally:
             rl.rl_enable_backface_culling()
+        if k8_ego and any(self._k8_rear_lamp_levels):
+            draw_k8_rear_lamps(self, vehicle, self._k8_rear_lamp_levels, surround=surround)
 
     def _draw_vehicle_badges(
         self,
@@ -4911,68 +5312,41 @@ class ClusterUiRenderer:
             self.height - bottom * sy,
         )
 
-    def _draw_vehicle_box(self, vehicle: VehicleBox) -> None:
-        half_width = vehicle.width_m * 0.5
-        half_length = vehicle.length_m * 0.5
-        z0 = 0.035
-        z1 = vehicle.height_m + z0
+    def _draw_vehicle_sedan(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
+        """글래스 돔 세단: 직사각형 박스 대신 3박스 세단 프리즘을 그린다.
 
-        def corner(local_x: float, local_y: float, z: float) -> Vec3:
-            return Vec3(
-                vehicle.center.x + vehicle.right_x * local_x + vehicle.forward_x * local_y,
-                vehicle.center.y + vehicle.right_y * local_x + vehicle.forward_y * local_y,
-                z,
-            )
-
-        base = (
-            corner(-half_width, -half_length, z0),
-            corner(half_width, -half_length, z0),
-            corner(half_width, half_length, z0),
-            corner(-half_width, half_length, z0),
-        )
-        top = (
-            corner(-half_width, -half_length, z1),
-            corner(half_width, -half_length, z1),
-            corner(half_width, half_length, z1),
-            corner(-half_width, half_length, z1),
-        )
-        self._draw_vehicle_shadow(vehicle)
-        self._draw_quad(base[0], base[1], top[1], top[0], vehicle.rear_color)
-        self._draw_quad(base[1], base[2], top[2], top[1], vehicle.side_color)
-        self._draw_quad(base[2], base[3], top[3], top[2], vehicle.body_color)
-        self._draw_quad(base[3], base[0], top[0], top[3], vehicle.side_color)
-        self._draw_quad(top[0], top[1], top[2], top[3], vehicle.body_color)
-
-        inset = 0.22
-        highlight = tuple(
-            Vec3(
-                point.x + (vehicle.center.x - point.x) * inset,
-                point.y + (vehicle.center.y - point.y) * inset,
-                point.z + 0.006,
-            )
-            for point in top
-        )
-        self._draw_quad(highlight[0], highlight[1], highlight[2], highlight[3], vehicle.top_highlight)
-
+        다른 차량(레이더 트랙)은 이제 AMBER 박스가 아니라 글래스 돔 세단이다.
+        기하는 cluster_scene.glass_dome_sedan_geometry에서 계산하고,
+        여기는 쿼드/외곽선만 그린다. 선두차 하얀 외곽은 그대로 유지한다.
+        """
+        quads, edges = glass_dome_sedan_geometry(vehicle)
+        self._draw_vehicle_shadow(vehicle, soft=surround)
+        # One rlgl batch per sedan, including wheel faces. RL_QUADS uses the
+        # same two triangles as _draw_quad while sharing vertices and color.
+        rl.rl_begin(rl.RL_QUADS)
+        try:
+            for p0, p1, p2, p3, color in quads:
+                rl.rl_color4ub(*color)
+                for vertex in (p0, p1, p2, p3):
+                    rl.rl_vertex3f(vertex.x, vertex.y, vertex.z)
+        finally:
+            rl.rl_end()
         outline = rl_color(vehicle.outline_color)
-        edge_points = base + top
-        edges = (
-            (0, 1),
-            (1, 2),
-            (2, 3),
-            (3, 0),
-            (4, 5),
-            (5, 6),
-            (6, 7),
-            (7, 4),
-            (0, 4),
-            (1, 5),
-            (2, 6),
-            (3, 7),
-        )
         for start, end in edges:
-            rl.draw_line_3d(vec3(edge_points[start]), vec3(edge_points[end]), outline)
-        if vehicle.primary or vehicle.cut_in:
+            rl.draw_line_3d(vec3(start), vec3(end), outline)
+        if vehicle.cut_in or (vehicle.primary and not surround):
+            half_width = vehicle.width_m * 0.5
+            half_length = vehicle.length_m * 0.5
+            z0 = 0.035
+            z1 = vehicle.height_m + z0
+
+            def corner(local_x: float, local_y: float, z: float) -> Vec3:
+                return Vec3(
+                    vehicle.center.x + vehicle.right_x * local_x + vehicle.forward_x * local_y,
+                    vehicle.center.y + vehicle.right_y * local_x + vehicle.forward_y * local_y,
+                    z,
+                )
+
             self._draw_selected_vehicle_outline(vehicle, corner, half_width, half_length, z0, z1)
 
     def _draw_selected_vehicle_outline(
@@ -5051,6 +5425,11 @@ class ClusterUiRenderer:
             if screen_mode == CLUSTER_SCREEN_MODE_NAVI:
                 self._draw_navi_dashboard(state)
                 self._draw_status_footer(state)
+                return
+            if screen_mode == CLUSTER_SCREEN_MODE_SURROUND:
+                draw_surround_hud(self, state, self._current_theme(), signal_lights)
+                if self._lead_start_age is not None:
+                    draw_lead_start_badge(self, self._lead_start_age)
                 return
             navi_debug_active = state.navi_debug is not None
             navi_live_active = (
@@ -5137,7 +5516,7 @@ class ClusterUiRenderer:
             rl.rl_pop_matrix()
             self._profile_add("hud.pop_matrix", profile_stage)
 
-    def _draw_alert_overlay(self, alert: ClusterAlert | None) -> None:
+    def _draw_alert_overlay(self, alert: ClusterAlert | None, *, full_width: bool = False) -> None:
         if alert is None or alert.size <= 0 or not (alert.text1 or alert.text2):
             return
 
@@ -5146,8 +5525,8 @@ class ClusterUiRenderer:
         rl.rl_push_matrix()
         rl.rl_scalef(sx, sy, 1.0)
         try:
-            panel_x = self._driving_panel_offset_design_x()
-            panel_w = CAMERA_BACKGROUND_W
+            panel_x = 0.0 if full_width else self._driving_panel_offset_design_x()
+            panel_w = DESIGN_WIDTH if full_width else CAMERA_BACKGROUND_W
             panel_center_x = panel_x + panel_w * 0.5
 
             if alert.size >= CLUSTER_ALERT_SIZE_FULL:
@@ -5288,7 +5667,7 @@ class ClusterUiRenderer:
     def _effective_screen_mode(self, state: ClusterUiState) -> int:
         requested_screen_mode = getattr(self, "screen_mode", CLUSTER_SCREEN_MODE_DEFAULT)
         if (
-            requested_screen_mode == CLUSTER_SCREEN_MODE_FULLSCREEN_3D
+            requested_screen_mode in (CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_SURROUND)
             and cluster_camera_view_is_road_camera(getattr(state, "camera_view_mode", 0))
         ):
             requested_screen_mode = CLUSTER_SCREEN_MODE_DEFAULT

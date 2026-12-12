@@ -43,6 +43,7 @@ from opendbc.car.hyundai.navi_defs import (
   CANFD_NAVI_CAMERA_ACTIVE_BIT,
   CANFD_NAVI_STATUS_TIMEOUT_NS,
 )
+from opendbc.car.stock_can.cluster_display import StockClusterDisplay
 from opendbc.car.stock_can.lane_geometry import StockLaneGeometry
 from opendbc.car.stock_can.profiles import get_stock_can_profile
 from opendbc.car.hyundai.navi_fork import ForkObserver
@@ -297,6 +298,9 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     self.ccnc_0x162 = None
     self.stock_lane_geometry = None
     stock = get_stock_can_profile(CP.carFingerprint)
+    self.stock_cluster_display = None
+    if stock is not None and (stock.display_icons is not None or stock.rear_lamp_bus is not None):
+      self.stock_cluster_display = StockClusterDisplay(stock, DBC[CP.carFingerprint][Bus.pt], CanBusBase(CP, None).offset)
     if stock is not None and stock.lane_geometry is not None:
       lane = stock.lane_geometry
       self.stock_lane_geometry = StockLaneGeometry(lane, DBC[CP.carFingerprint][Bus.pt], CanBusBase(CP, None).offset + lane.bus)

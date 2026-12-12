@@ -325,6 +325,35 @@ struct CarState {
 
   stockLaneGeometry @142 :StockLaneGeometry;
 
+  stockDisplayIconMonoTime @143 :UInt64; # receive time of the stock display objects; zero when unavailable
+  stockDisplayIconAgeMs @144 :UInt16;
+  stockDisplayIcons @145 :List(StockDisplayIcon);
+  rearLamps @146 :RearLamps; # fresh physical lamp phases for the external display
+
+  struct RearLamps {
+    available @0 :Bool;
+    leftTurn @1 :Bool;
+    rightTurn @2 :Bool;
+    brake @3 :Bool;
+  }
+
+  struct StockDisplayIcon @0xa138f27131867c06 {
+    zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear
+    code @1 :UInt8; # stock icon code, including colour
+    forwardDm @2 :UInt16; # longitudinal magnitude in decimetres; zone supplies the direction
+    lateralDm @3 :UInt16;
+    kind @4 :Kind;
+    enum Kind @0x917223a0f866de13 {
+      unknown @0;
+      car @1;
+      truck @2;
+      person @3;
+      bicycle @4;
+      motorcycle @5;
+      cone @6;
+    }
+  }
+
   struct StockLaneGeometry {
     receivedMonoTime @0 :UInt64; # exact CAN observation in boot nanoseconds, zero if missing or stale
     leftValid @1 :Bool;

@@ -83,6 +83,8 @@ CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT = 4
 CLUSTER_SCREEN_MODE_TRIP_REPORT = 5
 CLUSTER_SCREEN_MODE_NAVI = 6
 CLUSTER_SCREEN_MODE_NAV_MODEL = 7
+CLUSTER_SCREEN_MODE_SURROUND = 8
+CLUSTER_SCREEN_MODE_SURROUND_LEGACY = 9
 CLUSTER_SCREEN_MODE_PARAM = "ClusterHudScreenMode"
 CLUSTER_RADAR_INFO_NONE = 0
 CLUSTER_RADAR_INFO_VEHICLE_SPEED = 1
@@ -168,7 +170,6 @@ DARK_CLUSTER_THEME = ClusterTheme(
     model_vehicle=(108, 122, 138),
     default_vehicle=(84, 96, 110),
 )
-
 
 def normalize_cluster_theme_mode(value: object) -> str:
     if isinstance(value, str):
@@ -300,6 +301,12 @@ def cluster_camera_view_is_road_camera(mode: object) -> bool:
     )
 
 
+def cluster_live_usb_fps(screen_mode, camera_view_mode, egpu_active: bool) -> int:
+    if normalize_cluster_screen_mode(screen_mode) == CLUSTER_SCREEN_MODE_SURROUND and not cluster_camera_view_is_road_camera(camera_view_mode):
+        return 15
+    return 5 if egpu_active else 10
+
+
 def cluster_camera_view_prefers_wide(mode: object, speed_kph: float, currently_wide: bool) -> bool:
     normalized = normalize_cluster_camera_view_mode(mode)
     if normalized == CLUSTER_CAMERA_VIEW_MODE_WIDE_CAMERA:
@@ -394,6 +401,7 @@ def normalize_cluster_screen_mode(value: object) -> int:
             "navi": CLUSTER_SCREEN_MODE_NAVI,
             "navigation": CLUSTER_SCREEN_MODE_NAVI,
             "nav-model": CLUSTER_SCREEN_MODE_NAV_MODEL,
+            "surround": CLUSTER_SCREEN_MODE_SURROUND,
         }
         if normalized in aliases:
             return aliases[normalized]
@@ -405,6 +413,8 @@ def normalize_cluster_screen_mode(value: object) -> int:
         mode = int(value)
     except (TypeError, ValueError):
         return CLUSTER_SCREEN_MODE_DEFAULT
+    if mode == CLUSTER_SCREEN_MODE_SURROUND_LEGACY:
+        return CLUSTER_SCREEN_MODE_SURROUND
     if mode in (
         CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
         CLUSTER_SCREEN_MODE_DEFAULT,
@@ -415,6 +425,7 @@ def normalize_cluster_screen_mode(value: object) -> int:
         CLUSTER_SCREEN_MODE_TRIP_REPORT,
         CLUSTER_SCREEN_MODE_NAVI,
         CLUSTER_SCREEN_MODE_NAV_MODEL,
+        CLUSTER_SCREEN_MODE_SURROUND,
     ):
         return mode
     return CLUSTER_SCREEN_MODE_DEFAULT
@@ -527,6 +538,8 @@ YELLOW = (218, 202, 37)
 GREEN = (20, 188, 104)
 AMBER = (244, 172, 54)
 RED = (222, 72, 64)
+GLASS_DOME_BODY = (58, 65, 72)   # #3A4148 — 글래스 돔 세단 차체 (가느다란 어두운 테두리)
+GLASS_DOME_GLASS = (11, 15, 20)  # #0B0F14 — 글래스 돔 세단 유리 (약간 푸른 기운)
 PURPLE = (156, 92, 255)
 VEHICLE_NAVI = (199, 125, 255)
 EGO = (32, 89, 179)
