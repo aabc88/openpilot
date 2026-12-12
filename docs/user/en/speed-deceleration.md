@@ -7,7 +7,7 @@
 
 This page explains all **speed and deceleration settings** in the current code: event targets, deceleration distance, stock-navigation CAN, road-limit adjustment, speed bumps, curve/route/model speed, and traffic-light stop adjustment.
 
-Change them in **Carrot Web → Settings → Driving control → Speed and deceleration**.
+Shared camera and speed bump settings are under **Settings → Driving → Speed & Decel**. Carrot navigation ATC settings are under **Settings → Driving → Steering**. The first switch in the **Stock Navi (vNAVI)** card selects dedicated vNAVI ATC values when on and Carrot navigation ATC values when off.
 
 ### Speed and distance units
 
@@ -129,9 +129,9 @@ Per-kind toggles (in the setting's detail screen, on by default so turning on th
 
 ### `VehicleNaviSectionAvgControl`
 
-When enabled, a stock-navigation section (vehicle average-speed signal present) still stays capped at the section limit × `AutoNaviSpeedSafetyFactor` (for example 117 in a 110 section at 107%). While engaged and with the cruise set speed above that cap, one press of cruise `+` or a gas tap unlocks the section. Up to the set speed is then allowed only while the average since entering the section stays at or below the section limit. Only time banked by driving slower (for example in congestion) can be spent; without it, or once it is spent, the cap applies. The bank uses the vehicle-speed (vEgo) odometer scaled to true distance (×1.015; vEgo reads about 0.6 % below GPS), and the allowance is passed back through the safety factor and the cluster/actual speed ratio so the car actually drives at it. Without banked time the cap is the same section limit × `AutoNaviSpeedSafetyFactor` as when locked, so if that is above the limit in true speed (for example 107 %), the average can exceed the limit by that much. The unlocking input does not raise the set speed (neither `+1` nor the gas-tap `+10`). A long press of cruise `-` locks the section again without changing the set speed (while unlocked, a long `-` does not do its −10 step; a short press still lowers the set speed as usual). Leaving the section resets it.
+When enabled, the section limit multiplied by `AutoNaviSpeedSafetyFactor` is the target average speed. The controller converts between vehicle and cluster speed using the measured speed ratio. Time gained by driving below the target can automatically be used up to the cruise set speed. The section cap applies again when the time runs out, and leaving the section resets the calculation.
 
-Once unlocked, no virtual camera distance is used inside the section, and the end camera decelerates to the spot limit after its preview about 2 km ahead. The average uses the vehicle odometer (`vEgo`) with no margin. In a recorded drive the navigation-displayed average was 2–3 km/h higher than this calculation, so adjust the cruise set speed yourself if needed. The section start is taken when the average-speed signal appears; experimental.
+Cruise and accelerator inputs retain their normal behavior. Normal point-camera deceleration also applies at the start, at an intermediate camera and near the end of a confirmed section.
 
 ### `VehicleSpeedCameraControlMode`
 
@@ -185,6 +185,8 @@ This is not time spent decelerating after an event. It creates a distance margin
 At a 60 km/h target (about 16.7 m/s), 6 seconds is about 100 m and 10 seconds is about 167 m before the camera. Raising the value aims to finish slowing earlier but can hold the lower speed longer.
 
 ### `AutoNaviSpeedDecelRate`
+
+Stock and external navigation cameras and bumps use the configured rate and completion margin directly. No fixed two-second lead or 80% rate scaling is added.
 
 The catalog default and initial Params value are both `120`, corresponding to `1.20 m/s²`. Updating the software does not change an existing saved setting.
 
@@ -336,6 +338,14 @@ In mode 2, route-turn speed enters only when turn distance is roughly between -5
 
 ### `MapTurnSpeedFactor`
 
+Route-turn braking uses the remaining distance and the difference between current and target speed. Larger speed reductions reserve up to two seconds for control response; that extra allowance vanishes when current speed reaches the target. It no longer copies a low speed from a fixed five-second lookahead, and there is no separate time setting. This calculation applies only to route-turn candidates, not camera, bump or stock CAN curve calculations.
+
+Compact sharp turns also use a shorter geometry window to avoid flattening them into broad curves. For route turns, holding the accelerator overrides the limit; releasing it resumes the current route ceiling. Road-limit, camera and bump pedal-override policies remain unchanged.
+
+Small isolated kinks are checked against heading changes over a wider section to reduce excessive slowing. Sustained curves, S-bends and U-turns are distinguished separately; this cannot identify every map error. Braking uses the remaining distance to the curve and `AutoNaviSpeedDecelRate`, with a speed-dependent forward horizon bounded to 300–800 m.
+
+Once the curve is behind the vehicle on a straight, its old limit is not retained. With no further curve or other slowing constraint, the vehicle can accelerate toward the set speed through the existing longitudinal controller.
+
     route-turn candidate = route speed × factor / 100
 
 80% lowers the received value; 100% keeps it; 120% raises it. `AutoCurveSpeedLowerLimit` is then applied as the floor. Valid supported route-speed input is required.
@@ -418,3 +428,5 @@ Automatic CAN diagnostic logs are generated only when currently received vehicle
 - Setting ranges/defaults: `openpilot/selfdrive/carrot_settings.json`, `openpilot/common/params_keys.h`
 
 [Back to Understanding Settings](settings.md)
+
+See [lane preparation](lane-change.md#stock-navigation-routes-and-automatic-lane-preparation) for stock-route settings, common CAN-FD support and unverified vehicle conditions.

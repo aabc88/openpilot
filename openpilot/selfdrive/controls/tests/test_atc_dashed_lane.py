@@ -123,7 +123,8 @@ def test_second_atc_lane_rechecks_conditions_without_torque(drive, crossed, next
 
 def test_three_atc_lanes_each_require_crossing_finish_and_new_admission(drive):
   drive.cs.rightLaneLine = 15
-  assert drive.step(10) == LCS.laneChangeStarting
+  assert drive.step(25) == LCS.laneChangeStarting
+  assert drive.h.atc_lane_change
   for _ in range(2):
     drive.md.laneLines[2].y[0] = 0.3
     drive.step()
@@ -136,12 +137,14 @@ def test_three_atc_lanes_each_require_crossing_finish_and_new_admission(drive):
         break
     assert drive.h.lane_change_state == LCS.preLaneChange
     assert drive.h.next_lane_change and drive.h.atc_repeat_crossed
+    assert not drive.h.atc_lane_change
     drive.cs.tbtRightRearBlocked = True
     assert drive.step(10) == LCS.preLaneChange
     drive.cs.tbtRightRearBlocked = False
     assert drive.step(2) == LCS.preLaneChange
     assert drive.step(8) == LCS.laneChangeStarting
     assert not drive.cs.steeringPressed
+    assert drive.h.atc_lane_change
 
 
 @pytest.mark.parametrize(
@@ -217,3 +220,140 @@ def test_confirmation_restarts_after_model_gap(drive):
   drive.now += 1.0
   assert drive.step(3) == LCS.preLaneChange
   assert drive.step(5) == LCS.laneChangeStarting
+
+
+# Recorded Manjong junction geometry, expressed relative to the route turn.
+MANJONG = [(2, 0, -681, 154.0), (1, 2, -395, 0.0), (2, 0, -245, 129.0), (1, 2, -4, 0.0)]
+
+
+def _exit_points(cs, layout, xd, drop=()):
+  cs.vehicleNaviExitPoints = [{"source": s, "side": side, "distance": xd + rel, "length": length}
+                              for i, (s, side, rel, length) in enumerate(layout) if i not in drop]
+
+
+def _fork(drive, xd, lane, count, right_line):
+  h, cs, nav = drive.h, drive.cs, drive.nav
+  h.ev4_lane_checks = True
+  cs.vehicleNaviControlledAccessRoad = True
+  nav.atcType, nav.xDistToTurn = 'fork right prepare', xd
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount, cs.rightLaneLine = lane, count, right_line
+  return h, cs, nav
+
+
+@pytest.mark.parametrize("xd,expected", [
+  (660, True), (528, True), (450, True),   # inside the earlier exit lane zone (ATC started at 528 m on 12/5)
+  (340, False), (232, False),              # past its branch: the route exit lane is open from its taper start
+])
+def test_ev4_earlier_exit_uses_stub_branch_position(drive, xd, expected):
+  h, cs, nav = _fork(drive, xd, 2, 3, 25)
+  _exit_points(cs, MANJONG, xd)
+  # The stock junction pointer had already moved on to the route exit (280 m) at 528 m, releasing the old guard.
+  cs.vehicleNaviJunctionType, cs.vehicleNaviJunctionSide, cs.vehicleNaviJunctionDistance = 1, 2, 280.0
+  assert h._earlier_exit(cs, nav) == expected
+
+
+def test_ev4_earlier_exit_only_blocks_moves_into_the_exit_lane(drive):
+  h, cs, nav = _fork(drive, 528, 1, 3, 10)   # lane 1 -> 2 is a through-lane move
+  _exit_points(cs, MANJONG, 528)
+  assert not h._earlier_exit(cs, nav)
+  cs.vehicleNaviCurrentLane = cs.vehicleNaviLaneCount = 0   # unknown lanes stay conservative
+  assert h._earlier_exit(cs, nav)
+
+
+def test_ev4_earlier_exit_survives_missing_route_stub_and_falls_back_to_tapers(drive):
+  h, cs, nav = _fork(drive, 528, 2, 3, 25)
+  _exit_points(cs, MANJONG, 528, drop=(3,))      # route stub missing: taper cross-check
+  assert h._earlier_exit(cs, nav)
+  _exit_points(cs, MANJONG, 600, drop=(1, 3))    # no stubs at all: taper order
+  nav.xDistToTurn = 600
+  assert h._earlier_exit(cs, nav)
+  _exit_points(cs, MANJONG, 232, drop=(1, 3))
+  nav.xDistToTurn = 232
+  assert not h._earlier_exit(cs, nav)
+
+
+@pytest.mark.parametrize("offset", [-100, 0, 100])
+def test_ev4_single_exit_long_decel_lane_is_never_blocked(drive, offset):
+  # The legacy pointer heuristic blocked a route exit whose taper starts >100 m before TBT until ~100 m.
+  layout = [(2, 0, -700, 600.0), (1, 2, -10, 0.0)]
+  for xd in (690, 500, 300, 150):
+    h, cs, nav = _fork(drive, xd + offset, 2, 3, 15)
+    _exit_points(cs, layout, xd)
+    cs.vehicleNaviJunctionType, cs.vehicleNaviJunctionSide, cs.vehicleNaviJunctionDistance = 1, 2, 0.0
+    assert not h._earlier_exit(cs, nav)
+
+
+def test_ev4_opposite_side_earlier_exit_does_not_block(drive):
+  layout = [(2, 0, -650, 150.0), (1, 1, -400, 0.0), (2, 0, -230, 120.0), (1, 2, 0, 0.0)]
+  h, cs, nav = _fork(drive, 500, 2, 3, 25)
+  _exit_points(cs, layout, 500)
+  assert not h._earlier_exit(cs, nav)
+
+
+def test_automatic_atc_never_crosses_a_recent_solid_line(drive):
+  # 3d0 2026-12-05 21:44:39: the right line stayed solid 11 (its stamp stopped moving) and ATC still crossed it.
+  drive.cs.rightLaneLine = 11
+  drive.stale_line = True
+  assert drive.step(40) == LCS.preLaneChange
+  drive.stale_line = False
+  for _ in range(5):  # one-frame dashed flicker inside a solid line
+    drive.cs.rightLaneLine = 10
+    drive.step()
+    drive.cs.rightLaneLine = 11
+    assert drive.step(4) == LCS.preLaneChange
+  drive.cs.rightLaneLine = 10
+  assert drive.step(15) == LCS.preLaneChange
+  assert drive.step(15) == LCS.laneChangeStarting
+  assert not drive.cs.steeringPressed
+
+
+def test_driver_torque_still_crosses_a_solid_line(drive):
+  drive.cs.rightLaneLine = 11
+  assert drive.step(20) == LCS.preLaneChange
+  drive.cs.rightLaneLine = 10
+  drive.cs.steeringPressed, drive.cs.steeringTorque = True, -1.0
+  assert drive.step(8) == LCS.laneChangeStarting
+
+
+def test_unverified_lamp_opposite_to_atc_needs_driver_torque(drive):
+  # 3d1 2026-12-06 00:10:20: a left lamp nobody confirmed with the lever cancelled right ATC and changed left.
+  drive.cs.leftLaneLine = drive.cs.rightLaneLine = 10
+  assert drive.step(10) == LCS.preLaneChange
+  drive.cs.leftBlinker = True
+  assert drive.step(40) == LCS.preLaneChange
+  assert drive.h.atc_unverified_lamp != 0
+  drive.cs.steeringPressed, drive.cs.steeringTorque = True, 1.0
+  assert drive.step(8) == LCS.laneChangeStarting
+
+
+def test_oem_blindspot_vetoes_automatic_atc(drive):
+  drive.cs.rightLaneLine = 15
+  drive.cs.rightBlindspotOem = True
+  assert drive.step(30) == LCS.preLaneChange
+  drive.cs.rightBlindspotOem = False
+  assert drive.step(10) == LCS.laneChangeStarting
+
+
+@pytest.mark.parametrize('cancel_first', [False, True])
+def test_driver_blinker_with_same_atc_route_keeps_manual_origin(drive, cancel_first):
+  drive.cs.rightLaneLine = 10
+  if cancel_first:
+    assert drive.step(25) == LCS.laneChangeStarting
+    assert drive.h.atc_lane_change
+    drive.lateral = False
+    drive.step()
+    assert drive.h.lane_change_state == LCS.off
+    assert not drive.h.atc_lane_change
+    drive.lateral = True
+  drive.cs.rightBlinker = True
+  drive.cs.turnSignalDriverValid = True
+  drive.cs.turnSignalDriverDirection = 2
+  drive.cs.steeringPressed, drive.cs.steeringTorque = True, -500.0
+  assert drive.step(10) == LCS.laneChangeStarting
+  assert not drive.h.atc_lane_change
+  drive.cs.rightBlinker = False
+  drive.cs.turnSignalDriverDirection = 0
+  drive.cs.steeringPressed, drive.cs.steeringTorque = False, 0.0
+  drive.step(10)
+  assert drive.h.lane_change_state == LCS.laneChangeStarting
+  assert not drive.h.atc_lane_change
