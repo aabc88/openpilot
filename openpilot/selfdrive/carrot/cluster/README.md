@@ -303,7 +303,7 @@ hardware path.
 `--usb-h264-align 16` deliberately tests macroblock-aligned output such as
 1920x464. When `--fps` is omitted, non-live H264 USB runs use
 `--usb-h264-fps 30` as the render cap. Device live USB output fixes rendering,
-encoding and the TURZX controller to 15 FPS in 3D Surround (8). Other layouts use 10 FPS, or 5 FPS with an active eGPU.
+encoding and the TURZX controller to `ClusterHudSurroundFps` (5–30, default 15) in 3D Surround (8). Other layouts use 10 FPS, or 5 FPS with an active eGPU.
 Diagnostic non-live runs still accept explicit FPS overrides. H264 chunks are no-ACK by
 default like JPEG frame uploads; use
 `--usb-h264-wait-ack` for strict response diagnostics, or
@@ -539,7 +539,7 @@ the drive, lavender `vNAVI` appears in the same status slot instead. This
 availability status never follows `activeCarrot`, because vehicle-CAN speed
 candidates also change that control state. The center clock, EV indicator, and
 fuel/DEF gauges are unchanged.
-Device live USB output uses the 15/10/5 FPS policy described above. Desktop
+Device live USB output uses the layout-specific rate described above. Desktop
 and non-live diagnostic runs retain explicit `--fps`; without it non-live H264
 uses `--usb-h264-fps`. These diagnostic overrides do not change device live USB output.
 

@@ -660,7 +660,7 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
     "Info left / driving right",
   ]
   screen_mode = by_name["ClusterHudScreenMode"]
-  assert (screen_mode["min"], screen_mode["max"], screen_mode["default"]) == (-1, 7, 0)
+  assert (screen_mode["min"], screen_mode["max"], screen_mode["default"]) == (-1, 8, 0)
   assert screen_mode["descr"].startswith("-1: 3D 전체화면\n0: 기본(내비/주행 리포트)")
   assert screen_mode["edescr"].startswith("-1: 3D fullscreen\n0: Default (navigation/driving report)")
   assert screen_mode["cdescr"].startswith("-1: 3D全屏\n0: 默认(导航/驾驶报告)")
@@ -677,6 +677,7 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   assert screen["params"] == [
     "ClusterHudEncoder",
     "ClusterHudScreenMode",
+    "ClusterHudSurroundFps",
     "ClusterHudPanelLayout",
     "ClusterHudCameraViewMode",
   ]
@@ -687,6 +688,9 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   assert camera_view["options"]["en"][2:] == ["Narrow camera", "Wide camera", "Speed automatic"]
 
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  fps = by_name["ClusterHudSurroundFps"]
+  assert (fps["min"], fps["max"], fps["unit"], fps["default"]) == (5, 30, 1, 15)
+  assert '{"ClusterHudSurroundFps", {PERSISTENT, INT, "15"}}' in params_keys
   assert '{"ClusterHudBrightness", {PERSISTENT, INT, "0"}}' in params_keys
   assert '{"ClusterHudOrientation", {PERSISTENT, INT, "0"}}' in params_keys
   assert '{"ClusterHudPanelLayout", {PERSISTENT, INT, "0"}}' in params_keys

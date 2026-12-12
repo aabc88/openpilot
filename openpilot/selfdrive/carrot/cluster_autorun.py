@@ -11,7 +11,9 @@ import traceback
 from pathlib import Path
 
 from openpilot.common.params import Params
-from openpilot.selfdrive.carrot.cluster.cluster_config import CLUSTER_CAMERA_VIEW_MODE_PARAM, CLUSTER_SCREEN_MODE_PARAM, cluster_live_usb_fps
+from openpilot.selfdrive.carrot.cluster.cluster_config import (
+    CLUSTER_CAMERA_VIEW_MODE_PARAM, CLUSTER_SCREEN_MODE_PARAM, CLUSTER_SURROUND_FPS_PARAM, cluster_live_usb_fps,
+)
 from openpilot.system.hardware import TICI
 
 
@@ -144,7 +146,7 @@ def _read_orientation(params: Params) -> int | None:
 
 def _live_usb_fps(params: Params) -> int:
     return cluster_live_usb_fps(params.get_int(CLUSTER_SCREEN_MODE_PARAM), params.get_int(CLUSTER_CAMERA_VIEW_MODE_PARAM),
-                                params.get_bool(USBGPU_ACTIVE_PARAM))
+                                params.get_bool(USBGPU_ACTIVE_PARAM), params.get_int(CLUSTER_SURROUND_FPS_PARAM))
 
 
 def _encoder_sequence(encoder_mode: int) -> list[int]:

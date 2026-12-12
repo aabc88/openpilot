@@ -435,7 +435,7 @@ driving screen also shows adjacent-lane objects separately from control leads. M
 and other receivers retain their behavior. A marker does not mean braking-target selection
 or Toyota corner-radar support. See the [display conditions](radar.md).
 
-On the device USB output, 3D Surround (8) targets **15 FPS**. Other layouts target **10 FPS**, or **5 FPS** with an active eGPU. Changes to eGPU activity apply automatically; changing the H.264 encoder rate restarts the HUD. `ClusterNaviMapFps` remains a separate setting for Android map input.
+On the device USB output, 3D Surround (8) defaults to **15 FPS**. In Carrot Web, use **External HUD → Screen & Camera → Surround (8) frame rate** to select 5–30 FPS in steps of one. Other layouts target **10 FPS**, or **5 FPS** with an active eGPU. Changes to eGPU activity apply automatically; changing the H.264 encoder rate restarts the HUD. `ClusterNaviMapFps` remains a separate setting for Android map input.
 
 Onroad, the main UI uses CPU 6 and the external HUD uses CPU 7 with low-priority normal scheduling (nice 19). Offroad, both return to CPUs 0–3 so CPUs 4–7 can enter power save; always-on debug output follows the same rule. FPS selection, CPU selection, and realtime priority settings have been removed, and previously stored values are ignored. Actual refresh rates may fall below the output cap under load.
 

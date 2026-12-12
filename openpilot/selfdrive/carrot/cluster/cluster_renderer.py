@@ -8,6 +8,7 @@ from functools import lru_cache
 import base64
 import json  # EV6 HUD patch v17
 import math
+from itertools import islice
 import threading  # EV6 HUD patch v17
 import os
 import time
@@ -27,6 +28,7 @@ from cluster_gles_dmabuf import DirectNv12DmabufError, create_tici_nv12_dmabuf_p
 from cluster_gles_readback import DirectNv12ReadbackError, create_tici_direct_readback
 from cluster_display import (
     CLUSTER_LANGUAGE_KO,
+    KOREAN_HUD_LABELS,
     cluster_text,
     display_speed,
     format_navi_distance,
@@ -419,6 +421,7 @@ NAVI_MODE_MAP_W = 880.0
 NAVI_MODE_RIGHT_X = NAVI_MODE_MAP_X + NAVI_MODE_MAP_W
 NAVI_MODE_RIGHT_W = DESIGN_WIDTH - NAVI_MODE_RIGHT_X
 KOREAN_FONT_BASE_SIZE = 32
+KOREAN_FONT_MAX_CODEPOINTS = 1600
 SYSTEM_STATS_REFRESH_SECONDS = 1.0
 TEXT_MEASURE_CACHE_LIMIT = 1024
 STROKED_TEXT_TEXTURE_CACHE_LIMIT = 384
@@ -850,6 +853,29 @@ def rgba_key(color: tuple[int, int, int] | tuple[int, int, int, int]) -> tuple[i
         r, g, b = color
         a = 255
     return int(r), int(g), int(b), int(a)
+
+
+def load_color_render_texture(width: int, height: int):
+    """Allocate a colour-only target for 2D USB rotation or video packing."""
+    width, height = int(width), int(height)
+    rgba = rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+    framebuffer = rl.rl_load_framebuffer()
+    if framebuffer <= 0:
+        return rl.load_render_texture(width, height)
+    rl.rl_enable_framebuffer(framebuffer)
+    texture_id = rl.rl_load_texture(rl.ffi.NULL, width, height, rgba, 1)
+    try:
+        if texture_id:
+            rl.rl_framebuffer_attach(framebuffer, texture_id, rl.RL_ATTACHMENT_COLOR_CHANNEL0, rl.RL_ATTACHMENT_TEXTURE2D, 0)
+        complete = texture_id > 0 and rl.rl_framebuffer_complete(framebuffer)
+    finally:
+        rl.rl_disable_framebuffer()
+    if not complete:
+        if texture_id > 0:
+            rl.rl_unload_texture(texture_id)
+        rl.rl_unload_framebuffer(framebuffer)
+        return rl.load_render_texture(width, height)
+    return rl.RenderTexture(framebuffer, rl.Texture(texture_id, width, height, 1, rgba), rl.Texture(0, width, height, 1, 0))
 
 
 def rl_color(color: tuple[int, int, int] | tuple[int, int, int, int], alpha: int | None = None) -> rl.Color:
@@ -1298,6 +1324,9 @@ class ClusterUiRenderer:
         self._owns_font = False
         self._korean_font = None
         self._owns_korean_font = False
+        self._korean_codepoints: frozenset[int] = frozenset()
+        self._frame_hangul: dict[int, None] = {}
+        self._font_retry_at = 0.0
         self._capture_target = None
         self._trip_report_target = None
         self._trip_report_cache_key: tuple[object, ...] | None = None
@@ -1612,6 +1641,10 @@ class ClusterUiRenderer:
         profile_stage = self._profile_start()
         self._font = self._load_font()
         self._korean_font = self._load_korean_font()
+        self._owns_korean_font = self._korean_font is not None
+        self._korean_codepoints = frozenset(self._navi_font_codepoints()) if self._owns_korean_font else frozenset()
+        self._frame_hangul.clear()
+        self._font_retry_at = 0.0
         self._profile_add("renderer.open.load_font", profile_stage)
         profile_stage = self._profile_start()
         self._load_vehicle_model()
@@ -1782,7 +1815,7 @@ class ClusterUiRenderer:
 
     def render_frame(self, state: ClusterUiState) -> None:
         self.open()
-        self._prepare_trip_report_cache(state)
+        self._prepare_frame_resources(state)
         profile_stage = self._profile_start()
         rl.begin_drawing()
         self._profile_add("render_frame.begin_drawing", profile_stage)
@@ -1803,7 +1836,7 @@ class ClusterUiRenderer:
         paused: bool = False,
     ) -> None:
         self.open()
-        self._prepare_trip_report_cache(state)
+        self._prepare_frame_resources(state)
         profile_stage = self._profile_start()
         rl.begin_drawing()
         self._profile_add("render_route_frame.begin_drawing", profile_stage)
@@ -3565,7 +3598,7 @@ class ClusterUiRenderer:
         if uv_offset < stride * y_scanlines or byte_count < uv_offset + stride * uv_scanlines:
             raise RuntimeError("NV12 render target byte layout is inconsistent")
 
-        self._prepare_trip_report_cache(state)
+        self._prepare_frame_resources(state)
         profile_stage = self._profile_start()
         target = self._get_capture_target()
         self._profile_add("render_to_nv12.get_capture_target", profile_stage)
@@ -3811,7 +3844,7 @@ class ClusterUiRenderer:
         output_height: int | None = None,
     ):
         self.open(hidden=self.hidden)
-        self._prepare_trip_report_cache(state)
+        self._prepare_frame_resources(state)
         profile_stage = self._profile_start()
         target = self._get_capture_target()
         self._profile_add("render_to_image.get_capture_target", profile_stage)
@@ -3889,7 +3922,7 @@ class ClusterUiRenderer:
             self._portrait_upload_target_size = None
         if self._portrait_upload_target is None:
             profile_stage = self._profile_start()
-            self._portrait_upload_target = rl.load_render_texture(target_width, target_height)
+            self._portrait_upload_target = load_color_render_texture(target_width, target_height)
             self._portrait_upload_target_size = target_size
             self._profile_add("render_target.alloc_portrait_upload", profile_stage)
             profile_stage = self._profile_start()
@@ -3917,7 +3950,7 @@ class ClusterUiRenderer:
             current_size = None
         if current is None:
             profile_stage = self._profile_start()
-            current = rl.load_render_texture(target_size[0], target_size[1])
+            current = load_color_render_texture(*target_size)
             self._profile_add(f"render_target.alloc_nv12_{plane}", profile_stage)
             profile_stage = self._profile_start()
             rl.set_texture_filter(current.texture, rl.TextureFilter.TEXTURE_FILTER_POINT)
@@ -4019,8 +4052,8 @@ class ClusterUiRenderer:
         self._owns_font = False
         return rl.get_font_default()
 
-    def _load_korean_font(self):
-        codepoints = self._navi_font_codepoints()
+    def _load_korean_font(self, codepoints=None):
+        codepoints = self._navi_font_codepoints() if codepoints is None else sorted(codepoints)
         glyph_buffer = rl.ffi.new("int[]", codepoints)
         glyphs = rl.ffi.cast("int *", glyph_buffer)
         for candidate in self._font_candidates():
@@ -4032,12 +4065,10 @@ class ClusterUiRenderer:
                 rl.set_trace_log_level(rl.TraceLogLevel.LOG_WARNING)
                 if font.texture.id > 0:
                     rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
-                    self._owns_korean_font = True
                     return font
             except Exception as exc:
                 rl.set_trace_log_level(rl.TraceLogLevel.LOG_WARNING)
                 print(f"Cluster Korean font load failed for {candidate}: {exc}")
-        self._owns_korean_font = False
         return None
 
     def _font_candidates(self) -> list[Path]:
@@ -4056,13 +4087,74 @@ class ClusterUiRenderer:
     @staticmethod
     @lru_cache(maxsize=1)
     def _navi_font_codepoints() -> tuple[int, ...]:
-        return (
-            *range(0x20, 0x0250),
-            *range(0x2000, 0x2070),
-            0x20A9,
-            *range(0x3131, 0x3190),
-            *range(0xAC00, 0xD7A4),
-        )
+        # Keep the fixed driving and gear labels ready on their first frame.
+        from openpilot.common.indicator_display import ORIGINS, REASONS, STATES
+        fixed = ("좌회전 우회전 앞차 출발 차선 변경 경로 안내 주차 후진 후측방 핸들 가운데 왼쪽 오른쪽 "
+                 "후방 카메라와 주변을 함께 확인하세요 이번 주행 거리 시간 평균 자동주행 급가속 급감속 급코너 "
+                 "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 미확인")
+        labels = " ".join((fixed, *KOREAN_HUD_LABELS, *ORIGINS.values(), *REASONS.values(), *STATES.values()))
+        return tuple(sorted({*range(0x20, 0x0250), *range(0x2000, 0x2070), 0x20A9,
+                             *(ord(c) for c in labels)}))
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _hangul_in_text(text: str) -> dict[int, None]:
+        return dict.fromkeys(cp for cp in map(ord, text)
+                             if 0xAC00 <= cp <= 0xD7A3 or 0x3131 <= cp <= 0x318E or 0x1100 <= cp <= 0x11FF
+                             or 0xA960 <= cp <= 0xA97C or 0xD7B0 <= cp <= 0xD7FB)
+
+    def _request_hangul(self, text: str) -> None:
+        if text and not text.isascii():
+            self._frame_hangul.update(self._hangul_in_text(text))
+
+    def _prepare_frame_resources(self, state: ClusterUiState) -> None:
+        # Upload once between targets. Pending GPU text and CPU image draws may
+        # still reference the previous atlas while a frame is being rendered.
+        self._prepare_korean_font(state)
+        self._prepare_trip_report_cache(state)
+
+    def _prepare_korean_font(self, state: ClusterUiState) -> None:
+        if self._korean_font is None:
+            return
+        if state.alert is not None:
+            for text in self._cluster_alert_text(state.alert):
+                self._request_hangul(text)
+        nav = state.navi_live
+        if nav is not None:
+            for guide in (nav.current, nav.next):
+                if guide is not None:
+                    for text in (guide.road_name, guide.main_text, guide.near_direction, guide.mid_direction, guide.far_direction):
+                        self._request_hangul(text)
+            if nav.vehicle is not None:
+                self._request_hangul(nav.vehicle.road_name)
+        seen = self._frame_hangul
+        if not seen or self._korean_codepoints.issuperset(seen):
+            seen.clear()
+            return
+        base = self._navi_font_codepoints()
+        wanted = self._korean_codepoints.union(seen)
+        if len(wanted) > KOREAN_FONT_MAX_CODEPOINTS:
+            # Prefer recently displayed text when the history fills up.
+            wanted = frozenset(islice(dict.fromkeys((*base, *seen)), KOREAN_FONT_MAX_CODEPOINTS))
+        seen.clear()
+        if wanted == self._korean_codepoints or time.monotonic() < self._font_retry_at:
+            return
+        font = self._load_korean_font(wanted)
+        if font is None:
+            self._font_retry_at = time.monotonic() + 5.0
+            return
+        previous = self._korean_font
+        rl.rl_draw_render_batch_active()
+        for key in [key for key, pending in self._pending_stroked_text_textures.items() if pending.font is previous]:
+            del self._pending_stroked_text_textures[key]
+        for cache in (self._stroked_text_texture_cache, self._world_label_texture_cache):
+            for key in [k for k in cache if k[0] == id(previous)]:
+                rl.unload_texture(cache.pop(key).texture)
+        self._text_measure_cache.clear()
+        self._trip_report_cache_valid = False
+        self._korean_font = font
+        self._korean_codepoints = wanted
+        rl.unload_font(previous)
 
     def _load_vehicle_model(self) -> None:
         if self._vehicle_model_load_attempted:
@@ -9512,6 +9604,7 @@ class ClusterUiRenderer:
         if self._font is None:
             self._font = rl.get_font_default()
         if self._korean_font is not None and any(ord(char) > 0x7F for char in text):
+            self._request_hangul(text)
             return self._korean_font
         return self._font
 

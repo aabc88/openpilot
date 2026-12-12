@@ -86,6 +86,7 @@ CLUSTER_SCREEN_MODE_NAV_MODEL = 7
 CLUSTER_SCREEN_MODE_SURROUND = 8
 CLUSTER_SCREEN_MODE_SURROUND_LEGACY = 9
 CLUSTER_SCREEN_MODE_PARAM = "ClusterHudScreenMode"
+CLUSTER_SURROUND_FPS_PARAM = "ClusterHudSurroundFps"
 CLUSTER_RADAR_INFO_NONE = 0
 CLUSTER_RADAR_INFO_VEHICLE_SPEED = 1
 CLUSTER_RADAR_INFO_VEHICLE_SPEED_DISTANCE = 2
@@ -301,9 +302,9 @@ def cluster_camera_view_is_road_camera(mode: object) -> bool:
     )
 
 
-def cluster_live_usb_fps(screen_mode, camera_view_mode, egpu_active: bool) -> int:
+def cluster_live_usb_fps(screen_mode, camera_view_mode, egpu_active: bool, surround_fps: int = 15) -> int:
     if normalize_cluster_screen_mode(screen_mode) == CLUSTER_SCREEN_MODE_SURROUND and not cluster_camera_view_is_road_camera(camera_view_mode):
-        return 15
+        return min(30, max(5, surround_fps)) if surround_fps > 0 else 15
     return 5 if egpu_active else 10
 
 

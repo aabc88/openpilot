@@ -10,7 +10,7 @@ import pytest
 
 def load_policy(monkeypatch, active=False, device=True):
   params = types.ModuleType('openpilot.common.params')
-  state = {'active': active, 'ClusterHudScreenMode': 0, 'ClusterHudCameraViewMode': 0}
+  state = {'active': active, 'ClusterHudScreenMode': 0, 'ClusterHudCameraViewMode': 0, 'ClusterHudSurroundFps': 15}
   params.Params = lambda: types.SimpleNamespace(get_bool=lambda key: state['active'], get_int=state.__getitem__)
   monkeypatch.setitem(sys.modules, 'openpilot.common.params', params)
   path = Path(__file__).resolve().parents[1] / 'cluster/main.py'
@@ -20,7 +20,7 @@ def load_policy(monkeypatch, active=False, device=True):
   sys_path = str(path.parent)
   monkeypatch.syspath_prepend(sys_path)
   import cluster_config as config
-  scope = {key: getattr(config, key) for key in ('CLUSTER_SCREEN_MODE_PARAM', 'CLUSTER_CAMERA_VIEW_MODE_PARAM', 'cluster_live_usb_fps')}
+  scope = {key: getattr(config, key) for key in ('CLUSTER_SCREEN_MODE_PARAM', 'CLUSTER_CAMERA_VIEW_MODE_PARAM', 'CLUSTER_SURROUND_FPS_PARAM', 'cluster_live_usb_fps')}
   scope.update(argparse=argparse, TICI=device)
   exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), scope)
   return scope, state
@@ -36,7 +36,7 @@ def test_device_live_rate_overrides_cli_and_old_environment(monkeypatch, codec, 
   fps, source, reader, controller_fps, auto = scope['resolve_usb_output_rate'](args)
   assert fps == controller_fps == expected and auto
   assert scope['resolved_h264_encoder_fps'](fps, 30) == expected
-  assert source == 'fixed USB policy'
+  assert source == 'live USB layout policy'
   state['active'] = not active
   assert reader.read() == (10 if active else 5)
 
@@ -77,9 +77,13 @@ def test_surround_rate_switches_with_layout_and_camera(monkeypatch, codec, activ
   fps, _, reader, panel, auto = scope['resolve_usb_output_rate'](args)
   assert (fps, panel, auto) == (15, 15, True)
   assert scope['resolved_h264_encoder_fps'](fps, 10) == 15
+  for selected, expected in ((5, 5), (20, 20), (30, 30), (50, 30), (2, 5), (0, 15)):
+    state['ClusterHudSurroundFps'] = selected
+    assert reader.read() == expected
+  state['ClusterHudSurroundFps'] = 27
   state['ClusterHudCameraViewMode'] = 2
   assert reader.read() == (5 if active else 10)
   state.update(ClusterHudCameraViewMode=0, ClusterHudScreenMode=9)
-  assert reader.read() == 15
+  assert reader.read() == 27
   state['ClusterHudScreenMode'] = 0
   assert reader.read() == (5 if active else 10)
