@@ -62,6 +62,11 @@ class CarInterface(CarInterfaceBase):
           ret.vehicleNaviTurnAngle = 0.
           ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
           ret.vehicleNaviTurnDisplayType = 0
+    tracker = getattr(self.CS, 'route_bumps', None)
+    if tracker is not None and (not ret.canValid or ret.canTimeout or ret.vehicleNaviTurnSource == 3):
+      if tracker.active is not None:
+        ret.speedBumpDistance = 0.
+      tracker.clear()
     return ret
 
   @staticmethod

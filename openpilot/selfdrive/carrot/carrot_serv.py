@@ -526,6 +526,10 @@ class CarrotServ(VehicleNaviGuidance, VehicleNaviAtc):
       return 0.0
 
     raw_dist = float(getattr(CS, "speedBumpDistance", 0.0))
+    if getattr(CS, "speedBumpRouteManaged", False):
+      # Never extend a route cancellation with the independent 0x093 dropout timer.
+      self._clear_vehicle_bump_hold()
+      return raw_dist
     v_ego = float(getattr(CS, "vEgo", 0.0))
     v_cruise = float(getattr(CS, "vCruise", 0.0))
     gas_pressed = bool(getattr(CS, "gasPressed", False))

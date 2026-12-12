@@ -330,6 +330,7 @@ struct CarState {
   stockDisplayIcons @145 :List(StockDisplayIcon);
   rearLamps @146 :RearLamps; # fresh physical lamp phases for the external display
   vehicleNaviTurnAngle @147 :Float32; # selected city turn for advance indication, deg (-left / +right), 0 if unavailable or obscured
+  speedBumpRouteManaged @148 :Bool; # receiver owns distance continuity, zero cancels immediately
 
   struct RearLamps {
     available @0 :Bool;

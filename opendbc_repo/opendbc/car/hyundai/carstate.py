@@ -48,6 +48,7 @@ from opendbc.car.stock_can.lane_geometry import StockLaneGeometry
 from opendbc.car.stock_can.profiles import get_stock_can_profile
 from opendbc.car.hyundai.navi_fork import ForkObserver
 from opendbc.car.hyundai.navi_horizon import NaviHorizon
+from opendbc.car.hyundai.navi_bump import RouteBumps
 from opendbc.car.hyundai.navi_profiles import profile_for
 from opendbc.car.hyundai.navi_tbt import NaviTbt
 from opendbc.car.hyundai.navi_turn import NaviTurn
@@ -309,6 +310,8 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     self.navi_profile.configure(self)
     self.navi_fork_log = self.navi_fork_atc = False
     self.navi_turn = NaviTurn(self.navi_profile.wrapped)
+    path = self.navi_profile.sparse_bump_path
+    self.route_bumps = RouteBumps(path) if path is not None else None
     self.vehicleNaviZoneControlSupported = not self.canfd_wrapped_navi  # Legacy kind-7 profile zones only
     self.hda_info_4a3 = None
     self.navi_position_4b4 = None
@@ -1023,6 +1026,8 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     vehicle_navi_can_control = self._vehicle_navi_can_control_mode(self.op_params.get_int("VehicleNaviCanControl"))
     if vehicle_navi_can_control != self.vehicleNaviCanControl:
       self.vehicleNaviCanControl = vehicle_navi_can_control
+      if getattr(self, 'route_bumps', None) is not None:
+        self.route_bumps.clear()
       self.ev4DeferredBumps = []
       if not vehicle_navi_can_control:
         self._clear_vehicle_navi_events()
@@ -1154,6 +1159,10 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
       on_controlled_access_road = self._vehicle_navi_is_controlled_access_road()
       live = [event for event in live
               if self._gv80_bump_event_allowed(event, v_ego, on_controlled_access_road, speed_limit)]
+    tracker = getattr(self, 'route_bumps', None)
+    if tracker is not None and tracker.active is not None and not tracker.active.get('cancelled'):
+      if not live or tracker.active["target"] < live[0]["target"]:
+        live.insert(0, tracker.active)
     ret.speedBumpDistance = live[0]["target"] - self.totalDistance if live else 0.0
     if (not live or not self.speedcamCancelBump or not self.speedcamBumpDecel or self.speedcam_input_consumed or
         not (accel_rising or gas_tok) or not self.speedcam_engaged or ret.vEgo <= SPEEDCAM_SKIP_MIN_SPEED):
@@ -1992,7 +2001,11 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
         self._defer_ev4_speed_bump(profile["path_index"], profile["offset"], timestamp)
       elif self._vehicle_navi_profile_allowed(event[0], profile) and (not on_controlled_access_road or
                                                                       (event[0] != "bump" and not (event[0] == "camera" and event[1] == 30))):
-        self._add_vehicle_navi_event(*event, profile["offset"])
+        registered = self._add_vehicle_navi_event(*event, profile["offset"])
+        tracker = getattr(self, 'route_bumps', None)
+        if (tracker is not None and self.vehicleNaviCanControl == 2 and event[0] == "bump" and
+            values is self.navi_profile_4be and profile["path_index"] == tracker.path):
+          tracker.remember(registered, timestamp, profile["offset"])
         if (self.canfd_wrapped_navi_full and event[0] == "camera" and event[2] == 0 and
             getattr(self, "ev4Section", None) is not None and event[1] == self.ev4Section["speed"]):
           target = self.totalDistance + profile["offset"]
@@ -2058,7 +2071,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
           if offset < prev_min - VEHICLE_NAVI_GV80_BUMP_RECONFIRM_DELTA:
             event["reconfirmed"] = True
           event["min_offset"] = min(prev_min, offset)
-        return
+        return event
 
     new_event = {"type": event_type, "speed": speed, "kind": kind, "target": target}
     if event_type == "bump":
@@ -2068,6 +2081,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     self.vehicleNaviEvents.append(new_event)
     self.vehicleNaviEvents.sort(key=lambda event: event["target"])
     self.vehicleNaviEvents = self.vehicleNaviEvents[:VEHICLE_NAVI_MAX_EVENTS]
+    return new_event if new_event in self.vehicleNaviEvents else None
 
   def _vehicle_navi_segment_update(self, cp):
     values = self.navi_segment_4b9
@@ -2113,8 +2127,8 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
 
   def _update_vehicle_navi_events(self, cp, ret, speed_limit_cam, cp_alt=None):
     camera_active = self._update_vehicle_navi_events_and_speed(cp, ret, speed_limit_cam, cp_alt)
-    # Geometry-derived turns are an ATC input only. Publish after existing
-    # section/bump/ramp decisions, which require their original explicit TBT.
+    # Publish geometry after the normal explicit TBT decisions. The optional
+    # sparse-stream tracker can veto continuation using the selected turn.
     turn_receiver = getattr(self, 'navi_turn', None)
     if turn_receiver is not None:
       link_class, _, hda_fresh = self._vehicle_navi_hda_state(cp)
@@ -2125,6 +2139,24 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
         if turn is not None:
           ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
           ret.vehicleNaviTurnAngle = turn_receiver.angle
+      tracker = getattr(self, 'route_bumps', None)
+      if tracker is not None and self.vehicleNaviCanControl == 2:
+        ret.speedBumpRouteManaged = True
+        if tracker.pending:
+          now = cp._last_update_nanos
+          position = self.navi_position_4b4 or {}
+          stamp = self._vehicle_navi_message_timestamp(cp, self.navi_position_msg)
+          # POSITION only confirms stream health. Its path bits alternate on this layout.
+          hda_stamp = self._vehicle_navi_message_timestamp(cp, self.hda_info_msg)
+          live = (hda_fresh and link_class in (0, 5) and not self._vehicle_navi_is_controlled_access_road() and
+                  stamp > 0 and 0 <= now - stamp <= 500_000_000 and 0 <= now - hda_stamp <= 500_000_000 and
+                  position.get("POS_OFFSET", 8191) != 8191 and position.get("POS_RANGE_AVG_SPEED", 511) < 510)
+          tracker.update(now, self.totalDistance, ret, turn_receiver, live=live)
+          if tracker.active is not None:
+            remaining = tracker.active["target"] - self.totalDistance
+            if not 0 < ret.speedBumpDistance <= remaining:
+              ret.speedBumpDistance = remaining
+              ret.vehicleNaviActive = True
     return camera_active
 
   def _update_vehicle_navi_events_and_speed(self, cp, ret, speed_limit_cam, cp_alt=None):
