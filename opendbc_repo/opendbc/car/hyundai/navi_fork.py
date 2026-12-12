@@ -2,8 +2,10 @@
 import math
 from collections import deque
 from dataclasses import dataclass
+from time import monotonic_ns
 
 SEC = 1_000_000_000
+EMPTY_READ_GRACE = SEC // 10
 MAX_OFFSET = 2500
 PAIR_WINDOW = 8 * SEC
 NODE_MARGIN = 20.0
@@ -54,6 +56,7 @@ class ForkObserver:
     self.addresses = frozenset((protocol.hda, protocol.position, protocol.segment, protocol.alt_segment,
                                 protocol.stub, protocol.curve, protocol.alt_curve))
     self.last_time = self.hda = self.position = 0
+    self.last_receive_ns = 0
     self.distance = 0.0
     self.parts = deque(maxlen=64)
     self.points = deque(maxlen=16)
@@ -63,11 +66,26 @@ class ForkObserver:
     self._clear()
 
   def _clear(self):
+    self.waiting_for_can = False
     self.route = 0
     self.parts.clear()
     self.points.clear()
     self.curves.clear()
     self.seen.clear()
+
+  def _within_read_grace(self, received, stamp):
+    return (0 <= received - self.last_receive_ns < EMPTY_READ_GRACE and
+            0 <= stamp - self.last_time < EMPTY_READ_GRACE)
+
+  def _empty_read(self, received, stamp, distance):
+    if self.points and distance + 1 >= self.distance and self._within_read_grace(received, stamp):
+      # Keep completed forks only. Require a whole new burst to form another pair.
+      self.parts.clear()
+      self.seen.clear()
+      self.waiting_for_can = True
+    else:
+      self._clear()
+      self.hda = self.position = 0
 
   def _pair(self, part):
     self.parts.append(part)
@@ -155,9 +173,13 @@ class ForkObserver:
         self.curves.append((node, path, radius, stamp))
 
   def update(self, packets, *, bus, distance, speed, driving, valid, explicit_tbt):
-    if not (valid and driving and math.isfinite(distance) and math.isfinite(speed)) or explicit_tbt or not packets:
+    if not (valid and driving and math.isfinite(distance) and math.isfinite(speed)) or explicit_tbt:
       self._clear()
       self.hda = self.position = 0
+      return None
+    received = monotonic_ns()
+    if not packets:
+      self._empty_read(received, self.last_time, distance)
       return None
     if not isinstance(packets[0], (list, tuple)):
       packets = (packets,)
@@ -172,12 +194,22 @@ class ForkObserver:
         self._clear()
         self.hda = self.position = 0
         return None
+      if not frames:
+        self._empty_read(received, stamp, distance)
+        continue
+      if self.waiting_for_can and (stamp <= self.last_time or not self._within_read_grace(received, stamp)):
+        self._clear()
+        self.hda = self.position = 0
+      self.waiting_for_can = False
+      self.last_receive_ns = received
       self.last_time = stamp
       if (self.hda and stamp - self.hda > 2 * SEC) or (self.position and stamp - self.position > SEC):
         self._clear()
       for addr, data, src in frames:
         if src == bus and addr in self.addresses:
           self._frame(stamp, addr, data)
+    if not packets[-1][1]:
+      return None
     if not (self.hda and self.position and now - self.hda <= 2 * SEC and now - self.position <= SEC):
       self._clear()
       return None
@@ -208,6 +240,8 @@ class ForkObserver:
 
   def transition(self, obs):
     """Only log a new node, direction or radius, not a 100 Hz stream."""
+    if obs is None and self.waiting_for_can:
+      return None
     key = (obs.node, obs.side, obs.selected_radius, obs.other_radius) if obs else None
     if key != self.reported:
       self.reported = key

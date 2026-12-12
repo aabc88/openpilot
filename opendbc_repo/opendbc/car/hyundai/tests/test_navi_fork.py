@@ -109,6 +109,78 @@ def test_distance_order_timeouts_and_parking():
   assert step(obs, [], 8 * SEC) is None
 
 
+def empty_read(obs, packets, **overrides):
+  opts = dict(bus=0, distance=0, speed=20, driving=True, valid=True, explicit_tbt=False)
+  return obs.update(packets, **(opts | overrides))
+
+
+@pytest.mark.parametrize("timestamped", [False, True])
+def test_short_empty_read_keeps_completed_fork_without_publishing(monkeypatch, timestamped):
+  rx = 5 * SEC
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: rx)
+  obs = ForkObserver(P)
+  step(obs, fork())
+  before = step(obs, [], 2 * SEC)
+  assert before.atc_eligible and obs.transition(before)
+  for ms in (20, 40):
+    rx = 5 * SEC + ms * 1_000_000
+    packets = [(2 * SEC + ms * 1_000_000, [])] if timestamped else []
+    assert empty_read(obs, packets) is None
+    assert obs.transition(None) is None
+  rx = 5 * SEC + 46_500_000
+  recovered = step(obs, [], 2 * SEC + 46_500_000, distance=1)
+  assert (recovered.side, recovered.distance, recovered.atc_eligible) == ("right", 499, True)
+  assert obs.transition(recovered) is None
+
+
+@pytest.mark.parametrize("receipt_gap,packet_gap,keep", [(99, 99, True), (100, 60, False), (60, 100, False), (60, 0, False)])
+def test_empty_reads_never_extend_grace(monkeypatch, receipt_gap, packet_gap, keep):
+  rx = SEC
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: rx)
+  obs = ForkObserver(P)
+  step(obs, fork())
+  for ms in (20, 45):
+    rx = SEC + ms * 1_000_000
+    assert empty_read(obs, []) is None
+  rx = SEC + receipt_gap * 1_000_000
+  assert (step(obs, [], SEC + packet_gap * 1_000_000) is not None) == keep
+
+
+def test_continuous_empty_reads_clear_on_expiry(monkeypatch):
+  rx = SEC
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: rx)
+  obs = ForkObserver(P)
+  assert obs.transition(step(obs, fork()))
+  rx += 99_000_000
+  assert empty_read(obs, []) is None and obs.transition(None) is None
+  rx += 1_000_000
+  assert empty_read(obs, []) is None
+  assert obs.transition(None) == "VehicleNaviForkShadow cleared"
+  assert step(obs, [], SEC + 101_000_000) is None
+
+
+@pytest.mark.parametrize("overrides", [dict(valid=False), dict(driving=False), dict(explicit_tbt=True), dict(distance=0)])
+def test_invalid_state_during_empty_read_cancels_fork(monkeypatch, overrides):
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: SEC)
+  obs = ForkObserver(P)
+  assert step(obs, fork(), distance=5)
+  assert empty_read(obs, [], **(dict(distance=5) | overrides)) is None
+  assert step(obs, [], SEC + 20_000_000, distance=5) is None
+
+
+def test_empty_read_discards_partial_burst_and_honors_route_cancel(monkeypatch):
+  monkeypatch.setattr("opendbc.car.hyundai.navi_fork.monotonic_ns", lambda: SEC)
+  obs = ForkObserver(P)
+  parts = fork()
+  assert step(obs, parts[:3]) is None
+  assert empty_read(obs, []) is None
+  assert step(obs, parts[3:], SEC + 30_000_000) is None
+  assert step(obs, parts, SEC + 300_000_000)
+  assert empty_read(obs, []) is None
+  assert step(obs, [frame(P.segment, 8 << 13)], SEC + 340_000_000) is None
+  assert step(obs, [], SEC + 350_000_000) is None
+
+
 def test_wrong_bus_padding_conflict_and_mismatched_metadata():
   obs = ForkObserver(P)
   assert step(obs, [(a, b, 1) for a, b, _ in fork()]) is None
