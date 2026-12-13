@@ -206,3 +206,14 @@ def test_display_icons_bus_class_distance_expiry_and_clear(monkeypatch, vehicle,
   assert update(120, [icon(3, bus, 5)]).stockDisplayIcons
   clear = update(140, [icon(4, bus, 0)])
   assert clear.stockDisplayIconMonoTime > 0 and not clear.stockDisplayIcons
+
+
+def test_display_count_is_available_without_a_current_lane(monkeypatch):
+  ci = vehicle_interface(monkeypatch, CAR.KIA_K8_HEV_PE, True)
+  pt = ci.can_parsers[Bus.pt].bus
+  pos = (0x4B4, bytes([0] * 6 + [3 << 2, 0]), pt)
+  cam = (0x1EA, bytes([255] * 32), 2)
+  result = ci.update([STAMP, [pos, cam]])
+  assert result.stockMapLaneCount == 3
+  assert (result.vehicleNaviCurrentLane, result.vehicleNaviLaneCount) == (0, 0)
+  assert ci.update([STAMP + 1_100_000_000, [cam]]).stockMapLaneCount == 0

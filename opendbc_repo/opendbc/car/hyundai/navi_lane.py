@@ -37,6 +37,7 @@ class NaviLaneEstimator:
   def __init__(self, *, wrapped: bool = False, ev4_trusted: bool = False):
     self.wrapped = wrapped
     self.ev4_trusted = ev4_trusted
+    self.display_count = 0
     self.position_msg = "CANFD_NAVI_POSITION_363" if wrapped else "NEW_MSG_4B4"
     self.position_addr = 0x363 if wrapped else 0x4B4
     self.position_size = 16 if wrapped else 8
@@ -81,6 +82,8 @@ class NaviLaneEstimator:
     pos = fresh_values(cp, self.position_msg, self.position_addr, self.position_size, now, 1_000_000_000)
     map_count = int(pos.get("MAP_LANE_COUNT", 0)) if pos is not None else 0
     map_valid = 1 <= map_count < 15
+    # Keep map-only information out of the verified lane pair consumed by ATC.
+    self.display_count = map_count if map_valid else 0
     valid = (lane > 0 and count > 0 and map_valid and count == map_count)
 
     while self._window and now - self._window[0][0] > self.WINDOW_NS:

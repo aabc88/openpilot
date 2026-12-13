@@ -14,6 +14,87 @@ class StockTurn:
     path_fresh: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class StockLanes:
+    total: int
+    current: int = 0  # one-based from left; 0 means unknown
+    estimated: bool = False  # boundary inference in the display, never an ATC input
+
+
+class StockLaneDisplay:
+    """Read-only lane strip. The navigation count alone says nothing about the car's lane."""
+    __slots__ = ("_last_t", "_candidate", "_since", "_last")
+
+    def __init__(self):
+        self._last_t = -math.inf
+        self._candidate = 0
+        self._since = 0.
+        self._last: StockLanes | None = None
+
+    def _snapshot(self, total: int, current: int = 0, estimated: bool = False) -> StockLanes:
+        # Replay frames can share the same frozen value until the displayed lane changes.
+        last = self._last
+        if last is None or last.total != total or last.current != current or last.estimated != estimated:
+            self._last = last = StockLanes(total, current, estimated)
+        return last
+
+    @staticmethod
+    def _boundary_lane(cs, total: int, now: float) -> int:
+        # An edge can identify only the first/last lane. A white solid line can be interior.
+        speed, steer = getattr(cs, "vEgo", 0.), getattr(cs, "steeringAngleDeg", 0.)
+        if (getattr(cs, "leftBlinker", False) or getattr(cs, "rightBlinker", False)
+                or not (2.8 <= speed < math.inf and abs(steer) < 30)):
+            return 0
+        stamp = getattr(cs, "laneLineInfoMonoTime", 0)
+        if not stamp or not 0 <= now - stamp / 1_000_000_000. <= .25:
+            return 0
+        geom = getattr(cs, "stockLaneGeometry", None)
+        stamp = getattr(geom, "receivedMonoTime", 0)
+        if not stamp or not 0 <= now - stamp / 1_000_000_000. <= .25:
+            return 0
+        if not (geom.leftValid and geom.rightValid):
+            return 0
+        left, right = geom.leftPositionM, geom.rightPositionM
+        if not (left < 0 < right and 2.4 <= right - left <= 4.6 and abs(left + right) <= 1.2):
+            return 0
+        ll, rr = getattr(cs, "leftLaneLine", 0), getattr(cs, "rightLaneLine", 0)
+        left_edge = ll in (21, 24) or ll % 10 in (3, 8)
+        right_edge = rr % 10 in (3, 8)
+        # A split with solid lines on both sides can look like the inner lane of the through road.
+        # For an estimate require an adjacent dashed white divider on the other side.
+        if left_edge and rr == 10:
+            return 1
+        if right_edge and ll == 10:
+            return total
+        return 0
+
+    def read(self, cs, *, valid: bool, event_t: float, hud_t: float, can_clock_offset: float = 0.) -> StockLanes | None:
+        if not 0 <= event_t - self._last_t <= .30:
+            self._candidate = 0
+        self._last_t = event_t
+        if (not valid or not 0 <= hud_t - event_t <= .30 or not getattr(cs, "canValid", False)
+                or getattr(cs, "canTimeout", False)):
+            self._candidate = 0
+            return None
+        lane = getattr(cs, "vehicleNaviCurrentLane", 0)
+        count = getattr(cs, "vehicleNaviLaneCount", 0)
+        total = getattr(cs, "stockMapLaneCount", 0)
+        if 1 <= lane <= count < 15 and (not total or count == total):
+            self._candidate = 0
+            return self._snapshot(count, lane)
+        if not 1 <= total < 15:
+            self._candidate = 0
+            return None
+        # Never reinterpret a conflicting or malformed estimate as a valid lane.
+        edge = 0 if lane or count or total == 1 else self._boundary_lane(cs, total, hud_t + can_clock_offset)
+        if edge != self._candidate or self._last is None or self._last.total != total:
+            self._candidate = edge
+            self._since = event_t
+        if edge and event_t - self._since >= .7:
+            return self._snapshot(total, edge, estimated=True)
+        return self._snapshot(total)
+
+
 def stock_turn(car_state, *, valid: bool, age: float, path_fresh: bool) -> StockTurn | None:
     if (not valid or not 0 <= age <= .30 or not getattr(car_state, "canValid", False)
             or getattr(car_state, "canTimeout", False)):

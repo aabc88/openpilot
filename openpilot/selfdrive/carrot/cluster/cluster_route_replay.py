@@ -52,7 +52,7 @@ from cluster_models import (
     TripReportState,
     radar_position_is_zero,
 )
-from cluster_stock_guidance import StockTurn, stock_turn
+from cluster_stock_guidance import StockLaneDisplay, StockLanes, StockTurn, stock_turn
 from cluster_trip_report import TripReportTracker
 from cluster_utils import clamp, smoothstep
 from openpilot.selfdrive.controls.lib.cutin_helpers import (
@@ -622,6 +622,7 @@ class RouteReplayFrame:
     rear_lamps: tuple[bool, bool, bool] | None = None
     assist_activity: tuple[bool, bool] | None = None  # fresh carControl (latActive, longActive)
     stock_turn: StockTurn | None = None
+    stock_lanes: StockLanes | None = None
 
 
 @dataclass
@@ -1543,6 +1544,7 @@ class RouteLogParser:
         self.model_path: tuple[ModelPathPoint, ...] = ()
         self.model_path_source = "none"
         self._stock_path_t = -math.inf
+        self._stock_lanes = StockLaneDisplay()
         self.model_detections: tuple[DetectedVehicle, ...] = ()
         self.model_detection_t = -999.0
         self.planned_speed_kph: float | None = None
@@ -1851,6 +1853,8 @@ class RouteLogParser:
             left_signal=left_signal,
             right_signal=right_signal,
             rear_lamps=rear_lamps,
+            stock_lanes=self._stock_lanes.read(car_state, valid=car_state_valid and gear_text not in ("P", "R", "N"),
+                                               event_t=event_t, hud_t=hud_t, can_clock_offset=can_clock_offset),
             stock_turn=stock_turn(car_state, valid=car_state_valid, age=hud_t - event_t,
                                   path_fresh=0.0 <= hud_t - self._stock_path_t <= .25),
             assist_activity=self._assist_at(event_t, display_time) if car_state_valid and safe_get(car_state, "canValid", False) else None,
@@ -3888,6 +3892,7 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
         right_signal=frame.right_signal,
         rear_lamps=frame.rear_lamps,
         stock_turn=frame.stock_turn,
+        stock_lanes=frame.stock_lanes,
         assist_activity=frame.assist_activity,
         left_blindspot=frame.left_blindspot,
         right_blindspot=frame.right_blindspot,
@@ -4103,6 +4108,7 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         right_signal=discrete.right_signal,
         rear_lamps=right.rear_lamps if amount >= 1.0 else left.rear_lamps,
         stock_turn=right.stock_turn if amount >= 1.0 else left.stock_turn,
+        stock_lanes=right.stock_lanes if amount >= 1.0 else left.stock_lanes,
         assist_activity=right.assist_activity if amount >= 1.0 else left.assist_activity,
         left_blindspot=discrete.left_blindspot,
         right_blindspot=discrete.right_blindspot,

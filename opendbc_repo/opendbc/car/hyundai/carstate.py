@@ -2970,6 +2970,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
         cp, cp_cam, now, blinker_dir=blinker_dir, steering_angle_deg=ret.steeringAngleDeg,
         v_ego=ret.vEgo, left_lane_line=ret.leftLaneLine, right_lane_line=ret.rightLaneLine,
       )
+      ret.stockMapLaneCount = lane_estimator.display_count
     elif self.canfd_wrapped_navi_full:
       ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = ev4_lane_position(cp_cam, now)
 

@@ -480,6 +480,7 @@ class OpenpilotLiveSource:
             vehicle_navi_curve_speed_kph = min(raw_curve_speed, VEHICLE_NAVI_CURVE_SPEED_MAX_KPH)
         vehicle_navi_curve_is_ramp = bool(vehicle_navi_curve_speed_kph is not None and safe_get(carrot_man, "vehicleNaviCurveIsRamp", False))
         vehicle_navi_junction_badge = ""
+        stock_fresh = onroad and not external_nav_active and self._fresh_sensor_time("carState", now) is not None
         if not external_nav_active:
             vehicle_navi_junction_badge = format_vehicle_navi_junction(
                 int(safe_get(carrot_man, "vehicleNaviJunctionType", 0) or 0),
@@ -511,7 +512,8 @@ class OpenpilotLiveSource:
             egpu_active=getattr(self, "_egpu_active", False),
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
-            stock_turn=state.stock_turn if onroad and not external_nav_active and self._fresh_sensor_time("carState", now) is not None else None,
+            stock_lanes=state.stock_lanes if stock_fresh else None,
+            stock_turn=state.stock_turn if stock_fresh else None,
             vehicle_navi_available=vehicle_navi_available,
             speed_limit_kph=speed_limit_kph,
             speed_limit_source=speed_limit_source,

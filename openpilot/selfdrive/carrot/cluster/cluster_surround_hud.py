@@ -17,7 +17,7 @@ from cluster_scene import (
     MeshStrip, Vec3, longitudinal_render_distance_scale, model_line_lateral_at_forward,
     model_path_lateral_at_forward, render_relative_forward_m_from_scene, strip_from_centerline,
 )
-from cluster_stock_guidance import StockTurn, turn_label
+from cluster_stock_guidance import StockLanes, StockTurn, turn_label
 from cluster_utils import blend_color, smoothstep
 from cluster_vehicle_models import ego_model_name
 
@@ -241,6 +241,93 @@ def _draw_stock_turn(renderer: ClusterUiRenderer, turn: StockTurn, dark: bool, t
                         ink, anchor="center")
 
 
+class LaneStrip:
+    """One small scratch buffer per active HUD. Raylib consumes each point by value."""
+    __slots__ = ("dark", "accent", "glass", "divider", "line", "base", "active", "highlight", "points",
+                 "lanes", "korean", "position", "total")
+
+    def __init__(self, dark: bool, muted):
+        self.dark = dark
+        self.accent = (89, 229, 204) if dark else (0, 106, 94)
+        self.glass = (18, 56, 62) if dark else (217, 250, 246)
+        self.divider = rl.Color(*muted, 120)
+        self.line = rl.Color(*muted, 190)
+        self.base = rl.Color(192, 217, 237, 35) if dark else rl.Color(45, 71, 91, 35)
+        self.active = rl.Color(*self.accent, 85 if dark else 60)
+        self.highlight = rl.Color(*self.accent, 255)
+        self.points = tuple(rl.Vector2(0., 0.) for _ in range(4))
+        self.lanes: StockLanes | None = None
+        self.korean = False
+        self.position = self.total = ""
+
+    def update_labels(self, lanes: StockLanes, korean: bool) -> None:
+        if self.lanes is lanes and self.korean == korean:
+            return
+        self.lanes, self.korean = lanes, korean
+        current = lanes.current
+        if not 1 <= current <= lanes.total:
+            self.position = "현재 미확인" if korean else "Lane -"
+        elif lanes.estimated:
+            self.position = f"{current}차로 추정" if korean else f"Est. {current}"
+        else:
+            self.position = f"{current}차로" if korean else f"Lane {current}"
+        self.total = f"총 {lanes.total}차로" if korean else f"of {lanes.total}"
+
+
+def _draw_stock_lanes(renderer: ClusterUiRenderer, lanes: StockLanes, dark: bool, text, muted, with_turn: bool) -> None:
+    """The highlighted slot is the ego lane, never a turn instruction."""
+    count, current = lanes.total, lanes.current
+    if not 1 <= count < 15:
+        return
+    strip = renderer._lane_strip
+    if strip is None or strip.dark != dark:
+        renderer._lane_strip = strip = LaneStrip(dark, muted)
+    strip.update_labels(lanes, renderer.language == CLUSTER_LANGUAGE_KO)
+    cx, y = 505., 345. if with_turn else 190.
+    size = 23
+    split = cx + (renderer._measure_text(strip.position, size)[0] - renderer._measure_text(strip.total, size)[0]) / 2
+    ink = strip.accent if 1 <= current <= count else muted
+    renderer._draw_text(strip.position, split - 11, y - 28, size, ink, anchor="right")
+    renderer._draw_text(strip.total, split + 11, y - 28, size, text)
+    rl.draw_rectangle(int(split), int(y - 37), 2, 18, strip.divider)
+
+    # Reuse the right edge of one lane as the left edge of the next.
+    pitch = min(59., 216. / count)
+    half = count * .5
+    a, b, c, d = strip.points
+    a.y = d.y = y
+    b.y = c.y = y + 49
+    a.x, b.x = cx - half * pitch * .78, cx - half * pitch
+    for index in range(1, count + 1):
+        offset = (index - half) * pitch
+        c.x, d.x = cx + offset, cx + offset * .78
+        color = strip.active if index == current else strip.base
+        rl.draw_triangle(a, b, c, color)
+        rl.draw_triangle(a, c, d, color)
+        if index == current:
+            rl.draw_line_ex(b, c, 3., strip.highlight)
+            # A roof and two windows distinguish the car from the turn arrow.
+            center_x = cx + (index - .5 - half) * pitch * (.78 + .22 * .52)
+            center_y = y + 49 * .52
+            w = min(17., pitch * .55)
+            renderer._rounded_rect(center_x - w / 2, center_y - 16, w, 32, w * .55, strip.accent)
+            for dy, height in ((-10, 6), (6, 4)):
+                renderer._rounded_rect(center_x - w * .37, center_y + dy, w * .74, height, 2, strip.glass)
+        a, b, c, d = d, c, b, a
+
+    for j in range(count + 1):
+        offset = (j - half) * pitch
+        if j == 0 or j == count:
+            a.x, a.y = cx + offset * .78, y
+            b.x, b.y = cx + offset, y + 49
+            rl.draw_line_ex(a, b, 2., strip.line)
+        else:
+            for depth in (.04, .40, .76):
+                a.x, a.y = cx + offset * (.78 + .22 * depth), y + 49 * depth
+                b.x, b.y = cx + offset * (.78 + .22 * (depth + .20)), y + 49 * (depth + .20)
+                rl.draw_line_ex(a, b, 1.7, strip.line)
+
+
 def draw_surround_hud(
     renderer: ClusterUiRenderer,
     state: ClusterUiState,
@@ -256,7 +343,9 @@ def draw_surround_hud(
     track = (78, 93, 108) if dark else (142, 157, 166)
     draw = renderer._draw_text
     measure = renderer._measure_text
-    _draw_side_shading(dark, state.stock_turn is not None and not state.external_nav_active)
+    show_turn = state.stock_turn is not None and not state.external_nav_active
+    lanes = state.stock_lanes if not state.external_nav_active and state.gear_text not in ("P", "R", "N") else None
+    _draw_side_shading(dark, show_turn or lanes is not None)
 
     gear = (state.gear_text or "").strip().upper()[:2]
     if len(gear) == 1 and gear in "12345678":
@@ -298,8 +387,10 @@ def draw_surround_hud(
         draw(label, _LEFT + 98, 350, 27, muted)
         draw(renderer._cruise_set_speed_text(state), _LEFT + 290, 348, 54, muted if paused else assist, anchor="right")
 
-    if state.stock_turn is not None and not state.external_nav_active:
+    if show_turn:
         _draw_stock_turn(renderer, state.stock_turn, dark, text)
+    if lanes is not None:
+        _draw_stock_lanes(renderer, lanes, dark, text, muted, show_turn)
     _draw_assist(renderer, state, assist, muted)
     _draw_follow(renderer, state, text, muted, assist, track)
 

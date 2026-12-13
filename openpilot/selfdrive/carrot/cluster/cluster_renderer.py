@@ -120,7 +120,7 @@ from cluster_k8_park_style import draw_k8_park_shadow, load_k8_park_shadow_textu
 from cluster_surround_blindspot import SurroundBlindSpotCue
 from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_system_monitor import SystemStats, SystemStatsSampler
-from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, draw_surround_hud, stock_route_markings
+from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, LaneStrip, draw_surround_hud, stock_route_markings
 from cluster_vehicle_models import K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
 from cluster_utils import batch_vertex_functions, blink_visible, clamp
 
@@ -1426,6 +1426,7 @@ class ClusterUiRenderer:
         self._hazard_signal_started_at: float | None = None
         self._k8_rear_lamp_animation = K8RearLampAnimation()
         self._k8_rear_lamp_levels: tuple[int, int, bool] = (0, 0, False)
+        self._lane_strip: LaneStrip | None = None
         self._surround_blindspot_cue = SurroundBlindSpotCue()
         self._surround_cue_frame_time: float | None = None
         self._lead_start_cue = LeadStartCue()
@@ -1828,6 +1829,7 @@ class ClusterUiRenderer:
         self._scene_cache_key = None
         self._scene_cache = None
         self._surround_vehicle_poses.clear()
+        self._lane_strip = None
         self._camera_overlay_strip_points = None
         self._camera_overlay_strip_point_capacity = 0
         self._camera_overlay_strip_pair_visibility = bytearray()
@@ -2013,6 +2015,7 @@ class ClusterUiRenderer:
             self._profile_add("render.hud", profile_stage)
         if not surround:
             self._surround_vehicle_poses.clear()
+            self._lane_strip = None
         profile_stage = self._profile_start()
         from openpilot.common.indicator_display import draw as draw_indicator
         draw_indicator(530, 78, 460, self._korean_font or self._font, 24)
@@ -4115,7 +4118,7 @@ class ClusterUiRenderer:
         from openpilot.common.indicator_display import ORIGINS, REASONS, STATES
         fixed = ("좌회전 우회전 앞차 출발 차선 변경 경로 안내 주차 후진 후측방 핸들 가운데 왼쪽 오른쪽 "
                  "후방 카메라와 주변을 함께 확인하세요 이번 주행 거리 시간 평균 자동주행 급가속 급감속 급코너 "
-                 "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 미확인 "
+                 "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 미확인 현재 차로 추정 총 "
                  "조향 가감속 보조 대기 앞차 거리 차간 단계 설정 좌측 우측 사각지대 "
                  "분기 직진 유턴 톨게이트 목적지 회전교차로 진입 출구 방향 고속도로 연결로 통과")
         labels = " ".join((fixed, *KOREAN_HUD_LABELS, *ORIGINS.values(), *REASONS.values(), *STATES.values()))

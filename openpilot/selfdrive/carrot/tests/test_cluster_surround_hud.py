@@ -14,7 +14,7 @@ from cluster_config import DARK_CLUSTER_THEME, LIGHT_CLUSTER_THEME
 from cluster_live import standby_state
 from cluster_models import DetectedVehicle, ModelPathPoint
 import cluster_scene as scene
-from cluster_stock_guidance import StockTurn, stock_turn
+from cluster_stock_guidance import StockLaneDisplay, StockLanes, StockTurn, stock_turn
 from cluster_renderer import ClusterUiRenderer
 from cluster_route_replay import RouteLogParser, blend_frames, frame_to_state
 
@@ -135,3 +135,123 @@ def test_ground_markings_only_follow_visible_matching_model_path(sign, info):
                  dict(model_path=tuple(ModelPathPoint(x, 0.) for x in range(19))),
                  dict(right_road_edge_points=points) if sign == 1 else dict(left_road_edge_points=points)):
     assert not hud.stock_route_markings(replace(state, **change), path, False)
+
+
+def _map_state(t, count=3, left=21, right=10, **overrides):
+  ts = round(t * 1e9)
+  geom = SimpleNamespace(receivedMonoTime=ts, leftValid=True, rightValid=True, leftPositionM=-1.6, rightPositionM=1.7)
+  fields = {"canValid": True, "gearShifter": "drive", "stockMapLaneCount": count, "leftLaneLine": left, "rightLaneLine": right,
+            "laneLineInfoMonoTime": ts, "stockLaneGeometry": geom, "vEgo": 15.0, "steeringAngleDeg": 0.}
+  return SimpleNamespace(**{**fields, **overrides})
+
+
+def test_verified_position_wins_and_never_interpolates():
+  parser = RouteLogParser(recompute_cutins=False)
+  def sample(t, current, count, **kwargs):
+    cs = _map_state(t, vehicleNaviCurrentLane=current, vehicleNaviLaneCount=count, **kwargs)
+    return parser._frame_from_car_state(cs, t)
+  a, b = sample(1., 2, 3), sample(1.1, 3, 3)
+  assert frame_to_state(a).stock_lanes == StockLanes(3, 2)
+  assert blend_frames(a, b, .99).stock_lanes == a.stock_lanes
+  assert blend_frames(a, b, 1.).stock_lanes == b.stock_lanes
+  assert sample(1.2, 2, 4).stock_lanes == StockLanes(3)
+  assert sample(1.3, 4, 3).stock_lanes == StockLanes(3)
+  assert sample(1.4, 1, 3, canValid=False).stock_lanes is None
+  assert sample(1.5, 1, 3, canTimeout=True).stock_lanes is None
+  assert sample(1.6, 1, 3, gearShifter="reverse").stock_lanes is None
+  assert sample(1.7, 1, 3, gearShifter="park").stock_lanes is None
+  assert sample(1.8, 0, 0, stockMapLaneCount=15).stock_lanes is None
+  legacy = SimpleNamespace(canValid=True, vehicleNaviCurrentLane=2, vehicleNaviLaneCount=4, gearShifter="drive")
+  assert parser._frame_from_car_state(legacy, 1.9).stock_lanes == StockLanes(4, 2)
+
+
+@pytest.mark.parametrize("left,right,expected", [(24, 10, 1), (21, 10, 1), (10, 18, 3), (10, 13, 3), (10, 10, 0),
+                                                (21, 11, 0), (24, 13, 0), (11, 10, 0), (10, 11, 0)])
+def test_display_only_boundary_position(left, right, expected):
+  parser = RouteLogParser(recompute_cutins=False)
+  for i in range(10):
+    t = 2. + i / 10
+    cs = _map_state(t, left=left, right=right, vehicleNaviJunctionLane=2)
+    result = parser._frame_from_car_state(cs, t).stock_lanes
+    assert not hasattr(cs, "vehicleNaviCurrentLane")
+    if i < 7:
+      assert result == StockLanes(3)
+  assert result == StockLanes(3, expected, bool(expected))
+
+
+def test_map_lane_display_releases_on_signal_loss_and_restart():
+  tracker = StockLaneDisplay()
+  def sample(t, **kwargs):
+    return tracker.read(_map_state(t, **kwargs), valid=True, event_t=t, hud_t=t)
+  for i in range(10):
+    current = sample(1. + i / 10)
+  assert current == StockLanes(3, 1, True)
+  assert sample(2., rightBlinker=True) == StockLanes(3)
+  assert sample(2.1) == StockLanes(3)
+  assert sample(2.2, count=4) == StockLanes(4)
+  assert sample(2.3, count=0) is None
+  assert sample(2.4, count=1) == StockLanes(1)
+  assert sample(1.) == StockLanes(3)
+  assert sample(4.) == StockLanes(3)
+  assert tracker.read(_map_state(4.), valid=True, event_t=4., hud_t=4.35) is None
+  for kw in ({"vEgo": 0.}, {"steeringAngleDeg": 48.}, {"stockLaneGeometry": None},
+             {"laneLineInfoMonoTime": 1}, {"steeringAngleDeg": float("nan")}):
+    for i in range(11):
+      assert sample(5. + i / 10, **kw) == StockLanes(3)
+
+
+def test_lane_strip_labels_and_turn_coexist(readouts, monkeypatch):
+  monkeypatch.setattr(hud, "_draw_stock_arrow", MagicMock())
+  state = replace(standby_state(), gear_text="D", stock_lanes=StockLanes(4, 2), stock_turn=StockTurn(2, 120.))
+  for theme in (DARK_CLUSTER_THEME, LIGHT_CLUSTER_THEME):
+    labels, _ = readouts(state, theme)
+    assert {"우회전", "2차로", "총 4차로"} <= labels.keys()
+    assert "1차로 추정" in readouts(replace(state, stock_lanes=StockLanes(4, 1, True)), theme)[0]
+    assert "현재 미확인" in readouts(replace(state, stock_lanes=StockLanes(4)), theme)[0]
+    assert "총 4차로" not in readouts(replace(state, external_nav_active=True), theme)[0]
+
+
+def test_lane_snapshot_shared_only_until_display_changes():
+  tracker = StockLaneDisplay()
+  def sample(t, **kwargs):
+    return tracker.read(_map_state(t, **kwargs), valid=True, event_t=t, hud_t=t)
+
+  first = sample(1.)
+  for i in range(1, 7):
+    assert sample(1. + i / 10) is first
+  estimated = sample(1.8)
+  assert estimated == StockLanes(3, 1, True)
+  assert sample(1.9) is estimated
+  assert sample(2., count=4) == StockLanes(4)
+  assert sample(2.1, vehicleNaviCurrentLane=1, vehicleNaviLaneCount=3) == StockLanes(3, 1)
+  assert sample(2.2) == StockLanes(3)
+  assert first == StockLanes(3)
+  assert estimated == StockLanes(3, 1, True)
+
+
+def test_lane_geometry_scratch_is_constant_and_labels_refresh(monkeypatch):
+  renderer = ClusterUiRenderer(language="ko", screen_mode=8)
+  renderer._measure_text = lambda *_: (50., 30.)
+  renderer._draw_text = renderer._rounded_rect = lambda *args, **kwargs: None
+  draws = MagicMock()
+  draws.Vector2.side_effect = lambda x, y: SimpleNamespace(x=x, y=y)
+  monkeypatch.setattr(hud, "rl", draws)
+  def draw(lanes, dark=True, turn=False):
+    hud._draw_stock_lanes(renderer, lanes, dark, (0, 0, 0), (127, 127, 127), turn)
+    return renderer._lane_strip
+
+  assert renderer._lane_strip is None
+  lanes = StockLanes(4, 1, True)
+  strip = draw(lanes)
+  label = strip.position
+  assert draw(lanes, turn=True).position is label
+  assert draw(StockLanes(14, 14)).position == "14차로"
+  renderer.language = "en"
+  assert draw(lanes).position == "Est. 1"
+  renderer.language = "ko"
+  assert draw(lanes).position == "1차로 추정"
+  assert draws.Vector2.call_count == 4
+  assert draws.Color.call_count == 5
+  assert draw(lanes, dark=False) is not strip
+  assert draw(StockLanes(2), dark=False).position == "현재 미확인"
+  assert draws.Vector2.call_count == 8

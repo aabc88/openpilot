@@ -332,6 +332,8 @@ struct CarState {
   vehicleNaviTurnAngle @147 :Float32; # selected city turn for advance indication, deg (-left / +right), 0 if unavailable or obscured
   speedBumpRouteManaged @148 :Bool; # receiver owns distance continuity, zero cancels immediately
 
+  stockMapLaneCount @149 :UInt8; # display-only fresh map count, independent of lane position; 0 unknown
+
   struct RearLamps {
     available @0 :Bool;
     leftTurn @1 :Bool;

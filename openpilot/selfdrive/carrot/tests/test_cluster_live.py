@@ -247,19 +247,23 @@ def test_live_lead_start_uses_measurement_and_time_only_onroad(lead_start_source
 
 
 def test_stock_directions_must_not_outlive_car_state_or_the_drive(lead_start_source, monkeypatch) -> None:
-  from cluster_stock_guidance import StockTurn
+  from cluster_stock_guidance import StockLanes, StockTurn
   source, data, _, _, _ = lead_start_source
   monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)
   turn = StockTurn(2, 22., path_fresh=True)
-  state = replace(standby_state(), stock_turn=turn)
+  state = replace(standby_state(), stock_turn=turn, stock_lanes=StockLanes(3, 2))
+  assert source._with_live_hud_state(state).stock_lanes == StockLanes(3, 2)
   assert source._with_live_hud_state(state).stock_turn == turn
   source.sm.valid["carState"] = False
+  assert source._with_live_hud_state(state).stock_lanes is None
   assert source._with_live_hud_state(state).stock_turn is None
   source.sm.valid["carState"] = True
   source.sm.logMonoTime["carState"] = 8_000_000_000
+  assert source._with_live_hud_state(state).stock_lanes is None
   assert source._with_live_hud_state(state).stock_turn is None
   source.sm.logMonoTime["carState"] = 9_995_000_000
   data["deviceState"].started = False
+  assert source._with_live_hud_state(state).stock_lanes is None
   assert source._with_live_hud_state(state).stock_turn is None
 
 
