@@ -2,7 +2,7 @@ from collections import deque
 
 import numpy as np
 from opendbc.car.hyundai.stalk_trial import crc as stalk_checksum
-from opendbc.car.hyundai.scalar import clip_float
+from opendbc.car.hyundai.scalar import clip_float, clip_scalar, interp_float
 from opendbc.can import CANPacker
 from opendbc.car import Bus, CanData, DT_CTRL, apply_driver_steer_torque_limits, common_fault_avoidance, make_tester_present_msg, structs, apply_std_steer_angle_limits
 from opendbc.car.common.conversions import Conversions as CV
@@ -181,6 +181,19 @@ CANFD_JERK_RELEASE_THRESHOLD = 0.1
 CANFD_JERK_LOWER_ACCEL_BP = [0.0, 0.8, 1.2, 1.5, 2.0, 2.5, 3.2]
 CANFD_JERK_LOWER_LIMIT_V = [1.2, 1.2, 1.2, 1.7, 3.0, 3.3, 3.7]
 
+# float64 copies of per-frame interpolation tables for interp_float (same values, no per-call list conversion)
+_INTERP_TABLES = {
+  "canfd_jerk_lower": (CANFD_JERK_LOWER_ACCEL_BP, CANFD_JERK_LOWER_LIMIT_V),
+  "angle_rate_y_std": ([0.1, 0.2, 0.4], [2.0, 1.5, 0.8]),
+  "angle_rate_low_mid_speed": ([0.0, LOW_SPEED_ANGLE_RATE_RAMP_SPEED, MID_SPEED_ANGLE_RATE_LIMIT_SPEED], [0.8, 1.1, 0.8]),
+  "pre_override_yield": ([PRE_OVERRIDE_START_RATIO, PRE_OVERRIDE_FULL_RATIO], [0.0, 1.0]),
+  "recovery_time_y_std": ([0.1, 0.2, 0.3, 0.4], [0.5, 0.8, 1.5, 3.0]),
+  "recovery_time_repeats": ([0, 1, 2, 3], [0.1, 1.0, 2.0, 3.0]),
+  "recovery_taper": ([0.6, 0.8], [1.0, 0.0]),
+}
+_INTERP_TABLES = {name: (np.array(xp, dtype=np.float64), np.array(fp, dtype=np.float64))
+                  for name, (xp, fp) in _INTERP_TABLES.items()}
+
 vibrate_intervals = [
   (0.0, 0.5),
   (1.0, 1.5),
@@ -217,20 +230,20 @@ def rate_limit(x, x_last, lo, hi):
 
 
 def calculate_canfd_jerk_limits(accel: float, jerk: float, tracking_error: float = 0.0) -> tuple[float, float]:
-  jerk_u = np.clip(jerk * 2.0, CANFD_JERK_UPPER_MIN, CANFD_JERK_LIMIT_MAX)
-  jerk_l_mpc = np.clip(-jerk * 4.0, 1.0, CANFD_JERK_LIMIT_MAX)
+  jerk_u = clip_scalar(jerk * 2.0, CANFD_JERK_UPPER_MIN, CANFD_JERK_LIMIT_MAX)
+  jerk_l_mpc = clip_scalar(-jerk * 4.0, 1.0, CANFD_JERK_LIMIT_MAX)
 
   # A clearly positive jerk means the plan is releasing deceleration. In that case, or when
   # the vehicle is already tracking the request, return to the historical jerk-based
   # limit immediately instead of allowing acceleration demand alone to hold braking.
   assist_ratio = 0.0
   if jerk <= CANFD_JERK_RELEASE_THRESHOLD:
-    assist_ratio = np.clip((tracking_error - CANFD_JERK_ERROR_DEADBAND) / CANFD_JERK_ERROR_FULL_SCALE, 0.0, 1.0)
+    assist_ratio = clip_scalar((tracking_error - CANFD_JERK_ERROR_DEADBAND) / CANFD_JERK_ERROR_FULL_SCALE, 0.0, 1.0)
 
   decel_request = max(0.0, -accel)
-  jerk_l_feedforward = np.interp(decel_request, CANFD_JERK_LOWER_ACCEL_BP, CANFD_JERK_LOWER_LIMIT_V)
+  jerk_l_feedforward = interp_float(decel_request, *_INTERP_TABLES["canfd_jerk_lower"])
   jerk_l_assist = 1.0 + assist_ratio * (jerk_l_feedforward - 1.0)
-  jerk_l = np.clip(max(jerk_l_mpc, jerk_l_assist), 1.0, CANFD_JERK_LIMIT_MAX)
+  jerk_l = clip_scalar(max(jerk_l_mpc, jerk_l_assist), 1.0, CANFD_JERK_LIMIT_MAX)
   return float(jerk_u), float(jerk_l)
 
 def apply_steer_angle_limits_physics(desired_sw_deg: float,
@@ -249,7 +262,7 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
     model_y_std_1s = float(model_v2.position.yStd[10])
     if np.isfinite(model_y_std_1s) and model_y_std_1s >= 0.0:
       y_std_1s = model_y_std_1s
-  max_sw_rate_deg_per_tick = float(np.interp(y_std_1s, [0.1, 0.2, 0.4], [2.0, 1.5, 0.8]))
+  max_sw_rate_deg_per_tick = interp_float(y_std_1s, *_INTERP_TABLES["angle_rate_y_std"])
   v = max(float(v_ego), 1.0)
 
   target_sw = clip_float(desired_sw_deg, -steer_sw_max_deg, steer_sw_max_deg)
@@ -257,9 +270,7 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
     # Keep low/mid-speed angle commands quieter without reducing LKAS_ANGLE_MAX_TORQUE.
     # Allow the angle, but slow the arrival: 0~15 kph ramps 0.8->1.1 deg/tick,
     # then 15~40 kph tapers 1.1->0.8 deg/tick. Above 40 kph, physics limits take over.
-    low_mid_speed_cap = float(np.interp(v_ego,
-                                        [0.0, LOW_SPEED_ANGLE_RATE_RAMP_SPEED, MID_SPEED_ANGLE_RATE_LIMIT_SPEED],
-                                        [0.8, 1.1, 0.8]))
+    low_mid_speed_cap = interp_float(v_ego, *_INTERP_TABLES["angle_rate_low_mid_speed"])
     max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, low_mid_speed_cap)
 
   target_rw = target_sw / steer_ratio
@@ -1066,11 +1077,7 @@ class CarController(CarControllerBase):
     self.pre_override_frames = self.pre_override_frames + 1 if pre_override_candidate else 0
     pre_override_yield = 0.0
     if self.pre_override_frames >= PRE_OVERRIDE_CONFIRM_FRAMES:
-      pre_override_yield = float(np.interp(
-        predicted_torque_ratio,
-        [PRE_OVERRIDE_START_RATIO, PRE_OVERRIDE_FULL_RATIO],
-        [0.0, 1.0],
-      ))
+      pre_override_yield = interp_float(predicted_torque_ratio, *_INTERP_TABLES["pre_override_yield"])
     recovery_allowed = False
 
     if CS.out.steeringPressed:
@@ -1105,16 +1112,12 @@ class CarController(CarControllerBase):
         if np.isfinite(model_y_std_1s) and model_y_std_1s >= 0.0:
           y_std_1s = model_y_std_1s
 
-      recovery_time = float(np.interp(y_std_1s, [0.1, 0.2, 0.3, 0.4], [0.5, 0.8, 1.5, 3.0]))
-      recovery_time = max(recovery_time, float(np.interp(
-        self.repeated_override_count,
-        [0, 1, 2, 3],
-        [0.1, 1.0, 2.0, 3.0],
-      )))
+      recovery_time = interp_float(y_std_1s, *_INTERP_TABLES["recovery_time_y_std"])
+      recovery_time = max(recovery_time, interp_float(self.repeated_override_count, *_INTERP_TABLES["recovery_time_repeats"]))
       base_rate_up = (angle_torque_cap - self.params.ANGLE_MIN_TORQUE) * DT_CTRL / recovery_time
 
       # During recovery, taper the rate to zero. Only steeringPressed can reduce authority.
-      torque_delta = base_rate_up * float(np.interp(torque_ratio, [0.6, 0.8], [1.0, 0.0]))
+      torque_delta = base_rate_up * interp_float(torque_ratio, *_INTERP_TABLES["recovery_taper"])
     self.lkas_max_torque = clip_float(self.lkas_max_torque + torque_delta, self.params.ANGLE_MIN_TORQUE, angle_torque_cap)
 
     if not CS.out.steeringPressed and self.recovering_from_override and self.lkas_max_torque >= angle_torque_cap:
@@ -1782,5 +1785,5 @@ class HyundaiJerk:
       else:
         self.jerk_u = min(max(self.jerk_u_min, self.jerk * 2.0), jerk_max_u)
         self.jerk_l = min(max(1.0, -self.jerk * 4.0), jerk_max_l)
-        self.cb_upper = np.clip(0.9 + accel * 0.2, 0, 1.2)
-        self.cb_lower = np.clip(0.8 + accel * 0.2, 0, 1.2)
+        self.cb_upper = clip_scalar(0.9 + accel * 0.2, 0, 1.2)
+        self.cb_lower = clip_scalar(0.8 + accel * 0.2, 0, 1.2)

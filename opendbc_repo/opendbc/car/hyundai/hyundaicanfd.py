@@ -3,7 +3,7 @@ import math
 import time
 import numpy as np
 from opendbc.car.hyundai import ccnc_lane_marking
-from opendbc.car.hyundai.scalar import clip_float
+from opendbc.car.hyundai.scalar import clip_float, interp_float
 from opendbc.car import CanBusBase, DT_CTRL, structs
 from opendbc.car.carlog import carlog
 from opendbc.car.crc import CRC16_XMODEM
@@ -455,7 +455,7 @@ def _display_lead_lateral(lead, model_v2):
     if (len(x) >= 2 and len(x) == len(y)
         and all(math.isfinite(v) for v in x) and all(math.isfinite(v) for v in y)
         and all(x[i] > x[i - 1] for i in range(1, len(x)))):
-      lateral -= float(np.interp(lead.dRel, x, y))
+      lateral -= interp_float(lead.dRel, x, y)
   return lateral
 
 
