@@ -1,6 +1,7 @@
 import re
 from dataclasses import dataclass, field
 from enum import Enum, IntFlag
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -175,6 +176,12 @@ class HyundaiExtFlags(IntFlag):
   CANFD_INDICATOR_HOLD = 2 ** 19  # Observed camera ADRV_0x1EA/DLC32 for an external indicator hold
   CANFD_ALT_BLINKER_STALKS = 2 ** 20  # ECAN 0x417/DLC8 lever, selected instead of 0x3C1/DLC8
   CORNER_RADAR_OBJECTS_241 = 2 ** 21  # GV80 ACAN, two banks of 15 DLC24 objects
+
+# The same bits as plain ints, for checks that run every 10 ms frame. `CP.flags & HyundaiFlags.X`
+# goes through Python-level IntFlag code on each call; `CP.flags & HYUNDAI_FLAG_BITS.X` is one
+# integer AND with an identical truth value.
+HYUNDAI_FLAG_BITS = SimpleNamespace(**{name: flag.value for name, flag in HyundaiFlags.__members__.items()})
+HYUNDAI_EXT_FLAG_BITS = SimpleNamespace(**{name: flag.value for name, flag in HyundaiExtFlags.__members__.items()})
 
 class Footnote(Enum):
   CANFD = CarFootnote(

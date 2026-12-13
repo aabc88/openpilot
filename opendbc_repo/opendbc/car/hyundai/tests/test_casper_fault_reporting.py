@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from opendbc.car import structs
-from opendbc.car.hyundai.values import CAR, HyundaiFlags
+from opendbc.car.hyundai.values import CAR, HYUNDAI_FLAG_BITS, HyundaiFlags
 from opendbc.car.hyundai.hyundaican import suppress_casper_ev_fca11_fault
 
 
@@ -15,11 +15,11 @@ def load_stock_aeb_boundary():
   cls = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == "CarState")
   update = next(x for x in cls.body if isinstance(x, ast.FunctionDef) and x.name == "update")
   node = next(
-    x for x in update.body if isinstance(x, ast.If) and "not self.CP.flags & HyundaiFlags.CC_ONLY_CAR" in ast.unparse(x.test) and "aeb_src" in ast.unparse(x)
+    x for x in update.body if isinstance(x, ast.If) and "not self.CP.flags & _HF.CC_ONLY_CAR" in ast.unparse(x.test) and "aeb_src" in ast.unparse(x)
   )
   wrapper = ast.parse("def check(self, cp_cruise, ret): pass")
   wrapper.body[0].body = [node]
-  env = dict(CAR=CAR, HyundaiFlags=HyundaiFlags)
+  env = dict(CAR=CAR, _HF=HYUNDAI_FLAG_BITS)
   exec(compile(ast.fix_missing_locations(wrapper), str(path), "exec"), env)
   return env["check"]
 

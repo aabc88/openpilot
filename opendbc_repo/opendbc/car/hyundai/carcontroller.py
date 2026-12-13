@@ -15,8 +15,8 @@ from opendbc.car.hyundai.steering_handover import SteeringHandover
 from opendbc.car.hyundai.shudder_damping import AngleStepSmoother, ShudderDamper
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
-from opendbc.car.hyundai.values import (HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR, CAN_GEARS,
-                                        HyundaiExtFlags)
+from opendbc.car.hyundai.values import (HyundaiSafetyFlags, Buttons, CarControllerParams, CAR, CAN_GEARS,
+                                        HYUNDAI_FLAG_BITS as _HF)
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.hyundai.values import get_pedal_interceptor_params
@@ -321,7 +321,7 @@ class CarController(CarControllerBase):
     self.accel_value_last = 0.0
     self.display_lead_lateral = hyundaicanfd.DisplayLeadLateralFilter()
     self.canfd_stopping = (CanfdStopping()
-                           if CP.flags & HyundaiFlags.CANFD and CP.openpilotLongitudinalControl else None)
+                           if CP.flags & _HF.CANFD and CP.openpilotLongitudinalControl else None)
     self.apply_torque_last = 0
     self.car_fingerprint = CP.carFingerprint
     pedal_interceptor_params = get_pedal_interceptor_params(CP)
@@ -436,8 +436,8 @@ class CarController(CarControllerBase):
     self.activeCarrot = 0
     self.ev4_park_dtc_clear_enabled = (
       self.car_fingerprint == CAR.KIA_EV4 and
-      bool(CP.flags & HyundaiFlags.CANFD_HDA2) and
-      bool(CP.flags & HyundaiFlags.CAMERA_SCC)
+      bool(CP.flags & _HF.CANFD_HDA2) and
+      bool(CP.flags & _HF.CAMERA_SCC)
     )
     self.ev4_park_dtc_dirty = self.ev4_park_dtc_clear_enabled
     self.ev4_park_dtc_start_frame = None
@@ -885,8 +885,8 @@ class CarController(CarControllerBase):
   def update(self, CC, CS, now_nanos):
     self.runtime_timing.reset()
 
-    if not self.steering_template_ready and self.CP.flags & HyundaiFlags.CANFD and self.CP.flags & HyundaiFlags.CAMERA_SCC:
-      template = CS.lfa_alt if self.CP.flags & HyundaiFlags.ANGLE_CONTROL else CS.lfa
+    if not self.steering_template_ready and self.CP.flags & _HF.CANFD and self.CP.flags & _HF.CAMERA_SCC:
+      template = CS.lfa_alt if self.CP.flags & _HF.ANGLE_CONTROL else CS.lfa
       self.steering_template_ready = template is not None
       if not self.steering_template_ready and CC.latActive:
         # Do not run an invisible steering ramp while camera TX discovery is
@@ -989,7 +989,7 @@ class CarController(CarControllerBase):
       self.params.STEER_DELTA_UP = self.steerDeltaUp
       self.params.STEER_DELTA_DOWN = self.steerDeltaDown
 
-    angle_control = self.CP.flags & HyundaiFlags.ANGLE_CONTROL
+    angle_control = self.CP.flags & _HF.ANGLE_CONTROL
 
     # steering torque
     new_torque = int(round(actuators.torque * self.params.STEER_MAX))
@@ -1235,19 +1235,19 @@ class CarController(CarControllerBase):
     # *** common hyundai stuff ***
 
     # tester present - w/ no response (keeps relevant ECU disabled)
-    if (self.frame % 100 == 0 and not (self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC) and
+    if (self.frame % 100 == 0 and not (self.CP.flags & _HF.CANFD_CAMERA_SCC) and
         self.CP.openpilotLongitudinalControl and self.pedal_interceptor is None):
       # for longitudinal control, either radar or ADAS driving ECU
-      addr, bus = 0x7d0, self.CAN.ECAN if self.CP.flags & HyundaiFlags.CANFD else 0
-      if self.CP.flags & HyundaiFlags.CANFD_HDA2.value:
+      addr, bus = 0x7d0, self.CAN.ECAN if self.CP.flags & _HF.CANFD else 0
+      if self.CP.flags & _HF.CANFD_HDA2:
         addr, bus = 0x730, self.CAN.ECAN
       can_sends.append(make_tester_present_msg(addr, bus, suppress_response=True))
 
       # for blinkers
-      if self.CP.flags & HyundaiFlags.ENABLE_BLINKERS:
+      if self.CP.flags & _HF.ENABLE_BLINKERS:
         can_sends.append(make_tester_present_msg(0x7b1, self.CAN.ECAN, suppress_response=True))
 
-    camera_scc = self.CP.flags & HyundaiFlags.CAMERA_SCC
+    camera_scc = self.CP.flags & _HF.CAMERA_SCC
     # SpasSteerAssist (experimental): low-speed D-gear RSPA handoff when desired angle exceeds LKAS ceiling.
     v_kph = CS.out.vEgoRaw * CV.MS_TO_KPH
     enter_kph = min(max(0.0, float(self.spas_steer_assist)), SPAS_ASSIST_MAX_CONFIG_KPH)
@@ -1264,7 +1264,7 @@ class CarController(CarControllerBase):
       angle_control and enter_kph > 0.0 and CC.latActive and
       CS.out.gearShifter == structs.CarState.GearShifter.drive and
       not spas_driver_override and not CS.out.gasPressed and
-      not (self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS) and
+      not (self.CP.flags & _HF.CANFD_SPAS_BLINKERS) and
       self.spas_steer_test == 0 and
       self.frame >= self.spas_assist_cooldown_until
     )
@@ -1303,8 +1303,8 @@ class CarController(CarControllerBase):
       CC_steer = CC_steer.as_reader()
 
     # CAN-FD platforms
-    if self.CP.flags & HyundaiFlags.CANFD:
-      hda2 = self.CP.flags & HyundaiFlags.CANFD_HDA2
+    if self.CP.flags & _HF.CANFD:
+      hda2 = self.CP.flags & _HF.CANFD_HDA2
       hda2_long = hda2 and self.CP.openpilotLongitudinalControl
       # steering control
       if camera_scc:
@@ -1340,12 +1340,12 @@ class CarController(CarControllerBase):
       if self.blinker_stalk in (1, 2, 3, 4) or self.stalk_counter is not None:
         can_sends.extend(self.stalk_blinkers(CS))
       can_sends.extend(self.highbeam_push(CS))
-      if hda2 and self.CP.flags & HyundaiFlags.ENABLE_BLINKERS:
+      if hda2 and self.CP.flags & _HF.ENABLE_BLINKERS:
         can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, self.frame, CC.leftBlinker, CC.rightBlinker,
                                                            getattr(CS, "spas2", None)))
       # Reject cached CarParams that still carry the retired host-SPAS flag (CANFD_SPAS_BLINKERS).
       # A switched-off kick still restores its session and invalidates idle probe memory.
-      elif not self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS and (self.blinker_control or self.blinker_test or self.aprk_state or
+      elif not self.CP.flags & _HF.CANFD_SPAS_BLINKERS and (self.blinker_control or self.blinker_test or self.aprk_state or
                                                                     self.spas_steer_test or self.spas_assist_active or self.spas_assist_sending or
                                                                     self.remote_blinker or self.remote_pulse or
                                                                     self.hazard_test or self.aprk_no_reply_at):
@@ -1376,7 +1376,7 @@ class CarController(CarControllerBase):
           else:
             can_sends.extend(hyundaicanfd.create_fca_warning_light(self.CP, self.packer, self.CAN, self.frame))
         if self.frame % 2 == 0:
-          if self.CP.flags & HyundaiFlags.CAMERA_SCC.value:
+          if self.CP.flags & _HF.CAMERA_SCC:
             if CC.enabled:
               CS.stock_adopt_pending = False
             msg = None
@@ -1438,7 +1438,7 @@ class CarController(CarControllerBase):
         self.hyundai_jerk.make_jerk(self.CP, CS, accel, actuators, hud_control)
         self.hyundai_jerk.check_carrot_cruise(CC, CS, hud_control, stopping, accel, actuators.aTarget)
         #jerk = 3.0 if actuators.longControlState == LongCtrlState.pid else 1.0
-        use_fca = self.CP.flags & HyundaiFlags.USE_FCA.value
+        use_fca = self.CP.flags & _HF.USE_FCA
         if camera_scc:
 
           can_sends.extend(hyundaican.create_acc_commands_scc(self.packer, CC.enabled, accel, self.hyundai_jerk, int(self.frame / 2),
@@ -1451,7 +1451,7 @@ class CarController(CarControllerBase):
 
 
       # 20 Hz LFA MFA message
-      if self.frame % 5 == 0 and self.CP.flags & HyundaiFlags.SEND_LFA.value:
+      if self.frame % 5 == 0 and self.CP.flags & _HF.SEND_LFA:
         can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC, self.blinking_signal))
 
       # 5 Hz ACC options
@@ -1469,7 +1469,7 @@ class CarController(CarControllerBase):
       if self.frame % 50 == 0 and self.CP.openpilotLongitudinalControl and not camera_scc and self.pedal_interceptor is None:
         can_sends.append(hyundaican.create_frt_radar_opt(self.packer))
 
-    if self.CP.flags & HyundaiFlags.CANFD:
+    if self.CP.flags & _HF.CANFD:
       can_sends.extend(self._ev4_park_dtc_clear_msgs(CC, CS))
       can_sends = hyundaicanfd.apply_cluster_test_control_msgs(self.packer, can_sends, CS)
     if self.pedal_interceptor is not None:
@@ -1522,7 +1522,7 @@ class CarController(CarControllerBase):
     else:
 
       # carrot.. 왜 alt_cruise_button는 값이 리스트일까?, 그리고 왜? 빈데이터가 들어오는것일까?
-      if CS.cruise_buttons_msg is not None and self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS:
+      if CS.cruise_buttons_msg is not None and self.CP.flags & _HF.CANFD_ALT_BUTTONS:
         try:
           cruise_buttons_msg_values = {key: value[0] for key, value in CS.cruise_buttons_msg.items()}
         except: # IndexError:
@@ -1538,7 +1538,7 @@ class CarController(CarControllerBase):
         if CC.cruiseControl.cancel:
           if (self.frame - self.last_button_frame) * DT_CTRL > 0.1:
             print("cruiseControl.cancel222222")
-            if self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS:
+            if self.CP.flags & _HF.CANFD_ALT_BUTTONS:
               #can_sends.append(hyundaicanfd.create_acc_cancel(self.packer, self.CP, self.CAN, CS.scc_control))
               if self.cruise_buttons_msg_values is not None:
                 can_sends.append(hyundaicanfd.alt_cruise_buttons(self.packer, self.CP, self.CAN, Buttons.CANCEL, self.cruise_buttons_msg_values, self.cruise_buttons_msg_cnt))
@@ -1550,7 +1550,7 @@ class CarController(CarControllerBase):
 
         # cruise standstill resume
         elif False: #CC.cruiseControl.resume:
-          if self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS:
+          if self.CP.flags & _HF.CANFD_ALT_BUTTONS:
             # TODO: resume for alt button cars
             pass
           else:
@@ -1623,7 +1623,7 @@ class CarController(CarControllerBase):
 
   def canfd_speed_control_pcm(self, CC, CS, cruise_buttons_msg_values):
 
-    alt_buttons = True if self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS else False
+    alt_buttons = True if self.CP.flags & _HF.CANFD_ALT_BUTTONS else False
 
     if alt_buttons and cruise_buttons_msg_values is None:
       return None
@@ -1734,7 +1734,7 @@ class HyundaiJerk:
       self.carrot_cruise_accel = CS.out.aEgo
 
   def make_jerk(self, CP, CS, accel, actuators, hud_control):
-    canfd = bool(CP.flags & HyundaiFlags.CANFD)
+    canfd = bool(CP.flags & _HF.CANFD)
     jerk_u_min = CANFD_JERK_UPPER_MIN if canfd else self.jerk_u_min
     if actuators.longControlState == LongCtrlState.stopping:
       self.jerk = jerk_u_min / 2 - CS.out.aEgo

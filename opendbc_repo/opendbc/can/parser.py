@@ -174,6 +174,9 @@ class CANParser:
     self.can_invalid_cnt: int = CAN_INVALID_CNT
     self.last_nonempty_nanos: int = 0
     self._last_update_nanos: int = 0
+    # (message count, all ignore_alive, smallest timeout) for bus_timeout. It is read several times per
+    # frame; the inputs change only when a message is registered or update() learns a frequency.
+    self._bus_timeout_limits: tuple[int, bool, float] | None = None
 
   def _add_message(self, name_or_addr: str | int, freq: int | None = None, ignore_counter: bool = False) -> None:
     if isinstance(name_or_addr, numbers.Number):
@@ -210,14 +213,20 @@ class CANParser:
     state.timeout_threshold = (1_000_000_000 / freq) * 10
 
     self.message_states[msg.address] = state
+    self._bus_timeout_limits = None
 
   @property
   def bus_timeout(self) -> bool:
-    ignore_alive = all(s.ignore_alive for s in self.message_states.values())
-    bus_timeout_threshold = 500 * 1_000_000
-    for st in self.message_states.values():
-      if st.timeout_threshold > 0:
-        bus_timeout_threshold = min(bus_timeout_threshold, st.timeout_threshold)
+    limits = getattr(self, "_bus_timeout_limits", None)
+    if limits is None or limits[0] != len(self.message_states):
+      ignore_alive = all(s.ignore_alive for s in self.message_states.values())
+      bus_timeout_threshold = 500 * 1_000_000
+      for st in self.message_states.values():
+        if st.timeout_threshold > 0:
+          bus_timeout_threshold = min(bus_timeout_threshold, st.timeout_threshold)
+      limits = (len(self.message_states), ignore_alive, bus_timeout_threshold)
+      self._bus_timeout_limits = limits
+    _, ignore_alive, bus_timeout_threshold = limits
     return ((self._last_update_nanos - self.last_nonempty_nanos) > bus_timeout_threshold) and not ignore_alive
 
   @property
@@ -240,6 +249,10 @@ class CANParser:
   def update(self, strings, sendcan: bool = False):
     if strings and not isinstance(strings[0], list | tuple):
       strings = [strings]
+
+    # parse() may learn a frequency and change a timeout_threshold. Drop the cached limits before
+    # parsing too, so a frame that raises part-way cannot leave stale limits behind.
+    self._bus_timeout_limits = None
 
     # Only lists populated by the previous update need clearing. Retain their
     # identity: vl_all aliases and consumers holding a list see the same clear.
@@ -281,6 +294,7 @@ class CANParser:
 
       self._last_update_nanos = t
 
+    self._bus_timeout_limits = None
     return updated_addrs
 
 
