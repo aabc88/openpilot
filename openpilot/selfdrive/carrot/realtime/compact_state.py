@@ -217,6 +217,7 @@ SERVICE_SCHEMAS: dict[str, tuple[int, tuple[tuple[Any, ...], ...]]] = {
     ("evModeActive", "bool"),
     ("vehicleNaviCurrentLane", "u8"),
     ("vehicleNaviLaneCount", "u8"),
+    ("vehicleNaviJunctionLane", "u8"),
   )),
   "controlsState": (2, (
     ("enabled", "bool", ("deprecated", "enabled")),
