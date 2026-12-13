@@ -22,7 +22,7 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.deceleration_source import deceleration_candidates
 from openpilot.selfdrive.carrot.gps_sources import GPSSources
 from openpilot.selfdrive.carrot.signal_road_policy import ROAD_TIMEOUT, navi_motorway
-from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
+from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control_sm
 from openpilot.selfdrive.carrot.speed_calib import camera_target_kph
 from openpilot.selfdrive.navigation.vehicle_navi_route import read_ramp_status, read_turn_status, turn_side
 
@@ -1378,7 +1378,7 @@ class CarrotServ:
         self.active_sdi_count = self.active_sdi_count_max
       return self.carrot_navi_active and self.carrot_navi_has_control
 
-    navi = parse_carrot_navi_control(sm['carrotNavi']) if service_active else None
+    navi = parse_carrot_navi_control_sm(sm) if service_active else None
     was_active = self.carrot_navi_active
     self.carrot_navi_active = navi is not None
     if navi is None:

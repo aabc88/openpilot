@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+import capnp
 import math
 from typing import Any
 
@@ -292,3 +294,21 @@ def parse_carrot_navi_control(data: Any) -> CarrotNaviControl | None:
     guidance_active=guidance_active,
     road_category=road_category,
   )
+
+
+def parse_carrot_navi_control_sm(sm, service: str = "carrotNavi") -> CarrotNaviControl | None:
+  # SubMaster messages are built from received immutable bytes, and SubMaster returns
+  # the same reader until a new message arrives. Callers poll at 20 Hz (twice per
+  # loop), so parse each received message once. Other inputs use the uncached parser.
+  reader = sm[service]
+  if not isinstance(reader, capnp.lib.capnp._DynamicStructReader):
+    return parse_carrot_navi_control(reader)
+  cached = _sm_parse_cache.get(service)
+  if cached is not None and cached[0] is reader:
+    return cached[1]
+  result = parse_carrot_navi_control(reader)
+  _sm_parse_cache[service] = (reader, result)
+  return result
+
+
+_sm_parse_cache: dict = {}

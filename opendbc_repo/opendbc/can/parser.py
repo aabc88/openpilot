@@ -131,10 +131,12 @@ class VLDict(dict):
     super().__init__()
     self.parser = parser
 
-  def __getitem__(self, key):
-    if key not in self:
-      self.parser._add_message(key)
-    return super().__getitem__(key)
+  def __missing__(self, key):
+    # Only an absent key reaches here; present keys use dict's C lookup.
+    self.parser._add_message(key)
+    if key in self:
+      return dict.__getitem__(self, key)
+    raise KeyError(key)
 
 
 class CANParser:

@@ -1,3 +1,4 @@
+import binascii
 import copy
 import math
 import time
@@ -6,7 +7,6 @@ from opendbc.car.hyundai import ccnc_lane_marking
 from opendbc.car.hyundai.scalar import clip_float, interp_float
 from opendbc.car import CanBusBase, DT_CTRL, structs
 from opendbc.car.carlog import carlog
-from opendbc.car.crc import CRC16_XMODEM
 from opendbc.car.hyundai.values import CAR, SMOOTH_LEAD_STOP_CAR, HyundaiFlags, HyundaiExtFlags
 from opendbc.car.hyundai.stopping import MOVING_SPEED, STOP_LOWER_BAND
 from opendbc.car.hyundai.stop_object import apply_signal_stop_object
@@ -446,16 +446,34 @@ def _display_lead(radar_state):
              key=lambda lead: lead.dRel, default=None)
 
 
+def _display_path(position):
+  # 2+ points, equal lengths, all finite, strictly increasing x. Cap'n Proto float
+  # lists (the received modelV2 Float32 schema, homogeneous by type) are validated
+  # vectorized: this runs at 100 Hz on 33 points. Other inputs keep the per-point
+  # checks and their exceptions.
+  x, y = position.x, position.y
+  if len(x) < 2 or len(x) != len(y):
+    return None
+  if (type(x).__name__ == "_DynamicListReader" and type(y).__name__ == "_DynamicListReader"
+      and type(x[0]) is float and type(y[0]) is float):
+    xa, ya = np.array(x, dtype=np.float64), np.array(y, dtype=np.float64)
+    if not (np.isfinite(xa).all() and np.isfinite(ya).all() and (xa[1:] > xa[:-1]).all()):
+      return None
+    return xa, ya
+  if (all(math.isfinite(v) for v in x) and all(math.isfinite(v) for v in y)
+      and all(x[i] > x[i - 1] for i in range(1, len(x)))):
+    return x, y
+  return None
+
+
 def _display_lead_lateral(lead, model_v2):
   # Model position and the cluster use right-positive y; radar yRel is left-positive.
   lateral = -lead.yRel
   position = getattr(model_v2, "position", None)
   if position is not None:
-    x, y = position.x, position.y
-    if (len(x) >= 2 and len(x) == len(y)
-        and all(math.isfinite(v) for v in x) and all(math.isfinite(v) for v in y)
-        and all(x[i] > x[i - 1] for i in range(1, len(x)))):
-      lateral -= interp_float(lead.dRel, x, y)
+    path = _display_path(position)
+    if path is not None:
+      lateral -= interp_float(lead.dRel, path[0], path[1])
   return lateral
 
 
@@ -777,21 +795,14 @@ def alt_cruise_buttons(packer, CP, CAN, buttons, cruise_btns_msg, cnt):
   bus = CAN.ECAN if CP.flags & HyundaiFlags.CANFD_HDA2 else CAN.CAM
   return packer.make_can_msg("CRUISE_BUTTONS_ALT", bus, cruise_btns_msg)
 
+_HKG_CANFD_CRC_XOR = {8: 0x5F29, 16: 0x041D, 24: 0x819D, 32: 0x9F5B}
+
+
 def hkg_can_fd_checksum(address: int, sig, d: bytearray) -> int:
-  crc = 0
-  for i in range(2, len(d)):
-    crc = ((crc << 8) ^ CRC16_XMODEM[(crc >> 8) ^ d[i]]) & 0xFFFF
-  crc = ((crc << 8) ^ CRC16_XMODEM[(crc >> 8) ^ ((address >> 0) & 0xFF)]) & 0xFFFF
-  crc = ((crc << 8) ^ CRC16_XMODEM[(crc >> 8) ^ ((address >> 8) & 0xFF)]) & 0xFFFF
-  if len(d) == 8:
-    crc ^= 0x5F29
-  elif len(d) == 16:
-    crc ^= 0x041D
-  elif len(d) == 24:
-    crc ^= 0x819D
-  elif len(d) == 32:
-    crc ^= 0x9F5B
-  return crc
+  # CRC-16/XMODEM (poly 0x1021, init 0) over the payload after the checksum
+  # bytes, then the two low address bytes; binascii.crc_hqx is the same CRC in C.
+  crc = binascii.crc_hqx(bytes(d[2:]) + bytes((address & 0xFF, (address >> 8) & 0xFF)), 0)
+  return crc ^ _HKG_CANFD_CRC_XOR.get(len(d), 0)
 
 
 def _get_desire_and_lane_changing(md):

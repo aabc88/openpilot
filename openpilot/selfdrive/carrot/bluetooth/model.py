@@ -39,6 +39,28 @@ def read_json(path, default=None):
     return default
 
 
+def read_json_path(base, name=None, cache=None, default=None, sibling=False):
+  # read_json(target) for hot readers (50-100 Hz), where target is base, base / name,
+  # or base.parent / name when sibling. A native concrete Path's string form is already
+  # normalized, so it is cached in `cache` while `base` is the same object and opened
+  # directly; any other base (str, pure or foreign paths) takes read_json unchanged.
+  # Returns (value, cache).
+  if not isinstance(base, Path):
+    target = base if name is None else (base.parent if sibling else base) / name
+    return read_json(target, default), cache
+  if cache is None or cache[0] is not base:
+    cache = (base, {})
+  key = (name, sibling)
+  text = cache[1].get(key)
+  if text is None:
+    text = cache[1][key] = str(base if name is None else (base.parent if sibling else base) / name)
+  try:
+    with open(text, encoding='utf-8') as f:
+      return json.loads(f.read()), cache
+  except (OSError, ValueError):
+    return default, cache
+
+
 def atomic_json(path, value, mode=0o600):
   path = Path(path)
   path.parent.mkdir(parents=True, exist_ok=True)
@@ -340,6 +362,7 @@ class CommandReader:
     self.seen = deque(maxlen=128)
     self.last_check = 0.0
     self.is_repeat = False
+    self._path_cache = None
 
   def read(self, allowed=True, now=None):
     self.is_repeat = False
@@ -347,14 +370,14 @@ class CommandReader:
     if now - self.last_check < 0.02:
       return None
     self.last_check = now
-    payload = read_json(self.path, {})
+    payload, self._path_cache = read_json_path(self.path, None, self._path_cache, {})
     if not isinstance(payload, dict):
       return None
     messages = payload.get('events', [payload])
     if not isinstance(messages, list):
       return None
-    learning = read_json(self.path.parent / 'learn.json', {})
-    cancelled = read_json(self.path.parent / 'cancelled.json', {})
+    learning, self._path_cache = read_json_path(self.path, 'learn.json', self._path_cache, {}, sibling=True)
+    cancelled, self._path_cache = read_json_path(self.path, 'cancelled.json', self._path_cache, {}, sibling=True)
     for message in messages[-64:]:
       if not isinstance(message, dict) or not isinstance(message.get('id'), str) or message['id'] in self.seen:
         continue

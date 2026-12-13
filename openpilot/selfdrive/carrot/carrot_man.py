@@ -39,7 +39,7 @@ from openpilot.selfdrive.carrot.route_speed import (
 )
 from openpilot.selfdrive.carrot.speed_calib import GpsSpeedCalib
 from openpilot.selfdrive.carrot.curve_speed import VisionCurveSpeed, curve_speed
-from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
+from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control_sm
 from openpilot.selfdrive.carrot.web_upload import (
   DEFAULT_WEB_UPLOAD_URL,
   create_web_upload_session_sync,
@@ -422,7 +422,7 @@ class CarrotMan:
         if self.sm.updated['navRouteNavd']:
           self.route_source.mapbox = route_coordinates(self.sm['navRouteNavd'].coordinates) if self.sm.valid['navRouteNavd'] else ()
         carrot_navi_service_active = self.sm.alive['carrotNavi'] and self.sm.valid['carrotNavi']
-        carrot_navi = parse_carrot_navi_control(self.sm['carrotNavi']) if carrot_navi_service_active else None
+        carrot_navi = parse_carrot_navi_control_sm(self.sm) if carrot_navi_service_active else None
         self._select_navigation_route(carrot_navi)
         remote_addr = self.remote_addr
         remote_ip = remote_addr[0] if remote_addr is not None else ""

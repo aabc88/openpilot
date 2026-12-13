@@ -3,7 +3,7 @@ from collections import deque
 from pathlib import Path
 import time
 
-from openpilot.selfdrive.carrot.bluetooth.model import atomic_json, read_json
+from openpilot.selfdrive.carrot.bluetooth.model import atomic_json, read_json_path
 from openpilot.selfdrive.controls.lib.desire_lib.assistant_lane import ROOT, IDENTITY
 
 
@@ -31,13 +31,13 @@ class AssistantSpeed:
   def read(self, *, allowed, current, minimum, maximum, gap_state=None):
     if self.active is not None:
       return None
-    command = read_json(self.root / 'request.json', {})
+    command, self._path_cache = read_json_path(self.root, 'request.json', getattr(self, '_path_cache', None), {})
     if not isinstance(command, dict) or not IDENTITY.fullmatch(str(command.get('id', ''))) or command['id'] in self.seen:
       return None
     self.seen.append(command['id'])
     self.active = {**command, 'previous': float(current)}
     now, stamp = self.clock(), command.get('time')
-    cancelled = read_json(self.root / 'cancel.json', {})
+    cancelled, self._path_cache = read_json_path(self.root, 'cancel.json', self._path_cache, {})
     if isinstance(cancelled, dict) and cancelled.get('id') == command['id']:
       self.publish('cancelled', 'permission_revoked')
     elif type(stamp) not in (float, int) or not self.started <= stamp <= now or now - stamp > 1:

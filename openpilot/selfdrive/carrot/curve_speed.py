@@ -79,16 +79,22 @@ def curve_speed(model, v_ego, sensitivity=1.0, lower_limit_kph=30.0, *, speed_ra
   lateral_budget = TARGET_LAT_ACCEL / float(np.clip(sensitivity, 0.5, 3.0))
   best = CurveSpeed()
   found_valid = False
-  for i in range(len(distance)):
-    start = min(max(i - 1, 0), len(distance) - 3)
-    neighbourhood = slice(start, start + 3)
-    if distance[i] > max_distance or not np.all(valid[neighbourhood]):
+  # Per-node tests on Python floats avoid one NumPy call per node. Only the node tests use Python floats. float(max_distance) is exact and keeps the
+  # comparison in float64 for a NumPy float32 v_ego; the speed arithmetic below still
+  # uses the float64 array elements so NumPy scalar promotion stays unchanged.
+  distance_l, valid_l, curvature_l = distance.tolist(), valid.tolist(), curvature.tolist()
+  max_distance_f = float(max_distance)
+  n = len(distance_l)
+  for i in range(n):
+    start = min(max(i - 1, 0), n - 3)
+    if distance_l[i] > max_distance_f or not (valid_l[start] and valid_l[start + 1] and valid_l[start + 2]):
       continue
     # A stationary path with a nonzero velocity prediction is not usable.
-    if distance[start + 2] - distance[start] < 0.05:
+    if distance_l[start + 2] - distance_l[start] < 0.05:
       continue
     found_valid = True
-    curve = float(np.median(curvature[neighbourhood]))
+    # Three finite values (valid nodes): the median is the middle one.
+    curve = sorted(curvature_l[start:start + 3])[1]
     if abs(curve) < 1e-6:
       continue
     curve_ms = max(floor_ms, math.sqrt(lateral_budget / abs(curve)))
