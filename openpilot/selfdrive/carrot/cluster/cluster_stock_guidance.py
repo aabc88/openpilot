@@ -21,6 +21,7 @@ class StockTurn:
     display_type: int = 0
     path_fresh: bool = False
     fork: StockFork | None = None
+    angle_deg: float = 0.  # Signed selected city turn, positive right. Zero means unavailable.
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +155,9 @@ def stock_turn(car_state, *, valid: bool, age: float, path_fresh: bool) -> Stock
     if distance is None or not math.isfinite(distance) or distance <= 0:
         return None
     display_type = getattr(car_state, "vehicleNaviTurnDisplayType", 0) if source == 1 else 0
-    return StockTurn(info, distance, display_type, path_fresh)
+    angle = getattr(car_state, "vehicleNaviTurnAngle", 0.) if source == 2 and info in (1, 2) else 0.
+    signed = angle if info == 2 else -angle
+    return StockTurn(info, distance, display_type, path_fresh, angle_deg=angle if 45. <= signed <= 135. else 0.)
 
 
 @lru_cache(maxsize=64)

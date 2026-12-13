@@ -122,7 +122,8 @@ from cluster_surround_blindspot import SurroundBlindSpotCue
 from cluster_surround_fork import ForkRoad
 from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_system_monitor import SystemStats, SystemStatsSampler
-from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, LaneStrip, draw_surround_hud, stock_route_markings
+from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, LaneStrip, draw_surround_hud
+from cluster_surround_maneuver import ManeuverRoad
 from cluster_vehicle_models import K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
 from cluster_utils import batch_vertex_functions, blink_visible, clamp
 
@@ -1398,6 +1399,7 @@ class ClusterUiRenderer:
         self._scene_cache_key: tuple[object, ...] | None = None
         self._scene_cache: ClusterScene | None = None
         self._fork_road: ForkRoad | None = None
+        self._maneuver_road: ManeuverRoad | None = None
         self._surround_vehicle_poses: dict[tuple[str, int | str], tuple[float, Vec3, float]] = {}
         self._speed_bg_texture = None
         self._traffic_red_texture = None
@@ -2859,6 +2861,14 @@ class ClusterUiRenderer:
         if projection:
             # Animate only the current frame. Never retain a route in the scene cache.
             scene = projection.draw(scene, theme.is_dark)
+        if surround and state.stock_turn is not None and not scene.fork_path:
+            if self._maneuver_road is None:
+                self._maneuver_road = ManeuverRoad()
+            markings = self._maneuver_road.markings(state, scene, theme.is_dark, time.monotonic())
+            if markings:
+                scene = replace(scene, maneuver_path=markings)
+        else:
+            self._maneuver_road = None
         self._profile_add("render_world.build_scene", profile_stage)
         profile_stage = self._profile_start()
         rl.clear_background(rl_color(theme.bg))
@@ -4650,9 +4660,8 @@ class ClusterUiRenderer:
                     lum = int(lum * 0.55 + 70)
                     strip = replace(strip, color=(lum, lum, lum, strip.color[3] if len(strip.color) > 3 else 255))
                 self._draw_strip(strip, transient=surround_theme is not None)
-            if surround_theme is not None and state.stock_turn is not None and not scene.fork_path:
-                for strip in stock_route_markings(state, scene.planned_path, surround_theme.is_dark):
-                    self._draw_strip(strip, transient=True)
+            for strip in scene.maneuver_path:
+                self._draw_strip(strip, transient=True)
             self._profile_add("draw_scene.planned_path", profile_stage)
             profile_stage = self._profile_start()
             if surround_theme is None and not clean_ui_enabled():  # EV6 HUD patch v6

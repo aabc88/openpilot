@@ -348,6 +348,7 @@ class ClusterScene:
     radar_points: tuple[RadarPointMarker, ...]
     vehicles: tuple[VehicleBox, ...]
     fork_path: bool = False
+    maneuver_path: tuple[MeshStrip, ...] = ()
 
 
 def vec3_with_x_offset(vec: Vec3, x_offset_m: float) -> Vec3:
