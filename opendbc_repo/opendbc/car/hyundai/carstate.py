@@ -52,6 +52,7 @@ from opendbc.car.hyundai.navi_bump import RouteBumps
 from opendbc.car.hyundai.navi_profiles import profile_for
 from opendbc.car.hyundai.navi_tbt import NaviTbt
 from opendbc.car.hyundai.navi_turn import NaviTurn
+from opendbc.car.hyundai.navi_lane import NaviLaneEstimator
 from opendbc.car.hyundai.section_average import SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
 from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
@@ -310,6 +311,7 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     self.navi_profile.configure(self)
     self.navi_fork_log = self.navi_fork_atc = False
     self.navi_turn = NaviTurn(self.navi_profile.wrapped)
+    self.navi_lane = NaviLaneEstimator(wrapped=self.navi_profile.wrapped, ev4_trusted=self.canfd_wrapped_navi_full)
     path = self.navi_profile.sparse_bump_path
     self.route_bumps = RouteBumps(path) if path is not None else None
     self.vehicleNaviZoneControlSupported = not self.canfd_wrapped_navi  # Legacy kind-7 profile zones only
@@ -2757,8 +2759,6 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
     ret.standstill = ret.wheelSpeeds.fl <= STANDSTILL_THRESHOLD and ret.wheelSpeeds.rr <= STANDSTILL_THRESHOLD
 
     now = max(cp._last_update_nanos, cp_cam._last_update_nanos)
-    if self.canfd_wrapped_navi_full:
-      ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = ev4_lane_position(cp_cam, now)
     lamp = fresh_values(cp, "BRAKE_LIGHT_412", 0x412, 8, now, 300_000_000)
     brake_light_412 = lamp is not None and lamp["STOP_LAMP"] == 1
     ret.brakeLights = ret.brakePressed or cp.vl["TCS"]["BrakeLight"] == 1 or brake_light_412 or ret.aEgo < -0.5
@@ -2962,6 +2962,16 @@ class CarState(NaviHorizon, NaviTbt, CarStateBase):
       right_lane_info = right_lane_color * 10 + right_lane_type
       ret.leftLaneLine = left_lane_info
       ret.rightLaneLine = right_lane_info
+
+    lane_estimator = getattr(self, "navi_lane", None)
+    if lane_estimator is not None:
+      blinker_dir = 1 if ret.leftBlinker and not ret.rightBlinker else 2 if ret.rightBlinker and not ret.leftBlinker else 0
+      ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = lane_estimator.update(
+        cp, cp_cam, now, blinker_dir=blinker_dir, steering_angle_deg=ret.steeringAngleDeg,
+        v_ego=ret.vEgo, left_lane_line=ret.leftLaneLine, right_lane_line=ret.rightLaneLine,
+      )
+    elif self.canfd_wrapped_navi_full:
+      ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = ev4_lane_position(cp_cam, now)
 
     # Manual Speed Limit Assist is a feature that replaces non-adaptive cruise control on EV CAN FD platforms.
     # It limits the vehicle speed, overridable by pressing the accelerator past a certain point.
