@@ -416,6 +416,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ClampSteerGain", {PERSISTENT, INT, "10"}},
     {"Lead2PreDecelEnable", {PERSISTENT, BOOL, "0"}},
 
+    {"LatAccelMaxLow", {PERSISTENT, INT, "45"}},
+    {"LatAccelMaxHigh", {PERSISTENT, INT, "30"}},
+    {"LatJerkMax", {PERSISTENT, INT, "50"}},
+
     {"LateralTorqueCustom", {PERSISTENT, INT, "0"}},
     {"LateralTorqueAccelFactor", {PERSISTENT, INT, "2500"}},
     {"LateralTorqueFriction", {PERSISTENT, INT, "100"}},

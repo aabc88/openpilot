@@ -120,16 +120,16 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **234 parameters**. The driver-monitoring exception and `NNFF` are search only; the remaining entries appear in these menus:
+The `carrot_settings.json` catalog contains **249 settings** before vehicle-specific filtering.
 
 | Category | Count | Groups |
 |---|---:|---|
 | Driving control | 143 | Startup and auto, Tesla, buttons and presets, steering, speed and deceleration, Stock Navi (vNAVI), cruise and following gap |
-| ATC · Auto Turn | 22 | General ATC, Stock Navi ATC |
-| Vehicle and hardware | 32 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
-| Display | 34 | Information, path, brightness/on-road view, external HUD |
+| ATC · Auto Turn | 23 | General ATC, Stock Navi ATC |
+| Vehicle and hardware | 30 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
+| Display | 35 | Information, path, brightness/on-road view, external HUD |
 | System | 9 | Recording/power, network/map, sound, software |
-| ej | 6 | Minimum-distance clamp, Lead-2 predictive assist |
+| ej | 9 | Minimum-distance clamp, Lead-2 predictive assist, lateral accel limits |
 
 ## ej
 
@@ -156,6 +156,18 @@ When multi-object front/corner radar tracks (`liveTracks`) detect a verified mov
 | Setting | Default | Behavior |
 |---|---|---|
 | Lead-2 braking predictive assist (`Lead2PreDecelEnable`) | Off | Enables gentle acceleration capping and a small `T_FOLLOW` buffer when a confirmed in-lane Lead-2 vehicle brakes sharply. Applies immediately without restarting. |
+
+### ej > Lateral accel limits
+
+These settings limit the curvature request and how rapidly it can change. Each step represents 0.1 in the stated units. Make changes while parked because the next control cycle reads the saved values. Vehicle-specific steering angle and assist authority limits still apply.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| Low-speed lateral accel limit (`LatAccelMaxLow`) | 45 (4.5 m/s²) | Applies at or below 80 km/h. Range 20–60. |
+| High-speed lateral accel limit (`LatAccelMaxHigh`) | 30 (3.0 m/s²) | Applies at or above 120 km/h. Range 20–60. |
+| Lateral jerk limit (`LatJerkMax`) | 50 (5.0 m/s³) | Limits the rate of change of requested lateral acceleration. Range 20–100. |
+
+The controller interpolates between the two acceleration limits from 80 to 120 km/h. At 100 km/h, the defaults give 3.75 m/s² before road roll compensation. Higher limits can allow more abrupt commands. Lower limits can restrict the curvature needed for a turn.
 
 ## ATC · Auto Turn
 
