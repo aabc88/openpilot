@@ -134,7 +134,9 @@ MODEL_LINE_STRIP_GROUP_CACHE_LIMIT = 48
 MODEL_LINE_STRIP_GROUP_CACHE_GRID_M = 0.5
 MODEL_LINE_STRIP_GROUP_CACHE_POINT_GRID_M = 0.05
 MODEL_LINE_STRIP_GROUP_CACHE_COLOR: Color = (0, 0, 0, 0)
-MODEL_LINE_RENDER_POINT_KEY_CACHE_LIMIT = 256
+# Identity caches only help while consecutive frames reuse the same model
+# objects. Holding older snapshots also pins their point arrays and strips.
+MODEL_LINE_RENDER_POINT_KEY_CACHE_LIMIT = 32
 MODEL_LINE_RENDER_POINT_LIMIT = 0
 LANE_OFFSET_STRIP_CACHE_LIMIT = 64
 LANE_OFFSET_STRIP_CACHE_OFFSET_GRID = 0.01
@@ -165,8 +167,8 @@ ROAD_EDGE_BODY_OFFSET_M = 0.055
 ROAD_EDGE_CREST_OFFSET_M = -0.045
 ROAD_EDGE_BACKING_COLOR = LIGHT_CLUSTER_THEME.road_edge_backing
 ROAD_EDGE_MODEL_POINT_LIMIT = 0
-STYLE_MESH_STRIP_GROUP_CACHE_LIMIT = 128
-MERGED_MESH_STRIP_CACHE_LIMIT = 128
+STYLE_MESH_STRIP_GROUP_CACHE_LIMIT = 32
+MERGED_MESH_STRIP_CACHE_LIMIT = 24
 PATH_SHADOW_LAYER_M = 0.024
 PATH_UNCERTAINTY_LAYER_M = PATH_HEIGHT_M + 0.002
 PATH_BODY_LAYER_M = PATH_HEIGHT_M + 0.046
@@ -4042,6 +4044,9 @@ def build_cluster_scene(
                 LANE_MARKING_HEIGHT_M,
             ),
         )
+        if surround:
+            # Surround has no dark backing. Skip its geometry for model and fallback lanes.
+            marking_specs = marking_specs[1:]
         strip_groups: tuple[tuple[MeshStrip, ...], ...] | None = None
         if marking.model_points:
             profile_step = profile_scene_start(profile_add)
@@ -4073,9 +4078,8 @@ def build_cluster_scene(
             if profile_add is not None:
                 lane_offset_ms += (time.perf_counter() - profile_step) * 1000.0
         profile_step = profile_scene_start(profile_add)
-        backing_strips, foreground_strips = strip_groups
-        lane_strips.extend(backing_strips)
-        lane_strips.extend(foreground_strips)
+        for group in strip_groups:
+            lane_strips.extend(group)
         if profile_add is not None:
             lane_collect_ms += (time.perf_counter() - profile_step) * 1000.0
     profile_scene_add_elapsed(profile_add, "scene.build.lane_markings.model", lane_model_ms)

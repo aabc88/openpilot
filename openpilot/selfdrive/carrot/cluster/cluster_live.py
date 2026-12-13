@@ -506,10 +506,12 @@ class OpenpilotLiveSource:
         return replace(
             state,
             onroad=onroad,
+            assist_activity=state.assist_activity if onroad and self._fresh_sensor_time("carControl", now) is not None else None,
             alert=self._live_cluster_alert(state.alert, onroad),
             egpu_active=getattr(self, "_egpu_active", False),
             external_compute_label=getattr(self, '_external_compute_label', ''),
             external_nav_active=external_nav_active,
+            stock_turn=state.stock_turn if onroad and not external_nav_active and self._fresh_sensor_time("carState", now) is not None else None,
             vehicle_navi_available=vehicle_navi_available,
             speed_limit_kph=speed_limit_kph,
             speed_limit_source=speed_limit_source,
@@ -703,7 +705,7 @@ class OpenpilotLiveSource:
         if service == "drivingModelData":
             self.parser._update_driving_model(data)
         elif service == "modelV2":
-            self.parser._update_model_v2(data, event_t)
+            self.parser._update_model_v2(data, event_t, valid=self._service_valid(service))
         elif service == "lateralPlan":
             self.parser._update_lateral_plan(data)
         elif service in ("navInstruction", "navInstructionCarrot"):
@@ -719,7 +721,7 @@ class OpenpilotLiveSource:
         elif service == "selfdriveState":
             self.parser._update_selfdrive_state(data, event_t)
         elif service == "carControl":
-            self.parser._update_car_control(data)
+            self.parser._update_car_control(data, event_t, valid=self._service_valid(service))
         elif service == "deviceState":
             self.parser._update_device_state(data)
         elif service == "roadCameraState":

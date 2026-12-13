@@ -246,6 +246,40 @@ def test_live_lead_start_uses_measurement_and_time_only_onroad(lead_start_source
   assert source._with_live_hud_state(standby_state()).lead_start_sample is None
 
 
+def test_stock_directions_must_not_outlive_car_state_or_the_drive(lead_start_source, monkeypatch) -> None:
+  from cluster_stock_guidance import StockTurn
+  source, data, _, _, _ = lead_start_source
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)
+  turn = StockTurn(2, 22., path_fresh=True)
+  state = replace(standby_state(), stock_turn=turn)
+  assert source._with_live_hud_state(state).stock_turn == turn
+  source.sm.valid["carState"] = False
+  assert source._with_live_hud_state(state).stock_turn is None
+  source.sm.valid["carState"] = True
+  source.sm.logMonoTime["carState"] = 8_000_000_000
+  assert source._with_live_hud_state(state).stock_turn is None
+  source.sm.logMonoTime["carState"] = 9_995_000_000
+  data["deviceState"].started = False
+  assert source._with_live_hud_state(state).stock_turn is None
+
+
+def test_surround_assist_needs_live_controls_and_onroad_state(lead_start_source, monkeypatch) -> None:
+  source, data, _, _, _ = lead_start_source
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)
+  state = replace(standby_state(), assist_activity=(True, False))
+  source.sm.valid["carControl"] = True
+  source.sm.logMonoTime["carControl"] = 9_990_000_000
+  assert source._with_live_hud_state(state).assist_activity == (True, False)
+  source.sm.valid["carControl"] = False
+  assert source._with_live_hud_state(state).assist_activity is None
+  source.sm.valid["carControl"] = True
+  source.sm.logMonoTime["carControl"] = 9_600_000_000
+  assert source._with_live_hud_state(state).assist_activity is None
+  source.sm.logMonoTime["carControl"] = 9_990_000_000
+  data["deviceState"].started = False
+  assert source._with_live_hud_state(state).assist_activity is None
+
+
 def test_live_blindspot_data_validity_requires_fresh_car_state_and_valid_can(lead_start_source, monkeypatch) -> None:
   source, _, car, _, _ = lead_start_source
   monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.0)

@@ -99,6 +99,7 @@ from cluster_models import (
 )
 from cluster_scene import (
     ClusterScene,
+    Color,
     EV6_EGO_HEIGHT_M,
     EV6_EGO_LENGTH_M,
     EV6_EGO_WIDTH_M,
@@ -119,9 +120,9 @@ from cluster_k8_park_style import draw_k8_park_shadow, load_k8_park_shadow_textu
 from cluster_surround_blindspot import SurroundBlindSpotCue
 from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_system_monitor import SystemStats, SystemStatsSampler
-from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, draw_surround_hud
+from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, draw_surround_hud, stock_route_markings
 from cluster_vehicle_models import K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
-from cluster_utils import blink_visible, clamp
+from cluster_utils import batch_vertex_functions, blink_visible, clamp
 
 
 CLUSTER_DIR = Path(__file__).resolve().parent
@@ -426,7 +427,7 @@ SYSTEM_STATS_REFRESH_SECONDS = 1.0
 TEXT_MEASURE_CACHE_LIMIT = 1024
 STROKED_TEXT_TEXTURE_CACHE_LIMIT = 384
 STROKED_TEXT_TEXTURE_PADDING_PX = 2
-TRIANGLE_STRIP_POINT_CACHE_LIMIT = 256
+TRIANGLE_STRIP_POINT_CACHE_LIMIT = 64
 DEBUG_PLOT_MAX_SAMPLES = 360
 DEBUG_PLOT_SAMPLE_SECONDS = 0.05
 DEBUG_PLOT_MARGIN = 18.0
@@ -529,6 +530,9 @@ SURROUND_DARK_THEME = replace(
     lane_marking_border=(44, 44, 47, 0),
     path_body=(68, 131, 188, 146),
 )
+# Keep the existing parking palette. Driving uses cooler asphalt under the side readouts.
+SURROUND_DRIVE_LIGHT_THEME = replace(SURROUND_LIGHT_THEME, bg=(201, 208, 214), road=(155, 164, 171), road_edge=(164, 173, 181))
+SURROUND_DRIVE_DARK_THEME = replace(SURROUND_DARK_THEME, bg=(23, 30, 40), road=(47, 54, 64), road_edge=(70, 79, 89))
 SURROUND_SHADOW_RING = tuple(
     (math.cos(angle * math.tau / 12), math.sin(angle * math.tau / 12))
     for angle in range(12)
@@ -1036,6 +1040,26 @@ def vehicle_source_is_radar_track(source: str) -> bool:
 def world_label_scale(distance_m: float) -> float:
     far_amount = clamp((abs(distance_m) - WORLD_LABEL_NEAR_M) / (WORLD_LABEL_FAR_M - WORLD_LABEL_NEAR_M), 0.0, 1.0)
     return 1.0 - far_amount * (1.0 - WORLD_LABEL_MIN_SCALE)
+
+
+@lru_cache(maxsize=8)
+def _sedan_mesh(width: float, length: float, height: float, body: Color, side: Color, rear: Color,
+                primary: bool, cut_in: bool):
+    """Index the static panels and wheels in car coordinates. No track state or GPU resources."""
+    template = VehicleBox(
+        center=Vec3(0., 0.), right_x=1., right_y=0., forward_x=0., forward_y=1.,
+        width_m=width, length_m=length, height_m=height, primary=primary, cut_in=cut_in,
+        body_color=body, side_color=side, rear_color=rear, top_highlight=body, outline_color=body,
+    )
+    panels, edges = glass_dome_sedan_geometry(template)
+    indices: dict[Vec3, int] = {}
+
+    def index(point: Vec3) -> int:
+        return indices.setdefault(point, len(indices))
+
+    faces = tuple((index(a), index(b), index(c), index(d), color) for a, b, c, d, color in panels)
+    lines = tuple((index(a), index(b)) for a, b in edges)
+    return tuple(indices), faces, lines
 
 
 def vec3(point: Vec3) -> rl.Vector3:
@@ -2813,7 +2837,7 @@ class ClusterUiRenderer:
         theme = self._current_theme()
         surround = self._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
         if surround:
-            theme = SURROUND_DARK_THEME if theme.is_dark else SURROUND_LIGHT_THEME
+            theme = SURROUND_DRIVE_DARK_THEME if theme.is_dark else SURROUND_DRIVE_LIGHT_THEME
         profile_stage = self._profile_start()
         scene = self._scene_for_state(state, self._highlight_lane_lit(state, signal_lights), theme, surround=surround)
         self._profile_add("render_world.build_scene", profile_stage)
@@ -4091,7 +4115,9 @@ class ClusterUiRenderer:
         from openpilot.common.indicator_display import ORIGINS, REASONS, STATES
         fixed = ("좌회전 우회전 앞차 출발 차선 변경 경로 안내 주차 후진 후측방 핸들 가운데 왼쪽 오른쪽 "
                  "후방 카메라와 주변을 함께 확인하세요 이번 주행 거리 시간 평균 자동주행 급가속 급감속 급코너 "
-                 "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 미확인")
+                 "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 미확인 "
+                 "조향 가감속 보조 대기 앞차 거리 차간 단계 설정 좌측 우측 사각지대 "
+                 "분기 직진 유턴 톨게이트 목적지 회전교차로 진입 출구 방향 고속도로 연결로 통과")
         labels = " ".join((fixed, *KOREAN_HUD_LABELS, *ORIGINS.values(), *REASONS.values(), *STATES.values()))
         return tuple(sorted({*range(0x20, 0x0250), *range(0x2000, 0x2070), 0x20A9,
                              *(ord(c) for c in labels)}))
@@ -4585,8 +4611,6 @@ class ClusterUiRenderer:
             self._profile_add("draw_scene.road_edges", profile_stage)
             profile_stage = self._profile_start()
             for strip in scene.lane_markings:
-                if surround_theme is not None and strip.color == surround_theme.lane_marking_border:
-                    continue
                 self._draw_strip(strip)
             self._profile_add("draw_scene.lane_markings", profile_stage)
             profile_stage = self._profile_start()
@@ -4598,6 +4622,9 @@ class ClusterUiRenderer:
                     lum = int(lum * 0.55 + 70)
                     strip = replace(strip, color=(lum, lum, lum, strip.color[3] if len(strip.color) > 3 else 255))
                 self._draw_strip(strip)
+            if surround_theme is not None and state.stock_turn is not None:
+                for strip in stock_route_markings(state, scene.planned_path, surround_theme.is_dark):
+                    self._draw_strip(strip)
             self._profile_add("draw_scene.planned_path", profile_stage)
             profile_stage = self._profile_start()
             if surround_theme is None and not clean_ui_enabled():  # EV6 HUD patch v6
@@ -5141,15 +5168,19 @@ class ClusterUiRenderer:
         if soft:
             rim = tuple(corner(x * half_width * 1.45, y * half_length * 1.18, 0.018)
                         for x, y in SURROUND_SHADOW_RING)
+            vertex, set_color = batch_vertex_functions(rl)
+            opacity = min(110, alpha * 2)
             rl.rl_begin(rl.RL_TRIANGLES)
-            for index, point in enumerate(rim):
-                following = rim[(index + 1) % len(rim)]
-                rl.rl_color4ub(0, 0, 0, min(110, alpha * 2))
-                rl.rl_vertex3f(vehicle.center.x, vehicle.center.y, 0.018)
-                rl.rl_color4ub(0, 0, 0, 0)
-                rl.rl_vertex3f(point.x, point.y, point.z)
-                rl.rl_vertex3f(following.x, following.y, following.z)
-            rl.rl_end()
+            try:
+                for index, point in enumerate(rim):
+                    following = rim[(index + 1) % len(rim)]
+                    set_color(0, 0, 0, opacity)
+                    vertex(vehicle.center.x, vehicle.center.y, 0.018)
+                    set_color(0, 0, 0, 0)
+                    vertex(point.x, point.y, point.z)
+                    vertex(following.x, following.y, following.z)
+            finally:
+                rl.rl_end()
             return
 
         shadow = (
@@ -5405,27 +5436,31 @@ class ClusterUiRenderer:
         )
 
     def _draw_vehicle_sedan(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
-        """글래스 돔 세단: 직사각형 박스 대신 3박스 세단 프리즘을 그린다.
-
-        다른 차량(레이더 트랙)은 이제 AMBER 박스가 아니라 글래스 돔 세단이다.
-        기하는 cluster_scene.glass_dome_sedan_geometry에서 계산하고,
-        여기는 쿼드/외곽선만 그린다. 선두차 하얀 외곽은 그대로 유지한다.
-        """
-        quads, edges = glass_dome_sedan_geometry(vehicle)
+        vertices, faces, edges = _sedan_mesh(
+            vehicle.width_m, vehicle.length_m, vehicle.height_m, vehicle.body_color, vehicle.side_color,
+            vehicle.rear_color, vehicle.primary, vehicle.cut_in,
+        )
+        # Update every pose from the current frame, transforming each shared vertex just once.
+        cx, cy = vehicle.center.x, vehicle.center.y
+        rx, ry, fx, fy = vehicle.right_x, vehicle.right_y, vehicle.forward_x, vehicle.forward_y
+        points = [(cx + rx * p.x + fx * p.y, cy + ry * p.x + fy * p.y, p.z) for p in vertices]
         self._draw_vehicle_shadow(vehicle, soft=surround)
-        # One rlgl batch per sedan, including wheel faces. RL_QUADS uses the
-        # same two triangles as _draw_quad while sharing vertices and color.
+        # The arguments are already scalars. Avoid PyRay's generic argument conversion per vertex.
+        vertex, set_color = batch_vertex_functions(rl)
         rl.rl_begin(rl.RL_QUADS)
         try:
-            for p0, p1, p2, p3, color in quads:
-                rl.rl_color4ub(*color)
-                for vertex in (p0, p1, p2, p3):
-                    rl.rl_vertex3f(vertex.x, vertex.y, vertex.z)
+            for a, b, c, d, color in faces:
+                set_color(*color)
+                vertex(*points[a])
+                vertex(*points[b])
+                vertex(*points[c])
+                vertex(*points[d])
         finally:
             rl.rl_end()
-        outline = rl_color(vehicle.outline_color)
-        for start, end in edges:
-            rl.draw_line_3d(vec3(start), vec3(end), outline)
+        if edges:
+            outline = rl_color(vehicle.outline_color)
+            for start, end in edges:
+                rl.draw_line_3d(rl.Vector3(*points[start]), rl.Vector3(*points[end]), outline)
         if vehicle.cut_in or (vehicle.primary and not surround):
             half_width = vehicle.width_m * 0.5
             half_length = vehicle.length_m * 0.5

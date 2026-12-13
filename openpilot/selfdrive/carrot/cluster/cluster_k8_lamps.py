@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import pyray as rl
 
 from cluster_scene import Vec3, VehicleBox
+from cluster_utils import batch_vertex_functions
 
 if TYPE_CHECKING:
     from cluster_renderer import ClusterUiRenderer
@@ -68,25 +69,42 @@ def _draw_ground_glow(vehicle: VehicleBox, z: float, center: tuple[float, float]
                       radii: tuple[float, float], color: tuple[int, int, int], alpha: int) -> None:
     center_x, center_y = center
     radius_x, radius_y = radii
+    vertex, set_color = batch_vertex_functions(rl)
 
-    def vertex(direction: tuple[float, float], radius: float, opacity: float) -> None:
-        x = center_x + direction[0] * radius * radius_x
-        y = center_y + direction[1] * radius * radius_y
-        rl.rl_color4ub(*color, round(alpha * opacity))
-        rl.rl_vertex3f(vehicle.center.x + vehicle.right_x * x + vehicle.forward_x * y,
-                       vehicle.center.y + vehicle.right_y * x + vehicle.forward_y * y, z)
+    def ring(radius: float):
+        # Adjacent triangles and the next band share these coordinates.
+        points = []
+        for dx, dy in _GROUND_GLOW_RIM:
+            x = center_x + dx * radius * radius_x
+            y = center_y + dy * radius * radius_y
+            points.append((vehicle.center.x + vehicle.right_x * x + vehicle.forward_x * y,
+                           vehicle.center.y + vehicle.right_y * x + vehicle.forward_y * y, z))
+        return points
 
+    inner = [(vehicle.center.x + vehicle.right_x * center_x + vehicle.forward_x * center_y,
+              vehicle.center.y + vehicle.right_y * center_x + vehicle.forward_y * center_y, z)] * len(_GROUND_GLOW_RIM)
+    inner_color = (*color, alpha)
     rl.rl_begin(rl.RL_TRIANGLES)
-    for (inner, inner_alpha), (outer, outer_alpha) in zip(_GROUND_GLOW_FALLOFF, _GROUND_GLOW_FALLOFF[1:]):
-        for current, following in zip(_GROUND_GLOW_RIM, _GROUND_GLOW_RIM[1:]):
-            vertex(current, inner, inner_alpha)
-            vertex(current, outer, outer_alpha)
-            vertex(following, outer, outer_alpha)
-            if inner:
-                vertex(current, inner, inner_alpha)
-                vertex(following, outer, outer_alpha)
-                vertex(following, inner, inner_alpha)
-    rl.rl_end()
+    try:
+        for band, (radius, opacity) in enumerate(_GROUND_GLOW_FALLOFF[1:]):
+            outer = ring(radius)
+            outer_color = (*color, round(alpha * opacity))
+            for i in range(len(outer) - 1):
+                set_color(*inner_color)
+                vertex(*inner[i])
+                set_color(*outer_color)
+                vertex(*outer[i])
+                vertex(*outer[i + 1])
+                if band:
+                    set_color(*inner_color)
+                    vertex(*inner[i])
+                    set_color(*outer_color)
+                    vertex(*outer[i + 1])
+                    set_color(*inner_color)
+                    vertex(*inner[i + 1])
+            inner, inner_color = outer, outer_color
+    finally:
+        rl.rl_end()
 
 
 def draw_k8_ground_lights(vehicle: VehicleBox, levels: tuple[int, int, bool], road_z: float) -> None:

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from cluster_config import DEFAULT_LANE_WIDTH_M, WHITE
+from cluster_stock_guidance import StockTurn
 
 CruiseDisplayState = Literal["off", "paused", "engaged"]
 GitBranchStatusState = Literal["ok", "pull", "missing", "unknown"]
@@ -531,6 +532,8 @@ class ClusterUiState:
     rear_lamps: tuple[bool, bool, bool] | None = None
     lead_start_sample: LeadStartSample | None = None
     blindspot_data_valid: bool = True
+    assist_activity: tuple[bool, bool] | None = None  # fresh carControl (latActive, longActive)
+    stock_turn: StockTurn | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,6 +15,7 @@ import threading
 import traceback
 import numpy as np
 from bisect import bisect_right
+from collections import deque
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
@@ -51,6 +52,7 @@ from cluster_models import (
     TripReportState,
     radar_position_is_zero,
 )
+from cluster_stock_guidance import StockTurn, stock_turn
 from cluster_trip_report import TripReportTracker
 from cluster_utils import clamp, smoothstep
 from openpilot.selfdrive.controls.lib.cutin_helpers import (
@@ -618,6 +620,8 @@ class RouteReplayFrame:
     car_fingerprint: str = ""
     reverse_kinematics: tuple[float, float] | None = None  # measured configuration: wheelbase in metres, steering ratio
     rear_lamps: tuple[bool, bool, bool] | None = None
+    assist_activity: tuple[bool, bool] | None = None  # fresh carControl (latActive, longActive)
+    stock_turn: StockTurn | None = None
 
 
 @dataclass
@@ -1502,6 +1506,9 @@ class RouteLogParser:
         self.cruise_kph: int | None = None
         self.cruise_gap: int | None = None
         self.lfa_active: bool | None = None
+        # Logs interleave services out of timestamp order. Retain a short, bounded
+        # history so a newer carControl cannot leak into an earlier carState.
+        self._assist_samples: deque[tuple[float, tuple[bool, bool] | None]] = deque(maxlen=32)
         self.active_lane_line: bool | None = None
         self.selfdrive_enabled: bool | None = None
         self.controls_enabled: bool | None = None
@@ -1535,6 +1542,7 @@ class RouteLogParser:
         self.model_road_edges: tuple[tuple[ModelPathPoint, ...], ...] = ()
         self.model_path: tuple[ModelPathPoint, ...] = ()
         self.model_path_source = "none"
+        self._stock_path_t = -math.inf
         self.model_detections: tuple[DetectedVehicle, ...] = ()
         self.model_detection_t = -999.0
         self.planned_speed_kph: float | None = None
@@ -1661,7 +1669,7 @@ class RouteLogParser:
             elif event_type == "drivingModelData":
                 self._update_driving_model(event.drivingModelData)
             elif event_type == "modelV2":
-                self._update_model_v2(event.modelV2, event_t)
+                self._update_model_v2(event.modelV2, event_t, valid=event.valid)
             elif event_type == "lateralPlan":
                 self._update_lateral_plan(event.lateralPlan)
             elif event_type in ("navInstructionCarrot", "navInstruction"):
@@ -1676,7 +1684,7 @@ class RouteLogParser:
             elif event_type == "selfdriveState":
                 self._update_selfdrive_state(event.selfdriveState, event_t)
             elif event_type == "carControl":
-                self._update_car_control(event.carControl)
+                self._update_car_control(event.carControl, event_t, valid=event.valid)
             elif event_type == "deviceState":
                 self._update_device_state(event.deviceState)
             elif event_type == "roadCameraState":
@@ -1719,6 +1727,7 @@ class RouteLogParser:
         self.cruise_kph = self._cruise_kph_from_car_state(car_state)
         cruise_display_state = self._cruise_display_state_from_car_state(car_state, self.cruise_kph)
         gear_text = self._gear_text_from_car_state(car_state)
+        hud_t = event_t if display_time is None else display_time
         car_cruise_gap = self._cruise_gap_from_car_state(car_state)
         if car_cruise_gap is not None:
             self.cruise_gap = car_cruise_gap
@@ -1842,6 +1851,9 @@ class RouteLogParser:
             left_signal=left_signal,
             right_signal=right_signal,
             rear_lamps=rear_lamps,
+            stock_turn=stock_turn(car_state, valid=car_state_valid, age=hud_t - event_t,
+                                  path_fresh=0.0 <= hud_t - self._stock_path_t <= .25),
+            assist_activity=self._assist_at(event_t, display_time) if car_state_valid and safe_get(car_state, "canValid", False) else None,
             left_blindspot=left_blindspot,
             right_blindspot=right_blindspot,
             lane_width_m=lane_values["width"],
@@ -1979,7 +1991,7 @@ class RouteLogParser:
         if meta is not None and not self.model_lane_change_seen:
             self._update_lane_change_meta(meta, "drivingModelData")
 
-    def _update_model_v2(self, model: Any, event_t: float) -> None:
+    def _update_model_v2(self, model: Any, event_t: float, *, valid: bool = True) -> None:
         frame_age = safe_optional_int(model, "frameAge")
         self.frame_age = frame_age if frame_age is not None else self.frame_age
         frame_drop_perc = safe_optional_float(model, "frameDropPerc")
@@ -2028,6 +2040,7 @@ class RouteLogParser:
             self.right_road_edge_confidence = road_edge_confidence_from_std(finite_float(road_edge_stds[1]))
 
         model_path = model_path_points_from_model_v2(model)
+        self._stock_path_t = event_t if valid and model_path else -math.inf
         if model_path:
             self.model_path = model_path
             self.model_path_source = "modelV2.position"
@@ -2241,10 +2254,22 @@ class RouteLogParser:
         if cruise_gap is not None:
             self.cruise_gap = cruise_gap
 
-    def _update_car_control(self, car_control: Any) -> None:
+    def _assist_at(self, event_t: float, display_time: float | None) -> tuple[bool, bool] | None:
+        now = event_t if display_time is None else display_time
+        if 0.0 <= now - event_t <= 0.30:
+            for stamp, activity in reversed(self._assist_samples):
+                if stamp <= now:
+                    return activity if now - stamp <= 0.30 else None
+        return None
+
+    def _update_car_control(self, car_control: Any, event_t: float | None = None, *, valid: bool = True) -> None:
         lat_active = safe_get(car_control, "latActive", None)
         if lat_active is not None:
             self.lfa_active = bool(lat_active)
+        long_active = safe_get(car_control, "longActive")
+        if event_t is not None:
+            activity = (bool(lat_active), bool(long_active)) if valid and lat_active is not None and long_active is not None else None
+            self._assist_samples.append((event_t, activity))
 
     def _update_device_state(self, device_state: Any) -> None:
         device_type = safe_get(device_state, "deviceType", None)
@@ -3862,6 +3887,8 @@ def frame_to_state(frame: RouteReplayFrame) -> ClusterUiState:
         left_signal=frame.left_signal,
         right_signal=frame.right_signal,
         rear_lamps=frame.rear_lamps,
+        stock_turn=frame.stock_turn,
+        assist_activity=frame.assist_activity,
         left_blindspot=frame.left_blindspot,
         right_blindspot=frame.right_blindspot,
         lane_change=frame.lane_change,
@@ -4075,6 +4102,8 @@ def blend_frames(left: RouteReplayFrame, right: RouteReplayFrame, amount: float)
         left_signal=discrete.left_signal,
         right_signal=discrete.right_signal,
         rear_lamps=right.rear_lamps if amount >= 1.0 else left.rear_lamps,
+        stock_turn=right.stock_turn if amount >= 1.0 else left.stock_turn,
+        assist_activity=right.assist_activity if amount >= 1.0 else left.assist_activity,
         left_blindspot=discrete.left_blindspot,
         right_blindspot=discrete.right_blindspot,
         lane_width_m=lerp(left.lane_width_m, right.lane_width_m),

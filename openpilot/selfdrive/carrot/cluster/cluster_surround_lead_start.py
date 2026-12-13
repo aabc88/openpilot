@@ -155,7 +155,7 @@ def draw_lead_start_badge(renderer: ClusterUiRenderer, age_s: float) -> None:
     font_size = 25.0
     width = renderer._measure_text(label, font_size)[0] + 63.0
     x = DESIGN_WIDTH - 64.0 - width
-    y = 254.0 + 7.0 * (1.0 - smoothstep(age_s / 0.25))
+    y = 94.0 + 7.0 * (1.0 - smoothstep(age_s / 0.25))
     dark = renderer._current_theme().is_dark
     fill = (30, 53, 52) if dark else (221, 238, 231)
     edge = (112, 216, 196) if dark else (61, 114, 104)
