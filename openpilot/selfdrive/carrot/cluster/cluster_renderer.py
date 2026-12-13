@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -118,6 +119,7 @@ from cluster_scene import (
 from cluster_k8_lamps import K8RearLampAnimation, draw_k8_ground_lights, draw_k8_rear_lamps
 from cluster_k8_park_style import draw_k8_park_shadow, load_k8_park_shadow_texture
 from cluster_surround_blindspot import SurroundBlindSpotCue
+from cluster_surround_fork import ForkRoad
 from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, LaneStrip, draw_surround_hud, stock_route_markings
@@ -1395,6 +1397,7 @@ class ClusterUiRenderer:
         self._vehicle_shaders: list[tuple[object, int]] = []
         self._scene_cache_key: tuple[object, ...] | None = None
         self._scene_cache: ClusterScene | None = None
+        self._fork_road: ForkRoad | None = None
         self._surround_vehicle_poses: dict[tuple[str, int | str], tuple[float, Vec3, float]] = {}
         self._speed_bg_texture = None
         self._traffic_red_texture = None
@@ -1437,6 +1440,8 @@ class ClusterUiRenderer:
             tuple[int, int],
             tuple[tuple[Vec3, ...], tuple[Vec3, ...], object, int],
         ] = OrderedDict()
+        self._surround_path_points = None
+        self._surround_path_capacity = 0
         self._camera_overlay_strip_points = None
         self._camera_overlay_strip_point_capacity = 0
         self._camera_overlay_strip_pair_visibility = bytearray()
@@ -2842,7 +2847,18 @@ class ClusterUiRenderer:
         if surround:
             theme = SURROUND_DRIVE_DARK_THEME if theme.is_dark else SURROUND_DRIVE_LIGHT_THEME
         profile_stage = self._profile_start()
-        scene = self._scene_for_state(state, self._highlight_lane_lit(state, signal_lights), theme, surround=surround)
+        projection = None
+        if surround and state.stock_turn is not None and state.stock_turn.fork is not None:
+            if self._fork_road is None:
+                self._fork_road = ForkRoad()
+            projection = self._fork_road.update(state, time.monotonic())
+        else:
+            self._fork_road = None
+        scene_state = projection.approach(state) if projection else state
+        scene = self._scene_for_state(scene_state, self._highlight_lane_lit(state, signal_lights), theme, surround=surround)
+        if projection:
+            # Animate only the current frame. Never retain a route in the scene cache.
+            scene = projection.draw(scene, theme.is_dark)
         self._profile_add("render_world.build_scene", profile_stage)
         profile_stage = self._profile_start()
         rl.clear_background(rl_color(theme.bg))
@@ -4120,7 +4136,7 @@ class ClusterUiRenderer:
                  "후방 카메라와 주변을 함께 확인하세요 이번 주행 거리 시간 평균 자동주행 급가속 급감속 급코너 "
                  "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 미확인 현재 차로 추정 총 "
                  "조향 가감속 보조 대기 앞차 거리 차간 단계 설정 좌측 우측 사각지대 "
-                 "분기 직진 유턴 톨게이트 목적지 회전교차로 진입 출구 방향 고속도로 연결로 통과")
+                 "순정 내비 분기 직진 유턴 톨게이트 목적지 회전교차로 진입 출구 방향 고속도로 연결로 통과")
         labels = " ".join((fixed, *KOREAN_HUD_LABELS, *ORIGINS.values(), *REASONS.values(), *STATES.values()))
         return tuple(sorted({*range(0x20, 0x0250), *range(0x2000, 0x2070), 0x20A9,
                              *(ord(c) for c in labels)}))
@@ -4448,10 +4464,12 @@ class ClusterUiRenderer:
         vertices: list[tuple[float, float, float]] = []
         normals: list[tuple[float, float, float]] = []
         texcoords: list[tuple[float, float]] = []
-        mesh_vertices: list[float] = []
-        mesh_normals: list[float] = []
-        mesh_colors: list[int] = []
-        mesh_texcoords: list[float] = []
+        # Stream faces into packed buffers so the OBJ text and boxed copies of
+        # every triangle need not coexist with the final Raylib mesh.
+        mesh_vertices = array("f")
+        mesh_normals = array("f")
+        mesh_colors = bytearray()
+        mesh_texcoords = array("f")
         material_color = DEFAULT_VEHICLE_MATERIAL_COLOR
 
         def resolve_index(index_text: str, count: int) -> int:
@@ -4487,39 +4505,47 @@ class ClusterUiRenderer:
                 return 0.0, 0.0, 1.0
             return nx / length, ny / length, nz / length
 
-        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            parts = raw.split()
-            if not parts or parts[0].startswith("#"):
-                continue
-            tag = parts[0]
-            if tag == "v" and len(parts) >= 4:
-                vertices.append((float(parts[1]), float(parts[2]), float(parts[3])))
-            elif tag == "vn" and len(parts) >= 4:
-                normals.append((float(parts[1]), float(parts[2]), float(parts[3])))
-            elif use_texcoords and tag == "vt" and len(parts) >= 3:
-                texcoords.append((float(parts[1]), 1.0 - float(parts[2])))
-            elif tag == "usemtl" and len(parts) >= 2:
-                material_color = (vehicle_material_color(parts[1]) if park_materials
-                                  else VEHICLE_MATERIAL_COLORS.get(parts[1], DEFAULT_VEHICLE_MATERIAL_COLOR))
-            elif tag == "f" and len(parts) >= 4:
-                face = [parse_face_token(token) for token in parts[1:]]
-                for index in range(1, len(face) - 1):
-                    triangle = (face[0], face[index], face[index + 1])
-                    points = tuple(vertices[vertex_index] for vertex_index, _, _ in triangle)
-                    fallback_normal = face_normal(points)
-                    for vertex_index, normal_index, texcoord_index in triangle:
-                        vertex = vertices[vertex_index]
-                        normal = normals[normal_index] if normal_index is not None else fallback_normal
-                        mesh_vertices.extend(vertex)
-                        mesh_normals.extend(normal)
-                        mesh_colors.extend(material_color)
-                        if texcoord_index is not None:
-                            mesh_texcoords.extend(texcoords[texcoord_index])
+        with path.open(encoding="utf-8", errors="ignore") as model_file:
+            for raw in model_file:
+                parts = raw.split()
+                if not parts or parts[0].startswith("#"):
+                    continue
+                tag = parts[0]
+                if tag == "v" and len(parts) >= 4:
+                    vertices.append((float(parts[1]), float(parts[2]), float(parts[3])))
+                elif tag == "vn" and len(parts) >= 4:
+                    normals.append((float(parts[1]), float(parts[2]), float(parts[3])))
+                elif use_texcoords and tag == "vt" and len(parts) >= 3:
+                    texcoords.append((float(parts[1]), 1.0 - float(parts[2])))
+                elif tag == "usemtl" and len(parts) >= 2:
+                    material_color = (vehicle_material_color(parts[1]) if park_materials
+                                      else VEHICLE_MATERIAL_COLORS.get(parts[1], DEFAULT_VEHICLE_MATERIAL_COLOR))
+                elif tag == "f" and len(parts) >= 4:
+                    face = [parse_face_token(token) for token in parts[1:]]
+                    for index in range(1, len(face) - 1):
+                        triangle = (face[0], face[index], face[index + 1])
+                        fallback_normal = None
+                        for vertex_index, normal_index, texcoord_index in triangle:
+                            vertex = vertices[vertex_index]
+                            if normal_index is not None:
+                                normal = normals[normal_index]
+                            else:
+                                if fallback_normal is None:
+                                    fallback_normal = face_normal(tuple(vertices[i] for i, _, _ in triangle))
+                                normal = fallback_normal
+                            mesh_vertices.extend(vertex)
+                            mesh_normals.extend(normal)
+                            mesh_colors.extend(material_color)
+                            if texcoord_index is not None:
+                                mesh_texcoords.extend(texcoords[texcoord_index])
 
         vertex_count = len(mesh_vertices) // 3
         if vertex_count < 3 or vertex_count % 3 != 0:
             raise RuntimeError(f"invalid vehicle mesh vertex count: {vertex_count}")
 
+        vertices.clear()
+        normals.clear()
+        texcoords.clear()
         mesh = rl.Mesh()
         mesh.vertexCount = vertex_count
         mesh.triangleCount = vertex_count // 3
@@ -4530,14 +4556,13 @@ class ClusterUiRenderer:
             mesh.texcoords = self._alloc_float_array(mesh_texcoords)
         return mesh
 
-    def _alloc_float_array(self, values: list[float]):
-        raw = np.asarray(values, dtype=np.float32).tobytes()
+    def _alloc_float_array(self, values: array):
+        raw = memoryview(values).cast("B")
         data = rl.ffi.cast("float *", rl.mem_alloc(len(raw)))
         rl.ffi.memmove(data, raw, len(raw))
         return data
 
-    def _alloc_uchar_array(self, values: list[int]):
-        raw = np.asarray(values, dtype=np.uint8).tobytes()
+    def _alloc_uchar_array(self, raw: bytearray):
         data = rl.ffi.cast("unsigned char *", rl.mem_alloc(len(raw)))
         rl.ffi.memmove(data, raw, len(raw))
         return data
@@ -4617,17 +4642,17 @@ class ClusterUiRenderer:
                 self._draw_strip(strip)
             self._profile_add("draw_scene.lane_markings", profile_stage)
             profile_stage = self._profile_start()
-            path_grey = clean_ui_enabled() and state.lfa_active is False  # EV6 HUD patch v6
+            path_grey = not scene.fork_path and clean_ui_enabled() and state.lfa_active is False
             for strip in scene.planned_path:
                 if path_grey:
                     r, g, b = strip.color[:3]
                     lum = int(0.30 * r + 0.59 * g + 0.11 * b)
                     lum = int(lum * 0.55 + 70)
                     strip = replace(strip, color=(lum, lum, lum, strip.color[3] if len(strip.color) > 3 else 255))
-                self._draw_strip(strip)
-            if surround_theme is not None and state.stock_turn is not None:
+                self._draw_strip(strip, transient=surround_theme is not None)
+            if surround_theme is not None and state.stock_turn is not None and not scene.fork_path:
                 for strip in stock_route_markings(state, scene.planned_path, surround_theme.is_dark):
-                    self._draw_strip(strip)
+                    self._draw_strip(strip, transient=True)
             self._profile_add("draw_scene.planned_path", profile_stage)
             profile_stage = self._profile_start()
             if surround_theme is None and not clean_ui_enabled():  # EV6 HUD patch v6
@@ -4886,7 +4911,7 @@ class ClusterUiRenderer:
             anchor="center",
         )
 
-    def _draw_strip(self, strip: MeshStrip) -> None:
+    def _draw_strip(self, strip: MeshStrip, *, transient: bool = False) -> None:
         count = min(len(strip.left), len(strip.right))
         if count < 2:
             return
@@ -4895,7 +4920,18 @@ class ClusterUiRenderer:
         x_offset_m = strip.x_offset_m
 
         if hasattr(rl, "draw_triangle_strip_3d"):
-            points, point_count = self._triangle_strip_points_for(strip, count)
+            if transient:
+                # The path is rebuilt from the latest measurements. Raylib consumes
+                # these vertices during this call, so keep just one staging buffer.
+                point_count = count * 2
+                if self._surround_path_capacity < point_count:
+                    capacity = max(64, 1 << (point_count - 1).bit_length())
+                    self._surround_path_points = rl.ffi.new("struct Vector3[]", capacity)
+                    self._surround_path_capacity = capacity
+                points = self._surround_path_points
+                self._write_strip_points(points, strip, count)
+            else:
+                points, point_count = self._triangle_strip_points_for(strip, count)
             point_ptr = rl.ffi.cast("struct Vector3 *", points)
             if x_offset_m != 0.0:
                 rl.rl_push_matrix()
@@ -4931,6 +4967,19 @@ class ClusterUiRenderer:
 
         point_count = count * 2
         points = rl.ffi.new("struct Vector3[]", point_count)
+        self._write_strip_points(points, strip, count)
+        self._triangle_strip_point_cache[key] = (
+            strip.left,
+            strip.right,
+            points,
+            point_count,
+        )
+        while len(self._triangle_strip_point_cache) > TRIANGLE_STRIP_POINT_CACHE_LIMIT:
+            self._triangle_strip_point_cache.popitem(last=False)
+        return points, point_count
+
+    @staticmethod
+    def _write_strip_points(points, strip: MeshStrip, count: int) -> None:
         for index in range(count):
             left = strip.left[index]
             right = strip.right[index]
@@ -4942,16 +4991,6 @@ class ClusterUiRenderer:
             points[index * 2 + 1].x = right.x
             points[index * 2 + 1].y = right.y
             points[index * 2 + 1].z = right.z
-
-        self._triangle_strip_point_cache[key] = (
-            strip.left,
-            strip.right,
-            points,
-            point_count,
-        )
-        while len(self._triangle_strip_point_cache) > TRIANGLE_STRIP_POINT_CACHE_LIMIT:
-            self._triangle_strip_point_cache.popitem(last=False)
-        return points, point_count
 
     def _draw_vehicle(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
         if surround and vehicle.source and vehicle.object_kind in SURROUND_OBJECT_SIZES:

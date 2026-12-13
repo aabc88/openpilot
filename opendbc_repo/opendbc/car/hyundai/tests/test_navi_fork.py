@@ -264,6 +264,64 @@ def test_fork_settings_are_independent_and_do_not_promote_shadow_cache(monkeypat
     enabled.difference_update(("VehicleNaviForkAtc", "VehicleNaviRouteDrive"))
 
 
+def test_screen_8_observation_does_not_enable_atc_or_prime_it(monkeypatch):
+  for car in (CAR.KIA_K8_HEV_1ST_GEN, CAR.KIA_K8_HEV_PE):
+    state, _ = _make_real_canfd_navi(monkeypatch, car)
+    state.op_params.get_int.side_effect = lambda key: 8 if key == "ClusterHudScreenMode" else 0
+    state._read_vehicle_navi_curve_params()
+    assert state.navi_fork_display == (car == CAR.KIA_K8_HEV_PE)
+    assert not state.navi_fork_atc
+    if state.navi_fork_display:
+      original = state.navi_fork
+      step(original, fork())
+      state.op_params.get_bool.side_effect = {"VehicleNaviForkAtc", "VehicleNaviRouteDrive"}.__contains__
+      state._read_vehicle_navi_curve_params()
+      assert state.navi_fork is not original and not state.navi_fork.points
+
+
+def display_curves(offset=60):
+  return [frame(address, (offset + delta) | (path << 13) | (30 << 23) | (value << 33) | (1 << 53))
+          for address, path, value in ((P.curve, P.path, 411), (P.alt_curve, P.alt_path, 611)) for delta in (0, 40)]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_display_pair_serialized_without_changing_control(monkeypatch, reverse):
+  ci = CarInterface.__new__(CarInterface)
+  ci.can_parsers = {Bus.pt: SimpleNamespace(bus=0)}
+  ci.CS = SimpleNamespace(navi_fork=ForkObserver(P), navi_fork_atc=False, navi_fork_log=False, navi_fork_display=True,
+                          navi_turn=SimpleNamespace(explicit_tbt_seen=False), totalDistance=0.)
+  def receive(_, packets):
+    return structs.CarState(canValid=True, gearShifter="drive", vEgo=18., vehicleNaviTurnSource=2, vehicleNaviTurnInfo=-1,
+                            vehicleNaviCurveRouteState=3, speedBumpDistance=44.)
+  monkeypatch.setattr(CarInterfaceBase, "update", receive)
+  first = ci.update([(SEC, live() + fork(60, reverse) + display_curves())])
+  assert not first._has("stockDisplayFork")
+  ci.CS.totalDistance = 12.
+  ret = ci.update([(2 * SEC, live() + [frame(P.segment, 2**64-1)])])
+  with structs.CarState.from_bytes(ret.to_bytes()) as cs:
+    branch = cs.stockDisplayFork
+    assert branch.distanceM == 48. and (branch.selectedDeg < branch.otherDeg) == reverse
+    assert list(branch.selectedCurve) == [263] * 10 and list(branch.otherCurve) == [-263] * 10
+    assert (cs.vehicleNaviTurnSource, cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDistance) == (2, -1, 0.)
+    assert cs.speedBumpDistance == 44.
+  ci.CS.navi_turn.explicit_tbt_seen = True
+  assert not ci.update([(3 * SEC, live())])._has("stockDisplayFork")
+  ci.CS.navi_turn.explicit_tbt_seen = False
+  assert not ci.update([(4 * SEC, live() + [frame(P.segment, (P.path << 13) | (2 << 22))])])._has("stockDisplayFork")
+  assert not ci.update([(5 * SEC, live())])._has("stockDisplayFork")
+
+
+def test_no_display_geometry_from_one_curve_or_from_a_previous_route():
+  obs = ForkObserver(P)
+  curves = display_curves()
+  step(obs, fork(60) + curves[:2])
+  assert obs.display_curves(step(obs, [], 2 * SEC)) is None
+  assert obs.display_curves(step(obs, curves[2:], 3 * SEC)) is not None
+  step(obs, [], 4 * SEC, valid=False)
+  step(obs, fork(60), 5 * SEC)
+  assert obs.display_curves(step(obs, [], 6 * SEC)) is None
+
+
 def test_fork_atc_no_late_or_ambiguous_guidance():
   obs = ForkObserver(P)
   assert not step(obs, fork()).atc_eligible

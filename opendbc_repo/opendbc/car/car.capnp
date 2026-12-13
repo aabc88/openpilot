@@ -333,6 +333,15 @@ struct CarState {
   speedBumpRouteManaged @148 :Bool; # receiver owns distance continuity, zero cancels immediately
 
   stockMapLaneCount @149 :UInt8; # display-only fresh map count, independent of lane position; 0 unknown
+  stockDisplayFork @150 :StockDisplayFork; # optional schematic for the cluster, never a driving instruction
+
+  struct StockDisplayFork {
+    distanceM @0 :Float32;
+    selectedDeg @1 :Float32; # relative heading, positive right
+    otherDeg @2 :Float32;
+    selectedCurve @3 :List(Int16); # signed curvature (+right), 1e-5/m at 0,10,...,90 m from split
+    otherCurve @4 :List(Int16);
+  }
 
   struct RearLamps {
     available @0 :Bool;

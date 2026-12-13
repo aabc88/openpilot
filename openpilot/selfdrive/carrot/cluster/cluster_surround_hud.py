@@ -159,7 +159,7 @@ def _draw_stock_arrow(renderer: ClusterUiRenderer, turn: StockTurn, cx: float, c
 def stock_route_markings(state: ClusterUiState, path: tuple[MeshStrip, ...], dark: bool) -> tuple[MeshStrip, ...]:
     """Accent a matching bend on the displayed model ribbon. Never infer a destination lane."""
     turn = state.stock_turn
-    if (turn is None or state.external_nav_active or not turn.path_fresh or turn.info not in (1, 2, 3, 4)
+    if (turn is None or turn.fork is not None or state.external_nav_active or not turn.path_fresh or turn.info not in (1, 2, 3, 4)
             or not 0 < turn.distance_m <= 45 or state.lane_change_phase != "idle" or not path):
         return ()
     side = -1 if turn.info in (1, 3) else 1
@@ -225,12 +225,43 @@ def stock_route_markings(state: ClusterUiState, path: tuple[MeshStrip, ...], dar
     return (replace(strip, left=(*strip.left[:-1], centers[-1]), right=(*strip.right[:-1], centers[-1])), *arrows)
 
 
+def turn_distance_parts(distance_m: float, is_metric: bool) -> tuple[str, str]:
+    """Round only the mode 8 guidance readout. Keep the actual turn position in metres."""
+    if not is_metric:
+        number, unit = format_navi_distance(max(1.0, distance_m), False).split()
+        return number, unit
+    step = 5 if distance_m < 30 else 50 if distance_m < 500 else 100
+    metres = max(1, math.floor(distance_m / step + 0.5)) * step
+    if distance_m >= 1000:
+        return f"{metres / 1000:.1f}", "km"
+    return str(metres), "m"
+
+
 def _draw_stock_turn(renderer: ClusterUiRenderer, turn: StockTurn, dark: bool, text) -> None:
     korean = renderer.language == CLUSTER_LANGUAGE_KO
     ink = (89, 229, 204) if dark else (0, 89, 81)
     cx = 505
+    distance, unit = turn_distance_parts(turn.distance_m, renderer.is_metric)
+    if turn.fork is not None:
+        muted = (130, 150, 166) if dark else (91, 109, 124)
+        renderer._draw_text("순정 내비" if korean else "Navigation", cx, 36, 22, muted, anchor="center")
+        for angle, width, color in ((turn.fork.other_deg, 7, muted), (turn.fork.selected_deg, 12, ink)):
+            dx = math.copysign(29 + min(abs(angle) * 2.75, 44), angle)
+            prev = rl.Vector2(cx, 169)
+            for j in range(11):
+                t = j / 10.
+                end = rl.Vector2(cx + dx * t * t * (1.5 - .5 * t), 141 - 75 * t)
+                renderer._draw_navi_round_line(prev, end, width, color)
+                prev = end
+            for sign in (-1, 1):
+                heading = math.atan2(dx * 1.5, 75.) + sign * .77
+                tip = rl.Vector2(cx + dx - 23 * math.sin(heading), 66 + 23 * math.cos(heading))
+                renderer._draw_navi_round_line(prev, tip, width, color)
+        renderer._draw_text(f"{distance} {unit}", cx, 220, 47, text, anchor="center")
+        label = ("왼쪽 분기" if turn.info == 3 else "오른쪽 분기") if korean else ("Keep left" if turn.info == 3 else "Keep right")
+        renderer._draw_text(label, cx, 270, 29, ink, anchor="center")
+        return
     _draw_stock_arrow(renderer, turn, cx, 130, ink)
-    distance, unit = format_navi_distance(max(1.0, turn.distance_m), renderer.is_metric).split()
     size = 53 if len(distance) <= 3 else 45
     width = renderer._measure_text(distance, size)[0]
     left = cx - (width + 8 + renderer._measure_text(unit, 26)[0]) / 2

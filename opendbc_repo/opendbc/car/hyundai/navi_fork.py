@@ -2,6 +2,7 @@
 import math
 from collections import deque
 from dataclasses import dataclass
+from statistics import median
 from time import monotonic_ns
 
 SEC = 1_000_000_000
@@ -37,6 +38,7 @@ class Observation:
   selected_radius: float | None
   other_radius: float | None
   atc_eligible: bool = False
+  selected_angle: float = 0.
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,9 @@ class ForkObserver:
     self._clear()
 
   def _clear(self):
+    self._display_node = None
+    self._display_curves = None
+    self._display_until = 0
     self.waiting_for_can = False
     self.route = 0
     self.parts.clear()
@@ -109,15 +114,15 @@ class ForkObserver:
     # A relative angle alone can describe two bends on the same side. Only
     # use a shallow split straddling straight ahead on the verified road type.
     eligible = ((a.road & 15) == (b.road & 15) == self.p.atc_fow and a.angle * b.angle < 0 and abs(delta) < 45)
-    for idx, (node, prev, stamp, _) in enumerate(self.points):
+    for idx, (node, prev, stamp, _, angle) in enumerate(self.points):
       if abs(node - a.node) < NODE_MARGIN:
         # Repetition cannot drag a target forward or restore a conflicted direction.
         if delta * prev <= 0:
-          self.points[idx] = (node, 0.0, stamp, False)
+          self.points[idx] = (node, 0.0, stamp, False, angle)
         elif not eligible:
-          self.points[idx] = (node, prev, stamp, False)
+          self.points[idx] = (node, prev, stamp, False, angle)
         return
-    self.points.append((a.node, delta, part.stamp, eligible))
+    self.points.append((a.node, delta, part.stamp, eligible, a.angle))
 
   def _frame(self, stamp, addr, data):
     p = self.p
@@ -171,6 +176,7 @@ class ForkObserver:
       radius = round((code - 511) * 3.8, 1)
       if 0 < code < 1023 and 10 <= span <= 500 and 25 <= abs(radius) <= 1800:
         self.curves.append((node, path, radius, stamp))
+        self._display_until = 0
 
   def update(self, packets, *, bus, distance, speed, driving, valid, explicit_tbt):
     if not (valid and driving and math.isfinite(distance) and math.isfinite(speed)) or explicit_tbt:
@@ -220,7 +226,7 @@ class ForkObserver:
     best = min((pt for pt in self.points if pt[0] >= self.distance - 30 and now - pt[2] <= 600 * SEC), default=None)
     if best is None or not best[1]:
       return None
-    node, delta, stamp, eligible = best
+    node, delta, stamp, eligible, angle = best
     eligible = (eligible and ATC_MIN_AGE <= now - stamp <= ATC_MAX_AGE and 0 < node - self.distance <= ATC_MAX_DISTANCE
                 and not any(0 < abs(pt[0] - node) < 60 for pt in self.points))
 
@@ -228,7 +234,44 @@ class ForkObserver:
       return min((r for goal, p, r, ts in self.curves if p == path and -30 <= goal - node < 190 and now - ts <= 600 * SEC),
                  key=abs, default=None)
 
-    return Observation(node, node - self.distance, "right" if delta > 0 else "left", delta, radius(self.p.path), radius(self.p.alt_path), eligible)
+    return Observation(node, node - self.distance, "right" if delta > 0 else "left", delta, radius(self.p.path), radius(self.p.alt_path),
+                       eligible, angle)
+
+  def display_curves(self, obs):
+    """Two bounded display profiles from the same confirmed node, in selected/other order."""
+    if obs is None or not obs.atc_eligible or not 0 < obs.distance <= 110:
+      return None
+    if self._display_node == obs.node and self.last_time < self._display_until:
+      return self._display_curves
+
+    groups = {self.p.path: {}, self.p.alt_path: {}}
+    self._display_node = obs.node
+    self._display_curves = None
+    self._display_until = self.last_time + ATC_MAX_AGE
+    for node, path, radius, stamp in self.curves:
+      offset = node - obs.node
+      if -7.5 <= offset <= 128 and 0 <= self.last_time - stamp < ATC_MAX_AGE:
+        groups[path].setdefault(round(offset), []).append(-100000. / radius)
+        self._display_until = min(self._display_until, stamp + ATC_MAX_AGE)
+
+    profiles = []
+    for group in groups.values():
+      if not group or min(group) > 32 or max(group) < 23:
+        return None
+      knots = sorted((x, median(values)) for x, values in group.items())
+      samples = []
+      i = 0
+      for x in range(0, 91, 10):
+        while i + 1 < len(knots) and knots[i + 1][0] <= x:
+          i += 1
+        x0, value = knots[i]
+        if x > x0 and i + 1 < len(knots):
+          x1, next_value = knots[i + 1]
+          value += (next_value - value) * (x - x0) / (x1 - x0)
+        samples.append(round(value))
+      profiles.append(samples)
+    self._display_curves = tuple(profiles)
+    return self._display_curves
 
   def atc_turn(self, obs, state, route_path):
     """Only fill an otherwise empty horizon instruction. No synthetic exit icon or lane index."""

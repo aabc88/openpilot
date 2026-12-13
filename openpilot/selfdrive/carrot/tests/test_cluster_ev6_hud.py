@@ -389,12 +389,11 @@ def test_obj_texture_coordinates_are_loaded_in_face_order(monkeypatch, tmp_path)
   ffi = renderer_module.rl.ffi
   allocations = []
 
-  def allocate(kind, values):
-    allocations.append(ffi.new(kind, values))
+  def allocate(size):
+    allocations.append(ffi.new("unsigned char[]", size))
     return allocations[-1]
 
-  monkeypatch.setattr(renderer, "_alloc_float_array", lambda values: allocate("float[]", values))
-  monkeypatch.setattr(renderer, "_alloc_uchar_array", lambda values: allocate("unsigned char[]", values))
+  monkeypatch.setattr(renderer_module.rl, "mem_alloc", allocate)
   mesh = renderer._load_obj_mesh(mesh_path, use_texcoords=True)
 
   assert list(ffi.unpack(mesh.texcoords, 6)) == pytest.approx([0.5, 0.4, 0.1, 0.8, 0.3, 0.6])

@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cluster"))
 import cluster_surround_hud as hud
 from cluster_config import DARK_CLUSTER_THEME, LIGHT_CLUSTER_THEME
 from cluster_live import standby_state
-from cluster_models import DetectedVehicle, ModelPathPoint
+from cluster_models import DetectedVehicle, LaneMarking, ModelPathPoint
+from cluster_surround_fork import ForkRoad
 import cluster_scene as scene
 from cluster_stock_guidance import StockLaneDisplay, StockLanes, StockTurn, stock_turn
 from cluster_renderer import ClusterUiRenderer
@@ -115,9 +116,26 @@ def test_stock_card_without_a_matching_bend_still_shows_direction(readouts, monk
   monkeypatch.setattr(hud, "_draw_stock_arrow", MagicMock())
   state = replace(standby_state(), stock_turn=StockTurn(2, 22.))
   labels, _ = readouts(state)
-  assert {"22", "m", "우회전"}.issubset(labels)
+  assert {"20", "m", "우회전"}.issubset(labels)
+  assert state.stock_turn.distance_m == 22.
   assert "우회전" not in readouts(replace(state, external_nav_active=True))[0]
   assert "우회전" not in readouts(replace(state, stock_turn=None))[0]
+
+
+@pytest.mark.parametrize("distance,number,unit", (
+  (0.1, "5", "m"), (5, "5", "m"), (7.5, "10", "m"), (29.9, "30", "m"),
+  (30, "50", "m"), (74.9, "50", "m"), (75, "100", "m"), (449, "450", "m"),
+  (499.9, "500", "m"), (500, "500", "m"), (549, "500", "m"), (550, "600", "m"),
+  (999, "1000", "m"), (1000, "1.0", "km"), (1100, "1.1", "km"), (1150, "1.2", "km"),
+  (10250, "10.3", "km"),
+))
+def test_surround_turn_distance_steps(distance, number, unit):
+  assert hud.turn_distance_parts(distance, True) == (number, unit)
+
+
+def test_surround_turn_distance_keeps_imperial_units():
+  assert hud.turn_distance_parts(22., False) == ("72", "ft")
+  assert hud.turn_distance_parts(1609., False) == ("1.0", "mi")
 
 
 @pytest.mark.parametrize("sign,info", ((1, 2), (-1, 1)))
@@ -198,6 +216,113 @@ def test_map_lane_display_releases_on_signal_loss_and_restart():
              {"laneLineInfoMonoTime": 1}, {"steeringAngleDeg": float("nan")}):
     for i in range(11):
       assert sample(5. + i / 10, **kw) == StockLanes(3)
+
+
+def test_path_buffer_reuses_memory_without_stale_vertices_or_cache_eviction(monkeypatch):
+  import cluster_renderer as renderer_module
+  renderer = ClusterUiRenderer(screen_mode=8)
+  draws = []
+
+  def record(points, count, color):
+    draws.append([(points[i].x, points[i].y, points[i].z) for i in range(count)])
+
+  def strip(n, origin):
+    left = tuple(scene.Vec3(origin, i, 1.) for i in range(n))
+    right = tuple(scene.Vec3(origin + 2, i, 1.) for i in range(n))
+    return scene.MeshStrip(left, right, (20, 180, 140, 255))
+
+  monkeypatch.setattr(renderer_module.rl, "draw_triangle_strip_3d", record)
+  road = strip(4, 0)
+  renderer._draw_strip(road)
+  renderer._draw_strip(strip(2, 1), transient=True)
+  small = renderer._surround_path_points
+  renderer._draw_strip(strip(3, 2), transient=True)
+  assert renderer._surround_path_points is small
+  assert draws[-1] == [(x, i, 1.) for i in range(3) for x in (2., 4.)]
+  renderer._draw_strip(strip(100, 3), transient=True)
+  assert len(draws[-1]) == 200
+  renderer._draw_strip(strip(2, 5), transient=True)
+  assert draws[-1] == [(x, i, 1.) for i in range(2) for x in (5., 7.)]
+  renderer._draw_strip(road)
+  assert draws[0] == draws[-1] and len(renderer._triangle_strip_point_cache) == 1
+
+
+def _fork_message(side=4, **changes):
+  fork = SimpleNamespace(distanceM=36., selectedDeg=3. if side == 4 else -10., otherDeg=-10. if side == 4 else 3.,
+                         selectedCurve=[0] * 10, otherCurve=[0] * 10)
+  fields = dict(canValid=True, gearShifter="drive", vehicleNaviTurnSource=2, vehicleNaviTurnInfo=-1,
+                vehicleNaviCurveRouteActive=True, vehicleNaviCurveRouteState=1, stockDisplayFork=fork)
+  return SimpleNamespace(**(fields | changes))
+
+
+def _fork_state(cs):
+  path = tuple(ModelPathPoint(i, 0.) for i in range(0, 101, 5))
+  lanes = tuple(LaneMarking(side * .5, model_points=tuple(replace(p, lateral_m=side * 1.75) for p in path)) for side in (-1, 1))
+  return replace(standby_state(), onroad=True, gear_text="D", lane_change_phase="idle", lanes=lanes, model_path=path,
+                 stock_turn=stock_turn(cs, valid=True, age=0., path_fresh=True))
+
+
+@pytest.mark.parametrize("side", (3, 4))
+@pytest.mark.parametrize("theme", (DARK_CLUSTER_THEME, LIGHT_CLUSTER_THEME))
+def test_mode_8_draws_selected_stock_branch_and_releases_it(monkeypatch, side, theme):
+  import cluster_renderer as cr
+  now, frames = [1.], []
+  monkeypatch.setattr(cr, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(cr.rl, "clear_background", lambda _: None)
+  state = _fork_state(_fork_message(side))
+  renderer = ClusterUiRenderer(screen_mode=8)
+  renderer._current_theme = lambda: theme
+  renderer._draw_scene = lambda scene, *_args, **_kw: frames.append(scene)
+  for t in (1., 1.2, 1.4):
+    now[0] = t
+    renderer._render_world(state, (False, False))
+  assert not frames[0].fork_path and frames[-1].fork_path
+  primary = (10, 181, 156) if theme.is_dark else (0, 143, 124)
+  for color, sign in ((primary, 1 if side == 4 else -1), ((118, 139, 160), -1 if side == 4 else 1)):
+    ends = [s.left[-1] for s in frames[-1].planned_path if s.color[:3] == color]
+    assert sign * max(ends, key=lambda p: p.y).x > 4.
+  assert len(frames[-1].planned_path) < 160
+  renderer._render_world(replace(state, stock_turn=None), (False, False))
+  assert not frames[-1].fork_path
+  renderer.screen_mode = 0
+  renderer._render_world(state, (False, False))
+  assert not frames[-1].fork_path
+
+
+def test_stock_fork_precedence_and_freshness():
+  def read(cs, age=.01, fresh=True):
+    return stock_turn(cs, valid=True, age=age, path_fresh=fresh)
+  for route in (0, 2):
+    assert read(_fork_message(vehicleNaviCurveRouteState=route)) is None
+  assert read(_fork_message(vehicleNaviCurveRouteState=3, vehicleNaviCurveRouteActive=False)).fork
+  assert read(_fork_message(), age=.31) is None
+  assert read(_fork_message(canTimeout=True)) is None
+  for source in (1, 2):
+    regular = read(_fork_message(vehicleNaviTurnSource=source, vehicleNaviTurnInfo=1, vehicleNaviTurnDistance=123.))
+    assert regular.info == 1 and regular.fork is None
+  assert read(_fork_message(vehicleNaviTurnSource=3, vehicleNaviTurnInfo=3, vehicleNaviTurnDistance=36.)).fork is None
+  assert read(_fork_message(vehicleNaviTurnSource=3, vehicleNaviTurnInfo=4, vehicleNaviTurnDistance=36.)).fork
+  cs = _fork_message()
+  cs.stockDisplayFork.selectedDeg = float("nan")
+  assert read(cs) is None
+  cs = _fork_message()
+  cs.stockDisplayFork.otherCurve = []
+  assert read(cs).fork.other_curve == ()
+  assert not read(_fork_message(), fresh=False).path_fresh
+
+
+def test_no_fork_paint_when_confidence_lost_or_changing_lanes():
+  state = _fork_state(_fork_message())
+  for changes in (dict(lanes=()), dict(model_path=()), dict(gear_text="R"), dict(gear_text="P"),
+                  dict(external_nav_active=True), dict(left_signal=True), dict(lane_change_phase="changing"),
+                  dict(stock_turn=replace(state.stock_turn, path_fresh=False)),
+                  dict(stock_turn=replace(state.stock_turn, distance_m=130.)),
+                  dict(lanes=(state.lanes[0], replace(state.lanes[1], visible=False)))):
+    road = ForkRoad()
+    assert road.update(state, 1.) is None
+    assert road.update(state, 1.25) is not None
+    assert road.update(replace(state, **changes), 1.30) is None
+    assert road.update(state, 1.35) is None
 
 
 def test_lane_strip_labels_and_turn_coexist(readouts, monkeypatch):

@@ -7,11 +7,20 @@ import math
 
 
 @dataclass(frozen=True, slots=True)
+class StockFork:
+    selected_deg: float
+    other_deg: float
+    selected_curve: tuple[int, ...] = ()
+    other_curve: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class StockTurn:
     info: int
     distance_m: float
     display_type: int = 0
     path_fresh: bool = False
+    fork: StockFork | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,18 +104,48 @@ class StockLaneDisplay:
         return self._snapshot(total)
 
 
+def _display_fork(cs, info: int, path_fresh: bool) -> StockTurn | None:
+    fork = getattr(cs, "stockDisplayFork", None)
+    if fork is None or not 0 < fork.distanceM <= 2000:
+        return None
+    a, b = fork.selectedDeg, fork.otherDeg
+    side = 3 if a < b else 4
+    if not (a * b < 0 and 5 <= abs(a - b) < 45 and info in (-1, side)):
+        return None
+    if info == side and not (0 < cs.vehicleNaviTurnDistance and abs(cs.vehicleNaviTurnDistance - fork.distanceM) < 1.):
+        return None
+    shape = StockFork(a, b)
+    if path_fresh and len(fork.selectedCurve) == len(fork.otherCurve) == 10:
+        chosen, other = tuple(fork.selectedCurve), tuple(fork.otherCurve)
+        if all(abs(v) <= 4000 for series in (chosen, other) for v in series):
+            shape = StockFork(a, b, chosen, other)
+    return StockTurn(side, fork.distanceM, path_fresh=path_fresh, fork=shape)
+
+
 def stock_turn(car_state, *, valid: bool, age: float, path_fresh: bool) -> StockTurn | None:
     if (not valid or not 0 <= age <= .30 or not getattr(car_state, "canValid", False)
             or getattr(car_state, "canTimeout", False)):
         return None
     source = getattr(car_state, "vehicleNaviTurnSource", 0)
     info = getattr(car_state, "vehicleNaviTurnInfo", -1)
+    # The display pair comes from its own calculated-route receiver. A curve speed
+    # source can be unavailable (3) between sparse segment messages.
+    if source == 2 and info == -1:
+        route = getattr(car_state, "vehicleNaviCurveRouteState", 0)
+        if route == 3 or (route == 1 and getattr(car_state, "vehicleNaviCurveRouteActive", False)):
+            return _display_fork(car_state, info, path_fresh)
+        return None
     if source in (2, 3):
         # ADASIS city turns and selected branches both need a calculated route.
         # vehicleNaviActive can drop between unrelated camera/bump announcements.
         if (not getattr(car_state, "vehicleNaviCurveRouteActive", False)
-                or getattr(car_state, "vehicleNaviCurveRouteState", 0) != 1
-                or info not in ((1, 2) if source == 2 else (3, 4))):
+                or getattr(car_state, "vehicleNaviCurveRouteState", 0) != 1):
+            return None
+        if source == 3 and info in (3, 4):
+            branch = _display_fork(car_state, info, path_fresh)
+            if branch is not None:
+                return branch
+        if info not in ((1, 2) if source == 2 else (3, 4)):
             return None
     elif source != 1 or info not in (1, 2, 3, 4, 6, 7, 8, 9, 10):
         return None
