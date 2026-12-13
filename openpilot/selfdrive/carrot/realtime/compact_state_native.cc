@@ -614,6 +614,8 @@ void encode_car_state(std::string &out, const DynamicReader &value) {
   // evolution: order must stay identical across all three). Green EV telltale.
   append_bool(out, value, "evModeValid");
   append_bool(out, value, "evModeActive");
+  append_u8(out, value, "vehicleNaviCurrentLane");
+  append_u8(out, value, "vehicleNaviLaneCount");
 }
 
 void encode_controls_state(std::string &out, const DynamicReader &value) {
