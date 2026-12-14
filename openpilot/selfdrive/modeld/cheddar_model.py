@@ -1,4 +1,5 @@
 """ModelState interface for the isolated internal Cheddar execution process."""
+import hashlib
 import json
 import mmap
 import os
@@ -16,6 +17,38 @@ from openpilot.selfdrive.modeld.helpers import get_tg_input_devices
 from openpilot.selfdrive.modeld.output_validation import validate_compiled_output
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
+
+
+SPRINGBOCK_DIR = Path(__file__).resolve().parents[3] / 'rust/bin/springbock'
+SPRINGBOCK_PKL = '6934f1eca13fa415150729bebac95cc483ebbbba5726fc2dd5e51e922b1c1e0e'
+
+
+def springbock_worker(kind, device, size, pkl_path):
+  # Device-local opt-in. A rebuild, a different camera or a missing installation
+  # keeps the original worker for the whole session, including Jetlink fallback.
+  if kind != 'springbock' or device != 'QCOM' or size != (1344, 760) or os.getenv('SSIKSSIK_RUST') != 'estimators':
+    return None
+  marker = SPRINGBOCK_DIR / 'enabled.sha256'
+  if not marker.is_file():
+    return None
+  from openpilot.common.file_chunker import open_file_chunked
+  from openpilot.selfdrive.ssikssik.bluetooth.support import c4_variant
+  try:
+    if c4_variant() != '20.8-ssikssik-bt2':
+      return None
+    if Path('/sys/class/kgsl/kgsl-3d0/gpu_model').read_text().strip() != 'Adreno630v2':
+      return None
+    worker = SPRINGBOCK_DIR / 'ssikssik-springbock'
+    with worker.open('rb') as f:
+      expected = hashlib.file_digest(f, 'sha256').hexdigest()
+    if marker.read_text().strip() != f'{expected}  {worker.name}':
+      return None
+    with open_file_chunked(pkl_path) as f:
+      if hashlib.file_digest(f, 'sha256').hexdigest() != SPRINGBOCK_PKL:
+        return None
+    return worker
+  except (OSError, ValueError):
+    return None
 
 
 def copy_camera_frame(destination, buffer, width, height):
@@ -59,12 +92,33 @@ class CheddarModelState:
       self.inference_timeout = .15 if device.split(':')[0] == 'QCOM' else 10
       env = os.environ | {'DEV': device, 'IMAGE': '1', 'FLOAT16': '1', 'NOLOCALS': '1',
                           'JIT_BATCH_SIZE': '0', 'OPENPILOT_HACKS': '1'}
-      self.process = subprocess.Popen([sys.executable, str(worker), str(pkl_path), self.file.name, str(cam_w), str(cam_h), kind],
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env)
-      self.worker_info = info = json.loads(self._receive(110))
+      native = springbock_worker(kind, device, self.camera_size, pkl_path)
+      if native is not None:
+        try:
+          self.process = subprocess.Popen([str(native), self.file.name], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env)
+          info = json.loads(self._receive(10))
+          stride, y_rows, uv_rows, _ = get_nv12_info(cam_w, cam_h)
+          frame_bytes = stride * (y_rows + uv_rows)
+          packed_bytes = 2 * frame_bytes + (2 * 9 + 8 + 2 + 2) * 4
+          if (not isinstance(info, dict) or info.get('backend') != 'rust-springbock' or info.get('checkpoint') != RUNTIMES[kind].checkpoint
+              or info.get('output_count') != 2580 or info.get('frame_size') != frame_bytes or info.get('input_bytes') != packed_bytes
+              or info.get('size') != packed_bytes + 2580 * 4 or os.fstat(self.file.fileno()).st_size != info['size']):
+            raise ValueError('unexpected Rust Springbock worker')
+        except (OSError, ValueError, RuntimeError) as exc:
+          print(f'Springbock native startup failed, using original worker ({type(exc).__name__})', file=sys.stderr)
+          self._stop_worker()
+          self.file.truncate(0)
+      if self.process is None:
+        self.process = subprocess.Popen([sys.executable, str(worker), str(pkl_path), self.file.name, str(cam_w), str(cam_h), kind],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env)
+        info = json.loads(self._receive(110))
+      self.worker_info = info
       if info['checkpoint'] != RUNTIMES[kind].checkpoint or info['output_count'] != 2580:
         raise ValueError('internal worker model contract mismatch')
       self.shared = mmap.mmap(self.file.fileno(), info['size'])
+      if info.get('backend') == 'rust-springbock':
+        # Both processes have the file open. Never leave camera buffers behind on parent loss.
+        Path(self.file.name).unlink(missing_ok=True)
       self.views = {name: np.ndarray(spec['shape'], np.dtype(spec['dtype']), buffer=self.shared, offset=spec['offset'])
                     for name, spec in info['layout'].items()}
       self.output = np.ndarray((info['output_count'],), np.float32, buffer=self.shared, offset=info['input_bytes'])
@@ -129,7 +183,7 @@ class CheddarModelState:
       outputs['raw_pred'] = raw
     return outputs
 
-  def close(self):
+  def _stop_worker(self):
     process, self.process = self.process, None
     if process is not None:
       if process.poll() is None:
@@ -141,6 +195,9 @@ class CheddarModelState:
         pass
       process.stdin.close()
       process.stdout.close()
+
+  def close(self):
+    self._stop_worker()
     self.views.clear()
     self.output = None
     if self.shared is not None:

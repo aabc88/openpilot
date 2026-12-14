@@ -152,3 +152,37 @@ def test_venus_frame_uses_only_image_planes_not_kernel_padding():
   source = np.arange(total, dtype=np.uint8)
   client.copy_camera_frame(destination, SimpleNamespace(data=source, stride=stride, uv_offset=stride * yh), 6, 4)
   np.testing.assert_array_equal(destination, source[:destination.size])
+
+
+def test_springbock_requires_matching_hardware_model_and_verified_worker(monkeypatch, tmp_path):
+  import hashlib
+  from pathlib import Path
+  from openpilot.selfdrive.ssikssik.bluetooth import support
+
+  monkeypatch.setattr(client, 'SPRINGBOCK_DIR', tmp_path)
+  monkeypatch.setenv('SSIKSSIK_RUST', 'estimators')
+  monkeypatch.setattr(support, 'c4_variant', lambda: '20.8-ssikssik-bt2')
+  read = Path.read_text
+  monkeypatch.setattr(Path, 'read_text', lambda p: 'Adreno630v2' if p.name == 'gpu_model' else read(p))
+  model = tmp_path / 'springbock.pkl'
+  model.write_bytes(b'model')
+  monkeypatch.setattr(client, 'SPRINGBOCK_PKL', hashlib.sha256(model.read_bytes()).hexdigest())
+  worker = tmp_path / 'ssikssik-springbock'
+  worker.write_bytes(b'worker')
+  args = ('springbock', 'QCOM', (1344, 760), model)
+  assert client.springbock_worker(*args) is None
+  (tmp_path / 'enabled.sha256').write_text(f'{hashlib.sha256(worker.read_bytes()).hexdigest()}  {worker.name}\n')
+  assert client.springbock_worker(*args) == worker
+  for kind, backend, camera in [('cheddar', 'QCOM', args[2]), ('springbock', 'CPU', args[2]), ('springbock', 'QCOM', (1928, 1208))]:
+    assert client.springbock_worker(kind, backend, camera, model) is None
+  monkeypatch.delenv('SSIKSSIK_RUST')
+  assert client.springbock_worker(*args) is None
+  monkeypatch.setenv('SSIKSSIK_RUST', 'estimators')
+  model.write_bytes(b'rebuilt')
+  assert client.springbock_worker(*args) is None
+  model.write_bytes(b'model')
+  worker.write_bytes(b'changed')
+  assert client.springbock_worker(*args) is None
+  worker.write_bytes(b'worker')
+  monkeypatch.setattr(support, 'c4_variant', lambda: '20.8')
+  assert client.springbock_worker(*args) is None

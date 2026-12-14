@@ -6,8 +6,8 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 mode=${1:-services}
 case "$mode" in
-  services|pose|estimators|sensors|sensor-compare|modeld|modeld-test|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|pose|estimators|sensors|sensor-compare|modeld|modeld-test|all|replay|test|verify]" >&2; exit 2 ;;
+  services|pose|estimators|sensors|sensor-compare|springbock|modeld|modeld-test|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|pose|estimators|sensors|sensor-compare|springbock|modeld|modeld-test|all|replay|test|verify]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -60,6 +60,8 @@ done
 bins=(openpilot-logmessaged openpilot-proclogd-runtime statsd-rs)
 command=build
 case $mode in
+  springbock)
+    args=(-p openpilot-model-runtime --features native-skip-miri --bin ssikssik-springbock) ;;
   modeld|modeld-test)
     args=(-p openpilot-driving-modeld -p openpilot-jetlink -p openpilot-usbgpu -p openpilot-model-runtime
           --features openpilot-driving-modeld/ssikssik,openpilot-driving-modeld/visionipc-ion,openpilot-usbgpu/native-skip-miri)
@@ -162,6 +164,10 @@ if [[ $mode == verify ]]; then
 fi
 ssikssik_cargo "$command" "${args[@]}"
 if [[ $mode == test || $mode == modeld-test ]]; then exit 0; fi
+if [[ $mode == springbock ]]; then
+  echo "$dest/ssikssik-springbock"
+  exit 0
+fi
 if [[ $mode == modeld ]]; then
   printf '%s\n' "$dest/openpilot-driving-modeld" "$dest/jetlinkd-rs" "$dest/examples/ssikssik_prediction" "$dest/offline-qcom-compile"
   exit 0

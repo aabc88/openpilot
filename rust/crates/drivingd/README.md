@@ -2,6 +2,16 @@
 
 이 브랜치의 `modeld`는 카메라 수신, 영상 변환, 추론, 상태 갱신, 출력 해석과 메시지 전송을 Rust 실행 파일에서 처리합니다. 기존 모델 가중치를 사용합니다. Python은 호스트에서 모델을 준비하고 비교할 때 사용합니다. 매니저의 `SSIKSSIK_RUST=pose` 설정은 주행 모델을 전환하지 않습니다.
 
+## 콤마 4의 Springbock 전용 실행기
+
+`ssikssik-springbock`은 기존 Python 매니저와 모델 선택, 젯링크, 출력 해석을 유지합니다. 내부 Springbock 경로에서만 영상 변환과 GPU 추론, 이전 프레임 상태 교환을 Rust가 맡습니다. 아래의 독립 실행형 `openpilot-driving-modeld`와 설치 경로가 다릅니다.
+
+- 기존 공통 ONNX 변환기로 만든 Springbock은 콤마 4에서 기준 출력과 달랐습니다. 해당 카탈로그의 구조 검사만으로 출력 일치를 판정할 수 없습니다.
+- [전용 변환 도구](../../tools/ssikssik_springbock.py)는 기존 Python 실행기와 같은 tinygrad `9ae5c0bd`로 컴파일합니다. 영상과 특징, 방향 지시 이력은 두 버퍼를 번갈아 사용합니다. Rust 실행 파일이 고정한 그래프 SHA-256과 각 커널, 가중치 검사를 통과해야 합니다.
+- 빌드 호스트에서는 `rust/tools/ssikssik_build.sh springbock`으로 실행 파일을 만듭니다. 차량에서 분리한 시험용 콤마 4에서는 Springbock이 선택된 상태로 저장소 루트에서 `PYTHONPATH=/data/openpilot /usr/local/venv/bin/python rust/tools/ssikssik_springbock.py /data/springbock-test`를 실행합니다. 출력 폴더는 새 경로여야 합니다. 이 명령은 설치나 활성화를 수행하지 않습니다.
+- 검증한 기기에서만 `rust/bin/springbock`의 실행 파일과 `enabled.sha256`으로 선택합니다. 대상은 AGNOS 20.8-ssikssik-bt2, Adreno630v2, 1344×760, `SSIKSSIK_RUST=estimators`입니다. 모델 파일이 바뀌거나 실행기 초기화에 실패하면 기존 Python 작업자를 시작합니다. 실행 중 오류가 나면 해당 세션을 닫습니다. 주행 중 다른 모델로 바꾸지 않습니다.
+- 검증 범위는 차량에서 분리한 콤마 4와 합성 영상입니다. EV4 로그 네 건에서 얻은 전방·광각 카메라 보정값 34쌍을 사용했습니다. 기존 24프레임을 포함한 240프레임에서 원시 출력 619,200개와 해석 결과를 바이트 단위로 비교했습니다. 실제 도로 영상, 젯슨 USB 연결 및 차량 제어는 포함하지 않았습니다.
+
 ## 내부 모델 선택
 
 기존 실행기가 부팅 시 확정한 `internal-boot-selection.json`만 읽습니다. 부팅 식별값이 오래됐거나 파일이 없거나 손상되면 시작을 중단합니다. 선택한 모델이 없을 때 다른 모델을 대신 실행하지 않습니다. 모델 이름, ONNX SHA-256, 체크포인트, 입력과 출력 구조를 [고정한 정보](models.json)와 대조합니다.

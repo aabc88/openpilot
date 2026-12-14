@@ -17,6 +17,11 @@ path = "src/bin/qcom-model-run.rs"
 required-features = ["native-skip-miri"]
 
 [[bin]]
+name = "ssikssik-springbock"
+path = "src/bin/ssikssik-springbock.rs"
+required-features = ["native-skip-miri"]
+
+[[bin]]
 name = "offline-qcom-compile"
 path = "src/bin/offline-qcom-compile.rs"
 required-features = ["native-skip-miri"]
