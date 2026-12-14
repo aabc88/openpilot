@@ -11,6 +11,7 @@ from openpilot.selfdrive.ssikssik.bluetooth.support import bt2_status
 from openpilot.common.api import comma_connect_enabled
 from openpilot.system.hardware import HARDWARE, PC, TICI
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
+from openpilot.system.manager.rust_runtime import diagnostic_binaries
 
 try:
   BODYTELEOP_AVAILABLE = importlib.util.find_spec("openpilot.tools.bodyteleop.web") is not None
@@ -160,6 +161,15 @@ class BluetoothOSUpdate(NativeProcess):
     return True
 
 
+_diagnostics = diagnostic_binaries() if TICI else {}
+
+
+def diagnostic_process(name, should_run, enabled=True):
+  if name in _diagnostics:
+    return NativeProcess(name, ".", [_diagnostics[name]], should_run, enabled=enabled)
+  return PythonProcess(name, f"openpilot.system.{name}", should_run, enabled=enabled)
+
+
 procs = [
   BluetoothOSUpdate(),
   DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid", enabled=comma_connect_enabled()),
@@ -172,11 +182,11 @@ procs = [
   # Prewarm the hardware encoder with the rest of the onroad stack. The
   # encoder process stays idle until CarrotVisionActive is set by a session.
   NativeProcess("ssikssik_vision_encoderd", "openpilot/system/loggerd", ["./encoderd", "--carrot-vision-road"], and_(iscar, enable_webrtc)),
-  PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
+  diagnostic_process("logmessaged", always_run),
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], driverview, enabled=not WEBCAM),
   PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM),
-  PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
+  diagnostic_process("proclogd", only_onroad, enabled=platform.system() != "Darwin"),
   PythonProcess("journald", "openpilot.system.journald", only_onroad, platform.system() != "Darwin"),
   PythonProcess("micd", "openpilot.system.micd", iscar),
   PythonProcess("timed", "openpilot.system.timed", always_run, enabled=not PC),
@@ -218,7 +228,7 @@ procs = [
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
   PythonProcess("updated", "openpilot.system.updated.updated", enable_updated, enabled=not PC),
   #PythonProcess("uploader", "openpilot.system.loggerd.uploader", enable_connect),
-  PythonProcess("statsd", "openpilot.system.statsd", always_run),
+  diagnostic_process("statsd", always_run),
   PythonProcess("feedbackd", "openpilot.selfdrive.ui.feedback.feedbackd", only_onroad),
 
   # debug procs

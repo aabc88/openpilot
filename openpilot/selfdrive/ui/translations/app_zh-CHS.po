@@ -1477,31 +1477,26 @@ msgstr "温度 {temperature:.0f} °C"
 msgid "{} ALERT"
 msgid_plural "{} ALERTS"
 msgstr[0] "{} 条警报"
-msgstr[1] "{} 条警报"
 
 #: openpilot/selfdrive/ui/layouts/settings/software.py
 msgid "{} day ago"
 msgid_plural "{} days ago"
 msgstr[0] "{} 天前"
-msgstr[1] "{} 天前"
 
 #: openpilot/selfdrive/ui/layouts/settings/software.py
 msgid "{} hour ago"
 msgid_plural "{} hours ago"
 msgstr[0] "{} 小时前"
-msgstr[1] "{} 小时前"
 
 #: openpilot/selfdrive/ui/layouts/settings/software.py
 msgid "{} minute ago"
 msgid_plural "{} minutes ago"
 msgstr[0] "{} 分钟前"
-msgstr[1] "{} 分钟前"
 
 #: openpilot/selfdrive/ui/layouts/settings/firehose.py
 msgid "{} segment of your driving is in the training dataset so far."
 msgid_plural "{} segments of your driving is in the training dataset so far."
 msgstr[0] "目前已有 {} 个您的驾驶片段被纳入训练数据集。"
-msgstr[1] "目前已有 {} 个您的驾驶片段被纳入训练数据集。"
 
 #: openpilot/selfdrive/ui/widgets/prime.py
 msgid "✓ SUBSCRIBED"
@@ -1583,6 +1578,14 @@ msgstr "JetLink 已断开"
 #: openpilot/selfdrive/selfdrived/events.py
 msgid "Using Onboard Model"
 msgstr "已切换至内置模型"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "External Model Lost: Take Control"
+msgstr "外部模型已断开，请接管驾驶"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "External Model Lost: Stop and Reconnect"
+msgstr "外部模型已断开，请停车后重新连接"
 
 #: openpilot/selfdrive/selfdrived/events.py
 msgid "Switching to JetLink Model"

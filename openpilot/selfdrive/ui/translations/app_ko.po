@@ -1645,6 +1645,14 @@ msgid "Using Onboard Model"
 msgstr "내장 모델로 전환했습니다"
 
 #: openpilot/selfdrive/selfdrived/events.py
+msgid "External Model Lost: Take Control"
+msgstr "외부 모델 끊김 · 직접 운전하세요"
+
+#: openpilot/selfdrive/selfdrived/events.py
+msgid "External Model Lost: Stop and Reconnect"
+msgstr "외부 모델 끊김 · 정차 후 재연결하세요"
+
+#: openpilot/selfdrive/selfdrived/events.py
 msgid "Switching to JetLink Model"
 msgstr "JetLink 모델로 전환 중입니다"
 

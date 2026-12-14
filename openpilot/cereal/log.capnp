@@ -177,6 +177,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     jetlinkSwitching @140;
     checkExitLane @141;
     checkRouteGuidance @142;
+    jetlinkLost @143;
 
     soundsUnavailableDEPRECATED @47;
   }
@@ -991,7 +992,22 @@ struct ControlsState @0x97ff69c53601abf1 {
   }
 }
 
+struct JetlinkFrameStatus {
+  source @0 :Source;
+  phase @1 :Text;
+  lossLatched @2 :Bool;
+  generation @3 :Text;
+  frameId @4 :UInt32;
+  executionMs @5 :Float32;
+  validated @6 :Bool;
+  enum Source {
+    native @0;
+    jetlink @1;
+  }
+}
+
 struct DrivingModelData {
+  jetlink @8 :JetlinkFrameStatus;
   frameId @0 :UInt32;
   frameIdExtra @1 :UInt32;
   frameDropPerc @6 :Float32;
@@ -1068,6 +1084,7 @@ struct ModelDataV2 {
   action @26: Action;
   jetlinkBig @27 :Bool;
   jetlinkState @28 :Text;
+  jetlink @29 :JetlinkFrameStatus;
 
   lateralPlannerSolutionDEPRECATED @25: Deprecated.LateralPlannerSolution;
 

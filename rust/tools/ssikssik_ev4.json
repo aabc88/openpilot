@@ -1,0 +1,25 @@
+{
+  "need_torque": 0,
+  "bsd": 1,
+  "atc_without_bsd": false,
+  "line_check": 1,
+  "delay_tenths": 0.0,
+  "latched_turn": 8.333333333333334,
+  "lever_wait": false,
+  "ev4": {
+    "pre_lane": true,
+    "separate": true,
+    "stock_pre_lane": true,
+    "junction_assist": true,
+    "return_after_pass": true,
+    "pass": true,
+    "min_speed": 50,
+    "drop": 10,
+    "max_drop": 40,
+    "slow_time": 5,
+    "fast_diff": 7,
+    "cooldown": 10,
+    "kick_model": true,
+    "keep_right_time": 30
+  }
+}

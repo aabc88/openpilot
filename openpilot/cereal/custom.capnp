@@ -60,6 +60,19 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	atcLaneCount @45 :UInt8; # matched external guidance, zero if unavailable
 	atcRecommendedLaneMask @46 :UInt16; # bit 0 = leftmost lane, only for the current maneuver
 
+	# Rust runtime diagnostics. Keep existing ssikssik wire ordinals stable.
+	naviOwner @47 : Text;
+	naviSessionId @48 : Text;
+	naviSequence @49 : UInt64;
+	naviOwnerAgeMs @50 : Int32;
+	naviSafetyAgeMs @51 : Int32;
+	naviLifecycle @52 : Text;
+	naviControlAllowed @53 : Bool;
+	naviSafetyRejection @54 : Text;
+	decelProvider @55 : Text;
+	decelReason @56 : Text;
+	atcLanes @57 :Text;
+
 	struct DecelerationCandidate {
 		source @0 : Text;
 		speedKph @1 : Float32;

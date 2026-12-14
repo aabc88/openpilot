@@ -1,0 +1,69 @@
+carrot-man-runtime:
+  name: rust CarrotMan owner (${{ matrix.arch }})
+  runs-on: ${{ matrix.runner }}
+  timeout-minutes: 25
+  strategy:
+    fail-fast: false
+    matrix:
+      include:
+        - { arch: x86_64, runner: ubuntu-24.04 }
+        - { arch: aarch64, runner: ubuntu-24.04-arm }
+  env:
+    CARGO_INCREMENTAL: '0'
+    CARGO_BUILD_JOBS: '2'
+    CARGO_PROFILE_DEV_DEBUG: '0'
+    CARROT_EXCEPTION_DISCORD_WEBHOOK_DISABLE: '1'
+    PYTHONPATH: ${{ github.workspace }}
+  steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Reserve runner capacity and install pinned dependencies
+      run: |
+        sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+        "$GITHUB_WORKSPACE/rust/tools/check-disk-space" --path "$GITHUB_WORKSPACE" --growth-mib 8192
+        sudo apt-get update && sudo apt-get install -y g++ clang cmake pkg-config libzmq3-dev capnproto libcapnp-dev
+        "$GITHUB_WORKSPACE/rust/tools/check-disk-space" --path "$GITHUB_WORKSPACE" --growth-mib 1024
+        python -m pip install numpy==2.5.3 pycapnp==2.1.0 Cython==3.2.4 setuptools==82.0.1 pyzmq==27.2.0 zstandard==0.25.0 requests==2.34.2 aiohttp==3.13.3 psutil==7.2.2
+        "$GITHUB_WORKSPACE/rust/tools/check-disk-space" --path "$GITHUB_WORKSPACE" --growth-mib 1024
+        rustup toolchain install 1.94.0 --profile minimal
+    - name: Stage exact optional GEOS provider
+      run: |
+        "$GITHUB_WORKSPACE/rust/tools/check-disk-space" --path "$GITHUB_WORKSPACE" --growth-mib 128
+        python -m pip download --only-binary=:all: --no-deps shapely==2.1.2 --dest "$RUNNER_TEMP/carrot-man-wheels"
+        "$GITHUB_WORKSPACE/rust/tools/check-disk-space" --path "$GITHUB_WORKSPACE" --growth-mib 128
+        python rust/tools/carrot_man_stage_geos.py --wheel "$RUNNER_TEMP"/carrot-man-wheels/shapely-2.1.2-*.whl --output "$RUNNER_TEMP/carrot-man-geos"
+        "$GITHUB_WORKSPACE/rust/tools/check-disk-space" --path "$GITHUB_WORKSPACE" --growth-mib 128
+        python -m pip install --no-deps "$RUNNER_TEMP"/carrot-man-wheels/shapely-2.1.2-*.whl
+        cat "$RUNNER_TEMP/carrot-man-geos/environment.txt" >> "$GITHUB_ENV"
+    - name: Build owner and unchanged source bindings
+      run: |
+        "$GITHUB_WORKSPACE/rust/tools/check-disk-space" --path "$GITHUB_WORKSPACE" --growth-mib 4096
+        cargo build --manifest-path rust/Cargo.toml -p openpilot-carrot-man --bins --examples --locked
+        "$GITHUB_WORKSPACE/rust/tools/check-disk-space" --path "$GITHUB_WORKSPACE" --growth-mib 1024
+        python rust/tools/build_params_python.py --output "$RUNNER_TEMP/carrot-man-params"
+        "$GITHUB_WORKSPACE/rust/tools/check-disk-space" --path "$GITHUB_WORKSPACE" --growth-mib 1024
+        python rust/tools/build_msgq_python.py --output "$RUNNER_TEMP/carrot-man-msgq"
+        python -c 'from pathlib import Path; import os; print("CARROT_PARAMS_BINDING="+str(next((Path(os.environ["RUNNER_TEMP"])/"carrot-man-params").glob("params_pyx*.so"))))' >> "$GITHUB_ENV"
+    - name: Compare affected original policy, cereal and time boundaries
+      if: matrix.arch == 'x86_64'
+      run: |
+        python rust/tools/carrot_man_compare.py --binary rust/target/debug/examples/carrot_man_trace --evidence "$RUNNER_TEMP/carrot-man-policy"
+        python rust/tools/carrot_man_serv_compare.py --binary rust/target/debug/examples/carrot_man_trace --params-binding "$CARROT_PARAMS_BINDING" --evidence "$RUNNER_TEMP/carrot-man-policy"
+        python rust/tools/carrot_man_ingress_compare.py --binary rust/target/debug/examples/carrot_man_trace --evidence "$RUNNER_TEMP/carrot-man-policy"
+        python rust/tools/carrot_man_time_compare.py --binary rust/target/debug/examples/carrot_man_trace --evidence "$RUNNER_TEMP/carrot-man-policy"
+    - name: Compare actual owned Params, IPC, sockets and upload recipients
+      run: |
+        export PYTHONPATH="$RUNNER_TEMP/carrot-man-msgq:$GITHUB_WORKSPACE/rust/tools:$PYTHONPATH"
+        python -P -m unittest discover -s rust/tools/tests -p test_carrot_man_gps_clocks.py
+        python -P rust/tools/carrot_man_owned_compare.py --binary rust/target/debug/examples/carrot_man_owned --params-binding "$CARROT_PARAMS_BINDING" --evidence "$RUNNER_TEMP/carrot-man-owned"
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: carrot-man-owner-${{ matrix.arch }}-evidence
+        path: |
+          ${{ runner.temp }}/carrot-man-policy/**
+          ${{ runner.temp }}/carrot-man-owned/**
+          ${{ runner.temp }}/carrot-man-geos/**
+          rust/target/debug/openpilot-carrot-man

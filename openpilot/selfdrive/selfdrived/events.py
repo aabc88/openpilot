@@ -1004,6 +1004,12 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       AlertStatus.userPrompt, AlertSize.mid,
       Priority.MID, VisualAlert.none, AudibleAlert.prompt, .1),
   },
+  # Reserved for the Rust external-model failure event. A normal handback
+  # to the local model still uses jetlinkFallback.
+  EventName.jetlinkLost: {
+    ET.SOFT_DISABLE: soft_disable_alert("External Model Lost: Take Control"),
+    ET.NO_ENTRY: NoEntryAlert("External Model Lost: Stop and Reconnect"),
+  },
   EventName.jetlinkSwitching: {
     ET.NO_ENTRY: NoEntryAlert("Switching to JetLink Model"),
   },

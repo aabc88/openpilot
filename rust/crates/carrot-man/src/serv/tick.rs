@@ -1,0 +1,528 @@
+use super::{
+    speed::{countdown, current_speed},
+    turn::turn_mapping,
+    CarrotServ, TickInput,
+};
+use serde::Serialize;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Decision {
+    pub desired_speed: f64,
+    pub source: String,
+    pub atc_type: String,
+    pub route_speed: f64,
+    pub vturn_speed: f64,
+    pub published_road_limit: f64,
+    pub rear_holding: bool,
+    pub rear_remaining: f64,
+    pub vehicle_display: (bool, i64, bool),
+    pub vehicle_available: bool,
+    pub vehicle_curve_display: (f64, bool),
+    pub vehicle_junction_display: (u8, u8, i32),
+    pub safety_rejection: String,
+    pub decel_provider: String,
+    pub debug_text: String,
+    pub position_speed: f64,
+}
+
+impl CarrotServ {
+    pub fn tick(&mut self, input: TickInput) -> Decision {
+        let car = input.car.as_ref().filter(|_| input.selfdrive_alive);
+        let (v_ego, delta) = if let Some(car) = car {
+            let delta = input.distance_traveled - self.speed.total_distance;
+            self.speed.total_distance = input.distance_traveled;
+            (car.v_ego, delta)
+        } else {
+            (0., 0.)
+        };
+        self.gps.bearing = self.update_gps(&input.gps, (v_ego, input.now));
+        self.nav.speed_distance = (self.nav.speed_distance - delta).max(-1000.);
+        if self.settings.control_mode <= 0
+            || (self.nav.speed_type == 22 && self.settings.control_mode < 2)
+            || (self.nav.speed_type == 7 && self.settings.control_mode < 3)
+        {
+            self.disabled_safety = self.safety_identity();
+            self.nav.speed_type = -1;
+            self.nav.speed_limit = 0.;
+            self.nav.speed_distance = 0.;
+        }
+        self.nav.x_turn_distance -= delta;
+        self.nav.x_next_turn_distance -= delta;
+        self.nav.active_count = (self.nav.active_count - 1).max(0);
+        self.nav.active_sdi_count = (self.nav.active_sdi_count - 1).max(0);
+        self.nav.active_kisa_count = (self.nav.active_kisa_count - 1).max(0);
+        let route_connected = self.navi_active || self.nav.active_count > 0;
+        if route_connected {
+            // c5bbdfd8f: a Carrot session owns speed and guidance; Waze must
+            // send fresh data after it disconnects, not revive an old link.
+            self.nav.active_kisa_count = 0;
+        }
+        let navigation_changed = self.update_external();
+        if !self.speed.external_active {
+            if let Some(car) = car.filter(|c| c.speed_limit > 0.) {
+                self.nav.road_limit = car.speed_limit;
+            }
+        }
+        let road_changed = self.nav.road_limit != self.nav.last_road_limit;
+        self.nav.last_road_limit = self.nav.road_limit;
+        self.nav.active_carrot = if self.nav.active_kisa_count > 0 {
+            2
+        } else if self.nav.active_count > 0 {
+            if self.nav.active_sdi_count > 0 {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        let mut limit_speed = 200.;
+        if self.settings.road_limit_offset >= 0.
+            && self.nav.active_carrot >= 2
+            && (!self.has_control || self.road_limit_valid)
+            && self.nav.road_limit >= 30.
+        {
+            let offset = if self.settings.is_metric {
+                self.settings.road_limit_offset
+            } else {
+                self.settings.road_limit_offset * 0.621371192237334
+            };
+            limit_speed = self.nav.road_limit + offset;
+        }
+        if self.nav.active_carrot <= 1 {
+            self.nav.speed_type = -1;
+            self.nav.turn_info = -1;
+            self.nav.next_turn_info = -1;
+            self.nav.sdi_type = -1;
+            self.nav.block_type = -1;
+            self.nav.secondary_block_type = -1;
+            self.nav.turn_type = -1;
+            self.nav.next_turn_type = -1;
+            self.nav.road_category = 8;
+            self.nav.goal_distance = 0.;
+        }
+        let mut debug_text = String::new();
+        if !route_connected {
+            // c5bbdfd8f: Mapbox has no next-TBT field. Never keep an old
+            // external turn, or a Mapbox turn once its instruction is stale.
+            self.nav.turn_info = -1;
+            self.nav.next_turn_info = -1;
+            self.nav.x_turn_distance = 0.;
+            self.nav.x_next_turn_distance = 0.;
+            self.nav.goal_distance = 0.;
+            self.nav.goal_time = 0.;
+            self.nav.main_text.clear();
+            if let Some(instruction) = &input.nav_instruction {
+                self.nav.goal_distance = instruction.distance_remaining.trunc();
+                self.nav.goal_time = instruction.time_remaining.trunc();
+                if self.nav.active_kisa_count <= 0 && instruction.speed_limit > 0. {
+                    self.nav.road_limit =
+                        (instruction.speed_limit * 3.6).round_ties_even().max(30.);
+                }
+                self.nav.x_turn_distance = instruction.maneuver_distance.trunc();
+                self.nav.main_text = instruction.primary_text.clone();
+                self.main_text_python_json = None;
+                self.nav.turn_info = -1;
+                for kind in [
+                    12, 16, 1000, 1001, 1002, 1003, 1006, 1007, 13, 19, 102, 105, 112, 115, 101,
+                    104, 111, 114, 7, 44, 17, 75, 76, 118, 6, 43, 73, 74, 123, 124, 117, 131, 132,
+                    140, 141, 133, 134, 135, 136, 137, 138, 139, 142, 14, 201, 51, 52, 53, 54, 55,
+                    153, 154, 249,
+                ] {
+                    let mapping = turn_mapping(kind, true);
+                    if mapping.0 == instruction.kind && mapping.1 == instruction.modifier {
+                        self.nav.turn_info = mapping.2;
+                        break;
+                    }
+                }
+                let display = if self.settings.is_metric {
+                    self.nav.road_limit
+                } else {
+                    self.nav.road_limit * 0.621371192237334
+                };
+                debug_text = format!(
+                    "{display:.0},{},{} ",
+                    instruction.kind, instruction.modifier
+                );
+            }
+        }
+        let (rear_speed, rear_remaining) = self.rear_camera(car, delta);
+        if self.nav.speed_type < 0
+            || (!matches!(self.nav.speed_type, 100 | 101) && self.nav.speed_distance <= 0.)
+            || (matches!(self.nav.speed_type, 100 | 101) && self.nav.speed_distance < -250.)
+        {
+            self.nav.speed_type = -1;
+            self.nav.speed_distance = 0.;
+            self.nav.speed_limit = 0.;
+        }
+        if self.nav.turn_info < 0 || self.nav.x_turn_distance < -50. {
+            if self.nav.x_turn_distance > 0. {
+                self.nav.x_turn_distance = 0.;
+            }
+            self.nav.turn_info = -1;
+            self.nav.x_next_turn_distance = 0.;
+            self.nav.next_turn_info = -1;
+        }
+        let mut sdi_speed = 250.;
+        let legacy = self.speed.external_active
+            && self.nav.speed_limit > 0.
+            && (self.nav.speed_distance > 0. || matches!(self.nav.speed_type, 100 | 101))
+            && self.nav.active_carrot > 0
+            && (self.nav.speed_type != 22 || self.bump_active(self.nav.speed_distance));
+        if legacy {
+            let safe_sec = if self.nav.speed_type == 22 {
+                self.settings.bump_time
+            } else {
+                self.settings.control_end
+            };
+            sdi_speed = 250_f64.min(current_speed(
+                self.nav.speed_distance,
+                (self.nav.speed_limit, safe_sec),
+                self.settings.deceleration,
+            ));
+            self.nav.active_carrot = if self.nav.speed_type == 22 { 5 } else { 3 };
+            if self.nav.speed_type == 4
+                || (matches!(self.nav.speed_type, 100 | 101) && self.nav.speed_distance <= 0.)
+            {
+                sdi_speed = self.nav.speed_limit;
+                self.nav.active_carrot = 4;
+            }
+        }
+        let mut vehicle_camera = 250.;
+        let mut vehicle_bump = 250.;
+        let mut vehicle_curve = 250.;
+        let mut vehicle_curve_is_ramp = false;
+        let mut school = 250.;
+        let mut section = 250.;
+        if let Some(car) = car {
+            if self.vehicle_camera(car) {
+                vehicle_camera = current_speed(
+                    car.speed_limit_distance,
+                    (
+                        car.speed_limit * self.settings.safety_factor,
+                        self.settings.control_end,
+                    ),
+                    self.settings.deceleration,
+                );
+            }
+            if self.vehicle_bump(car) {
+                vehicle_bump = current_speed(
+                    car.speed_bump_distance,
+                    (self.settings.bump_speed, self.settings.bump_time),
+                    self.settings.deceleration,
+                );
+                self.nav.active_carrot = 5;
+            }
+            vehicle_curve = self.vehicle_curve_speed(car);
+            vehicle_curve_is_ramp = car.vehicle_navi_curve_is_ramp;
+            if vehicle_curve < 250. {
+                self.nav.active_carrot = 6;
+            }
+            if self.vehicle_school(car) {
+                school = 30.;
+                self.nav.active_carrot = 6;
+            }
+            if self.vehicle_section(car) {
+                section = car.vehicle_navi_speed * self.settings.safety_factor;
+                self.nav.active_carrot = 4;
+            }
+        }
+        self.speed.tick_now = input.now;
+        let mut atc = self.auto_turn((self.nav.turn_info, self.nav.x_turn_distance), car, true);
+        let mut next_atc = self.auto_turn(
+            (self.nav.next_turn_info, self.nav.x_next_turn_distance),
+            car,
+            false,
+        );
+        self.note_turn(&atc.kind, input.now);
+        let curve_floor = self.curve_floor(input.now);
+        if !matches!(self.settings.auto_turn_control, 2 | 3) {
+            atc.desired = 250.;
+            next_atc.desired = 250.;
+        }
+        if !matches!(self.settings.auto_turn_control, 1 | 2) {
+            atc.kind = "none".into();
+        }
+        let merge = self
+            .merge
+            .update(self.nav.merge_ahead.take(), self.speed.total_distance);
+        if let Some(kind) = merge.filter(|_| {
+            self.settings.atc_merge
+                && matches!(self.settings.auto_turn_control, 1 | 2)
+                && super::merge::yields_to_merge(&atc.kind)
+        }) {
+            atc.kind = kind.into();
+        }
+        let rear_holding = rear_speed < 250. && rear_speed <= sdi_speed;
+        sdi_speed = sdi_speed.min(rear_speed);
+        if rear_holding {
+            self.nav.active_carrot = 3;
+        }
+        let sdi_source = if rear_holding {
+            "cam"
+        } else {
+            match self.nav.speed_type {
+                22 => "bump",
+                4 => "section",
+                100 => "police",
+                101 => "waze",
+                _ => "cam",
+            }
+        };
+        let mut candidates = vec![
+            (atc.desired, "atc"),
+            (next_atc.desired, "atc2"),
+            (sdi_speed, sdi_source),
+            (vehicle_camera, "hda"),
+            (vehicle_bump, "hda_bump"),
+            (
+                vehicle_curve,
+                if vehicle_curve_is_ramp {
+                    "hda_ramp"
+                } else {
+                    "hda_curve"
+                },
+            ),
+            (school, "school"),
+            (section, "hda_section"),
+            (limit_speed, "road"),
+        ];
+        if matches!(self.settings.turn_speed_mode, 1 | 2) {
+            candidates.push((input.vision_speed.abs().max(curve_floor), "vturn"));
+        }
+        let route_speed = (input.route_speed * self.settings.map_turn_factor).max(curve_floor);
+        if (self.settings.turn_speed_mode == 2
+            && self.nav.x_turn_distance > -500.
+            && self.nav.x_turn_distance < 500.)
+            || matches!(self.settings.turn_speed_mode, 3 | 4)
+        {
+            candidates.push((route_speed, "route"));
+        }
+        if let Some(car) = car {
+            if self.corner_exit(car.steering_angle_deg) {
+                release_curve_limits(&mut candidates, cluster_kph(car));
+            }
+        } else {
+            self.corner_peak = 0.;
+        }
+        let (desired, source) = candidates
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((250., "none"));
+        let (desired_speed, source) = if let Some(car) = car {
+            self.gas_floor(car, desired, source, road_changed, input.now)
+        } else {
+            (desired, source.into())
+        };
+        if car.is_some() {
+            debug_text.push_str(&format!("route={route_speed:.1}"));
+        }
+        let (left_speed, speed_distance, speed_rearmed, left_turn, turn_distance, turn_rearmed) =
+            if self.settings.countdown_mode > 0 {
+                let (speed, sd, sr) = countdown(
+                    self.countdown_distance(car),
+                    (
+                        self.speed.speed_countdown_distance,
+                        self.speed.left_speed_seconds,
+                    ),
+                    v_ego,
+                );
+                let (turn, td, tr) = countdown(
+                    self.nav.x_turn_distance,
+                    (
+                        self.speed.turn_countdown_distance,
+                        self.speed.left_turn_seconds,
+                    ),
+                    v_ego,
+                );
+                (speed, sd, sr, turn, td, tr)
+            } else {
+                (100, 0., false, 100, 0., false)
+            };
+        self.speed.speed_countdown_distance = speed_distance;
+        self.speed.turn_countdown_distance = turn_distance;
+        self.speed.left_speed_seconds = left_speed;
+        self.speed.left_turn_seconds = left_turn;
+        self.countdown_alert(
+            if navigation_changed || speed_rearmed || turn_rearmed {
+                100
+            } else {
+                left_speed.min(left_turn)
+            },
+            &source,
+            v_ego * 3.6,
+        );
+        self.update_command();
+        let selection = self.projected.as_ref().map(|p| &p.selection);
+        let owner = selection.and_then(|s| s.snapshot.as_ref());
+        let road_limit = if owner.is_some_and(|s| s.source == crate::sources::Source::NaverV1)
+            && !self.road_limit_valid
+        {
+            0.
+        } else {
+            self.nav.road_limit
+        };
+        let safety_rejection = selection
+            .and_then(|s| {
+                crate::sources::safety::navigation_safety(
+                    s,
+                    crate::sources::safety::SafetyPolicy {
+                        mode: self.settings.control_mode,
+                        safety_factor: self.settings.safety_factor,
+                        bump_speed_kph: self.settings.bump_speed,
+                    },
+                )
+                .1
+            })
+            .unwrap_or(if owner.is_some() && !self.external_safety() {
+                "passed"
+            } else {
+                ""
+            })
+            .into();
+        let provider = if matches!(
+            source.as_str(),
+            "hda" | "hda_bump" | "hda_section" | "hda_curve" | "hda_ramp" | "school"
+        ) {
+            "hda"
+        } else if owner.is_some()
+            && matches!(
+                source.as_str(),
+                "cam" | "bump" | "section" | "navi" | "atc" | "atc2" | "route"
+            )
+        {
+            owner.map_or("none", |s| s.source.name())
+        } else if source == "vturn" {
+            "vision"
+        } else {
+            "none"
+        };
+        Decision {
+            desired_speed,
+            source,
+            atc_type: atc.kind,
+            route_speed,
+            vturn_speed: input.vision_speed,
+            published_road_limit: road_limit,
+            rear_holding,
+            rear_remaining,
+            vehicle_display: self.vehicle_display(car),
+            vehicle_available: car.is_some_and(|c| c.vehicle_navi_available),
+            vehicle_curve_display: self.vehicle_curve_display(car),
+            vehicle_junction_display: self.vehicle_junction_display(car),
+            safety_rejection,
+            decel_provider: provider.into(),
+            debug_text,
+            position_speed: v_ego * 3.6,
+        }
+    }
+}
+
+/// A wheel angle (deg) at and above which a corner counts, the share of its
+/// peak below which the wheel is unwinding toward the exit, and the angle
+/// below which the car is straight again.
+const CORNER_PEAK_MIN_DEG: f64 = 45.;
+const CORNER_UNWIND: f64 = 0.8;
+const CORNER_STRAIGHT_DEG: f64 = 15.;
+
+/// The ego speed in the speed targets' units (cluster km/h), as actor_tick
+/// gives the vision curve speed.
+fn cluster_kph(car: &super::types::CarState) -> f64 {
+    let ratio = if car.v_clu_ratio > 0.5 && car.v_clu_ratio <= 1.2 {
+        car.v_clu_ratio
+    } else {
+        1.
+    };
+    car.v_ego * 3.6 / ratio
+}
+
+/// Past a corner's apex the curve limits (vision curve, route curve, ATC turn)
+/// no longer ask for less than the current speed: they still cap the
+/// acceleration as they rise, but the car stops slowing. They read the curve
+/// still ahead, so the car kept braking after the apex and was slowest at the
+/// exit, two seconds after the wheel began to unwind (00000cf5 segment 190:
+/// 37 km/h at the turn point, 22 km/h at the exit, 11 s of braking).
+fn release_curve_limits(candidates: &mut [(f64, &str)], ego_kph: f64) {
+    for (value, name) in candidates.iter_mut() {
+        if matches!(*name, "vturn" | "route" | "atc" | "atc2") && ego_kph.is_finite() {
+            *value = value.max(ego_kph);
+        }
+    }
+}
+
+impl CarrotServ {
+    /// Unwinding from a corner's peak: the wheel came back below CORNER_UNWIND
+    /// of a peak of at least CORNER_PEAK_MIN_DEG. Winding again past that share
+    /// (a tightening corner) or straightening resets it.
+    pub(super) fn corner_exit(&mut self, angle_deg: f64) -> bool {
+        let angle = angle_deg.abs();
+        if !angle.is_finite() || angle < CORNER_STRAIGHT_DEG {
+            self.corner_peak = 0.;
+            return false;
+        }
+        self.corner_peak = self.corner_peak.max(angle);
+        self.corner_peak >= CORNER_PEAK_MIN_DEG && angle < self.corner_peak * CORNER_UNWIND
+    }
+}
+
+#[cfg(test)]
+mod corner_exit_tests {
+    use super::release_curve_limits;
+    use crate::serv::{settings::Settings, CarrotServ};
+
+    fn serv() -> CarrotServ {
+        let settings: Settings = serde_json::from_value(serde_json::json!({"bump_speed":0.,"bump_time":0.,"bump_end_distance":0.,"control_end":0.,"rear_hold_distance":0.,"control_mode":0,"vehicle_can_control":0,"school_control":false,"camera_control_mode":0,"safety_factor":0.,"deceleration":0.,"countdown_mode":0,"turn_speed_mode":0,"map_turn_factor":0.,"auto_turn_speed":0.,"auto_turn_map_change":0,"auto_turn_control":0,"auto_turn_end":0.,"curve_lower_limit":0.,"is_metric":true,"road_limit_offset":0.,"curve_factor":0.,"language":"en"})).unwrap();
+        CarrotServ::new(settings)
+    }
+
+    #[test]
+    fn the_exit_begins_once_the_wheel_unwinds_from_the_apex() {
+        let mut s = serv();
+        // segment 190: -23, -68, -113, -137, -138 (apex), -95, -16
+        let exits: Vec<bool> = [-23., -68., -113., -137., -138., -95., -16., -3.]
+            .iter()
+            .map(|a| s.corner_exit(*a))
+            .collect();
+        assert_eq!(
+            exits,
+            [false, false, false, false, false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn a_tightening_corner_or_a_small_bend_is_not_an_exit() {
+        let mut s = serv();
+        assert!(
+            !s.corner_exit(40.) && !s.corner_exit(35.),
+            "never past 45 deg"
+        );
+        let mut t = serv();
+        for a in [60., 100., 75.] {
+            t.corner_exit(a);
+        }
+        assert!(t.corner_exit(75.), "unwinding: 75 < 80");
+        assert!(!t.corner_exit(110.), "tightening again");
+    }
+
+    #[test]
+    fn only_curve_limits_are_raised_to_the_current_speed() {
+        let mut c = vec![
+            (23., "vturn"),
+            (25., "route"),
+            (20., "atc"),
+            (30., "cam"),
+            (50., "road"),
+        ];
+        release_curve_limits(&mut c, 27.);
+        assert_eq!(
+            c,
+            [
+                (27., "vturn"),
+                (27., "route"),
+                (27., "atc"),
+                (30., "cam"),
+                (50., "road")
+            ]
+        );
+    }
+}

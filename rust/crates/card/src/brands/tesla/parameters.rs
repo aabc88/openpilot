@@ -1,0 +1,115 @@
+use super::{Error, AUTO_SPEED_LIMIT, FSD_14, HAS_VEHICLE_BUS, MISSING_DAS_SETTINGS};
+use crate::{
+    core::Message,
+    firmware::{Ecu, Firmware},
+    vehicle_params::{self, FinishOptions},
+};
+use openpilot_cereal::car_capnp::car_params::{self, SafetyModel, SteerControlType};
+use openpilot_params::Params;
+
+pub struct ParamsInput<'a> {
+    pub candidate: &'a str,
+    pub fingerprints: &'a [(u8, Vec<(u32, usize)>)],
+    pub firmware: &'a [Firmware],
+    pub alpha_long: bool,
+    pub settings: &'a Params,
+}
+fn contains(fingerprints: &[(u8, Vec<(u32, usize)>)], bus: u8, address: u32) -> bool {
+    size(fingerprints, bus, address).is_some()
+}
+fn size(fingerprints: &[(u8, Vec<(u32, usize)>)], bus: u8, address: u32) -> Option<usize> {
+    fingerprints
+        .iter()
+        .filter(|(b, _)| *b == bus)
+        .flat_map(|(_, frames)| frames.iter())
+        .find(|(a, _)| *a == address)
+        .map(|(_, len)| *len)
+}
+pub fn parameters(input: ParamsInput<'_>) -> Result<Message, Error> {
+    let mut message = vehicle_params::baseline(input.candidate)?;
+    let platform = vehicle_params::platform(input.candidate)?;
+    let mut cp = message.get_root::<car_params::Builder>()?;
+    cp.set_brand("tesla");
+    cp.set_steer_limit_timer(0.4);
+    cp.set_steer_actuator_delay(0.1);
+    cp.set_steer_at_standstill(true);
+    cp.set_steer_control_type(SteerControlType::Angle);
+    let mut flags = cp.reborrow_as_reader().get_flags();
+    let mut safety = 0;
+    // carrot 9518ffdc: only the observed Model Y Gen2 body protocol. Other buses
+    // reuse 0x399 with other lengths; a car with UI_warning (0x311, 7 bytes) stays legacy.
+    let fp = input.fingerprints;
+    let hw4_gen2 = input.candidate == "TESLA_MODEL_Y"
+        && size(fp, 2, 0x399) == Some(8)
+        && size(fp, 0, 0x1e5) == Some(8)
+        && size(fp, 0, 0x311) != Some(7);
+    if hw4_gen2 {
+        flags |= super::HW4_GEN2;
+        safety |= super::SAFETY_HW4_GEN2;
+        if [0x3f5, 0x40a].iter().all(|&a| size(fp, 1, a) == Some(8)) {
+            flags |= super::HW4_GEN2_VEHICLE_BUS;
+        }
+    } else if !contains(fp, 2, 0x293) {
+        flags |= MISSING_DAS_SETTINGS;
+    }
+    cp.set_radar_unavailable(hw4_gen2 || !contains(fp, 1, 0x410) || platform.dbc_radar.is_none());
+    let vehicle = contains(input.fingerprints, 1, 0x3df);
+    if vehicle {
+        flags |= HAS_VEHICLE_BUS;
+    }
+    cp.set_alpha_longitudinal_available(true);
+    if input.alpha_long {
+        cp.set_openpilot_longitudinal_control(true);
+        safety |= 1;
+        if vehicle {
+            flags |= AUTO_SPEED_LIMIT;
+            safety |= 4;
+        }
+        cp.set_v_ego_stopping(0.1);
+        cp.set_v_ego_starting(0.1);
+        cp.set_stopping_decel_rate(0.3);
+    }
+    let versions: &[&[u8]] = match input.candidate {
+        "TESLA_MODEL_3" => &[
+            b"TeMYG4_Main_0.0.0 (77),E4HP015.04.5",
+            b"TeMYG4_Main_0.0.0 (78),E4HP015.05.0",
+        ],
+        "TESLA_MODEL_Y" => &[
+            b"TeMYG4_Legacy3Y_0.0.0 (6),Y4003.04.0",
+            b"TeMYG4_Main_0.0.0 (77),Y4003.05.4",
+        ],
+        _ => &[],
+    };
+    if input
+        .firmware
+        .iter()
+        .any(|fw| fw.ecu == Ecu::Eps && versions.contains(&fw.fw_version.as_slice()))
+    {
+        flags |= FSD_14;
+        safety |= 2;
+    }
+    if matches!(input.candidate, "TESLA_MODEL_3" | "TESLA_MODEL_Y")
+        && input.settings.get_bool("TeslaCanTrafficStop")?
+    {
+        flags |= super::CAN_TRAFFIC_STOP;
+    }
+    if matches!(input.candidate, "TESLA_MODEL_3" | "TESLA_MODEL_Y")
+        && input.settings.get_bool("TeslaAutoTurnSignals")?
+    {
+        flags |= super::AUTO_TURN_SIGNALS;
+        safety |= 8; // TeslaSafetyFlags.AUTO_TURN_SIGNALS
+    }
+    cp.set_flags(flags);
+    cp.set_dashcam_only(input.candidate == "TESLA_MODEL_X");
+    let mut config = cp.reborrow().init_safety_configs(1).get(0);
+    config.set_safety_model(SafetyModel::Tesla);
+    config.set_safety_param(safety);
+    vehicle_params::finish(
+        cp,
+        input.settings,
+        FinishOptions {
+            firmware: input.firmware,
+        },
+    )?;
+    Ok(message)
+}

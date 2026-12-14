@@ -1,0 +1,21 @@
+[package]
+name = "openpilot-feedbackd"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+openpilot-managed-entry = { path = "../managed-entry" }
+openpilot-cereal = { path = "../cereal" }
+openpilot-messaging = { path = "../messaging" }
+openpilot-params = { path = "../params" }
+openpilot-logging = { path = "../logging" }
+capnp = "=0.27.2"
+rustix = { version = "1", features = ["time"] }
+signal-hook = "0.3"
+thiserror = "2"

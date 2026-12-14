@@ -1,0 +1,55 @@
+[package]
+name = "openpilot-usbgpu"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT AND LGPL-2.1-or-later"
+publish = false
+
+[features]
+default = ["native-skip-miri"]
+native-skip-miri = ["dep:libloading", "dep:libc", "dep:openpilot-model-runtime"]
+fixture-inspection = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[dependencies]
+openpilot-params = { path = "../params" }
+openpilot-model-runtime = { path = "../model-runtime", optional = true }
+libloading = { version = "0.8", optional = true }
+libc = { version = "0.2", optional = true }
+rustix = { version = "1", features = ["fs", "process", "event", "time", "mm", "thread"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tempfile = "3"
+signal-hook = "0.3"
+parking_lot = "0.12"
+url = "=2.5.8"
+sha2 = "0.10"
+home = "=0.5.12"
+ureq = { version = "=3.4.2", features = ["rustls"] }
+openpilot-http-transport = { path = "../http-transport" }
+tar = { version = "=0.4.46", default-features = false }
+flate2 = "=1.1.10"
+rustls-native-certs = "=0.8.4"
+rustls = { version = "=0.23.45", default-features = false }
+
+[[bin]]
+name = "openpilot-usbgpu-check"
+path = "src/bin/check.rs"
+
+[[bin]]
+name = "openpilot-usbgpu-probe"
+path = "src/bin/probe.rs"
+required-features = ["native-skip-miri"]
+
+[[bin]]
+name = "openpilot-usbgpu-worker"
+path = "src/bin/worker.rs"
+required-features = ["native-skip-miri"]
+
+[[bin]]
+name = "openpilot-usbgpu-model"
+path = "src/bin/model.rs"
