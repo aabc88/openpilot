@@ -218,3 +218,30 @@ impl Estimator {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_off_clock_secondary_and_implausible_samples_before_filter_update() {
+        let mut filter = Estimator::new(true).unwrap();
+        let sample = |time, secondary, v| Input::Sensor {
+            kind: Sensor::Acceleration,
+            time,
+            secondary,
+            values: [v, 0., 0.],
+        };
+        for (input, result) in [
+            (sample(0., false, 0.), HandleResult::TimingInvalid),
+            (sample(1.101, false, 0.), HandleResult::TimingInvalid),
+            (sample(1., true, 0.), HandleResult::SensorSourceInvalid),
+            (sample(1., false, 100.), HandleResult::InputInvalid),
+            (sample(1., false, 9.81), HandleResult::Success),
+        ] {
+            assert_eq!(filter.handle(1., input).unwrap(), result);
+        }
+        let pose = filter.pose(true, true, true).unwrap();
+        assert_eq!(pose.timestamp, 1_000_000_000);
+        assert!(pose.x.iter().all(|v| v.is_finite()));
+    }
+}

@@ -20,7 +20,7 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| "/data/openpilot".into());
         Ok(Self {
-            web: repository.join("openpilot/selfdrive/carrot/web"),
+            web: repository.join("openpilot/selfdrive/ssikssik/web"),
             repository,
             launcher: executable.with_file_name("openpilot-process-child"),
             data: env::var_os("CARROT_DATA_DIR")

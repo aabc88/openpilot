@@ -109,8 +109,8 @@ async fn run() -> Result<(), Error> {
 
 fn main() {
     if let Err(error) = openpilot_managed_entry::runtime(
-        "openpilot.selfdrive.carrot.carrot_server",
-        "carrot_server",
+        "openpilot.selfdrive.ssikssik.ssikssik_server",
+        "ssikssik_server",
         || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

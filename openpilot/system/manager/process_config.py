@@ -11,7 +11,7 @@ from openpilot.selfdrive.ssikssik.bluetooth.support import bt2_status
 from openpilot.common.api import comma_connect_enabled
 from openpilot.system.hardware import HARDWARE, PC, TICI
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
-from openpilot.system.manager.rust_runtime import diagnostic_binaries
+from openpilot.system.manager.rust_runtime import runtime_binaries, runtime_command
 
 try:
   BODYTELEOP_AVAILABLE = importlib.util.find_spec("openpilot.tools.bodyteleop.web") is not None
@@ -161,13 +161,17 @@ class BluetoothOSUpdate(NativeProcess):
     return True
 
 
-_diagnostics = diagnostic_binaries() if TICI else {}
+_rust = runtime_binaries() if TICI else {}
 
 
-def diagnostic_process(name, should_run, enabled=True):
-  if name in _diagnostics:
-    return NativeProcess(name, ".", [_diagnostics[name]], should_run, enabled=enabled)
-  return PythonProcess(name, f"openpilot.system.{name}", should_run, enabled=enabled)
+def rust_process(process):
+  if process.name not in _rust or not isinstance(process, PythonProcess):
+    return process
+  command = runtime_command(process.name, _rust[process.name])
+  native = NativeProcess(process.name, ".", command, process.should_run, enabled=process.enabled, sigkill=process.sigkill)
+  native.process_factory = process.process_factory
+  native.restart_if_crash = process.restart_if_crash
+  return native
 
 
 procs = [
@@ -182,11 +186,11 @@ procs = [
   # Prewarm the hardware encoder with the rest of the onroad stack. The
   # encoder process stays idle until CarrotVisionActive is set by a session.
   NativeProcess("ssikssik_vision_encoderd", "openpilot/system/loggerd", ["./encoderd", "--carrot-vision-road"], and_(iscar, enable_webrtc)),
-  diagnostic_process("logmessaged", always_run),
+  PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], driverview, enabled=not WEBCAM),
   PythonProcess("webcamerad", "openpilot.tools.webcam.camerad", driverview, enabled=WEBCAM),
-  diagnostic_process("proclogd", only_onroad, enabled=platform.system() != "Darwin"),
+  PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
   PythonProcess("journald", "openpilot.system.journald", only_onroad, platform.system() != "Darwin"),
   PythonProcess("micd", "openpilot.system.micd", iscar),
   PythonProcess("timed", "openpilot.system.timed", always_run, enabled=not PC),
@@ -228,7 +232,7 @@ procs = [
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
   PythonProcess("updated", "openpilot.system.updated.updated", enable_updated, enabled=not PC),
   #PythonProcess("uploader", "openpilot.system.loggerd.uploader", enable_connect),
-  diagnostic_process("statsd", always_run),
+  PythonProcess("statsd", "openpilot.system.statsd", always_run),
   PythonProcess("feedbackd", "openpilot.selfdrive.ui.feedback.feedbackd", only_onroad),
 
   # debug procs
@@ -260,5 +264,8 @@ procs = [
   # C3x lite has no speaker; mirror alerts to the GPIO buzzer instead.
   PythonProcess("beep", "openpilot.selfdrive.controls.beep", c3x_lite, enabled=TICI),
 ]
+
+if _rust:
+  procs = [rust_process(p) for p in procs]
 
 managed_processes = {p.name: p for p in procs}

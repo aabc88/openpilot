@@ -68,7 +68,7 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Option<Options
     let root = root
         .ok_or(Error::Contract("--root is required"))?
         .canonicalize()?;
-    let service = root.join("openpilot/selfdrive/carrot/xiaoge");
+    let service = root.join("openpilot/selfdrive/ssikssik/xiaoge");
     Ok(Some(Options {
         root,
         assets: assets.unwrap_or_else(|| service.join("assets")),

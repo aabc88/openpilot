@@ -568,7 +568,8 @@ pub fn evaluate(state: &mut Track, input: Evaluation<'_, '_>) -> Result<Estimate
         } else {
             corner_entry || close_entry || direct_entry || bracket_support || radar_pair_entry
         };
-    let confirmation = if close_entry || body_entry || front_history {
+    let corroborated = close_entry || body_entry || front_history;
+    let confirmation = if corroborated {
         0.
     } else {
         maximum(
@@ -592,6 +593,7 @@ pub fn evaluate(state: &mut Track, input: Evaluation<'_, '_>) -> Result<Estimate
         now,
         LatchInput {
             raw: raw_cutin,
+            corroborated,
             risk: false,
             confirmation,
             hold: CUTIN_HOLD_S,
@@ -665,6 +667,7 @@ pub fn evaluate(state: &mut Track, input: Evaluation<'_, '_>) -> Result<Estimate
         now,
         LatchInput {
             raw: raw_risk,
+            corroborated: false,
             risk: true,
             confirmation: maximum(0., RISK_CONFIRMATION_S + 0.05 * f64::from(3 - sensitivity)),
             hold: RISK_HOLD_S,

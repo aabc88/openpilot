@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     match openpilot_managed_entry::runtime(
-        "openpilot.selfdrive.carrot.xiaoge_data",
+        "openpilot.selfdrive.ssikssik.xiaoge_data",
         "xiaoge_data",
         || {
             options::parse(std::env::args_os().skip(1)).and_then(|options| match options {

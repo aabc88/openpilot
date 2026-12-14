@@ -6,6 +6,7 @@ fn run() -> Result<(), openpilot_ublox::Error> {
     }
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
     openpilot_ublox::runtime::decoder(&stop)
 }
 

@@ -27,7 +27,7 @@ fn run() -> Result<(), Error> {
 }
 fn main() -> ExitCode {
     match openpilot_managed_entry::runtime(
-        "openpilot.selfdrive.carrot.radar.radard_dpath",
+        "openpilot.selfdrive.ssikssik.radar.radard_dpath",
         "radard",
         || match run() {
             Ok(()) => Ok(()),

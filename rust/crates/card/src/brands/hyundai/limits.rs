@@ -107,6 +107,8 @@ pub fn jerk_limits(accel: f64, jerk: f64, error: f64) -> Result<[f64; 2], Error>
 
 #[derive(Clone, Copy, serde::Deserialize)]
 pub struct AngleInput {
+    #[serde(default)]
+    pub ev4: bool,
     pub desired: f64,
     pub previous: f64,
     pub speed: f64,
@@ -122,7 +124,12 @@ pub fn angle_limit(i: AngleInput) -> Result<f64, Error> {
     let y_std = i.y_std.filter(|v| v.is_finite() && *v >= 0.).unwrap_or(0.1);
     let mut sw_rate = interp(y_std, &[0.1, 0.2, 0.4], &[2., 1.5, 0.8])?;
     let speed = i.speed.max(1.);
-    let target_sw = clip(i.desired, -i.max_angle, i.max_angle);
+    let limit = if i.ev4 {
+        i.max_angle.min(175.)
+    } else {
+        i.max_angle
+    };
+    let target_sw = clip(i.desired, -limit, limit);
     if i.speed < 40. / 3.6 {
         sw_rate = sw_rate.min(interp(
             i.speed,
@@ -138,7 +145,7 @@ pub fn angle_limit(i: AngleInput) -> Result<f64, Error> {
         sw_rate = sw_rate.min(1.);
     }
     if i.previous.abs() >= 85. && i.previous * (target_sw - i.previous) < 0. {
-        sw_rate = sw_rate.max(1.5);
+        sw_rate = sw_rate.max(if i.ev4 { 2.4 } else { 2.2 });
     }
     rw_step = rw_step.min(sw_rate / i.ratio);
     let command = clip(
@@ -152,7 +159,7 @@ pub fn angle_limit(i: AngleInput) -> Result<f64, Error> {
         } else {
             i.measured / i.ratio
         }) * i.ratio,
-        -i.max_angle,
-        i.max_angle,
+        -limit,
+        limit,
     ))
 }

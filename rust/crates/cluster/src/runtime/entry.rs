@@ -214,7 +214,7 @@ pub fn command_line(autorun_mode: bool) -> std::result::Result<(), CommandError>
         return Ok(());
     }
     let helpers = helpers(&root, autorun_mode)?;
-    openpilot_managed_entry::runtime("carrot_cluster", "carrot_cluster", || {
+    openpilot_managed_entry::runtime("ssikssik_cluster", "ssikssik_cluster", || {
         let result = if autorun_mode {
             if args.iter().any(|arg| arg == "--help" || arg == "-h") {
                 println!("openpilot-cluster-autorun [--root CHECKOUT]");

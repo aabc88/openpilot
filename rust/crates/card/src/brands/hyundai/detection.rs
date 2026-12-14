@@ -102,7 +102,16 @@ pub fn detect(input: DetectionInput<'_>) -> Detection {
         if (0x235..0x249).all(|address| size(fp, bus.acan, address) == Some(32)) {
             ext_flags |= ext::CORNER_235;
         }
-        if (0x180..0x185).all(|address| size(fp, bus.acan, address) == Some(32)) {
+        // GV80's camera shares the five 32-byte IDs. Only identify the
+        // complete 24-byte banks; this does not enable them as live leads.
+        if candidate == "GENESIS_GV80" {
+            if (0x241..0x250)
+                .chain(0x279..0x288)
+                .all(|address| size(fp, bus.acan, address) == Some(24))
+            {
+                ext_flags |= ext::CORNER_241;
+            }
+        } else if (0x180..0x185).all(|address| size(fp, bus.acan, address) == Some(32)) {
             ext_flags |= ext::CORNER_180;
         }
         if hda2 > 0 {
@@ -223,6 +232,36 @@ mod tests {
             alpha_long: false,
         })
         .flags
+    }
+
+    #[test]
+    fn gv80_camera_is_not_corner_radar() {
+        let flags = |candidate, entries: &[(u32, usize)]| {
+            detect(DetectionInput {
+                candidate,
+                fingerprints: &[(1, entries.to_vec())],
+                flags: f::CANFD,
+                has_radar_dbc: false,
+                camera_scc: 0,
+                hda2: 0,
+                radar_tracks: 0,
+                alpha_long: false,
+            })
+            .ext_flags
+        };
+        let mut fp: Vec<_> = (0x180..0x185).map(|id| (id, 32)).collect();
+        assert_ne!(flags("KIA_EV4", &fp) & f::ext::CORNER_180, 0);
+        assert_eq!(flags("GENESIS_GV80", &fp) & f::ext::CORNER_180, 0);
+        fp.extend((0x241..0x250).chain(0x279..0x288).map(|id| (id, 24)));
+        let gv80 = flags("GENESIS_GV80", &fp);
+        assert_ne!(gv80 & (1 << 21), 0);
+        assert_eq!(
+            gv80 & (f::ext::KICK_NO_LEVER | f::ext::KICK_NO_STOCK | f::ext::CORNER_180),
+            0
+        );
+        assert_eq!(flags("KIA_EV4", &fp) & f::ext::CORNER_241, 0);
+        fp.last_mut().unwrap().1 = 32;
+        assert_eq!(flags("GENESIS_GV80", &fp) & f::ext::CORNER_241, 0);
     }
 
     #[test]

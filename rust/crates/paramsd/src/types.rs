@@ -76,3 +76,18 @@ pub fn clip(value: f64, low: f64, high: f64) -> f64 {
 pub fn hysteresis(valid: bool, value: f64, threshold: f64, lowered: f64) -> bool {
     value.abs() < if valid { threshold } else { lowered }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn invalid_offset_must_recover_below_lower_threshold() {
+        for sign in [-1., 1.] {
+            assert!(!hysteresis(true, sign * 2., 2., 1.));
+            assert!(hysteresis(true, sign * 1.5, 2., 1.));
+            assert!(!hysteresis(false, sign * 1., 2., 1.));
+            assert!(hysteresis(false, sign * 0.99, 2., 1.));
+        }
+        assert!(!hysteresis(true, f64::NAN, 2., 1.));
+    }
+}

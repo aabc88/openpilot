@@ -76,7 +76,7 @@ impl ClusterUiRenderer {
             ),
             (
                 StaticImage::TpmsCar,
-                "openpilot/selfdrive/carrot/cluster/assets/images/tpms_toy_car.png",
+                "openpilot/selfdrive/ssikssik/cluster/assets/images/tpms_toy_car.png",
                 "TPMS toy car",
             ),
         ] {

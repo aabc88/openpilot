@@ -28,6 +28,8 @@ pub struct Track {
     pub minimum_d_rel: f64,
     #[serde(with = "crate::wire_float::scalar")]
     pub last_seen_s: f64,
+    pub last_corner_ns: u64,
+    pub corner_observed_s: Option<f64>,
     pub cutin_since_s: Option<f64>,
     #[serde(with = "crate::wire_float::scalar")]
     pub cutin_until_s: f64,
@@ -52,6 +54,8 @@ impl Track {
             front_track_id: None,
             minimum_d_rel: f64::INFINITY,
             last_seen_s: f64::NEG_INFINITY,
+            last_corner_ns: 0,
+            corner_observed_s: None,
             cutin_since_s: None,
             cutin_until_s: f64::NEG_INFINITY,
             risk_since_s: None,
@@ -66,6 +70,23 @@ impl Track {
         let last_seen = self.last_seen_s;
         *self = Self::new(continuity_id);
         self.last_seen_s = last_seen;
+    }
+    pub fn timely_scan(now: f64, ns: u64) -> bool {
+        ns > 0 && (now - ns as f64 * 1e-9).abs() <= MAX_OBSERVATION_GAP_S
+    }
+    pub fn continuous_scan(&self, scan: Option<u64>) -> bool {
+        scan.is_none_or(|ns| {
+            self.last_corner_ns == 0
+                || ns
+                    .checked_sub(self.last_corner_ns)
+                    .is_some_and(|dt| dt <= (MAX_OBSERVATION_GAP_S * 1e9) as u64)
+        })
+    }
+    pub fn observe_scan(&mut self, now: f64, scan: Option<u64>) {
+        if let Some(ns) = scan.filter(|ns| *ns > self.last_corner_ns) {
+            self.last_corner_ns = ns;
+            self.corner_observed_s = Some(now);
+        }
     }
     pub fn continuous(&self, point: &Point, now: f64) -> bool {
         let Some(previous) = self.observations.back() else {
@@ -87,8 +108,13 @@ impl Track {
         };
         if input.raw {
             let since = since.get_or_insert(now);
-            if now - *since + 1e-6 >= input.confirmation {
-                *until = now + input.hold;
+            // The model can run faster than the corner radar. Repeating a
+            // scan neither corroborates the first observation nor renews it.
+            let supported = self.corner_observed_s.is_none_or(|observed| {
+                observed > *since || (input.corroborated && observed == now)
+            });
+            if supported && now - *since + 1e-6 >= input.confirmation {
+                *until = self.corner_observed_s.unwrap_or(now) + input.hold;
             }
         } else {
             *since = None;
@@ -98,6 +124,7 @@ impl Track {
 }
 
 pub struct LatchInput {
+    pub corroborated: bool,
     pub raw: bool,
     pub risk: bool,
     pub confirmation: f64,
@@ -248,4 +275,63 @@ pub fn front_confidence(distance: f64, long: &Motion, short: &Motion) -> f64 {
         1.,
         maximum(0., long.inward_progress) / front_noise(distance) * coherence,
     )
+}
+
+#[cfg(test)]
+mod ssikssik_tests {
+    use super::*;
+
+    fn request(risk: bool, corroborated: bool) -> LatchInput {
+        LatchInput {
+            raw: true,
+            risk,
+            corroborated,
+            confirmation: 0.,
+            hold: 0.1,
+        }
+    }
+
+    #[test]
+    fn ev4_reused_corner_scan_cannot_confirm_or_extend_a_latch() {
+        for risk in [false, true] {
+            let mut track = Track::new(1);
+            track.observe_scan(1., Some(1_000_000_000));
+            assert!(!track.latch(1., request(risk, false)));
+            track.observe_scan(1.05, Some(1_000_000_000));
+            assert!(!track.latch(1.05, request(risk, false)));
+            track.observe_scan(1.1, Some(1_100_000_000));
+            assert!(track.latch(1.1, request(risk, false)));
+            track.observe_scan(1.18, Some(1_100_000_000));
+            assert!(track.latch(1.18, request(risk, false)));
+            assert!(!track.latch(1.21, request(risk, false)));
+        }
+    }
+
+    #[test]
+    fn ev4_independent_evidence_needs_a_current_scan() {
+        let mut track = Track::new(1);
+        track.observe_scan(1., Some(1_000_000_000));
+        assert!(!track.latch(1.05, request(false, true)));
+        track.observe_scan(1.1, Some(1_100_000_000));
+        assert!(track.latch(1.1, request(false, true)));
+        track.reset(2);
+        track.observe_scan(1.2, Some(1_200_000_000));
+        assert!(track.latch(1.2, request(false, true)));
+        track.reset(3);
+        assert_eq!(track.corner_observed_s, None);
+        assert!(track.latch(1.3, request(false, false)), "ordinary track");
+    }
+
+    #[test]
+    fn ev4_zero_reversed_and_discontinuous_scans() {
+        assert!(!Track::timely_scan(0., 0));
+        assert!(!Track::timely_scan(1., 799_999_999));
+        assert!(!Track::timely_scan(1., 1_200_000_001));
+        assert!(Track::timely_scan(1., 900_000_000));
+        let mut track = Track::new(1);
+        track.observe_scan(1., Some(1_000_000_000));
+        assert!(!track.continuous_scan(Some(999_999_999)));
+        assert!(track.continuous_scan(Some(1_200_000_000)));
+        assert!(!track.continuous_scan(Some(1_200_000_001)));
+    }
 }

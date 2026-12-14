@@ -221,8 +221,25 @@ impl<B: ExitBoundary> Runtime for NativeRuntime<B> {
         not_car: bool,
         ignore: &[String],
     ) -> Result<(), Error> {
+        let hda1_ccnc = match self.subscriber.state.topic("carParams")?.event()?.which()? {
+            event::CarParams(value) => {
+                let cp = value?;
+                openpilot_manager_catalog::hda1_ccnc(
+                    cp.get_brand()?.to_str().unwrap_or_default(),
+                    cp.get_flags(),
+                )
+            }
+            _ => return Err(Error::Contract("carParams has wrong event union")),
+        };
         self.processes.ensure(
-            openpilot_manager_catalog::State { started, not_car },
+            openpilot_manager_catalog::State {
+                started,
+                not_car,
+                hda1_ccnc,
+                bt2_due: false,
+                // Missing native adapter is an explicit Unavailable error in ensure.
+                jetlink_available: true,
+            },
             &mut self.params,
             &mut openpilot_manager_catalog::SystemGpsPaths,
             ignore,

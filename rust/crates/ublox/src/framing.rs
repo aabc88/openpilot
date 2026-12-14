@@ -58,3 +58,24 @@ impl Framer {
         frames
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ubx_keeps_partial_sync_and_rejects_corruption() {
+        let poll = [0xb5, 0x62, 0x01, 0x07, 0, 0, 0x08, 0x19];
+        let mut corrupt = poll;
+        corrupt[7] ^= 1;
+        for cut in 0..poll.len() {
+            let mut frames = Framer::default();
+            let mut prefix = vec![0x12, 0x34];
+            prefix.extend(corrupt);
+            prefix.extend(&poll[..cut]);
+            assert!(frames.add_data(1., &prefix).is_empty());
+            assert_eq!(frames.add_data(2., &poll[cut..]), vec![poll.to_vec()]);
+            assert!(frames.buffer.is_empty());
+        }
+    }
+}

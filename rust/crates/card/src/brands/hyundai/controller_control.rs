@@ -27,6 +27,8 @@ pub struct Steering {
     pub torque: f64,
     pub angle: f64,
     count: i32,
+    smoother: super::shudder::Smoother,
+    damper: super::shudder::Damper,
     pub authority: AngleAuthority,
     active_carrot: i16,
     haptic_end: i64,
@@ -80,8 +82,19 @@ impl Steering {
         } else {
             request
         };
+        let ev4 = state.config.candidate == "KIA_EV4";
+        let mitigate =
+            ev4 && lat && settings.ev4_shudder && state.config.flags & f::ANGLE_CONTROL != 0;
+        let speed = f64::from(cs.get_v_ego_raw());
+        let desired = f64::from(actuators.get_steering_angle_deg());
+        let desired = if ev4 {
+            self.smoother.update(desired, speed, mitigate)?
+        } else {
+            desired
+        };
         let angle = limits::angle_limit(AngleInput {
-            desired: f64::from(actuators.get_steering_angle_deg()),
+            ev4,
+            desired,
             previous: self.angle,
             speed: f64::from(cs.get_v_ego_raw()),
             measured: f64::from(cs.get_steering_angle_deg()),
@@ -130,6 +143,15 @@ impl Steering {
                         self.handover.error, self.authority.max_torque, authority),
                 });
             }
+        }
+        if ev4 {
+            let cap = self.damper.update(
+                f64::from(cs.get_steering_torque()),
+                speed,
+                mitigate && !cs.get_steering_pressed(),
+            )?;
+            // A mitigation cap must never restore authority lost during handover.
+            authority = authority.min(cap);
         }
         self.torque = torque;
         self.angle = angle;

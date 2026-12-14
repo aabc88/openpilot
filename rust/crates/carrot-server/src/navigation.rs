@@ -323,7 +323,7 @@ pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Res
             let page = app
                 .config
                 .repository
-                .join("openpilot/selfdrive/carrot/web/navigation.html");
+                .join("openpilot/selfdrive/ssikssik/web/navigation.html");
             let mut result = match crate::static_web::file_response(&page, &request).await {
                 Ok(result) => result,
                 Err(_) => return text(StatusCode::NOT_FOUND, "404: Not Found", head),

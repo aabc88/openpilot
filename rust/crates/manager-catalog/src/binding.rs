@@ -129,7 +129,7 @@ pub fn resolve(entry: Descriptor, installation: &Installation) -> Option<Binding
         bound.argv.extend(argv.iter().skip(1).map(OsString::from));
     }
     match entry.name {
-        "carrot_cluster" => cluster(&mut bound, installation),
+        "ssikssik_cluster" => cluster(&mut bound, installation),
         "webjoystick" => {
             bound.directory("--root", installation.root.clone());
             let openssl = installation.binaries.join("openssl");
@@ -149,15 +149,15 @@ pub fn resolve(entry: Descriptor, installation: &Installation) -> Option<Binding
                 bound.requirements.push(Requirement::File(
                     installation
                         .root
-                        .join("openpilot/selfdrive/carrot/xiaoge/assets")
+                        .join("openpilot/selfdrive/ssikssik/xiaoge/assets")
                         .join(name),
                 ));
             }
         }
-        "carrot_man" => bound.requirements.push(Requirement::Directory(
+        "ssikssik_man" => bound.requirements.push(Requirement::Directory(
             installation.binaries.join("carrot-geos"),
         )),
-        "carrot_server" => {
+        "ssikssik_server" => {
             bound
                 .requirements
                 .push(Requirement::Directory(installation.binaries.join("brotli")));
@@ -165,7 +165,7 @@ pub fn resolve(entry: Descriptor, installation: &Installation) -> Option<Binding
                 bound.requirements.push(Requirement::File(
                     installation
                         .root
-                        .join("openpilot/selfdrive/carrot/web/assets")
+                        .join("openpilot/selfdrive/ssikssik/web/assets")
                         .join(name),
                 ));
             }
@@ -224,6 +224,15 @@ pub fn resolve(entry: Descriptor, installation: &Installation) -> Option<Binding
                 installation.binaries.join("openpilot-pandad"),
             ));
         }
+        "sensord" | "pigeond" => {
+            bound.argv.push("--launcher".into());
+            bound.argv.push(
+                installation
+                    .binaries
+                    .join("openpilot-process-child")
+                    .into_os_string(),
+            );
+        }
         "jetlinkd" => bound.argv.push("--run".into()),
         "soundd" => bound.directory(
             "--assets",
@@ -251,7 +260,7 @@ fn cluster(bound: &mut Binding, installation: &Installation) {
         "openpilot/selfdrive/assets/icons_mici/carrot_wheel_org.png",
         "openpilot/selfdrive/assets/icons_mici/carrot_wheel_lane.png",
         "openpilot/selfdrive/assets/icons_mici/settings/network/wifi_strength_full.png",
-        "openpilot/selfdrive/carrot/cluster/assets/images/tpms_toy_car.png",
+        "openpilot/selfdrive/ssikssik/cluster/assets/images/tpms_toy_car.png",
     ] {
         bound
             .requirements

@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
+    pub ev4_corner: bool,
     pub prefer_corner_radar: bool,
     pub enable_radar_tracks: i32,
     pub cut_in_sensitivity: i32,
@@ -31,6 +32,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            ev4_corner: false,
             prefer_corner_radar: false,
             enable_radar_tracks: 1,
             cut_in_sensitivity: 3,
@@ -52,6 +54,8 @@ pub struct Input {
     pub yaw_rate_rad_s: f64,
     #[serde(default)]
     pub radar_to_model_time_s: f64,
+    #[serde(default)]
+    pub live_tracks_ns: u64,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -81,6 +85,7 @@ pub struct Controller<P: CutOutPredictor = Predictor> {
     pub front_radar_measurement_delay_s: f64,
     pub corner_radar_measurement_delay_s: f64,
     pub production_live_tracks: bool,
+    pub ev4_corner: bool,
     pub motion_sensor: &'static str,
     pub cut_in_sensitivity: i32,
     pub trajectory_cutin: Detector,
@@ -144,6 +149,7 @@ impl<P: CutOutPredictor> Controller<P> {
                 options.corner_radar_measurement_delay_s,
             ),
             production_live_tracks: options.production_live_tracks,
+            ev4_corner: options.ev4_corner && options.prefer_corner_radar,
             motion_sensor: if options.prefer_corner_radar {
                 "corner"
             } else {

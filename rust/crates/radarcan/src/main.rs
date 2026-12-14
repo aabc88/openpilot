@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     match openpilot_managed_entry::runtime(
-        "openpilot.selfdrive.carrot.radar.radarcan",
+        "openpilot.selfdrive.ssikssik.radar.radarcan",
         "radarcan",
         || match openpilot_radarcan::native::parse(std::env::args().skip(1))
             .and_then(|arguments| arguments.map_or(Ok(()), openpilot_radarcan::native::run))

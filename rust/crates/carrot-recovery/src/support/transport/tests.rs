@@ -445,7 +445,7 @@ fn webhook_message_matches_actual_recovery_source_with_unicode_and_limits() {
     // Given: explicit source payloads with Unicode, unlimited TTL, and truncation.
     let fixture = Fixture::new();
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../openpilot/selfdrive/carrot/recovery/server.py");
+        .join("../../../openpilot/selfdrive/ssikssik/recovery/server.py");
     let script = "import importlib.util,json,sys\nspec=importlib.util.spec_from_file_location('owned_support_source',sys.argv[1])\nmodule=importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\nprint(module._support_message(json.loads(sys.argv[2])))";
     let payloads = [
         Value::object([

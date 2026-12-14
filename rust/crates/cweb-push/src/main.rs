@@ -61,7 +61,7 @@ fn run() -> Result<(), Error> {
 }
 fn main() -> ExitCode {
     match openpilot_managed_entry::runtime(
-        "openpilot.selfdrive.carrot.cweb_push",
+        "openpilot.selfdrive.ssikssik.cweb_push",
         "cweb_push",
         || match run() {
             Ok(()) | Err(Error::Stopped) => Ok(()),

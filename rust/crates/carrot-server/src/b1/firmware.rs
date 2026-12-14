@@ -1,10 +1,10 @@
 //! Installs the B1 image bundled in this checkout when the enrolled
 //! indicator controller is idle. Port of carrot's
-//! `tools/carrot_b1/auto_update.py` and `ble_update.install`.
+//! `tools/ssikssik_b1/auto_update.py` and `ble_update.install`.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub const IMAGE: &str = "/data/openpilot/tools/carrot_b1/CarrotB1.bin";
+pub const IMAGE: &str = "/data/openpilot/tools/ssikssik_b1/SsikssikB1.bin";
 pub const RECEIPT: &str = "/data/carrot/b1-update.json";
 pub const TRACE: &str = "db340a96-804c-4ead-af37-8a0e6af754a1";
 pub const OTA: &str = "db340a94-804c-4ead-af37-8a0e6af754a1";
@@ -127,7 +127,7 @@ mod tests {
     fn bundled_image_is_a_valid_release() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../tools/carrot_b1/CarrotB1.bin"
+            "/../../../tools/ssikssik_b1/SsikssikB1.bin"
         );
         let image = std::fs::read(path).expect("bundled image");
         let (release, elf) = release_id(&image).expect("valid");

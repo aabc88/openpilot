@@ -87,6 +87,7 @@ pub struct Detector {
 }
 
 pub struct Frame<'a> {
+    pub ev4_corner_ns: Option<u64>,
     pub time_s: f64,
     pub v_ego: f64,
     pub points: &'a [Point],

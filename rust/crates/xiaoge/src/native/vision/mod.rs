@@ -126,7 +126,7 @@ pub fn run(options: Options, parent_running: Arc<AtomicBool>) -> Result<(), Erro
         shared,
         options
             .root
-            .join("openpilot/selfdrive/carrot/xiaoge/v_asm_web.html"),
+            .join("openpilot/selfdrive/ssikssik/xiaoge/v_asm_web.html"),
     )
 }
 

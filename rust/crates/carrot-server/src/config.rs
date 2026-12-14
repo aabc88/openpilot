@@ -27,7 +27,7 @@ pub fn runtime_repository() -> Result<PathBuf, crate::Error> {
         .flatten()
     {
         for root in base.ancestors() {
-            if root.join("openpilot/selfdrive/carrot").is_dir() {
+            if root.join("openpilot/selfdrive/ssikssik").is_dir() {
                 return Ok(fs::canonicalize(root)?);
             }
         }
@@ -54,19 +54,19 @@ impl Config {
         let selfdrive = repository.join("openpilot/selfdrive");
         Self {
             repository: repository.into(),
-            web: selfdrive.join("carrot/web"),
+            web: selfdrive.join("ssikssik/web"),
             shared_assets: selfdrive.join("assets"),
             training_assets: selfdrive.join("assets/training"),
             settings: settings.into(),
             state: data.join("state"),
-            legacy_state: PathBuf::from("/data/openpilot/openpilot/selfdrive/carrot/data/state"),
+            legacy_state: PathBuf::from("/data/openpilot/openpilot/selfdrive/ssikssik/data/state"),
             params_backup: PathBuf::from("/data/media/params_backup.json"),
         }
     }
 
     pub fn from_environment(repository: &Path) -> Self {
         let settings = env::var_os("CARROT_SETTINGS_PATH").map_or_else(
-            || repository.join("openpilot/selfdrive/carrot_settings.json"),
+            || repository.join("openpilot/selfdrive/ssikssik_settings.json"),
             PathBuf::from,
         );
         let data = env::var_os("CARROT_DATA_DIR")

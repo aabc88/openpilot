@@ -75,10 +75,53 @@ impl GpsPaths for SystemGpsPaths {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct State {
     pub started: bool,
     pub not_car: bool,
+    pub hda1_ccnc: bool,
+    pub bt2_due: bool,
+    pub jetlink_available: bool,
+}
+
+/// Mirrors opendbc.car.hyundai.values.is_hda1_ccnc, using CarParams.flags.
+pub fn hda1_ccnc(brand: &str, flags: u32) -> bool {
+    const CANFD: u32 = 1 << 13;
+    const CAMERA_SCC: u32 = 1 << 3;
+    const HDA2: u32 = 1;
+    brand == "hyundai" && flags & (CANFD | CAMERA_SCC | HDA2) == CANFD | CAMERA_SCC
+}
+
+/// The owner of the OS update process supplies the monotonic clock and marker.
+/// Never install, touch a slot, or read the live marker from a simulated run.
+#[derive(Default)]
+pub struct Bt2Schedule {
+    next: Option<u64>,
+    done: bool,
+}
+impl Bt2Schedule {
+    pub fn due(&mut self, now_ms: u64, started: bool, running: bool, waiting: bool) -> bool {
+        if started {
+            self.next = None;
+            return false;
+        }
+        if self.done {
+            return false;
+        }
+        if running {
+            return true;
+        }
+        if now_ms
+            < *self
+                .next
+                .get_or_insert_with(|| now_ms.saturating_add(15_000))
+        {
+            return false;
+        }
+        self.next = Some(now_ms.saturating_add(120_000));
+        self.done = !waiting;
+        waiting
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +141,10 @@ pub enum Predicate {
     Onroad,
     Offroad,
     Updated,
+    Jetlink,
+    CcncLane,
+    ObdBle,
+    Bt2Migration,
     DriverMonitoring,
     DriverMonitoringModel,
     SignalObserver,
@@ -128,7 +175,9 @@ impl Predicate {
         paths: &mut impl GpsPaths,
     ) -> Result<bool, Error> {
         use Predicate::*;
-        let State { started, not_car } = state;
+        let State {
+            started, not_car, ..
+        } = state;
         Ok(match self {
             DriverView => started || params.get_bool("IsDriverViewEnabled")?,
             NotCar => started && not_car,
@@ -153,7 +202,15 @@ impl Predicate {
             Always => true,
             Onroad => started,
             Offroad => !started,
-            Updated => params.get_bool("SoftwareMenu")?,
+            Updated => !started && params.get_bool("SoftwareMenu")?,
+            Jetlink => params.get_bool("SsikssikJetlinkUSB")? && state.jetlink_available,
+            ObdBle => started && params.get_bool("ObdBleDongle")?,
+            CcncLane => {
+                started
+                    && state.hda1_ccnc
+                    && matches!(params.get_int("CcncLaneTypeDetection")?, 1..=3)
+            }
+            Bt2Migration => !started && state.bt2_due,
             DriverMonitoring => started || params.get_bool("IsDriverViewEnabled")?,
             DriverMonitoringModel => {
                 (started

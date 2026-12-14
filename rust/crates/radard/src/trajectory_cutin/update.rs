@@ -43,6 +43,10 @@ impl Detector {
         let mut seen = HashSet::new();
         let mut estimates = Vec::new();
         for point in frame.points {
+            let scan = frame.ev4_corner_ns.filter(|_| point.source == "corner235");
+            if scan.is_some_and(|ns| !Track::timely_scan(now, ns)) {
+                continue;
+            }
             let unconfirmed_front = point.source == "frontRadar" && point.d_rel > 0.8;
             if !(point.measured || unconfirmed_front)
                 || !(-5. <= point.d_rel && point.d_rel <= MAX_DREL_M)
@@ -102,7 +106,7 @@ impl Detector {
             } else if self
                 ._tracks
                 .get(&key)
-                .is_some_and(|state| !state.continuous(point, now))
+                .is_some_and(|state| !state.continuous(point, now) || !state.continuous_scan(scan))
             {
                 let id = self.next_id()?;
                 self._tracks
@@ -114,6 +118,7 @@ impl Detector {
                 ._tracks
                 .get_mut(&key)
                 .ok_or(Error::Contract("trajectory active state vanished"))?;
+            state.observe_scan(now, scan);
             state.observations.push_back(Observation {
                 time_s: now,
                 d_rel: point.d_rel,

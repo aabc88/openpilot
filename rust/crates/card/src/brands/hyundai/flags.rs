@@ -47,16 +47,17 @@ pub mod ext {
     /// The camera's ADRV_0x1EA is DLC 32: an external indicator hold can be
     /// carried in it (carrot 6af3073e3).
     pub const CANFD_INDICATOR_HOLD: u32 = 1 << 19;
+    // Shared CarParams bits must match HyundaiExtFlags in this checkout.
+    pub const CANFD_ALT_BLINKER_STALKS: u32 = 1 << 20;
+    pub const CORNER_241: u32 = 1 << 21;
+    // Rust-only experiments must not interpret a stock stalk or GV80 radar as a kick.
     /// `CanfdBlinkerKickNoLever`: the Kick runs on a car with stock SPAS but
     /// no 0x3C1 lever message; drivingd must not treat it as a verified-lever
     /// Kick car (it isolates the lamp through the ownership journal instead).
-    pub const KICK_NO_LEVER: u32 = 1 << 20;
+    pub const KICK_NO_LEVER: u32 = 1 << 23;
     /// `CanfdBlinkerKickNoStock`: the Kick runs on a car with no stock SPAS
     /// sender (no APRK); always together with `KICK_NO_LEVER`.
-    pub const KICK_NO_STOCK: u32 = 1 << 21;
-    /// carrot 9f212fae5 `CANFD_ALT_BLINKER_STALKS` (2**20 there, taken here by
-    /// `KICK_NO_LEVER`): the ECAN 0x417/DLC8 lever is used instead of 0x3C1.
-    pub const CANFD_ALT_BLINKER_STALKS: u32 = 1 << 22;
+    pub const KICK_NO_STOCK: u32 = 1 << 24;
 }
 
 pub mod safety {

@@ -85,7 +85,7 @@ impl Resources {
                 2.0,
             ),
             git: GitBranchStatusProvider::new(
-                &root.join("openpilot/selfdrive/carrot/cluster"),
+                &root.join("openpilot/selfdrive/ssikssik/cluster"),
                 60.0,
                 4.0,
                 true,

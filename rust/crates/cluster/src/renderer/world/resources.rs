@@ -25,7 +25,7 @@ impl WorldResources {
         }
         self.attempted = true;
         let path = root.join(
-            "openpilot/selfdrive/carrot/cluster/assets/models/cybertruck/cybertruck_cluster.obj",
+            "openpilot/selfdrive/ssikssik/cluster/assets/models/cybertruck/cybertruck_cluster.obj",
         );
         if !path.exists() {
             return Ok(Vec::new());

@@ -65,7 +65,7 @@ pub(super) fn message(payload: &Value) -> Result<String, Error> {
     };
     let created = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut lines = vec![
-        "# Carrot Remote Terminal (recovery)".into(),
+        "# ssikssik Remote Terminal (recovery)".into(),
         "### Session".into(),
         format!("- Time: {}", text(payload.get("createdAt"), &created)?),
         format!(

@@ -1,4 +1,4 @@
-"""Opt-in C4 diagnostics. Never select a car, model or control process here."""
+"""Opt-in C4 diagnostics and bench sensor bundles. No control or model processes."""
 import hashlib
 import os
 import platform
@@ -12,36 +12,54 @@ SERVICES = {
   "proclogd": "openpilot-proclogd-runtime",
   "statsd": "statsd-rs",
 }
+SENSORS = {
+  "sensord": "openpilot-sensord",
+  "locationd": "openpilot-locationd",
+  "calibrationd": "openpilot-calibrationd",
+  "paramsd": "openpilot-paramsd",
+  "lagd": "openpilot-lagd",
+  "qcomgpsd": "openpilot-qcomgpsd",
+  "ubloxd": "openpilot-ubloxd",
+  "pigeond": "openpilot-pigeond",
+}
+CHILD = "openpilot-process-child"
 SCHEMAS = ("openpilot/cereal/log.capnp", "openpilot/cereal/custom.capnp", "openpilot/cereal/deprecated.capnp",
            "opendbc_repo/opendbc/car/car.capnp", "openpilot/cereal/services.py")
 
 
-def diagnostic_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
+def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
   """Resolve the entire set once at manager startup. Never follow paths from the manifest."""
-  if os.getenv("SSIKSSIK_RUST") != "1" or platform.system() != "Linux" or platform.machine() != "aarch64":
+  mode = os.getenv("SSIKSSIK_RUST")
+  if mode not in ("1", "sensors") or platform.system() != "Linux" or platform.machine() != "aarch64":
     return {}
   if c4_variant() not in ("20.8", "20.8-ssikssik-bt1", "20.8-ssikssik-bt2"):
     return {}
 
-  directory = root / "rust/bin"
+  extended = mode == "sensors"
+  relative_dir = "rust/bin/sensors" if extended else "rust/bin"
+  directory = root / relative_dir
   manifest = directory / "ssikssik-services.sha256"
-  commands = {name: f"rust/bin/{binary}" for name, binary in SERVICES.items()}
+  services = SERVICES | SENSORS if extended else SERVICES
+  commands = {name: f"{relative_dir}/{binary}" for name, binary in services.items()}
+  executables = list(commands.values())
+  if extended:
+    executables.append(f"{relative_dir}/{CHILD}")
   try:
     # statsd needs build metadata even if its socket is already bound.
     if not (root / "build.json").is_file() and not (root / ".git").exists():
       return {}
-    if (root / "rust").is_symlink() or directory.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+    if any(p.is_symlink() for p in (root / "rust", root / "rust/bin", directory, manifest)) or not manifest.is_file():
       return {}
     if manifest.stat().st_size > 2048:
       return {}
     expected = manifest.read_text(encoding="ascii").splitlines()
     actual = []
-    for relative in (*commands.values(), *SCHEMAS):
+    for relative in (*executables, *SCHEMAS):
       path = root / relative
       if not path.is_file() or path.is_symlink():
         return {}
       with path.open("rb") as stream:
-        if relative in commands.values():
+        if relative in executables:
           header = stream.read(20)
           if not os.access(path, os.X_OK) or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
             return {}
@@ -51,3 +69,9 @@ def diagnostic_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
     return commands if actual == expected else {}
   except (OSError, UnicodeError):
     return {}
+
+
+def runtime_command(name: str, binary: str) -> list[str]:
+  if name in ("sensord", "pigeond"):
+    return [binary, "--launcher", str(Path(binary).with_name(CHILD))]
+  return [binary]

@@ -27,7 +27,7 @@ fn read(name: &str) -> Value {
 const CANFD_BLINKER_KICK: u16 = 32768;
 /// Hyundai ext flag `KICK_NO_LEVER` (card flags.rs ext): the Kick runs on a
 /// car with no 0x3C1 lever message (CanfdBlinkerKickNoLever).
-const HYUNDAI_EXT_KICK_NO_LEVER: u32 = 1 << 20;
+const HYUNDAI_EXT_KICK_NO_LEVER: u32 = 1 << 23;
 
 /// Which observer paths this car runs (carrot modeld.py, 6af3073e3): the
 /// external receivers on any non-passive car, the Kick on a Hyundai whose

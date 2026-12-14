@@ -90,6 +90,7 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
             model,
             yaw_rate_rad_s: yaw,
             radar_to_model_time_s: skew,
+            live_tracks_ns,
         } = input;
         let (time, v_ego, yaw, skew) = (*time, *v_ego, *yaw, *skew);
         let path_points = model.path();
@@ -278,6 +279,7 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
         let estimates = self
             .trajectory_cutin
             .update(trajectory_cutin::Frame {
+                ev4_corner_ns: self.ev4_corner.then_some(*live_tracks_ns),
                 time_s: time,
                 v_ego,
                 points: &motion,

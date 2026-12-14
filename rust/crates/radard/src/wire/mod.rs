@@ -11,6 +11,10 @@ pub fn configuration(bytes: &[u8], radar_mode: i32, corner_mode: i32) -> Result<
     let cp = message.get_root::<car_params::Reader<'_>>()?;
     let brand = cp.get_brand()?.to_str()?;
     Ok(Options {
+        ev4_corner: brand == "hyundai"
+            && corner_mode > 0
+            && cp.get_ext_flags() & 4096 != 0
+            && cp.get_car_fingerprint()?.to_str()? == "KIA_EV4",
         prefer_corner_radar: brand == "hyundai"
             && corner_mode > 0
             && cp.get_ext_flags() & (4096 | 8192 | 16384) != 0,

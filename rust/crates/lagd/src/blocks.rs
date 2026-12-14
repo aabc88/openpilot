@@ -85,3 +85,23 @@ impl BlockAverage {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn partial_and_wrapped_blocks_are_counted_once() {
+        let mut blocks = BlockAverage::new(3, 2, (0., 0)).unwrap();
+        for value in [1., 3., 5., 7., 9.] {
+            blocks.update(value).unwrap();
+        }
+        let stats = blocks.statistics().unwrap();
+        assert_eq!(stats.valid_mean, 4.);
+        assert_eq!(stats.valid_std, 2.);
+        assert_eq!(stats.current_mean, 17. / 3.);
+        blocks.update(11.).unwrap();
+        let stats = blocks.statistics().unwrap();
+        assert_eq!(stats.valid_mean, 8.);
+        assert_eq!(stats.current_mean, 8.);
+    }
+}

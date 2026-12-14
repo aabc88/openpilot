@@ -6,8 +6,8 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 mode=${1:-services}
 case "$mode" in
-  services|all|replay|test) ;;
-  *) echo "usage: $0 [services|all|replay|test]" >&2; exit 2 ;;
+  services|sensors|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|sensors|all|replay|test|verify]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -36,6 +36,9 @@ SUM
   mkdir "$tmp/sdk"
   cat "$tmp"/sdk.tar.zst.* | zstd -dc | tar --no-same-owner -x -C "$tmp/sdk"
   mv -T "$tmp/sdk" "$sdk"
+  rm -f -- "$tmp"/sdk.tar.zst.{000,001}
+  rmdir "$tmp"
+  trap - EXIT
 fi
 export OPENPILOT_BUILD_STORE="$store" CARGO_HOME="$store/cargo-home"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$store/target"}
@@ -60,7 +63,16 @@ case $mode in
   services)
     args=(-p openpilot-proclogd -p openpilot-logmessaged -p openpilot-statsd)
     for bin in "${bins[@]}"; do args+=(--bin "$bin"); done ;;
-  all)
+  sensors)
+    bins+=(openpilot-sensord openpilot-locationd openpilot-calibrationd openpilot-paramsd openpilot-lagd
+           openpilot-qcomgpsd openpilot-ubloxd openpilot-pigeond openpilot-process-child)
+    args=()
+    for crate in proclogd logmessaged statsd sensord locationd calibrationd paramsd lagd qcomgpsd ublox process-supervision; do
+      args+=(-p "openpilot-$crate")
+    done
+    for bin in "${bins[@]}"; do args+=(--bin "$bin"); done
+    args+=(--features openpilot-sensord/native,openpilot-locationd/native,openpilot-calibrationd/native-skip-miri,openpilot-paramsd/native,openpilot-ublox/native) ;;
+  all|verify)
     mapfile -t args < <(python3 -c 'import json; args=json.load(open("rust/ci/runtime/build-args.json")); print(*args[args.index("-p"):],sep="\n")')
     [[ ${args[0]} == -p ]] ;;
   test)
@@ -74,22 +86,65 @@ case $mode in
            -- --include-ignored) ;;
   replay) args=(-p openpilot-driving-modeld --example desire_replay) ;;
 esac
-cargo --config 'source.crates-io.replace-with="device-vendor"' --config "source.device-vendor.directory=\"$sdk/vendor\"" \
-  "$command" --manifest-path rust/Cargo.toml --locked --offline --release --target aarch64-unknown-linux-gnu \
-  -j "${CARGO_BUILD_JOBS:-4}" "${args[@]}"
-if [[ $mode == test ]]; then exit 0; fi
+ssikssik_cargo() {
+  local action=$1
+  shift
+  cargo --config 'source.crates-io.replace-with="device-vendor"' --config "source.device-vendor.directory=\"$sdk/vendor\"" \
+    "$action" --manifest-path rust/Cargo.toml --locked --offline --release --target aarch64-unknown-linux-gnu \
+    -j "${CARGO_BUILD_JOBS:-4}" "$@"
+}
 dest="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release"
+if [[ $mode == verify ]]; then
+  # The upstream eGPU package test uses descriptors only, never weights.
+  fixtures="$store/egpu-test"
+  if [[ -d device-inputs/usbgpu-models ]]; then
+    fixtures="$root/device-inputs/usbgpu-models"
+  else
+    base=https://raw.githubusercontent.com/ajouatom/openpilot/dc2179ef31dc07d33ea692b7002702c76799b4b5/device-inputs/usbgpu-models
+    while read -r digest file; do
+      [[ $file =~ ^[0-9a-f]{64}/(manifest|model[.]hcq(-meta)?)[.]json$ ]] || exit 1
+      if [[ ! -f "$fixtures/$file" ]]; then
+        mkdir -p "$(dirname "$fixtures/$file")"
+        tmpfile=$(mktemp "$fixtures/$file.XXXXXXXX")
+        trap 'rm -f -- "$tmpfile"' EXIT
+        curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 "$base/$file" -o "$tmpfile"
+        echo "$digest  $tmpfile" | sha256sum -c -
+        mv "$tmpfile" "$fixtures/$file"
+        trap - EXIT
+      fi
+    done < rust/ci/runtime/egpu-test.sha256
+  fi
+  (cd "$fixtures" && sha256sum -c "$root/rust/ci/runtime/egpu-test.sha256")
+  export SSIKSSIK_EGPU_FIXTURES="$fixtures"
+  # Test in the build directory. Never replace a selected runtime during verification.
+  export OPENCV_TEST_LANE_MODEL="$root/openpilot/selfdrive/ssikssik/xiaoge/assets/lane.onnx"
+  mapfile -t packages < <(python3 -c 'import json; a=json.load(open("rust/ci/runtime/build-args.json")); print(*(a[a.index("-p"):a.index("--bin")] + a[-2:]),sep="\n")')
+  [[ ${packages[0]} == -p ]]
+  packages+=(-p openpilot-manager-catalog -p openpilot-desire -p openpilot-managed-entry -p openpilot-ui-core)
+  ssikssik_cargo build "${args[@]}" -p openpilot-manager-catalog --example ssikssik_plan --example ssikssik_limits
+  python3 rust/tools/ssikssik_manager.py "$dest"
+  if [[ -n ${SSIKSSIK_EV4_REFERENCE:-} ]]; then
+    "$dest/examples/ssikssik_limits" < "$SSIKSSIK_EV4_REFERENCE"
+  fi
+  ssikssik_cargo test "${packages[@]}" --lib --no-fail-fast
+  ssikssik_cargo test "${packages[@]}" --lib curve_settings -- --ignored
+  exit 0
+fi
+ssikssik_cargo "$command" "${args[@]}"
+if [[ $mode == test ]]; then exit 0; fi
 if [[ $mode == replay ]]; then
   echo "$dest/examples/desire_replay"
   exit 0
 fi
-# Only the three diagnostic services may be selected by the C4 manager.
-mkdir -p rust/bin
-rm -f rust/bin/ssikssik-services.sha256
+# The extended opt-in bundle lives separately; no mode overwrites another.
+directory=rust/bin
+if [[ $mode == sensors ]]; then directory=rust/bin/sensors; fi
+mkdir -p "$directory"
+rm -f "$directory/ssikssik-services.sha256"
 for bin in "${bins[@]}"; do
-  install -m755 "$dest/$bin" "rust/bin/.$bin.new"
-  mv "rust/bin/.$bin.new" "rust/bin/$bin"
+  install -m755 "$dest/$bin" "$directory/.$bin.new"
+  mv "$directory/.$bin.new" "$directory/$bin"
 done
-sha256sum "${bins[@]/#/rust\/bin\/}" openpilot/cereal/{log,custom,deprecated}.capnp \
-  opendbc_repo/opendbc/car/car.capnp openpilot/cereal/services.py > rust/bin/.services.tmp
-mv rust/bin/.services.tmp rust/bin/ssikssik-services.sha256
+sha256sum "${bins[@]/#/$directory/}" openpilot/cereal/{log,custom,deprecated}.capnp \
+  opendbc_repo/opendbc/car/car.capnp openpilot/cereal/services.py > "$directory/.services.tmp"
+mv "$directory/.services.tmp" "$directory/ssikssik-services.sha256"

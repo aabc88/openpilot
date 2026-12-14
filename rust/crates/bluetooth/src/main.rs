@@ -42,8 +42,8 @@ fn run() -> Result<(), RuntimeError> {
 
 fn main() -> ExitCode {
     match openpilot_managed_entry::runtime(
-        "openpilot.selfdrive.carrot.bluetooth.daemon",
-        "carrot_bluetooth",
+        "openpilot.selfdrive.ssikssik.bluetooth.daemon",
+        "ssikssik_bluetooth",
         || run().map_err(openpilot_managed_entry::StepError::raised),
     ) {
         Ok(_) => ExitCode::SUCCESS,

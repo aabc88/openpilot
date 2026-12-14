@@ -58,7 +58,7 @@ const MAX_MODEL: u64 = 64 << 20;
 /// Longest a local caller may wait for one job.
 const MAX_WAIT: Duration = Duration::from_secs(2);
 /// Only models in xiaoge's asset directory leave the comma.
-const MODEL_DIR: &str = "/selfdrive/carrot/xiaoge/assets/";
+const MODEL_DIR: &str = "/selfdrive/ssikssik/xiaoge/assets/";
 /// A model asked about or loading with no word from the App for this long
 /// is asked about again: its AUX_STATE may have arrived while the client was
 /// in a setup step that drops messages.
@@ -661,7 +661,7 @@ mod tests {
 
     fn model() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let assets = dir.path().join("openpilot/selfdrive/carrot/xiaoge/assets");
+        let assets = dir.path().join("openpilot/selfdrive/ssikssik/xiaoge/assets");
         std::fs::create_dir_all(&assets).unwrap();
         let path = assets.join("lane.onnx");
         std::fs::write(&path, vec![7u8; CHUNK + 10]).unwrap();

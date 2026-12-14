@@ -197,7 +197,9 @@ mod tests {
     #[test]
     fn selectable_egpu_models_ship_matching_descriptors() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let models = repo.join("device-inputs/usbgpu-models");
+        let models = std::env::var_os("SSIKSSIK_EGPU_FIXTURES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| repo.join("device-inputs/usbgpu-models"));
         let library = Library::for_runtime(&repo);
         for (key, entry) in library.available().unwrap() {
             let model: Manifest = serde_json::from_value(entry["egpu"].clone()).unwrap();

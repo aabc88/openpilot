@@ -7,8 +7,8 @@ struct EntryError(#[from] openpilot_carrot_navi::Error);
 fn main() {
     let mut exit_code = 1;
     let result = openpilot_managed_entry::runtime(
-        "openpilot.selfdrive.carrot.carrot_navi",
-        "carrot_navi",
+        "openpilot.selfdrive.ssikssik.ssikssik_navi",
+        "ssikssik_navi",
         || {
             let options = Options::parse(std::env::args().skip(1)).map_err(|error| {
                 exit_code = 2;

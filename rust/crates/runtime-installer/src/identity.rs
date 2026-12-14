@@ -20,11 +20,11 @@ pub(crate) const SOURCE_ASSETS: [&str; 19] = [
     "openpilot/selfdrive/assets/images/speed_bg.png",
     "openpilot/selfdrive/assets/images/traffic_green.png",
     "openpilot/selfdrive/assets/images/traffic_red.png",
-    "openpilot/selfdrive/carrot/cluster/assets/images/tpms_toy_car.png",
-    "openpilot/selfdrive/carrot/web/assets/alert_camera.svg",
-    "openpilot/selfdrive/carrot/web/assets/alert_police.svg",
-    "openpilot/selfdrive/carrot/xiaoge/assets/lane.onnx",
-    "openpilot/selfdrive/carrot/xiaoge/assets/v_asm_model.onnx",
+    "openpilot/selfdrive/ssikssik/cluster/assets/images/tpms_toy_car.png",
+    "openpilot/selfdrive/ssikssik/web/assets/alert_camera.svg",
+    "openpilot/selfdrive/ssikssik/web/assets/alert_police.svg",
+    "openpilot/selfdrive/ssikssik/xiaoge/assets/lane.onnx",
+    "openpilot/selfdrive/ssikssik/xiaoge/assets/v_asm_model.onnx",
     "panda/board/obj/bootstub.panda.bin",
     "panda/board/obj/bootstub.panda_h7.bin",
     "panda/board/obj/panda.bin.signed",
@@ -75,7 +75,7 @@ impl Descriptor {
             || self.source_commit != sha
             || !hex(sha, 40)
             || self.architecture != "aarch64"
-            || self.agnos_version != "19.8-carrot-bt1"
+            || self.agnos_version != "20.8"
             || !hex(&self.manifest_sha256, 64)
             || !hex(&self.archive.sha256, 64)
             || self.archive.name != format!("openpilot-rust-{sha}-aarch64.tar.gz")
@@ -111,7 +111,7 @@ impl Manifest {
         if self.schema != 1
             || self.source_commit != sha
             || !hex(sha, 40)
-            || self.agnos_version != "19.8-carrot-bt1"
+            || self.agnos_version != "20.8"
             || self.files.len() > 10000
         {
             return Err(invalid("invalid runtime manifest identity or size"));

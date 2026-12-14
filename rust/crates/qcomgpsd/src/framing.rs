@@ -75,3 +75,28 @@ impl Frames {
         Ok(Some((opcode, payload)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escaped_gps_frames_recover_after_bad_crc() {
+        assert_eq!(crc16(b"123456789"), 0x906e);
+        let packet = encode(&[DIAG_LOG, 0x7d, 0x7e, 0]);
+        let mut corrupted = packet.clone();
+        corrupted[0] ^= 1;
+        for cut in 0..packet.len() {
+            let mut frames = Frames::default();
+            frames.extend(&corrupted);
+            frames.extend(&packet[..cut]);
+            assert!(frames.next_frame().is_err());
+            assert!(frames.next_frame().unwrap().is_none());
+            frames.extend(&packet[cut..]);
+            assert_eq!(
+                frames.next_frame().unwrap(),
+                Some((DIAG_LOG, vec![0x7d, 0x7e, 0]))
+            );
+        }
+    }
+}

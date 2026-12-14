@@ -11,7 +11,7 @@ use openpilot_startup_ui::{
 };
 use std::path::{Path, PathBuf};
 
-const MODELS: &str = "openpilot/selfdrive/carrot/cluster/assets/models";
+const MODELS: &str = "openpilot/selfdrive/ssikssik/cluster/assets/models";
 const REVERSE_CAR_IMAGE: &str = "/data/ev6_reverse_car.png";
 const REVERSE_SPRITE_SUPERSAMPLE: i32 = 2;
 

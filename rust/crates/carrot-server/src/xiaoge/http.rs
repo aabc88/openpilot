@@ -154,7 +154,7 @@ pub async fn handle(
         };
     }
     if path == "/xiaoge/" {
-        let page = repository.join("openpilot/selfdrive/carrot/xiaoge/v_asm_web.html");
+        let page = repository.join("openpilot/selfdrive/ssikssik/xiaoge/v_asm_web.html");
         return no_store(
             match crate::static_web::file_response(&page, &request).await {
                 Ok(result) => result,

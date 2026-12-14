@@ -107,7 +107,8 @@ pub fn run(options: &Options, download: &impl Download) -> Result<()> {
         .tempdir_in(&packages)?;
     let descriptor_path = staging.path().join(".runtime-release.json");
     let archive_path = staging.path().join(CACHED_ARCHIVE);
-    let base = format!("https://github.com/bin9208/openpilot-rust/releases/download/runtime-{sha}");
+    let base =
+        format!("https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-{sha}");
     match &options.offline {
         Some((_, descriptor)) => copy_bounded(descriptor, &descriptor_path, MAX_JSON_BYTES)?,
         None => download.download(

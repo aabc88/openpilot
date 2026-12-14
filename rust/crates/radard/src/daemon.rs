@@ -72,6 +72,7 @@ pub fn input(state: &State) -> Result<Input, Error> {
         points: wire::points(tracks)?,
         model: wire::model(model)?,
         yaw_rate_rad_s: wire::yaw(views.pose()?)?,
+        live_tracks_ns: state.topic("liveTracks")?.log_mono_time,
         radar_to_model_time_s: model_time - seconds(state.topic("liveTracks")?.log_mono_time)?,
     })
 }

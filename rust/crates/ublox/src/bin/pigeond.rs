@@ -24,6 +24,7 @@ fn run() -> Result<(), Error> {
     }
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
     openpilot_ublox::runtime::receiver(config, stop)
 }
 fn main() -> std::process::ExitCode {

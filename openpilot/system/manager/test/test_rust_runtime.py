@@ -38,50 +38,79 @@ class TestRustDiagnostics(unittest.TestCase):
 
   def test_explicit_opt_in_only(self):
     self.assertEqual(set(self.paths), {"logmessaged", "proclogd", "statsd"})
-    self.assertEqual(runtime.diagnostic_binaries(self.root), self.paths)
+    self.assertEqual(runtime.runtime_binaries(self.root), self.paths)
     os.environ.pop("SSIKSSIK_RUST")
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
 
   def test_source_metadata(self):
     (self.root / ".git").rmdir()
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
     (self.root / "build.json").write_text('{"openpilot": {}}')
-    self.assertEqual(runtime.diagnostic_binaries(self.root), self.paths)
+    self.assertEqual(runtime.runtime_binaries(self.root), self.paths)
 
   def test_wrong_device(self):
     with patch.object(runtime, "c4_variant", return_value=None):
-      self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+      self.assertEqual(runtime.runtime_binaries(self.root), {})
     with patch.object(runtime.platform, "machine", return_value="x86_64"):
-      self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+      self.assertEqual(runtime.runtime_binaries(self.root), {})
 
   def test_missing_or_corrupt_binary(self):
     self.exe.write_bytes(self.exe.read_bytes() + b"x")
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
     self.exe.unlink()
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
 
   def test_wrong_elf_and_permissions(self):
     self.exe.chmod(0o644)
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
     self.exe.chmod(0o755)
     self.exe.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00")
     self.sign()
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
 
   def test_symlink(self):
     moved = self.exe.rename(self.root / "other")
     self.exe.symlink_to(moved)
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
 
   def test_missing_or_extra_records(self):
     self.manifest.write_text(self.manifest.read_text() + "0" * 64 + "  rust/bin/controlsd\n")
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
     self.manifest.unlink()
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
 
   def test_proto_changed_after_build(self):
     (self.root / "openpilot/cereal/log.capnp").write_text("changed")
-    self.assertEqual(runtime.diagnostic_binaries(self.root), {})
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
+
+  def test_extended_profile_is_separate_and_atomic(self):
+    os.environ["SSIKSSIK_RUST"] = "sensors"
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
+    extended = self.root / "rust/bin/sensors"
+    extended.mkdir()
+    paths = {key: f"rust/bin/sensors/{binary}" for key, binary in (runtime.SERVICES | runtime.SENSORS).items()}
+    child = "rust/bin/sensors/openpilot-process-child"
+    for path in (*paths.values(), child):
+      (self.root / path).write_bytes(self.exe.read_bytes())
+      (self.root / path).chmod(0o755)
+    names = (*paths.values(), child, *runtime.SCHEMAS)
+    (extended / "ssikssik-services.sha256").write_text("".join(
+      f"{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
+    self.assertEqual(runtime.runtime_binaries(self.root), paths)
+    self.assertEqual(set(paths) - set(self.paths), {"sensord", "locationd", "calibrationd", "paramsd", "lagd",
+                                                 "qcomgpsd", "ubloxd", "pigeond"})
+    for name, path in paths.items():
+      extra = ["--launcher", child] if name in ("sensord", "pigeond") else []
+      self.assertEqual(runtime.runtime_command(name, path), [path, *extra])
+    (self.root / child).unlink()
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
+    os.environ["SSIKSSIK_RUST"] = "1"
+    self.assertEqual(runtime.runtime_binaries(self.root), self.paths)
+
+  def test_unsupported_modes_never_select_anything(self):
+    for mode in ("all", "control", "true", "0"):
+      os.environ["SSIKSSIK_RUST"] = mode
+      self.assertEqual(runtime.runtime_binaries(self.root), {})
 
 
 class TestRustAlerts(unittest.TestCase):

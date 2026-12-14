@@ -103,3 +103,18 @@ pub struct Update {
     pub rpy: Option<[f64; 3]>,
     pub persist: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mici_calibration_uses_its_own_pitch_and_shared_yaw_bounds() {
+        let c4 = Limits::mici();
+        assert!(c4.valid(&[0., -0.12, 0.]).unwrap());
+        assert!(!Limits::standard().valid(&[0., -0.12, 0.]).unwrap());
+        assert!(!c4.valid(&[0., c4.pitch[0], 0.]).unwrap());
+        assert!(!c4.valid(&[0., 0., YAW_LIMITS[1]]).unwrap());
+        assert_eq!(c4.clip([0., f64::NAN, 0.]), [0.; 3]);
+    }
+}

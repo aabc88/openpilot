@@ -9,8 +9,8 @@ const SOURCE_MATCHES: [(&str, &str); 5] = [
         "openpilot/system/loggerd/encoderd\0--carrot-vision-road",
     ),
     ("encoderd", "openpilot/system/loggerd/encoderd"),
-    ("webrtcd", "openpilot.system.webrtc.carrot_webrtcd"),
-    ("carrot_web", "openpilot.selfdrive.carrot.server"),
+    ("webrtcd", "openpilot.system.webrtc.ssikssik_webrtcd"),
+    ("carrot_web", "openpilot.selfdrive.ssikssik.server"),
 ];
 fn snapshot(path: &Path, pid: u32, cmdline: &str) -> Value {
     let status = text::lines(&text::read(&path.join("status"), 32_000))

@@ -4,6 +4,10 @@ use crate::Predicate;
 pub struct ImportConfig {
     pub pc: bool,
     pub tici: bool,
+    pub mici: bool,
+    pub original_tici: bool,
+    pub connect: bool,
+    pub bt2_waiting: bool,
     pub webcam: bool,
     pub carrot_web_external: bool,
     pub darwin: bool,
@@ -14,7 +18,15 @@ impl ImportConfig {
     /// availability is supplied by the embedding installation, without Python.
     pub fn from_environment(bodyteleop_available: bool) -> Self {
         let tici = std::path::Path::new("/TICI").is_file();
+        let model =
+            std::fs::read_to_string("/sys/firmware/devicetree/base/model").unwrap_or_default();
+        let model = model.trim_end_matches(['\0', '\n']);
         Self {
+            mici: tici && model == "comma mici",
+            original_tici: model == "comma tici",
+            connect: std::env::var_os("COMMA_CONNECT_ENABLED").is_some_and(|v| v == "1"),
+            // Firmware migration remains owned by the Python launcher.
+            bt2_waiting: false,
             pc: !tici,
             tici,
             webcam: std::env::var_os("USE_WEBCAM").is_some(),
@@ -87,23 +99,23 @@ impl Descriptor {
 fn availability(name: &str) -> RustAvailability {
     let (package, binary) = match name {
         "xiaoge_data" => ("openpilot-xiaoge", "openpilot-xiaoge"),
-        "carrot_cluster" => ("openpilot-cluster", "openpilot-cluster-autorun"),
+        "ssikssik_cluster" => ("openpilot-cluster", "openpilot-cluster-autorun"),
         "_pandad" => ("openpilot-pandad", "openpilot-pandad"),
         "beep" => ("openpilot-beepd", "openpilot-beepd"),
         "bridge" => ("openpilot-bridge", "bridge"),
         "camerad" => ("openpilot-camerad-runtime", "openpilot-camerad"),
         "calibrationd" => ("openpilot-calibrationd", "openpilot-calibrationd"),
-        "carrot_navi" => ("openpilot-carrot-navi", "openpilot-carrot-navi"),
-        "carrot_server" => ("openpilot-carrot-server", "openpilot-carrot-server"),
+        "ssikssik_navi" => ("openpilot-carrot-navi", "openpilot-carrot-navi"),
+        "ssikssik_server" => ("openpilot-carrot-server", "openpilot-carrot-server"),
         "card" => ("openpilot-card", "openpilot-card"),
-        "carrot_bluetooth" => ("openpilot-bluetooth", "openpilot-bluetoothd"),
-        "carrot_man" => ("openpilot-carrot-man", "openpilot-carrot-man"),
+        "ssikssik_bluetooth" => ("openpilot-bluetooth", "openpilot-bluetoothd"),
+        "ssikssik_man" => ("openpilot-carrot-man", "openpilot-carrot-man"),
         "controlsd" => ("openpilot-controlsd", "openpilot-controlsd"),
         "cweb_push" => ("openpilot-cweb-push", "openpilot-cweb-push"),
         "deleter" => ("openpilot-deleter", "openpilot-deleter"),
         "dmonitoringd" => ("openpilot-dmonitoringd", "openpilot-dmonitoringd"),
         "dmonitoringmodeld" => ("openpilot-dmonitoringmodeld", "openpilot-dmonitoringmodeld"),
-        "encoderd" | "stream_encoderd" | "carrot_vision_encoderd" => {
+        "encoderd" | "stream_encoderd" | "ssikssik_vision_encoderd" => {
             ("openpilot-encoderd", "openpilot-encoderd")
         }
         "feedbackd" => ("openpilot-feedbackd", "openpilot-feedbackd"),
@@ -148,7 +160,7 @@ fn availability(name: &str) -> RustAvailability {
         "updated" => ("openpilot-updated", "openpilot-updated"),
         "uploader" => ("openpilot-uploader", "openpilot-uploader"),
         "webrtcd" => ("openpilot-webrtc", "openpilot-webrtcd"),
-        "carrot_webrtcd" => ("openpilot-webrtc", "openpilot-carrot-webrtcd"),
+        "ssikssik_webrtcd" => ("openpilot-webrtc", "openpilot-carrot-webrtcd"),
         "webcamerad" => ("openpilot-webcam", "openpilot-webcam"),
         "webjoystick" => ("openpilot-webjoystick", "openpilot-webjoystick"),
         _ => return RustAvailability::NotPorted,
@@ -163,13 +175,28 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
     use SourceProcess::*;
     vec![
         Descriptor::new(
+            "ssikssik_bt2",
+            Native {
+                cwd: ".",
+                argv: &[
+                    "python3",
+                    "-u",
+                    "tools/agnos/c4_bluetooth/install.py",
+                    "--auto",
+                ],
+            },
+            Bt2Migration,
+            config.tici && config.bt2_waiting,
+            false,
+        ),
+        Descriptor::new(
             "manage_athenad",
             Persistent {
                 module: "openpilot.system.athena.manage_athenad",
                 pid_key: "AthenadPid",
             },
             Always,
-            true,
+            config.connect,
             false,
         ),
         Descriptor::new(
@@ -203,7 +230,7 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
             false,
         ),
         Descriptor::new(
-            "carrot_vision_encoderd",
+            "ssikssik_vision_encoderd",
             Native {
                 cwd: "openpilot/system/loggerd",
                 argv: &["./encoderd", "--carrot-vision-road"],
@@ -292,6 +319,15 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
             },
             SignalObserver,
             true,
+            false,
+        ),
+        Descriptor::new(
+            "jetlinkd",
+            Python {
+                module: "openpilot.jetlink_adapter",
+            },
+            Jetlink,
+            config.tici && config.mici,
             false,
         ),
         Descriptor::new(
@@ -524,7 +560,7 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
         Descriptor::new(
             "radard",
             Python {
-                module: "openpilot.selfdrive.carrot.radar.radard_dpath",
+                module: "openpilot.selfdrive.ssikssik.radar.radard_dpath",
             },
             Onroad,
             true,
@@ -533,7 +569,7 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
         Descriptor::new(
             "radarcan",
             Python {
-                module: "openpilot.selfdrive.carrot.radar.radarcan",
+                module: "openpilot.selfdrive.ssikssik.radar.radarcan",
             },
             Onroad,
             true,
@@ -549,21 +585,12 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
             false,
         ),
         Descriptor::new(
-            "jetlinkd",
-            Python {
-                module: "openpilot.selfdrive.modeld.jetlink.daemon",
-            },
-            Always,
-            config.tici,
-            true,
-        ),
-        Descriptor::new(
             "modem",
             Python {
                 module: "openpilot.system.hardware.tici.modem",
             },
             Always,
-            config.tici,
+            config.tici && !config.original_tici,
             false,
         ),
         Descriptor::new(
@@ -622,9 +649,9 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
             false,
         ),
         Descriptor::new(
-            "carrot_webrtcd",
+            "ssikssik_webrtcd",
             Python {
-                module: "openpilot.system.webrtc.carrot_webrtcd",
+                module: "openpilot.system.webrtc.ssikssik_webrtcd",
             },
             All(&[IsCar, WebRtc]),
             true,
@@ -649,36 +676,36 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
             false,
         ),
         Descriptor::new(
-            "carrot_man",
+            "ssikssik_man",
             Python {
-                module: "openpilot.selfdrive.carrot.carrot_man",
+                module: "openpilot.selfdrive.ssikssik.ssikssik_man",
             },
             Always,
             true,
             true,
         ),
         Descriptor::new(
-            "carrot_navi",
+            "ssikssik_navi",
             Python {
-                module: "openpilot.selfdrive.carrot.carrot_navi",
+                module: "openpilot.selfdrive.ssikssik.ssikssik_navi",
             },
             Always,
             true,
             true,
         ),
         Descriptor::new(
-            "carrot_server",
+            "ssikssik_server",
             Python {
-                module: "openpilot.selfdrive.carrot.carrot_server",
+                module: "openpilot.selfdrive.ssikssik.ssikssik_server",
             },
             Always,
             !config.carrot_web_external,
             false,
         ),
         Descriptor::new(
-            "carrot_bluetooth",
+            "ssikssik_bluetooth",
             Python {
-                module: "openpilot.selfdrive.carrot.bluetooth.daemon",
+                module: "openpilot.selfdrive.ssikssik.bluetooth.daemon",
             },
             Always,
             config.tici,
@@ -687,16 +714,16 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
         Descriptor::new(
             "cweb_push",
             Python {
-                module: "openpilot.selfdrive.carrot.cweb_push",
+                module: "openpilot.selfdrive.ssikssik.cweb_push",
             },
             Always,
             !config.pc,
             false,
         ),
         Descriptor::new(
-            "carrot_cluster",
+            "ssikssik_cluster",
             Python {
-                module: "openpilot.selfdrive.carrot.cluster_autorun",
+                module: "openpilot.selfdrive.ssikssik.cluster_autorun",
             },
             ClusterHud,
             true,
@@ -705,10 +732,28 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
         Descriptor::new(
             "xiaoge_data",
             Python {
-                module: "openpilot.selfdrive.carrot.xiaoge_data",
+                module: "openpilot.selfdrive.ssikssik.xiaoge_data",
             },
             ShareData,
             true,
+            false,
+        ),
+        Descriptor::new(
+            "ccnc_lane_type",
+            Python {
+                module: "openpilot.selfdrive.ssikssik.lane_type.marking_daemon",
+            },
+            CcncLane,
+            true,
+            false,
+        ),
+        Descriptor::new(
+            "obdd",
+            Python {
+                module: "openpilot.selfdrive.ssikssik.obd.obdd",
+            },
+            ObdBle,
+            config.tici,
             false,
         ),
         Descriptor::new(
@@ -728,7 +773,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn carrot_man_candidate_keeps_source_registration() {
+    fn ssikssik_man_candidate_keeps_source_registration() {
         let descriptor = catalog(ImportConfig {
             pc: true,
             tici: false,
@@ -736,14 +781,18 @@ mod tests {
             carrot_web_external: false,
             darwin: false,
             bodyteleop_available: false,
+            mici: false,
+            original_tici: false,
+            connect: false,
+            bt2_waiting: false,
         })
         .into_iter()
-        .find(|descriptor| descriptor.name == "carrot_man")
+        .find(|descriptor| descriptor.name == "ssikssik_man")
         .expect("registered CarrotMan");
         assert_eq!(
             descriptor.source,
             SourceProcess::Python {
-                module: "openpilot.selfdrive.carrot.carrot_man"
+                module: "openpilot.selfdrive.ssikssik.ssikssik_man"
             }
         );
         assert!(descriptor.enabled && descriptor.restart_if_crash);
@@ -793,6 +842,10 @@ mod tests {
             carrot_web_external: false,
             darwin: false,
             bodyteleop_available: false,
+            mici: false,
+            original_tici: false,
+            connect: false,
+            bt2_waiting: false,
         })
         .into_iter()
         .find(|descriptor| descriptor.name == "signalcolord")
@@ -814,6 +867,7 @@ mod tests {
                     State {
                         started,
                         not_car: false,
+                        ..State::default()
                     },
                     &mut Mode(mode),
                     &mut NoPaths,
