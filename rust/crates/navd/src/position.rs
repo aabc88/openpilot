@@ -92,25 +92,19 @@ pub fn latest_gps(sample: &Sample) -> Option<&GpsFix> {
                     .all(|value| value.is_finite())
                 && in_bounds(gps.latitude, gps.longitude)
         })
-        .max_by_key(|gps| gps.log_mono_time)
+        // Python max() keeps the first match on equal timestamps.
+        .min_by_key(|gps| std::cmp::Reverse(gps.log_mono_time))
 }
 
 /// `navigation_position`: carrot's phone/navigation fusion bounded by the
 /// original fix's freshness, else the freshest GPS.
-///
-/// Deviation (trial): carrot-nav drops a carrot position without a heading.
-/// The stock-navigation (vehicle CAN) position has none while the car stands
-/// still, so after a cold start in a car park neither navd nor mapsd had a
-/// position until the car moved or the comma's GPS got a fix. A heading-less
-/// position is now taken while fresh carState says the car stands still; its
-/// bearing is NaN, so navd asks Mapbox without a start bearing.
 pub fn navigation_position(sample: &Sample) -> Option<NavigationPosition> {
     let now = sample.now;
     if let Some(carrot) = &sample.carrot {
         let headed = carrot.position_source_empty || carrot.heading_valid;
         if carrot.valid
             && fresh(now, carrot.received, 0.5)
-            && (headed || standing_still(sample))
+            && headed
             && carrot.fix_mono_ns > 0
             && fresh(now, carrot.fix_mono_ns as f64 / 1e9, 2.)
             && fresh(now, carrot.position_mono_ns as f64 / 1e9, 0.5)
@@ -127,7 +121,7 @@ pub fn navigation_position(sample: &Sample) -> Option<NavigationPosition> {
             return Some(NavigationPosition {
                 latitude: carrot.latitude,
                 longitude: carrot.longitude,
-                bearing: if headed { carrot.angle } else { f64::NAN },
+                bearing: carrot.angle,
                 speed: (carrot.speed / 3.6).max(0.),
                 time: carrot.position_mono_ns as f64 / 1e9,
                 fix_time: carrot.fix_mono_ns as f64 / 1e9,
@@ -142,18 +136,6 @@ pub fn navigation_position(sample: &Sample) -> Option<NavigationPosition> {
         speed: gps.speed.max(0.),
         time: gps.received,
         fix_time: gps.received,
-    })
-}
-
-/// Fresh, valid carState with the car standing still.
-fn standing_still(sample: &Sample) -> bool {
-    sample.car.as_ref().is_some_and(|car| {
-        car.valid
-            && car.alive
-            && fresh(sample.now, car.received, 0.5)
-            && car.standstill
-            && car.v_ego.is_finite()
-            && car.v_ego.abs() < 0.1
     })
 }
 
@@ -294,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn headingless_carrot_position_is_taken_only_while_standing_still() {
+    fn headingless_carrot_position_requires_gps_even_when_parked() {
         let carrot = CarrotFix {
             valid: true,
             received: 9.9,
@@ -314,10 +296,10 @@ mod tests {
             car: Some(parked(10.)),
             ..Sample::default()
         };
-        let position = navigation_position(&sample).unwrap();
-        assert_eq!(position.latitude, 35.);
-        assert!(position.bearing.is_nan(), "no stale start bearing");
-        // Moving (or no fresh carState): the original rule, no position.
+        assert!(navigation_position(&sample).is_none());
+        sample.gps = vec![gps(10., 90, 37.), gps(10., 90, 38.)];
+        assert_eq!(navigation_position(&sample).unwrap().latitude, 37.);
+        sample.gps.clear();
         sample.car = Some(CarPark {
             standstill: false,
             v_ego: 3.,

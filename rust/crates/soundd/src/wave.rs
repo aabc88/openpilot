@@ -57,12 +57,12 @@ pub fn load(path: &Path, volume: f64) -> Result<Vec<f32>, Error> {
             .ok_or(Error::Contract("WAV offset overflow"))?;
     }
     let (encoding, channels, rate, bits) = format.ok_or(Error::Contract("missing WAV fmt"))?;
-    if encoding != 1 || !matches!(channels, 1 | 2) || bits != 16 || rate == 0 {
+    if encoding != 1 || !matches!(channels, 1 | 2) || bits != 16 || rate < 8000 {
         return Err(Error::Contract("sound requires mono/stereo PCM16 WAV"));
     }
     let data = data.ok_or(Error::Contract("missing WAV data"))?;
     let width = usize::from(channels) * 2;
-    if data.len() % width != 0 {
+    if data.is_empty() || data.len() % width != 0 {
         return Err(Error::Contract("partial WAV frame"));
     }
     let samples: Vec<f64> = data
@@ -76,6 +76,9 @@ pub fn load(path: &Path, volume: f64) -> Result<Vec<f32>, Error> {
             }
         })
         .collect();
+    if !samples.iter().any(|&value| value != 0.) {
+        return Err(Error::Contract("silent WAV"));
+    }
     if rate == 48000 {
         return samples
             .into_iter()
@@ -97,21 +100,24 @@ pub fn load(path: &Path, volume: f64) -> Result<Vec<f32>, Error> {
         .ok_or(Error::Contract("resampled count"))?;
     let mut output = Vec::with_capacity(count);
     let gain = volume.to_f32().ok_or(Error::Contract("gain conversion"))?;
+    let mut audible = false;
     for index in 0..count {
         let original = index.to_f64().ok_or(Error::Contract("sample index"))? / factor;
         let lower = original.to_usize().ok_or(Error::Contract("sample index"))?;
-        let upper = (lower + 1).min(samples.len() - 1);
-        let sample = samples[lower]
-            * (upper.to_f64().ok_or(Error::Contract("sample index"))? - original)
-            + samples[upper]
-                * (original - lower.to_f64().ok_or(Error::Contract("sample index"))?);
-        output.push(
-            sample
-                .to_f32()
-                .ok_or(Error::Contract("sample conversion"))?
-                * gain
-                / 32768.,
-        );
+        let sample = if lower + 1 < samples.len() {
+            let fraction = original - lower.to_f64().ok_or(Error::Contract("sample index"))?;
+            samples[lower] + (samples[lower + 1] - samples[lower]) * fraction
+        } else {
+            0.
+        };
+        let sample = sample
+            .to_f32()
+            .ok_or(Error::Contract("sample conversion"))?;
+        audible |= sample != 0.;
+        output.push(sample * gain / 32768.);
+    }
+    if !audible {
+        return Err(Error::Contract("silent resampled WAV"));
     }
     Ok(output)
 }

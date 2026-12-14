@@ -49,17 +49,61 @@ pub struct Assets {
     pub tizi: bool,
 }
 impl Assets {
-    pub fn load(&self, language: &str, logger: &mut Logger) -> Result<Vec<Sound>, Error> {
-        let folder = self.root.join(settings::directory(language));
+    pub fn load(
+        &self,
+        selection: &settings::Selection,
+        logger: &mut Logger,
+    ) -> Result<Vec<Sound>, Error> {
+        self.changes(None, selection, logger)
+    }
+
+    // Decode before locking the callback. A chime change never reloads voice
+    // recordings or warnings from the same language.
+    pub fn changes(
+        &self,
+        previous: Option<&settings::Selection>,
+        selection: &settings::Selection,
+        logger: &mut Logger,
+    ) -> Result<Vec<Sound>, Error> {
+        let folder = self.root.join(settings::directory(&selection.language));
         let fallback = self.root.join("sounds_eng");
         SOUNDS
             .iter()
+            .filter(|(_, file, _)| previous.is_none_or(|old| selection.changed(old, file)))
             .map(|&(alert, original, loops)| {
                 let filename = match (self.tizi, alert) {
                     (true, 1) => "engage_tizi.wav",
                     (true, 2) => "disengage_tizi.wav",
                     _ => original,
                 };
+                let volume = if matches!(alert, 1 | 2 | 23) {
+                    self.engage_volume
+                } else {
+                    1.
+                };
+                if let Some(pack) = selection.override_dir(filename) {
+                    let candidate = self.root.join(pack).join(filename);
+                    if candidate.is_file() {
+                        match wave::load(&candidate, volume) {
+                            Ok(samples) => {
+                                return Ok(Sound {
+                                    alert,
+                                    samples,
+                                    loops,
+                                })
+                            }
+                            Err(error) => {
+                                logger.emit(
+                                    log_site!(),
+                                    Record::text(
+                                        Level::Warning,
+                                        format!("soundd invalid {pack}/{filename}: {error}"),
+                                    ),
+                                )?;
+                            }
+                        }
+                    }
+                }
                 let path = resolve(&folder, &fallback, filename)?;
                 if path.file_name().is_some_and(|name| name == "prompt.wav")
                     && filename != "prompt.wav"
@@ -72,11 +116,6 @@ impl Assets {
                         ),
                     )?;
                 }
-                let volume = if matches!(alert, 1 | 2 | 23) {
-                    self.engage_volume
-                } else {
-                    1.
-                };
                 Ok(Sound {
                     alert,
                     samples: wave::load(&path, volume)?,

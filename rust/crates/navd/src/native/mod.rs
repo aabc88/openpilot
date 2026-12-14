@@ -73,17 +73,19 @@ fn sample(state: &State, now: f64) -> Result<(Sample, bool), Error> {
         now,
         ..Sample::default()
     };
-    let mut external = false;
+    let navi = state.topic("carrotNavi")?;
+    let navi_live = navi.seen && navi.valid && navi.alive;
+    let connected = navi_live
+        && match navi.event()?.which().map_err(capnp::Error::from)? {
+            event::CarrotNavi(value) => value?.get_connected(),
+            _ => false,
+        };
+    let mut route_active = false;
     let carrot = state.topic("carrotMan")?;
     if carrot.seen {
         if let event::CarrotMan(value) = carrot.event()?.which().map_err(capnp::Error::from)? {
             let value = value?;
-            external = crate::external::external_navigation(
-                carrot.valid && carrot.alive,
-                value.get_active_carrot(),
-                !value.get_navi_owner()?.is_empty(),
-                value.get_external_route_active(),
-            );
+            route_active = value.get_external_route_active();
             sample.carrot = Some(CarrotFix {
                 valid: carrot.valid,
                 received: carrot.receive_time,
@@ -133,6 +135,12 @@ fn sample(state: &State, now: f64) -> Result<(Sample, bool), Error> {
             });
         }
     }
+    let external = crate::external::external_navigation(
+        navi_live,
+        connected,
+        carrot.seen && carrot.valid && carrot.alive,
+        route_active,
+    );
     Ok((sample, external))
 }
 
@@ -192,6 +200,7 @@ pub fn run(options: Options) -> Result<(), Error> {
         &[
             "managerState",
             "carrotMan",
+            "carrotNavi",
             "gpsLocation",
             "gpsLocationExternal",
             "carState",

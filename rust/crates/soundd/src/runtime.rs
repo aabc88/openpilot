@@ -94,9 +94,9 @@ pub fn run(config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
         tizi,
         engage_volume: f64::from(settings::integer(&params, "SoundVolumeAdjustEngage")?) / 100.,
     };
-    let mut language = settings::language(&params, &mut logger)?;
+    let mut selection = settings::Selection::read(&params, &mut logger)?;
     let policy = Arc::new(Mutex::new(Policy::new(
-        assets.load(&language, &mut logger)?,
+        assets.load(&selection, &mut logger)?,
         tizi,
     )));
     let status = Arc::new(AtomicU64::new(0));
@@ -149,26 +149,37 @@ pub fn run(config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
     while !stop.load(Ordering::Relaxed) {
         subscriber.update(Duration::ZERO)?;
         let now = monotonic()?;
-        if now >= language_check {
+        if now >= language_check
+            && policy
+                .lock()
+                .map_err(|_| Error::Contract("sound state lock poisoned"))?
+                .playback
+                .alert
+                == 0
+        {
             language_check = now + 1.;
-            let candidate = settings::language(&params, &mut logger)?;
-            if language != candidate {
-                language = candidate;
-                let sounds = assets.load(&language, &mut logger)?;
+            let candidate = settings::Selection::read(&params, &mut logger)?;
+            if selection != candidate {
+                let mut changes = assets.changes(Some(&selection), &candidate, &mut logger)?;
                 let mut state = policy
                     .lock()
                     .map_err(|_| Error::Contract("sound state lock poisoned"))?;
-                state.playback.sounds = sounds;
+                for replacement in &mut changes {
+                    let slot = state
+                        .playback
+                        .sounds
+                        .iter_mut()
+                        .find(|s| s.alert == replacement.alert)
+                        .ok_or(Error::Contract("sound table changed during reload"))?;
+                    std::mem::swap(slot, replacement);
+                }
                 state.playback.frame = 0;
+                drop(state);
+                drop(changes);
+                selection = candidate;
                 logger.emit(
                     log_site!(),
-                    Record::text(
-                        Level::Info,
-                        format!(
-                            "soundd language changed: {language} ({})",
-                            settings::directory(&language)
-                        ),
-                    ),
+                    Record::text(Level::Info, format!("soundd audio changed: {selection:?}")),
                 )?;
             }
         }

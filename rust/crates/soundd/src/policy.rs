@@ -59,15 +59,19 @@ impl Playback {
             }
             let offset = self.frame % sound.samples.len();
             let loops = self.frame / sound.samples.len();
-            // Source deliberately keeps callback-local offset and loops unchanged.
-            if sound.loops.is_none_or(|limit| loops < limit) {
-                for chunk in output.chunks_mut(sound.samples.len() - offset) {
-                    chunk.copy_from_slice(&sound.samples[offset..offset + chunk.len()]);
-                    self.frame = self
-                        .frame
-                        .checked_add(chunk.len())
-                        .ok_or(Error::Contract("sample counter overflow"))?;
-                }
+            let mut remaining = &mut *output;
+            let mut start = offset;
+            let mut completed = loops;
+            while !remaining.is_empty() && sound.loops.is_none_or(|limit| completed < limit) {
+                let count = remaining.len().min(sound.samples.len() - start);
+                remaining[..count].copy_from_slice(&sound.samples[start..start + count]);
+                self.frame = self
+                    .frame
+                    .checked_add(count)
+                    .ok_or(Error::Contract("sample counter overflow"))?;
+                remaining = &mut remaining[count..];
+                start = 0;
+                completed += 1;
             }
         }
         // NumPy multiplies the float32 array by its scalar cast to float32.
@@ -173,7 +177,14 @@ impl Policy {
         }
         if input.updated_selfdrive || input.updated_carrot {
             let mut alert = input.alert;
-            if alert == 0 && self.countdown != input.countdown {
+            // A lane change announcement outlasts the short event. Only delay
+            // countdown sounds, never an incoming selfdrive alert.
+            let speaking_lane_change =
+                self.playback.alert == 14
+                    && self.playback.sounds.iter().any(|sound| {
+                        sound.alert == 14 && self.playback.frame < sound.samples.len()
+                    });
+            if alert == 0 && !speaking_lane_change && self.countdown != input.countdown {
                 self.countdown = input.countdown;
                 alert = match input.countdown {
                     0 => 11,
@@ -200,5 +211,82 @@ impl Policy {
             self.timeout = false;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Policy {
+        let mut state = Policy::new(
+            [1, 5, 8, 14, 26]
+                .into_iter()
+                .map(|alert| Sound {
+                    alert,
+                    samples: vec![1., 2., 3.],
+                    loops: (alert == 1).then_some(1),
+                })
+                .collect(),
+            false,
+        );
+        state.playback.volume = 1.;
+        state
+    }
+
+    #[test]
+    fn one_shot_pads_the_remainder_and_loop_restarts_from_sample_zero() {
+        let mut playback = fixture().playback;
+        let mut output = [9.; 5];
+        playback.update_alert(1);
+        playback.render(&mut output).unwrap();
+        assert_eq!(output, [1., 2., 3., 0., 0.]);
+        assert_eq!(playback.frame, 3);
+        playback.update_alert(14);
+        playback.render(&mut output).unwrap();
+        assert_eq!(output, [1., 2., 3., 1., 2.]);
+        playback.render(&mut output).unwrap();
+        assert_eq!(output, [3., 1., 2., 3., 1.]);
+    }
+
+    #[test]
+    fn lane_announcement_delays_only_the_countdown() {
+        let mut state = fixture();
+        let input = Input {
+            updated_carrot: true,
+            countdown: 3,
+            ..Default::default()
+        };
+        state.playback.update_alert(14);
+        state.step(&input);
+        assert_eq!(state.playback.alert, 14);
+        state.playback.render(&mut [0.; 3]).unwrap();
+        state.step(&input);
+        assert_eq!(state.playback.alert, 26);
+        state.playback.update_alert(14);
+        state.step(&Input {
+            alert: 5,
+            updated_selfdrive: true,
+            ..Default::default()
+        });
+        assert_eq!(state.playback.alert, 5);
+    }
+
+    #[test]
+    fn shared_samples_keep_driver_warning_gain_only_for_the_matching_event() {
+        let mut playback = fixture().playback;
+        playback.volume = 0.1;
+        for (alert, kind, gain) in [
+            (8, "driverDistracted2/permanent", 0.7),
+            (5, "driverUnresponsive3/permanent", 1.),
+        ] {
+            let mut samples = [0.; 3];
+            playback.update_alert_with_type(alert, kind);
+            playback.render(&mut samples).unwrap();
+            assert_eq!(samples[0], gain);
+            playback.update_alert_with_type(alert, "");
+            playback.render(&mut samples).unwrap();
+            assert_eq!(samples[0], 0.1);
+        }
     }
 }

@@ -184,6 +184,7 @@ class TestRustDiagnostics(unittest.TestCase):
       self.assertEqual(runtime.runtime_binaries(self.root), base)
       with patch.object(runtime, "SUPPORT_MANIFEST_SHA256", hashlib.sha256(record.encode()).hexdigest()):
         self.assertEqual(runtime.runtime_binaries(self.root), base | extra)
+        self.check_guidance(base | extra)
         self.assertEqual(runtime.runtime_command("pigeond", extra["pigeond"]), [extra["pigeond"], "--launcher", support_child])
         self.assertEqual(runtime.runtime_command("deleter", extra["deleter"]), [extra["deleter"], "--whole-segments"])
         with patch.object(runtime, "c4_variant", return_value="20.8"):
@@ -203,6 +204,34 @@ class TestRustDiagnostics(unittest.TestCase):
         self.assertEqual(runtime.runtime_binaries(self.root), base)
         (self.root / child).unlink()
         self.assertEqual(runtime.runtime_binaries(self.root), {})
+
+  def check_guidance(self, previous):
+    folder = self.root / "rust/bin/guidance"
+    folder.mkdir()
+    paths = {name: f"rust/bin/guidance/{binary}" for name, binary in runtime.GUIDANCE.items()}
+    self.assertEqual(set(paths), {"navd", "soundd"})
+    for path in paths.values():
+      target = self.root / path
+      target.write_bytes(self.exe.read_bytes())
+      target.chmod(0o755)
+    manifest = folder / "ssikssik-services.sha256"
+    data = "".join(f"{hashlib.sha256((self.root / key).read_bytes()).hexdigest()}  {key}\n"
+                   for key in (*paths.values(), *runtime.SCHEMAS)).encode()
+    manifest.write_bytes(data)
+    self.assertEqual(runtime.runtime_binaries(self.root), previous)
+    with patch.object(runtime, "GUIDANCE_MANIFEST_SHA256", hashlib.sha256(data).hexdigest()):
+      self.assertEqual(runtime.runtime_binaries(self.root), previous | paths)
+      with patch.object(runtime, "SUPPORT_MANIFEST_SHA256", "0" * 64):
+        self.assertEqual(runtime.runtime_binaries(self.root), {k: v for k, v in previous.items() if k not in runtime.SUPPORT})
+      manifest.write_bytes(data + b"extra")
+      self.assertEqual(runtime.runtime_binaries(self.root), previous)
+      manifest.write_bytes(data)
+      (self.root / paths["navd"]).chmod(0o644)
+      self.assertEqual(runtime.runtime_binaries(self.root), previous)
+      (self.root / paths["navd"]).chmod(0o755)
+      (self.root / paths["soundd"]).unlink()
+      (self.root / paths["soundd"]).symlink_to(self.exe)
+      self.assertEqual(runtime.runtime_binaries(self.root), previous)
 
   def test_extended_profile_is_separate_and_atomic(self):
     paths, child = self.build_profile("sensors", runtime.SENSORS)

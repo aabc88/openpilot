@@ -40,6 +40,8 @@ SUPPORT = {
 }
 # Only accept an independently tested set with the pinned decoder and matching schema.
 SUPPORT_MANIFEST_SHA256 = "e5cfcb6bd1947f275691146a05cdc78e14c5e717d41b76ae0dd5fe98827c2964"
+GUIDANCE = {"navd": "openpilot-navd", "soundd": "openpilot-soundd"}
+GUIDANCE_MANIFEST_SHA256 = "59d8a37aaf7fa982dcd56e21aa0fbd2bc66d6a7013cb2c9c616b3a8905468ffe"
 PROFILES = {"1": {}, "pose": POSE, "estimators": ESTIMATORS, "sensors": SENSORS}
 # The decoder alone does not take ownership of the GPS receiver.
 UBLOX_DECODER_SHA256 = "5a01f62607b3b86db1805045f9cfbbc82e0301ea3057c06bb77bf9091898f24c"
@@ -125,6 +127,9 @@ def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
       support = _verified_bundle(root, "rust/bin/support", SUPPORT, SUPPORT_MANIFEST_SHA256)
       if support is not None and support[1] == schema:
         commands.update(support[0])
+        guidance = _verified_bundle(root, "rust/bin/guidance", GUIDANCE, GUIDANCE_MANIFEST_SHA256)
+        if guidance is not None and guidance[1] == schema:
+          commands.update(guidance[0])
   return commands
 
 
