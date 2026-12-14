@@ -132,6 +132,26 @@ def compile_model(release, output, kind, model):
   publish(output, [OfflinePipelineSpec(kind, model, digest(model), (1344, 760))], backend)
 
 
+# Ubuntu 24.04 ARM64 libx264-164 2:0.164.3108+git31e19f9-1. The build
+# host provides it transitively, but the C4 image does not.
+X264_FILES = {
+  "lib/libx264.so.164": ("lib/aarch64-linux-gnu/libx264.so.164", "86f6821f969333395981f782145b102821462f635d9913903b4c7bd27850b491"),
+  "licenses/x264/copyright": ("share/doc/libx264-164/copyright", "b8b4d68a602bf580d47237c3119e52ac7a70121de39fb365ca28a63b3a200655"),
+}
+
+
+def package_x264(bin_dir, usr=Path("/usr")):
+  for target, (name, expected) in X264_FILES.items():
+    source = usr / name
+    if not source.is_file():
+      raise ValueError(f"missing ARM64 libx264-164 package file: {source}")
+    dest = bin_dir / target
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("rb") as src, dest.open("xb") as dst:
+      shutil.copyfileobj(src, dst)
+    checked(dest, expected)
+
+
 SPRINGBOCK_GRAPH = "e8151dfd7ae49771f58720cd330b573f065f60e884d36b50cc7d4e91fa5e6481"
 
 
@@ -244,6 +264,8 @@ def manifest(root, commit):
 
 def verify(root, release):
   bin_dir = root / "rust/bin"
+  for target, (_, expected) in X264_FILES.items():
+    checked(bin_dir / target, expected)
   if (root / "rust/.device-built").exists():
     raise ValueError("a standalone runtime must use the package manifest")
   # Verify with the build host's launcher before loading libraries from the package.
@@ -257,6 +279,8 @@ def verify(root, release):
     deps = subprocess.check_output([loader, "--list", bin_dir / name], env=env, text=True)
     if "/sdk/" in deps:
       raise ValueError(f"build SDK leaked into runtime dependencies: {name}")
+    if "libx264.so.164 =>" in deps and f"libx264.so.164 => {bin_dir}/lib/libx264.so.164 " not in deps:
+      raise ValueError(f"host libx264 leaked into runtime dependencies: {name}")
   for directory, key in (("brotli", "files"), ("carrot-geos", "libraries")):
     source = bin_dir / directory
     libs = json.loads((source / "manifest.json").read_text())[key]
@@ -288,6 +312,7 @@ def build(release, model, base):
       unpack(group, root)
     copy_source(root)
     bin_dir = root / "rust/bin"
+    package_x264(bin_dir)
     local_models(bin_dir, release, local, store / "ssikssik-models")
     if model == "springbock" or os.environ.get("SSIKSSIK_SPRINGBOCK_DIR"):
       springbock(bin_dir, Path(os.environ.get("SSIKSSIK_SPRINGBOCK_DIR") or local / "springbock"))

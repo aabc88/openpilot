@@ -166,3 +166,26 @@ def test_springbock_copies_only_pinned_worker_assets(tmp_path, monkeypatch):
   kernel.symlink_to(weights)
   with pytest.raises(ValueError, match="invalid Springbock"):
     package("link")
+
+
+def test_c4_x264_includes_verified_library_and_notice(tmp_path, monkeypatch):
+  usr = tmp_path / "usr"
+  bins = tmp_path / "bin"
+  files = {}
+  for target, (name, _) in runtime.X264_FILES.items():
+    path = usr / name
+    path.parent.mkdir(parents=True)
+    path.write_bytes(name.encode())
+    files[target] = name, runtime.digest(path)
+  monkeypatch.setattr(runtime, "X264_FILES", files)
+  runtime.package_x264(bins, usr)
+  assert {str(p.relative_to(bins)) for p in bins.rglob("*") if p.is_file()} == {"lib/libx264.so.164", "licenses/x264/copyright"}
+  for target, (name, _) in files.items():
+    assert (bins / target).read_bytes() == name.encode()
+  library = usr / files["lib/libx264.so.164"][0]
+  library.write_bytes(b"wrong build")
+  with pytest.raises(ValueError, match="SHA-256 mismatch"):
+    runtime.package_x264(tmp_path / "mismatch", usr)
+  library.unlink()
+  with pytest.raises(ValueError, match="libx264-164"):
+    runtime.package_x264(tmp_path / "missing", usr)

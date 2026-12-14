@@ -109,7 +109,7 @@ sha256sum -c rust/bin/ssikssik-services.sha256
 
 ### 전체 Rust 기동용 파일 준비
 
-차량에서 분리한 Ubuntu 24.04 ARM64 호스트에서 실행합니다. Python 3.12, SCons, `arm-none-eabi-gcc`와 binutils, newlib 헤더, PyCryptodome이 추가로 필요합니다. 운전자 감시와 DTR6 모델을 처음 변환할 때는 저장소의 Python 의존성 및 tinygrad, 호스트 LLVM과 AGNOS에서 가져온 `libllvm-qcom.so`를 사용합니다. `QCOM_LIBRARY`에 해당 파일 경로를 지정하세요. [오프라인 컴파일러](crates/model-runtime/src/qcom_compiler.rs)가 사용 전에 SHA-256을 검사합니다.
+차량에서 분리한 Ubuntu 24.04 ARM64 호스트에서 실행합니다. Python 3.12, ARM64용 `libx264-164`(Ubuntu 24.04의 `2:0.164.3108+git31e19f9-1`), SCons, `arm-none-eabi-gcc`와 binutils, newlib 헤더, PyCryptodome이 추가로 필요합니다. 운전자 감시와 DTR6 모델을 처음 변환할 때는 저장소의 Python 의존성 및 tinygrad, 호스트 LLVM과 AGNOS에서 가져온 `libllvm-qcom.so`를 사용합니다. `QCOM_LIBRARY`에 해당 파일 경로를 지정하세요. [오프라인 컴파일러](crates/model-runtime/src/qcom_compiler.rs)가 사용 전에 SHA-256을 검사합니다.
 
 ```bash
 rust/tools/ssikssik_build.sh runtime cd210
@@ -117,11 +117,11 @@ rust/tools/ssikssik_build.sh runtime cd210
 SSIKSSIK_SPRINGBOCK_DIR=/path/to/springbock rust/tools/ssikssik_build.sh runtime springbock
 ```
 
-마지막 줄에 출력되는 디렉터리가 검사에 통과한 묶음입니다. 기본 위치는 `$OPENPILOT_BUILD_STORE/target/ssikssik-runtimes/`이며 `CARGO_TARGET_DIR`을 지정하면 그 아래에 만듭니다. 현재 저장소의 `rust/bin`, 판다 빌드 폴더, 기기 설정은 그대로 둡니다. 설치나 자동 기동 단계는 없습니다. [독립 Rust 실행기](crates/runtime-launcher/src/bootstrap/system.rs)는 기기에서 콤마 4와 정확히 `20.8`인 AGNOS 버전을 요구합니다. 기존 Python 매니저의 bt1·bt2 호환 조건은 그대로입니다.
+마지막 줄에 출력되는 디렉터리가 검사에 통과한 묶음입니다. 웹 서버는 이 묶음 안에 압축 캐시를 생성하지 않고 원본 파일을 제공합니다. 기본 위치는 `$OPENPILOT_BUILD_STORE/target/ssikssik-runtimes/`이며 `CARGO_TARGET_DIR`을 지정하면 그 아래에 만듭니다. 현재 저장소의 `rust/bin`, 판다 빌드 폴더, 기기 설정은 그대로 둡니다. 설치나 자동 기동 단계는 없습니다. [독립 Rust 실행기](crates/runtime-launcher/src/bootstrap/system.rs)는 기기에서 콤마 4와 정확히 `20.8`인 AGNOS 버전을 요구합니다. 기존 Python 매니저의 bt1·bt2 호환 조건은 그대로입니다.
 
 | 구성 | 준비 및 확인 방법 |
 | --- | --- |
-| 실행 파일과 라이브러리 | 이 브랜치에서 빌드한 92개 실행 파일, FFmpeg·FFprobe·OpenSSL, Brotli·GEOS와 공유 라이브러리를 묶습니다. SDK 없이 의존성을 확인하고 수치 계산 라이브러리 4개와 조향·가감속 솔버를 불러옵니다. |
+| 실행 파일과 라이브러리 | 이 브랜치에서 빌드한 92개 실행 파일, FFmpeg·FFprobe·OpenSSL, Brotli·GEOS와 공유 라이브러리를 묶습니다. 콤마 4에 없는 libx264와 저작권 안내는 해시를 검증해 포함합니다. SDK 없이 의존성을 확인하고 수치 계산 라이브러리 4개와 조향·가감속 솔버를 불러옵니다. |
 | 모델 | CD210과 Cheddar는 고정한 배포본을 사용합니다. 운전자 감시와 DTR6는 배포본의 원본 모델이 달라 저장소의 ONNX에서 콤마 4 해상도용으로 다시 만듭니다. [기존 주행 모델 변환기](tools/ssikssik_model_contracts.py)와 `modeld --check`를 사용합니다. |
 | 차량별 자료 | 현재 브랜치의 DBC와 토크 자료를 반영합니다. 판다 펌웨어 4개와 부트스텁 2개는 임시 폴더에서 이 브랜치의 안전 코드로 개발용 빌드를 하고 파일에 들어간 버전을 확인합니다. |
 | 웹·화면·차선 인식 | 저장소의 웹 파일, 글꼴, 아이콘, 음향, 계기판 자료, 차선 인식 및 Xiaoge 모델과 OS 검사에 필요한 JSON을 포함합니다. |
@@ -143,6 +143,8 @@ python3 rust/tools/ssikssik_runtime.py "$release" --check "$package"
 ## 선택 조건과 복귀
 
 매니저 시작 시 `SSIKSSIK_RUST=1`이면 진단 3개, `SSIKSSIK_RUST=pose`이면 5개, `SSIKSSIK_RUST=estimators`이면 8개, `SSIKSSIK_RUST=sensors`이면 별도 시험 묶음 11개를 검사합니다. 환경 변수를 지정하지 않으면 기존 동작을 유지합니다. 콤마 4, ARM64 Linux, AGNOS 20.8 또는 씩씩파일럿 bt1·bt2와 빌드 메타데이터가 필요합니다. 매니저는 실행 파일 형식·실행 권한·체크섬과 cereal 메시지 및 서비스 정의를 검사합니다. 이 체크섬은 파일 변경 감지용입니다. 신뢰할 수 있는 소스에서 직접 빌드한 파일만 사용하세요.
+
+bt2의 `estimators` 구성에서는 추가로 `ubloxd` 실행 파일과 메시지 정의 5개의 해시를 확인합니다. 검증한 두 버전의 메시지 정의 중 하나와 일치하고 실행 파일도 일치하면 GPS 해석기까지 9개를 선택합니다. 이 추가 검사만 실패하면 기존 8개를 유지합니다. GPS 수신기 전원과 직렬 포트는 기존 프로세스가 담당합니다.
 
 필수 파일이 하나라도 검사에 실패하면 해당 묶음 전체가 Python으로 시작합니다. 묶음별로 설치 경로가 달라 서로 덮어쓰지 않습니다. 실행 중 자동 교체는 하지 않습니다. 회귀 시험은 차량과 분리한 환경에서 진행하세요. `pose`에서 진단 전용 구성으로 돌아가려면 기존 진단 묶음을 확인하고 시작 설정을 `SSIKSSIK_RUST=1`로 변경한 뒤 매니저를 다시 시작합니다.
 

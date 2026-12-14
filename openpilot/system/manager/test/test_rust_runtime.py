@@ -128,6 +128,12 @@ class TestRustDiagnostics(unittest.TestCase):
     os.environ["SSIKSSIK_RUST"] = "sensors"
     self.assertEqual(runtime.runtime_binaries(self.root), {})
 
+  def test_ublox_supports_current_and_previous_verified_schemas(self):
+    root = Path(__file__).resolve().parents[4]
+    schema = "\n".join(f"{hashlib.sha256((root / path).read_bytes()).hexdigest()}  {path}" for path in runtime.SCHEMAS)
+    self.assertIn(hashlib.sha256(schema.encode()).hexdigest(), runtime.UBLOX_SCHEMA_HASHES)
+    self.assertIn("b2e4114dd81aeab76db5c136b0944730abca831b0cd2828498dac6a5874875f3", runtime.UBLOX_SCHEMA_HASHES)
+
   def test_optional_ublox_decoder_is_pinned_and_preserves_legacy_profile(self):
     paths, child = self.build_profile("estimators", runtime.ESTIMATORS)
     name = "rust/bin/estimators/openpilot-ubloxd"
@@ -137,8 +143,8 @@ class TestRustDiagnostics(unittest.TestCase):
     self.assertEqual(runtime.runtime_binaries(self.root), paths)
     schema = "\n".join(f"{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}" for name in runtime.SCHEMAS)
     with patch.object(runtime, "UBLOX_DECODER_SHA256", hashlib.sha256(decoder.read_bytes()).hexdigest()), \
-         patch.object(runtime, "UBLOX_SCHEMA_SHA256", hashlib.sha256(schema.encode()).hexdigest()):
-      with patch.object(runtime, "UBLOX_SCHEMA_SHA256", "0" * 64):
+         patch.object(runtime, "UBLOX_SCHEMA_HASHES", {hashlib.sha256(schema.encode()).hexdigest()}):
+      with patch.object(runtime, "UBLOX_SCHEMA_HASHES", {"0" * 64}):
         self.assertEqual(runtime.runtime_binaries(self.root), paths)
       self.assertEqual(runtime.runtime_binaries(self.root), paths | {"ubloxd": name})
       self.assertEqual(runtime.runtime_command("ubloxd", name), [name])

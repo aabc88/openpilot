@@ -13,6 +13,7 @@ use std::{path::Path, sync::Arc};
 
 pub struct StaticWeb {
     config: Config,
+    packaged: bool,
     assets: Assets,
     manifest: manifest::ManifestLoader,
 }
@@ -56,6 +57,10 @@ impl StaticWeb {
 
     pub fn new(config: Config) -> Arc<Self> {
         Arc::new(Self {
+            packaged: config
+                .repository
+                .join("rust/runtime-manifest.json")
+                .is_file(),
             config,
             assets: Assets::default(),
             manifest: manifest::ManifestLoader::default(),
@@ -63,6 +68,9 @@ impl StaticWeb {
     }
 
     pub fn start_precompress(self: &Arc<Self>) -> tokio::task::JoinHandle<Result<(), Error>> {
+        if self.packaged {
+            return tokio::spawn(async { Ok(()) });
+        }
         let web = Arc::clone(self);
         tokio::task::spawn_blocking(move || web.assets.precompress(&web.config.web))
     }
@@ -89,7 +97,7 @@ impl StaticWeb {
     where
         F: FnOnce() -> Result<Value, Error> + Send + 'static,
     {
-        let request = request::FileRequest::from_request(request);
+        let mut request = request::FileRequest::from_request(request);
         if !request.get && !request.head {
             let mut result = text(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -111,7 +119,13 @@ impl StaticWeb {
                     .iter()
                     .any(|prefix| request.path.starts_with(prefix))
                 {
-                    web.assets.refresh(&web.config.web, &request.path)?;
+                    if web.packaged {
+                        // A verified runtime is immutable. Serve the packaged bytes
+                        // without writing or selecting unverified compression caches.
+                        request.headers.remove(header::ACCEPT_ENCODING);
+                    } else {
+                        web.assets.refresh(&web.config.web, &request.path)?;
+                    }
                 }
                 let mut result = files::handle(&web.config, &request)?;
                 if web
@@ -140,5 +154,40 @@ impl StaticWeb {
                 head,
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::fs;
+
+    #[tokio::test]
+    async fn packaged_scripts_are_served_without_writing_or_trusting_sidecars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let config = Config::from_environment(root);
+        let js = config.web.join("js");
+        fs::create_dir_all(&js).unwrap();
+        fs::create_dir(root.join("rust")).unwrap();
+        fs::write(root.join("rust/runtime-manifest.json"), "{}").unwrap();
+        fs::write(js.join("app.js"), "original").unwrap();
+        fs::write(js.join("app.js.br"), "stale").unwrap();
+        let web = StaticWeb::new(config);
+        web.start_precompress().await.unwrap().unwrap();
+        let request = Request::get("/js/app.js")
+            .header(header::ACCEPT_ENCODING, "gzip, br")
+            .body(())
+            .unwrap();
+        let response = web.handle(&request, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "original"
+        );
+        assert_eq!(fs::read(js.join("app.js.br")).unwrap(), b"stale");
+        assert!(!js.join("app.js.gz").exists());
     }
 }
