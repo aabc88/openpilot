@@ -83,13 +83,13 @@ class TestRustDiagnostics(unittest.TestCase):
     (self.root / "openpilot/cereal/log.capnp").write_text("changed")
     self.assertEqual(runtime.runtime_binaries(self.root), {})
 
-  def test_extended_profile_is_separate_and_atomic(self):
-    os.environ["SSIKSSIK_RUST"] = "sensors"
+  def build_profile(self, mode, services):
+    os.environ["SSIKSSIK_RUST"] = mode
     self.assertEqual(runtime.runtime_binaries(self.root), {})
-    extended = self.root / "rust/bin/sensors"
+    extended = self.root / "rust/bin" / mode
     extended.mkdir()
-    paths = {key: f"rust/bin/sensors/{binary}" for key, binary in (runtime.SERVICES | runtime.SENSORS).items()}
-    child = "rust/bin/sensors/openpilot-process-child"
+    paths = {key: f"rust/bin/{mode}/{binary}" for key, binary in (runtime.SERVICES | services).items()}
+    child = f"rust/bin/{mode}/openpilot-process-child"
     for path in (*paths.values(), child):
       (self.root / path).write_bytes(self.exe.read_bytes())
       (self.root / path).chmod(0o755)
@@ -97,6 +97,25 @@ class TestRustDiagnostics(unittest.TestCase):
     (extended / "ssikssik-services.sha256").write_text("".join(
       f"{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
     self.assertEqual(runtime.runtime_binaries(self.root), paths)
+    return paths, child
+
+  def test_pose_only_adds_sensord_and_locationd(self):
+    paths, child = self.build_profile("pose", runtime.POSE)
+    self.assertEqual(set(paths) - set(self.paths), {"sensord", "locationd"})
+    self.assertEqual(runtime.runtime_command("sensord", paths["sensord"]), [paths["sensord"], "--launcher", child])
+    self.assertEqual(runtime.runtime_command("locationd", paths["locationd"]), [paths["locationd"]])
+    for file in (paths["sensord"], paths["locationd"], child):
+      original = (self.root / file).read_bytes()
+      (self.root / file).write_bytes(original + b"x")
+      self.assertEqual(runtime.runtime_binaries(self.root), {})
+      (self.root / file).write_bytes(original)
+    os.environ["SSIKSSIK_RUST"] = "sensors"
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
+    os.environ["SSIKSSIK_RUST"] = "1"
+    self.assertEqual(runtime.runtime_binaries(self.root), self.paths)
+
+  def test_extended_profile_is_separate_and_atomic(self):
+    paths, child = self.build_profile("sensors", runtime.SENSORS)
     self.assertEqual(set(paths) - set(self.paths), {"sensord", "locationd", "calibrationd", "paramsd", "lagd",
                                                  "qcomgpsd", "ubloxd", "pigeond"})
     for name, path in paths.items():

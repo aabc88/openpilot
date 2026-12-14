@@ -6,6 +6,9 @@ use crate::{
 use openpilot_messaging::state::State;
 
 const CRITICAL: [&str; 3] = ["accelerometer", "gyroscope", "cameraOdometry"];
+// Keep the observation budget and recovery in sync with locationd.py.
+const INPUT_INVALID_LIMIT: f64 = 10.;
+const INPUT_INVALID_RECOVERY: f64 = 10.;
 
 pub struct LoopState {
     pub estimator: Estimator,
@@ -32,9 +35,9 @@ impl LoopState {
             let frequency = openpilot_messaging::services::lookup(name)
                 .ok_or(Error::Contract("critical service"))?
                 .frequency;
-            let limit = (2. * frequency / 20.).round_ties_even();
+            let limit = (INPUT_INVALID_LIMIT * (frequency / 20.)).round_ties_even();
             thresholds[i] = limit - 0.5;
-            decay[i] = (1. - 1. / (2. * limit)).powf(1. / (10. * frequency));
+            decay[i] = (1. - 1. / (2. * limit)).powf(1. / (INPUT_INVALID_RECOVERY * frequency));
         }
         Ok(Self {
             estimator: Estimator::new(debug)?,
@@ -195,5 +198,21 @@ impl LoopState {
             }
         }
         reasons
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observation_budget_and_recovery_match_python() {
+        let state = LoopState::new(false, false).unwrap();
+        assert_eq!(state.thresholds, [51.5, 51.5, 9.5]);
+        for (i, hz) in [104., 104., 20.].into_iter().enumerate() {
+            let limit = state.thresholds[i] + 0.5;
+            let remaining = limit * state.decay[i].powf(10. * hz);
+            assert!((remaining - state.thresholds[i]).abs() < 1e-10);
+        }
     }
 }

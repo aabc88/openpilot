@@ -6,8 +6,8 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 mode=${1:-services}
 case "$mode" in
-  services|sensors|sensor-compare|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|sensors|sensor-compare|all|replay|test|verify]" >&2; exit 2 ;;
+  services|pose|sensors|sensor-compare|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|pose|sensors|sensor-compare|all|replay|test|verify]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -63,6 +63,12 @@ case $mode in
   services)
     args=(-p openpilot-proclogd -p openpilot-logmessaged -p openpilot-statsd)
     for bin in "${bins[@]}"; do args+=(--bin "$bin"); done ;;
+  pose)
+    bins+=(openpilot-sensord openpilot-locationd openpilot-process-child)
+    args=(-p openpilot-proclogd -p openpilot-logmessaged -p openpilot-statsd
+          -p openpilot-sensord -p openpilot-locationd -p openpilot-process-supervision)
+    for bin in "${bins[@]}"; do args+=(--bin "$bin"); done
+    args+=(--features openpilot-sensord/native,openpilot-locationd/native) ;;
   sensors)
     bins+=(openpilot-sensord openpilot-locationd openpilot-calibrationd openpilot-paramsd openpilot-lagd
            openpilot-qcomgpsd openpilot-ubloxd openpilot-pigeond openpilot-process-child)
@@ -150,7 +156,7 @@ if [[ $mode == replay ]]; then
 fi
 # The extended opt-in bundle lives separately; no mode overwrites another.
 directory=rust/bin
-if [[ $mode == sensors ]]; then directory=rust/bin/sensors; fi
+if [[ $mode == sensors || $mode == pose ]]; then directory=rust/bin/$mode; fi
 mkdir -p "$directory"
 rm -f "$directory/ssikssik-services.sha256"
 for bin in "${bins[@]}"; do
