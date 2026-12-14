@@ -128,6 +128,34 @@ class TestRustDiagnostics(unittest.TestCase):
     os.environ["SSIKSSIK_RUST"] = "sensors"
     self.assertEqual(runtime.runtime_binaries(self.root), {})
 
+  def test_optional_ublox_decoder_is_pinned_and_preserves_legacy_profile(self):
+    paths, child = self.build_profile("estimators", runtime.ESTIMATORS)
+    name = "rust/bin/estimators/openpilot-ubloxd"
+    decoder = self.root / name
+    decoder.write_bytes(self.exe.read_bytes())
+    decoder.chmod(0o755)
+    self.assertEqual(runtime.runtime_binaries(self.root), paths)
+    schema = "\n".join(f"{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}" for name in runtime.SCHEMAS)
+    with patch.object(runtime, "UBLOX_DECODER_SHA256", hashlib.sha256(decoder.read_bytes()).hexdigest()), \
+         patch.object(runtime, "UBLOX_SCHEMA_SHA256", hashlib.sha256(schema.encode()).hexdigest()):
+      with patch.object(runtime, "UBLOX_SCHEMA_SHA256", "0" * 64):
+        self.assertEqual(runtime.runtime_binaries(self.root), paths)
+      self.assertEqual(runtime.runtime_binaries(self.root), paths | {"ubloxd": name})
+      self.assertEqual(runtime.runtime_command("ubloxd", name), [name])
+      for variant in ("20.8", "20.8-ssikssik-bt1"):
+        with patch.object(runtime, "c4_variant", return_value=variant):
+          self.assertEqual(runtime.runtime_binaries(self.root), paths)
+      decoder.chmod(0o644)
+      self.assertEqual(runtime.runtime_binaries(self.root), paths)
+      decoder.chmod(0o755)
+      target = decoder.rename(self.root / "original")
+      decoder.symlink_to(target)
+      self.assertEqual(runtime.runtime_binaries(self.root), paths)
+      decoder.unlink()
+      target.rename(decoder)
+      (self.root / child).unlink()
+      self.assertEqual(runtime.runtime_binaries(self.root), {})
+
   def test_extended_profile_is_separate_and_atomic(self):
     paths, child = self.build_profile("sensors", runtime.SENSORS)
     self.assertEqual(set(paths) - set(self.paths), {"sensord", "locationd", "calibrationd", "paramsd", "lagd",
