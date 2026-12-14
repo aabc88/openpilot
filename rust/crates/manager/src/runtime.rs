@@ -23,6 +23,8 @@ pub trait ExitBoundary {
 }
 pub struct NativeRuntime<B> {
     pub params: openpilot_params::Params,
+    pub usb: openpilot_ssikssik::UsbAvailability,
+    pub drive_model: openpilot_ssikssik::DriveSelection,
     pub processes: Processes,
     pub subscriber: SubMaster,
     pub publisher: PubMaster,
@@ -231,14 +233,22 @@ impl<B: ExitBoundary> Runtime for NativeRuntime<B> {
             }
             _ => return Err(Error::Contract("carParams has wrong event union")),
         };
+        let enabled = self.processes.entries.iter().any(|e| {
+            e.descriptor.name == "jetlinkd" && e.descriptor.enabled && e.process.is_some()
+        }) && self.params.get_bool(openpilot_ssikssik::USB)?;
+        let available = enabled
+            && self
+                .usb
+                .available(std::path::Path::new("/sys/bus/usb/devices"));
+        // Record every transition, including while a USB GPU owns the port.
+        self.drive_model.update(&self.params, started)?;
         self.processes.ensure(
             openpilot_manager_catalog::State {
                 started,
                 not_car,
                 hda1_ccnc,
                 bt2_due: false,
-                // Missing native adapter is an explicit Unavailable error in ensure.
-                jetlink_available: true,
+                jetlink_available: available,
             },
             &mut self.params,
             &mut openpilot_manager_catalog::SystemGpsPaths,

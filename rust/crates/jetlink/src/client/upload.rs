@@ -149,7 +149,6 @@ impl<T: Transport> Client<T> {
             if let Ok(mut value) = self.status.lock() {
                 value["preparation"] = json!({"stage":"upload","fraction":sent as f64/spec.nbytes as f64,"message":"Uploading verified Jetlink model"});
             }
-            self.provision_wifi(false)?;
         }
         if sent != spec.nbytes {
             return Err(Error::Contract("model upload file truncated"));

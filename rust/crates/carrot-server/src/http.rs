@@ -110,6 +110,9 @@ impl Application {
             Err(error) => (None, Some(error.to_string())),
         };
         let web_navi = crate::web_navi::Service::start(params.native_params().cloned()).ok();
+        if std::path::Path::new("/TICI").is_file() {
+            openpilot_jetlink::park::spawn();
+        }
         crate::egpu_library::start_maintenance(&config.repository, params.native_params().cloned());
         crate::web_settings::forget_stored_upload_default(&config.state.join("web_settings.json"));
         crate::egpu_library::ensure_default_app_pick(&config.repository);

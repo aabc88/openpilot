@@ -120,11 +120,18 @@ if [[ $mode == verify ]]; then
   export OPENCV_TEST_LANE_MODEL="$root/openpilot/selfdrive/ssikssik/xiaoge/assets/lane.onnx"
   mapfile -t packages < <(python3 -c 'import json; a=json.load(open("rust/ci/runtime/build-args.json")); print(*(a[a.index("-p"):a.index("--bin")] + a[-2:]),sep="\n")')
   [[ ${packages[0]} == -p ]]
+  packages+=(-p openpilot-ssikssik)
+  python3 rust/tools/ssikssik_catalog.py --check
   packages+=(-p openpilot-manager-catalog -p openpilot-desire -p openpilot-managed-entry -p openpilot-ui-core)
-  ssikssik_cargo build "${args[@]}" -p openpilot-manager-catalog --example ssikssik_plan --example ssikssik_limits
+  ssikssik_cargo build "${args[@]}" -p openpilot-manager-catalog --example ssikssik_plan --example ssikssik_limits \
+    --example ssikssik_curve --example ssikssik_scans
   python3 rust/tools/ssikssik_manager.py "$dest"
   if [[ -n ${SSIKSSIK_EV4_REFERENCE:-} ]]; then
     "$dest/examples/ssikssik_limits" < "$SSIKSSIK_EV4_REFERENCE"
+  fi
+  if [[ -n ${SSIKSSIK_EV4_OBSERVATIONS:-} ]]; then
+    "$dest/examples/ssikssik_curve" < "$SSIKSSIK_EV4_OBSERVATIONS/curve.bin"
+    "$dest/examples/ssikssik_scans" < "$SSIKSSIK_EV4_OBSERVATIONS/scans.bin"
   fi
   ssikssik_cargo test "${packages[@]}" --lib --no-fail-fast
   ssikssik_cargo test "${packages[@]}" --lib curve_settings -- --ignored

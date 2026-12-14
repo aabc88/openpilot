@@ -114,6 +114,7 @@ mod tests {
     use super::*;
     #[test]
     fn the_full_road_frame_becomes_the_centred_1344_view() {
+        openpilot_opencv_runtime::initialize(1).unwrap();
         let (w, h) = (1928usize, 1208usize);
         let stride = 2048;
         let uv_offset = stride * h;

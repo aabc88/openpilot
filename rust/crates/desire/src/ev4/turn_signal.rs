@@ -129,9 +129,50 @@ pub(crate) struct ForkCancel {
     dark_since: Option<f64>,
     released: bool,
     cancelled_cue: bool,
+    handoff: Option<(f64, f64)>,
+    pub(super) confirm_left: bool,
 }
 
 impl ForkCancel {
+    fn update_handoff(&mut self, i: &Input) {
+        self.confirm_left = false;
+        let Some(r) = i
+            .ev4
+            .as_ref()
+            .filter(|r| i.car.can_valid && !r.guidance.external)
+        else {
+            self.handoff = None;
+            return;
+        };
+        let now = i.indicator.now;
+        let cue = i.navigation.atc_type.as_str();
+        let stock = r.stock && r.mainline && r.turn_source == 1;
+        if stock
+            && self.cancelled_cue
+            && self.veto == 2
+            && cue == "fork right canceled"
+            && self.distance > 0.
+            && self.distance <= 100.
+        {
+            self.handoff = Some((now, 500.));
+        } else if let Some((last, limit)) = self.handoff.take() {
+            if !(0.0..=0.5).contains(&(now - last)) {
+                return;
+            }
+            if self.fork == 0 && cue == "none" {
+                self.handoff = Some((last, limit));
+            } else if stock
+                && self.fork == 1
+                && matches!(cue, "fork left" | "fork left prepare")
+                && self.distance > 0.
+                && self.distance <= limit
+            {
+                self.confirm_left = true;
+                self.handoff = Some((now, limit.min(self.distance + 100.)));
+            }
+        }
+    }
+
     pub(crate) fn oppose(&mut self, i: &Input, lamp: u8) {
         let c = &i.car;
         if i.indicator.navigation_valid
@@ -180,6 +221,7 @@ impl ForkCancel {
             } else {
                 self.cancelled_cue = false;
             }
+            self.update_handoff(i);
         }
         if !i.indicator.valid || !i.car.can_valid {
             self.dark_since = None;
@@ -320,6 +362,39 @@ impl CitySignal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opposed_exit_requires_confirmation_for_a_close_left_handoff() {
+        let mut i = Input::default();
+        i.ev4 = Some(super::super::Road {
+            stock: true,
+            mainline: true,
+            turn_source: 1,
+            ..Default::default()
+        });
+        i.lateral_active = true;
+        i.car.can_valid = true;
+        i.car.steering_pressed = true;
+        i.car.steering_torque = 1.;
+        i.indicator.navigation_valid = true;
+        i.indicator.valid = true;
+        let mut state = ForkCancel::default();
+        for (stamp, turn, cue, d, expected) in [
+            (1., 4, "fork right canceled", 99., false),
+            (1.1, 0, "none", 0., false),
+            (1.5, 3, "fork left prepare", 490., true),
+            (1.8, 3, "fork left", 100., true),
+            (2., 3, "fork left", 201., false),
+            (3., 4, "fork right canceled", 100., false),
+            (3.51, 3, "fork left", 40., false),
+        ] {
+            i.navigation.atc_type = cue.into();
+            i.navigation.x_turn_info = turn;
+            i.navigation.x_dist_to_turn = d;
+            i.indicator.now = stamp;
+            state.mask_lamp(&i, 0, 0, 0);
+            assert_eq!(state.confirm_left, expected, "{stamp}");
+        }
+    }
     #[test]
     fn city_receipt_requires_the_same_request_and_actual_lamp_time_and_travel() {
         let mut i = Input::default();

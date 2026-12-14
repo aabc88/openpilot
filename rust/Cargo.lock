@@ -2504,6 +2504,7 @@ dependencies = [
  "openpilot-params",
  "openpilot-process-supervision",
  "openpilot-runtime-core",
+ "openpilot-ssikssik",
  "openpilot-usbgpu",
  "openpilot-web-upload",
  "percent-encoding",
@@ -2963,6 +2964,7 @@ dependencies = [
  "openpilot-msgq",
  "openpilot-params",
  "openpilot-runtime-core",
+ "openpilot-ssikssik",
  "regex",
  "rustix",
  "rustls-native-certs",
@@ -3171,6 +3173,7 @@ dependencies = [
  "openpilot-process-supervision",
  "openpilot-registration",
  "openpilot-runtime-version",
+ "openpilot-ssikssik",
  "openpilot-startup-ui",
  "rustix",
  "serde",
@@ -3832,6 +3835,15 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "openpilot-ssikssik"
+version = "0.1.0"
+dependencies = [
+ "openpilot-params",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

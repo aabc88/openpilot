@@ -1,22 +1,22 @@
 //! Replay numeric reference rows only. This executable never starts card or opens CAN.
 use openpilot_card::brands::hyundai::{
-    limits::{angle_limit, jerk_limits, AngleInput},
+    limits::{acceleration_command, actuator_values, angle_limit, jerk_limits, AngleInput},
     shudder::{Damper, Smoother},
 };
 use std::io::{self, BufRead, Read};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = io::stdin().lock();
-    let mut row = [0u8; 18 * 8];
+    let mut row = [0u8; 20 * 8];
     let mut smoother = Smoother::default();
     let mut damper = Damper::default();
     let mut last = 0.;
     let (mut rows, mut active, mut segments) = (0_u64, 0_u64, 0_u64);
-    let mut mismatches = [0_u64; 5];
-    let mut max_error = [0_f64; 5];
+    let mut mismatches = [0_u64; 7];
+    let mut max_error = [0_f64; 7];
     while !input.fill_buf()?.is_empty() {
         input.read_exact(&mut row)?;
-        let mut fields = [0_f64; 18];
+        let mut fields = [0_f64; 20];
         for (field, bytes) in fields.iter_mut().zip(row.chunks_exact(8)) {
             *field = f64::from_le_bytes(bytes.try_into()?);
         }
@@ -57,7 +57,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if last.abs() > 175. || !(0.0..=250.).contains(&cap) {
             return Err("limit exceeded".into());
         }
-        for (i, out) in [desired, last, cap, upper, lower].iter().enumerate() {
+        let [angle, accel] = actuator_values(last, acceleration_command(fields[10]))?;
+        for (i, out) in [
+            desired,
+            last,
+            cap,
+            upper,
+            lower,
+            f64::from(angle),
+            f64::from(accel),
+        ]
+        .iter()
+        .enumerate()
+        {
             let diff = (out - fields[13 + i]).abs();
             if !diff.is_finite() {
                 return Err("non-finite output".into());
@@ -73,9 +85,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         serde_json::json!({"rows":rows,"lat_active":active,"segments":segments,
-        "fields":["filtered","angle","cap","jerk_upper","jerk_lower"],"mismatches":mismatches,"max_error":max_error})
+        "fields":["filtered","angle","cap","jerk_upper","jerk_lower","output_angle","output_accel"],"mismatches":mismatches,"max_error":max_error})
     );
-    if rows == 0 || mismatches != [0; 5] {
+    if rows == 0 || mismatches != [0; 7] {
         return Err("reference mismatch or empty input".into());
     }
     Ok(())

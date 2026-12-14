@@ -90,22 +90,25 @@ impl CarrotServ {
         let route_active = car.vehicle_navi_curve_route_active;
         let route_state = car.vehicle_navi_curve_route_state;
         car.vehicle_navi_curve_road_allowed
-            && (route_active || matches!(route_state, 0 | 1))
+            && (route_active || matches!(route_state, 0 | 1)
+                || (route_state == 2 && car.vehicle_navi_curve_is_ramp))
             && car.vehicle_navi_curve_speed > 0.
             && car.vehicle_navi_curve_curvature.abs() >= 1e-7
     }
     pub fn vehicle_curve_enabled(&self, car: &CarState) -> bool {
-        if self.speed.external_active || !Self::vehicle_curve_available(car) {
+        Self::curve_allowed(
+            car, self.speed.external_active, self.settings.vehicle_curve_control,
+            self.settings.vehicle_ramp_curve_control, self.settings.vehicle_curve_mpp_control,
+        )
+    }
+    pub fn curve_allowed(car: &CarState, external: bool, curve: bool, ramp: bool, mpp: bool) -> bool {
+        if external || !Self::vehicle_curve_available(car) {
             return false;
         }
-        if !self.settings.vehicle_curve_control {
-            return false;
-        }
-        if car.vehicle_navi_curve_is_ramp && !self.settings.vehicle_ramp_curve_control {
-            return false;
-        }
-        car.vehicle_navi_curve_route_active
-            || (self.settings.vehicle_curve_mpp_control && car.vehicle_navi_curve_route_state == 0)
+        let is_ramp = car.vehicle_navi_curve_is_ramp;
+        let enabled = if is_ramp { ramp } else { curve };
+        enabled && (car.vehicle_navi_curve_route_active || (mpp && (car.vehicle_navi_curve_route_state == 0
+            || (is_ramp && car.vehicle_navi_curve_route_state == 2))))
     }
     pub fn vehicle_curve_calculated_speed(&self, car: &CarState) -> f64 {
         if self.speed.external_active || !Self::vehicle_curve_available(car) {
@@ -340,6 +343,11 @@ mod vehicle_curve_tests {
         assert!(serv(true, true, true).vehicle_curve_speed(&car_mpp) < 250.);
         assert_eq!(serv(true, false, true).vehicle_curve_speed(&car_mpp), 250.);
 
+        let handoff = curve_car(false, 2, true);
+        assert!(serv(false,true,true).vehicle_curve_enabled(&handoff));
+        assert!(!serv(true,false,true).vehicle_curve_enabled(&handoff));
+        assert!(!serv(true,true,false).vehicle_curve_enabled(&handoff));
+        assert!(!serv(true,true,true).vehicle_curve_enabled(&curve_car(false,2,false)));
         let car_ramp = curve_car(true, 1, true);
         assert!(serv(true, true, true).vehicle_curve_speed(&car_ramp) < 250.);
         assert_eq!(serv(true, true, false).vehicle_curve_speed(&car_ramp), 250.);

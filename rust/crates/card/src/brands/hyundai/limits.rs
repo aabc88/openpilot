@@ -89,6 +89,17 @@ pub fn fault_avoidance(condition: bool, request: bool, count: &mut i32, max_fram
     result
 }
 
+pub fn acceleration_command(request: f64) -> f64 {
+    request.clamp(-4., 2.5)
+}
+
+/// The actual values published by the controller in CarOutput, before any
+/// transport-specific encoding. Keep the replay on the same f32 conversion.
+pub fn actuator_values(angle: f64, acceleration: f64) -> Result<[f32; 2], Error> {
+    use super::state_fields::float32;
+    Ok([float32(angle)?, float32(acceleration)?])
+}
+
 pub fn jerk_limits(accel: f64, jerk: f64, error: f64) -> Result<[f64; 2], Error> {
     let up = clip(jerk * 2., 1., 5.);
     let mpc = clip(-jerk * 4., 1., 5.);

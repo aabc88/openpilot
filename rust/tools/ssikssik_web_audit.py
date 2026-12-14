@@ -1,0 +1,67 @@
+"""Static inventory only. Finding the path does not test methods, access checks or responses."""
+import ast
+import json
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parents[2]
+FORK = ROOT / "openpilot/selfdrive/ssikssik"
+CRATES = ROOT / "rust/crates"
+SERVER = CRATES / "carrot-server/src"
+
+
+def endpoints(source):
+  for node in ast.walk(ast.parse(source)):
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+      continue
+    method = node.func.attr.removeprefix("add_")
+    if not node.func.attr.startswith("add_") or method not in {"get", "post", "put", "delete", "patch"}:
+      continue
+    if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
+      continue
+    path = node.args[0].value
+    if path.startswith("/api/"):
+      yield method.upper(), path
+
+
+def audit():
+  routes = sorted({item for file in (FORK / "server").rglob("*.py") if "tests" not in file.parts
+                   for item in endpoints(file.read_text())})
+  literals = set()
+  segments = {}
+  for file in SERVER.rglob("*.rs"):
+    if "tests" in file.parts or file.stem == "tests":
+      continue
+    strings = set(re.findall(r'"([^"\\\n]*)"', file.read_text()))
+    literals.update(strings)
+    if "http" in file.stem and "api" in strings:
+      segments[file.relative_to(SERVER).as_posix()] = strings
+  result = {"literal": [], "segments_to_check": {}, "no_match": [], "dynamic": []}
+  for method, path in routes:
+    key = f"{method} {path}"
+    if "{" in path:
+      result["dynamic"].append(key)
+    elif path in literals:
+      result["literal"].append(key)
+    else:
+      # Some handlers decode each component. Report candidates, never infer support.
+      parts = set(path[1:].split("/"))
+      candidates = sorted(name for name, words in segments.items() if parts <= words)
+      if candidates:
+        result["segments_to_check"][key] = candidates
+      else:
+        result["no_match"].append(key)
+  scripts = (FORK / "web/src/features/tools").glob("*.js")
+  fields = {field for script in scripts for field in re.findall(r"\.(orin_\w+)", script.read_text())}
+  shared = (CRATES / "ssikssik/src/lib.rs").read_text().split("#[cfg(test)]", 1)[0]
+  supplied = set(re.findall(r'value\["(orin_\w+)"\]\s*=', shared))
+  result["model_fields"] = sorted(fields & supplied)
+  result["model_fields_to_check"] = sorted(fields - supplied)
+  if not result["literal"] or not fields:
+    raise ValueError("missing route or frontend inputs")
+  return result
+
+
+if __name__ == "__main__":
+  report = audit()
+  print(json.dumps({"counts": {key: len(values) for key, values in report.items()}, **report}, indent=2))

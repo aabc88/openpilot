@@ -68,7 +68,6 @@ pub struct Client<T: Transport> {
     source_sof: u64,
     phase: crate::phase::Publisher,
     phase_enabled: bool,
-    wifi: Option<crate::wifi::Publisher>,
     /// carrot's Jetson HUD (`crate::hud`), when the peer accepts display data.
     hud: Option<crate::hud::Hud>,
     app_request_pending: bool,
@@ -164,7 +163,6 @@ impl<T: Transport> Client<T> {
             source_sof: 0,
             phase: crate::phase::Publisher::device(),
             phase_enabled: false,
-            wifi: None,
             hud: None,
             app_request_pending: false,
             client_nonce: None,
@@ -251,7 +249,6 @@ impl<T: Transport> Client<T> {
         result
     }
     fn idle_inner(&mut self) -> Result<(), Error> {
-        self.provision_wifi(false)?;
         if self.ready {
             self.publish_hud(Deadline::after(Duration::from_secs(1))?)?;
         }
@@ -352,7 +349,6 @@ impl<T: Transport> Client<T> {
         loop {
             deadline.remaining()?;
             self.require_setup()?;
-            self.provision_wifi(false)?;
             let poll = Deadline(
                 deadline
                     .0
@@ -528,18 +524,6 @@ impl<T: Transport> Client<T> {
         }
         Ok(())
     }
-    fn provision_wifi(&mut self, initial: bool) -> Result<(), Error> {
-        if let Some(wifi) = &self.wifi {
-            if let Some(payload) = wifi.latest(initial)? {
-                self.send(
-                    crate::wifi::MESSAGE,
-                    &payload,
-                    Deadline::after(Duration::from_secs(1))?,
-                )?;
-            }
-        }
-        Ok(())
-    }
     pub fn set_source_sof(&mut self, source_sof: u64) {
         self.source_sof = source_sof;
     }
@@ -642,10 +626,8 @@ impl<T: Transport> Client<T> {
         if let Some(check) = &self.hello_check {
             check(&hello)?;
         }
-        if hello["carrot_wifi_v1"] == true {
-            self.wifi = Some(crate::wifi::Publisher::spawn()?);
-            self.provision_wifi(true)?;
-        }
+        // The legacy v1 capability does not prove local consent or pinned
+        // peer identity. Only the existing paired Python integration may sync.
         self.boot_update(&hello)?;
         self.start_hud(&hello);
         let aux_offered = hello[crate::aux::CAPABILITY] == true;
@@ -668,7 +650,7 @@ impl<T: Transport> Client<T> {
         // The App answers with the newer of its pick and ours; when that is
         // ours, ask for it whatever the App has loaded (hot swap), else
         // follow the App's own choice.
-        let orin = if path == "usb"
+        let orin_id = if path == "usb"
             && hello["carrot_host"] == "jetson"
             && hello["backend"] == "trt"
             && crate::physical::legacy_usb_peer(&hello)
@@ -677,25 +659,31 @@ impl<T: Transport> Client<T> {
                 .app
                 .as_ref()
                 .ok_or(Error::Contract("missing Orin selection"))?;
-            crate::jetson_pick::resolve(&app.cache)?
+            crate::jetson_pick::requested(&app.cache)?
         } else {
             None
         };
-        if let Some(model) = &orin {
-            if self.transport.version() == wire::Version::V2
+        let orin = match orin_id {
+            Some((sha, _, _)) => crate::jetson_pick::navigation_pick(sha)?,
+            None => None,
+        };
+        if let Some((sha, _, _)) = orin_id {
+            if orin.is_some()
+                && self.transport.version() == wire::Version::V2
                 && (hello["stateful_v2"] != true || hello["carrot_nav_u8_v1"] != true)
             {
                 return Err(Error::Contract("Orin host lacks v2 navigation support"));
             }
             let app = self.app.as_ref().ok_or(Error::Closed)?;
-            if hello["loaded"] != model.spec.sha256 && !(app.parked)() && !crate::park::in_park() {
+            if hello["loaded"] != sha && !(app.parked)() && !crate::park::in_park() {
                 return Err(Error::Contract("park before preparing the Orin model"));
             }
         }
-        let ours = orin
-            .as_ref()
-            .or_else(|| pick.as_ref().filter(|pick| follows_app && pick.won(&hello)));
-        if follows_app && ours.is_none() {
+        let ours = orin.as_ref().or_else(|| {
+            pick.as_ref()
+                .filter(|pick| orin_id.is_none() && follows_app && pick.won(&hello))
+        });
+        if follows_app && orin_id.is_none() && ours.is_none() {
             let until = Deadline::after(Duration::from_secs(300))?;
             while hello["loaded"].is_null() {
                 self.report("loading", "app-selection", None, None);
@@ -722,7 +710,9 @@ impl<T: Transport> Client<T> {
         crate::selection::approved(&app.cache)?;
         let fallback =
             crate::model_spec::ModelSpec::parse(crate::model_spec::LEGACY_JSON.as_bytes())?;
-        let selected = if let Some(pick) = &ours {
+        let selected = if let Some((sha, _, _)) = orin_id {
+            sha.to_owned()
+        } else if let Some(pick) = &ours {
             pick.spec.sha256.clone()
         } else if follows_app {
             hello["loaded"]
@@ -739,7 +729,7 @@ impl<T: Transport> Client<T> {
         if !preloaded {
             self.require_setup()?;
         }
-        if follows_app && ours.is_none() {
+        if follows_app && orin_id.is_none() && ours.is_none() {
             let deadline = Deadline::after(Duration::from_secs(2))?;
             let sequence = self.send(12, b"{}", deadline)?;
             let current: Value =
@@ -748,7 +738,9 @@ impl<T: Transport> Client<T> {
                 return Err(Error::Contract("App engine changed before approval"));
             }
         }
-        let bytes = if let Some(pick) = &ours {
+        let bytes = if let Some((_, _, size)) = orin_id {
+            size
+        } else if let Some(pick) = &ours {
             pick.spec.nbytes
         } else if selected == fallback.sha256 {
             fallback.nbytes
@@ -764,6 +756,11 @@ impl<T: Transport> Client<T> {
         let mut state: Value =
             serde_json::from_slice(&self.expect_setup(4, seq, deadline)?.payload)?;
         if state["state"] == "need_upload" {
+            if orin_id.is_some() && orin.is_none() {
+                return Err(Error::Contract(
+                    "prepare this Orin engine on the Jetson first",
+                ));
+            }
             if let Some(pick) = &ours {
                 if orin.is_some()
                     && matches!(
@@ -848,7 +845,7 @@ impl<T: Transport> Client<T> {
         if selected == fallback.sha256 && session.spec != fallback {
             return Err(Error::Contract("source Cinque v2 model contract changed"));
         }
-        if ours.is_some() {
+        if orin_id.is_some() || ours.is_some() {
             // Loaded now at our request; the hello still names the old one.
             hello["loaded"] = json!(selected);
         }
@@ -1158,7 +1155,6 @@ impl<T: Transport> Client<T> {
 }
 impl<T: Transport> Backend for Client<T> {
     fn after_reply(&mut self) -> Result<(), Error> {
-        self.provision_wifi(false)?;
         self.hud_after_reply()?;
         // modeld keeps the link busy onroad, so idle() rarely runs there: a
         // pick made in P is looked for here too, once a second.
@@ -1228,7 +1224,6 @@ impl<T: Transport> Backend for Client<T> {
         }
         if !self.dead {
             self.dead = true;
-            self.wifi = None;
             self.hud = None;
             self.transport.close();
         }
@@ -1614,6 +1609,37 @@ mod tests {
         assert_eq!(client.transport.sent.len(), 3);
         assert!(crate::selection::approved(cache.path()).unwrap().is_none());
     }
+    #[test]
+    fn orin_catalog_requests_exact_sha_and_bytes_without_upload_or_live_swap() {
+        let cache = tempfile::tempdir().unwrap();
+        for &(sha, _, bytes) in openpilot_ssikssik::MODELS.iter() {
+            crate::jetson_pick::save(cache.path(), sha).unwrap();
+            for parked in [false, true] {
+                let hello = json!({"protocol":3,"backend":"trt","device":"NVIDIA Orin","carrot_wifi_v1":true,"carrot_host":"jetson","loaded":null});
+                let wire = AppWire {
+                    version: wire::Version::V3,
+                    replies: [json_reply(2, 1, hello)].into(),
+                    sent: vec![],
+                    closed: false,
+                };
+                let mut client = Client::app(wire, cache.path().to_owned());
+                client.app.as_mut().unwrap().parked = std::sync::Arc::new(move || parked);
+                assert!(client.connect().is_err()); // Fixture deliberately ends before READY.
+                assert_eq!(client.transport.sent.len(), if parked { 2 } else { 1 });
+                if parked {
+                    let packet = &client.transport.sent[1];
+                    let h =
+                        Header::decode_version(packet[..32].try_into().unwrap(), wire::Version::V3)
+                            .unwrap();
+                    let request: Value =
+                        serde_json::from_slice(&packet[32..32 + h.length as usize]).unwrap();
+                    assert_eq!(request["sha256"], sha);
+                    assert_eq!(request["nbytes"], bytes);
+                }
+            }
+        }
+    }
+
     #[test]
     fn orin_override_requests_the_verified_model_only_while_parked() {
         for parked in [true, false] {

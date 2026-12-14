@@ -5,6 +5,7 @@ use openpilot_control_policy::math::maximum;
 
 pub struct Config {
     pub brand: String,
+    pub is_ev4: bool,
     pub longitudinal: longitudinal_planner::Vehicle,
     pub lateral: lateral_planner::Vehicle,
     pub radar_unavailable: bool,
@@ -23,6 +24,7 @@ impl Config {
             && cp.get_flags() & crate::tesla_traffic_stop::CAN_TRAFFIC_STOP != 0;
         Ok(Self {
             brand,
+            is_ev4: cp.get_car_fingerprint()?.to_str()? == "KIA_EV4",
             longitudinal: longitudinal_planner::Vehicle {
                 longitudinal_control: cp.get_openpilot_longitudinal_control(),
                 volkswagen_meb: meb,

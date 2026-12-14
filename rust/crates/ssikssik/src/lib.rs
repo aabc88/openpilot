@@ -1,0 +1,249 @@
+//! Shared fork policy for the manager, web library and Jetlink USB client.
+use openpilot_params::{Error, Params};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::Path,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
+pub mod peripherals;
+
+pub const USB: &str = "SsikssikJetlinkUSB";
+pub const ACTIVE: &str = "SsikssikJetlinkModel";
+pub const NEXT: &str = "SsikssikJetlinkNextModel";
+pub type Model = (&'static str, &'static str, u64);
+pub static MODELS: LazyLock<Vec<Model>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("models.json")).expect("validated built-in model list")
+});
+pub fn model(key: &str) -> Option<Model> {
+    let name = match key {
+        "default" => return MODELS.first().copied(),
+        "n16" => "N16 Nav",
+        "n16-kr-v5" => "N16 KR v5",
+        "n16-kr-v8" => "N16 KR v8",
+        _ => return MODELS.iter().copied().find(|m| m.0 == key),
+    };
+    MODELS.iter().copied().find(|m| m.1 == name)
+}
+fn boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "desktop".into())
+}
+fn slot(p: &Params, key: &str) -> Result<Value, Error> {
+    Ok(p.get(key)?
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null))
+}
+fn identity(v: &Value) -> Option<Model> {
+    let sha = v["sha256"].as_str()?;
+    model(sha).filter(|m| m.0 == sha)
+}
+pub fn selected(p: &Params) -> Result<Option<Model>, Error> {
+    let current = slot(p, ACTIVE)?;
+    Ok(if current.is_null() {
+        model("default")
+    } else {
+        identity(&current)
+    })
+}
+pub fn schedule(p: &Params, key: &str) -> Result<bool, Error> {
+    let Some((sha, _, _)) = model(key) else {
+        return Ok(false);
+    };
+    if !p.get_bool(USB)? || !(p.get_bool("IsOffroad")? || p.get_bool("IsOnroad")?) {
+        return Ok(false);
+    }
+    p.put(
+        NEXT,
+        &serde_json::to_vec(&json!({"sha256":sha,"boot":boot_id()})).unwrap(),
+    )?;
+    Ok(true)
+}
+pub fn library(p: &Params, value: &mut Value, parked: bool) -> Result<(), Error> {
+    let active = selected(p)?.map(|m| m.0);
+    let next = identity(&slot(p, NEXT)?)
+        .map(|m| m.0)
+        .filter(|s| Some(*s) != active);
+    let editable = (p.get_bool("IsOffroad")? && !p.get_bool("IsOnroad")?) || parked;
+    value["orin_model"] = json!(active);
+    value["orin_next_model"] = json!(next);
+    value["orin_models"] = Value::Array(MODELS.iter().map(|m| json!([m.0, m.1, m.0])).collect());
+    let enabled = p.get_bool(USB)?;
+    value["orin_enabled"] = json!(enabled);
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("orin_progress");
+    }
+    if editable && enabled {
+        let progress = slot(p, "SsikssikJetlinkProgress")?;
+        if let (Some(stage @ ("download" | "upload" | "build" | "load")), Some(fraction)) =
+            (progress["stage"].as_str(), progress["frac"].as_f64())
+        {
+            if (0.0..=1.0).contains(&fraction) {
+                value["orin_progress"] = json!(format!("{stage} {}%", (fraction * 100.) as u8));
+            }
+        }
+    }
+    value["orin_editable"] = json!(editable);
+    value["orin_can_schedule"] = json!(editable || p.get_bool("IsOnroad")?);
+    Ok(())
+}
+
+// Only the manager may publish the active slot. Reconnecting the USB client
+// or restarting the manager mid-drive must not apply a pending selection.
+#[derive(Default)]
+pub struct DriveSelection {
+    previous: Option<bool>,
+}
+impl DriveSelection {
+    pub fn update(&mut self, p: &Params, started: bool) -> Result<bool, Error> {
+        let old = self.previous.replace(started);
+        if (started && old == Some(true)) || !p.get_bool(USB)? {
+            return Ok(false);
+        }
+        let pending = slot(p, NEXT)?;
+        let Some((sha, name, _)) = identity(&pending) else {
+            return Ok(false);
+        };
+        if started && old.is_none() {
+            let origin = pending["boot"].as_str().unwrap_or_default();
+            let now = boot_id();
+            if origin.is_empty() || origin == now || now == "desktop" || origin == "desktop" {
+                return Ok(false);
+            }
+        }
+        if selected(p)?.is_some_and(|m| m.0 == sha) {
+            return Ok(false);
+        }
+        if slot(p, NEXT)? != pending {
+            return Ok(false);
+        }
+        p.put(
+            ACTIVE,
+            &serde_json::to_vec(&json!({"sha256":sha,"displayName":name})).unwrap(),
+        )?;
+        Ok(true)
+    }
+}
+
+pub fn chestnut_present(root: &Path) -> std::io::Result<bool> {
+    for entry in fs::read_dir(root)? {
+        let item = entry?;
+        if item.file_name().to_string_lossy().contains(':') {
+            continue;
+        }
+        let read = |f: &str| {
+            fs::read_to_string(item.path().join(f))
+                .ok()
+                .and_then(|s| u16::from_str_radix(s.trim(), 16).ok())
+        };
+        if matches!(
+            (read("idVendor"), read("idProduct")),
+            (Some(0xadd1 | 0x3801), Some(1)) | (Some(0x174c), Some(0x2463 | 0x2464))
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+#[derive(Default)]
+pub struct UsbAvailability(Option<(Instant, bool)>);
+impl UsbAvailability {
+    pub fn available(&mut self, root: &Path) -> bool {
+        let now = Instant::now();
+        if let Some((at, result)) = self.0 {
+            if now.duration_since(at) <= Duration::from_secs(2) {
+                return result;
+            }
+        }
+        let ok = matches!(chestnut_present(root), Ok(false));
+        self.0 = Some((now, ok));
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn whole_catalog_roundtrips_without_changing_live_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let p = Params::open(directory.path(), "d").unwrap();
+        p.put_bool(USB, true).unwrap();
+        p.put_bool("IsOnroad", true).unwrap();
+        let mut selection = DriveSelection::default();
+        for &(sha, name, bytes) in MODELS.iter() {
+            assert!(bytes > 0 && !name.is_empty());
+            // Start the drive before creating a new request. An existing request
+            // must also survive a same-boot restart without being applied in motion.
+            assert!(!selection.update(&p, true).unwrap());
+            let before = selected(&p).unwrap();
+            assert!(schedule(&p, sha).unwrap());
+            assert!(!selection.update(&p, true).unwrap());
+            assert!(!DriveSelection::default().update(&p, true).unwrap());
+            assert_eq!(selected(&p).unwrap(), before);
+            p.put_bool("IsOnroad", false).unwrap();
+            p.put_bool("IsOffroad", true).unwrap();
+            assert_eq!(
+                selection.update(&p, false).unwrap(),
+                before.unwrap().0 != sha
+            );
+            p.put_bool("IsOnroad", true).unwrap();
+            p.put_bool("IsOffroad", false).unwrap();
+            assert_eq!(selected(&p).unwrap().unwrap().0, sha);
+            let mut web = json!({});
+            library(&p, &mut web, false).unwrap();
+            assert_eq!(web["orin_model"], sha);
+            assert_eq!(web["orin_models"].as_array().unwrap().len(), MODELS.len());
+            assert_eq!(web["orin_next_model"], Value::Null);
+        }
+        assert!(!schedule(&p, "invalid").unwrap());
+        p.put_bool(USB, false).unwrap();
+        assert!(!schedule(&p, "n16").unwrap());
+    }
+    #[test]
+    fn progress_only_for_parked_enabled_link_and_valid_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let p = Params::open(directory.path(), "d").unwrap();
+        let mut web = json!({});
+        let key = "SsikssikJetlinkProgress";
+        p.put(key, br#"{"stage":"build","frac":0.65}"#).unwrap();
+        library(&p, &mut web, true).unwrap();
+        assert!(web.get("orin_progress").is_none());
+        p.put_bool(USB, true).unwrap();
+        library(&p, &mut web, true).unwrap();
+        assert_eq!(web["orin_progress"], "build 65%");
+        library(&p, &mut web, false).unwrap();
+        assert!(web.get("orin_progress").is_none());
+        for payload in [
+            r#"{"stage":"build","frac":1.2}"#,
+            r#"{"stage":"unknown","frac":0.5}"#,
+            "null",
+        ] {
+            p.put(key, payload.as_bytes()).unwrap();
+            library(&p, &mut web, true).unwrap();
+            assert!(web.get("orin_progress").is_none());
+        }
+    }
+    #[test]
+    fn usb_blocks_both_runtime_and_rom_ids() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!chestnut_present(d.path()).unwrap());
+        let path = d.path().join("1-1");
+        fs::create_dir(&path).unwrap();
+        for (vendor, product) in [
+            ("ADD1", "0001"),
+            ("3801", "0001"),
+            ("174c", "2464"),
+            ("174c", "2463"),
+        ] {
+            fs::write(path.join("idVendor"), vendor).unwrap();
+            fs::write(path.join("idProduct"), product).unwrap();
+            assert!(chestnut_present(d.path()).unwrap());
+        }
+        fs::write(path.join("idVendor"), "abcd").unwrap();
+        assert!(!chestnut_present(d.path()).unwrap());
+        assert!(!UsbAvailability::default().available(&d.path().join("unknown")));
+    }
+}

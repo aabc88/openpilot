@@ -68,12 +68,6 @@ impl CarrotPlanner {
         match self.params_count {
             10 => self.config.traffic_light_mode = parameters.integer("TrafficLightDetectMode")?,
             20 => {
-                for (index, key) in ["TFollowGap1", "TFollowGap2", "TFollowGap3", "TFollowGap4"]
-                    .into_iter()
-                    .enumerate()
-                {
-                    self.config.gaps.gaps[index] = parameters.float(key)? / 100.;
-                }
                 self.config.response_base = parameters.integer("LeadAccelResponse")?.clamp(0, 5);
                 for (index, key) in [
                     "LeadAccelResponseTF1",
@@ -88,7 +82,10 @@ impl CarrotPlanner {
                 }
                 self.config.lane_change_ratio = parameters.float("DynamicTFollowLC")? / 100.;
                 self.config.gaps.speed_factor = parameters.integer("SpeedTFFactor")?.clamp(10, 30);
-                self.config.gaps.decel_boost = parameters.float("TFollowDecelBoost")? / 100.;
+                self.config.gaps.decel_boost = crate::following::decel_boost(
+                    parameters.float("TFollowDecelBoost")?,
+                    self.is_ev4,
+                );
             }
             30 => {
                 for (index, key) in [
@@ -167,6 +164,24 @@ mod junction_assist_tests {
         fn float(&mut self, _key: &'static str) -> Result<f64, Error> {
             Ok(0.0)
         }
+    }
+
+    #[test]
+    fn ev4_keeps_the_gap_snapshot_and_minimum_decel_boost() {
+        use crate::following::{decel_boost, gap_seconds};
+        assert_eq!(gap_seconds(-2, true), [0.70, 1., 1.20, 1.60]);
+        assert_eq!(gap_seconds(-1, true), [0.77, 1., 1.20, 1.60]);
+        assert_eq!(gap_seconds(-2, false), [0.55, 0.60, 0.70, 0.80]);
+        assert_eq!(gap_seconds(1, true), [1.32, 1.44, 1.68, 1.92]);
+        assert_eq!(gap_seconds(99, true), [1.10, 1.20, 1.40, 1.60]);
+        assert_eq!(decel_boost(0., false), 0.);
+        let mut planner = CarrotPlanner::for_vehicle(&mut ZeroParams, true).unwrap();
+        planner.config.gaps.gaps = gap_seconds(1, true);
+        for _ in 0..150 {
+            planner.parameters_update(&mut ZeroParams).unwrap();
+        }
+        assert_eq!(planner.config.gaps.gaps, gap_seconds(1, true));
+        assert_eq!(planner.config.gaps.decel_boost, 0.20);
     }
 
     #[test]

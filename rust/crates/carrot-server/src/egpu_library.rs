@@ -127,14 +127,25 @@ fn select_internal(key: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn orin_status(value: &mut serde_json::Value) {
+    let params = openpilot_params::Params::for_runtime();
+    if let Ok(p) = params {
+        if openpilot_ssikssik::library(&p, value, openpilot_jetlink::park::in_park()).is_ok() {
+            return;
+        }
+    }
+    value["orin_editable"] = false.into();
+    value["orin_can_schedule"] = false.into();
+    value["orin_enabled"] = false.into();
+}
+
 /// `model_library.status()` for the status payload, with the App pick.
 pub fn status(repository: &Path) -> serde_json::Value {
     let mut value = Library::for_runtime(repository)
         .status(monotonic())
         .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
     value["internal_model"] = internal_status(repository);
-    value["orin_model"] =
-        serde_json::json!(openpilot_jetlink::jetson_pick::read(&jetlink_cache()).ok());
+    orin_status(&mut value);
     let cache = jetlink_cache();
     if let Some(pick) = openpilot_jetlink::app_pick::read(&cache) {
         let failed = openpilot_jetlink::app_pick::current(&cache).is_none();
@@ -178,17 +189,27 @@ pub async fn handle(request: Request<RequestBody>, repository: &Path) -> Respons
         }
         let library = Library::for_runtime(&repository);
         let key = body["model"].as_str().unwrap_or_default();
-        if body["action"] == "orin" {
-            openpilot_jetlink::jetson_pick::save(&jetlink_cache(), key)
-                .map_err(|e| e.to_string())?;
+        if body["action"] == "orin" || body["action"] == "orin_usb" {
+            let p = openpilot_params::Params::for_runtime().map_err(|e| e.to_string())?;
+            if body["action"] == "orin_usb" {
+                let enabled = body["model"].as_bool().ok_or("invalid Jetlink setting")?;
+                let offroad = p.get_bool("IsOffroad").map_err(|e| e.to_string())?
+                    && !p.get_bool("IsOnroad").map_err(|e| e.to_string())?;
+                if !offroad && !openpilot_jetlink::park::in_park() {
+                    return Err("park before changing Jetlink USB".into());
+                }
+                p.put_bool(openpilot_ssikssik::USB, enabled)
+                    .map_err(|e| e.to_string())?;
+            } else if !openpilot_ssikssik::schedule(&p, key).map_err(|e| e.to_string())? {
+                return Err("enable Jetlink USB and select a listed model".into());
+            }
             return Ok(serde_json::json!({"ok": true, "library": status(&repository)}));
         }
         if body["action"] == "internal" {
             select_internal(key)?;
             let mut status = library.status(monotonic()).map_err(|e| e.to_string())?;
             status["internal_model"] = internal_status(&repository);
-            status["orin_model"] =
-                serde_json::json!(openpilot_jetlink::jetson_pick::read(&jetlink_cache()).ok());
+            orin_status(&mut status);
             return Ok(serde_json::json!({"ok": true, "library": status}));
         }
         let available = library.available().map_err(|e| e.to_string())?;
@@ -202,8 +223,7 @@ pub async fn handle(request: Request<RequestBody>, repository: &Path) -> Respons
         }
         let mut status = library.status(monotonic()).map_err(|e| e.to_string())?;
         status["internal_model"] = internal_status(&repository);
-        status["orin_model"] =
-            serde_json::json!(openpilot_jetlink::jetson_pick::read(&jetlink_cache()).ok());
+        orin_status(&mut status);
         if app_pick.is_ok() {
             status["app_pick"] = serde_json::json!({"model": key});
         }

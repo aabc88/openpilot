@@ -26,7 +26,7 @@ pub fn read(cache: &Path) -> std::io::Result<String> {
 }
 
 pub fn save(cache: &Path, key: &str) -> std::io::Result<()> {
-    if !matches!(key, "default" | "n16" | "n16-kr-v5" | "n16-kr-v8") {
+    if openpilot_ssikssik::model(key).is_none() {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
             "unknown Orin model",
@@ -40,8 +40,40 @@ pub fn save(cache: &Path, key: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn resolve(cache: &Path) -> Result<Option<AppPick>, Error> {
+/// A real device reads only the live manager slot. Cached preferences
+/// are for isolated desktop peers without a vehicle Params store.
+pub fn requested(cache: &Path) -> Result<Option<openpilot_ssikssik::Model>, Error> {
+    if Path::new("/TICI").is_file() {
+        let p = openpilot_params::Params::for_runtime()
+            .map_err(|_| Error::Contract("Orin params unavailable"))?;
+        return openpilot_ssikssik::selected(&p)
+            .map_err(|_| Error::Contract("Orin selection unavailable"))?
+            .map(Some)
+            .ok_or(Error::Contract("unknown Orin selection"));
+    }
     let key = read(cache)?;
+    if key == "default" {
+        return Ok(None);
+    }
+    openpilot_ssikssik::model(&key)
+        .map(Some)
+        .ok_or(Error::Contract("unknown Orin model preference"))
+}
+
+pub fn resolve(cache: &Path) -> Result<Option<AppPick>, Error> {
+    let Some((sha, _, _)) = requested(cache)? else {
+        return Ok(None);
+    };
+    navigation_pick(sha)
+}
+pub fn navigation_pick(sha: &str) -> Result<Option<AppPick>, Error> {
+    let key = match sha {
+        KR_V5_SHA => "n16-kr-v5",
+        KR_V8_SHA => "n16-kr-v8",
+        N16_SHA => "n16",
+        _ => return Ok(None),
+    }
+    .to_owned();
     let (name, url) = match key.as_str() {
         "default" => return Ok(None),
         "n16" => ("N16 Nav", "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx"),

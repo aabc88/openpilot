@@ -98,15 +98,7 @@ fn value(path: &Path) -> String {
         .to_owned()
 }
 pub fn egpu_present(usb: &Path) -> Result<bool, Error> {
-    for entry in fs::read_dir(usb)? {
-        let path = entry?.path();
-        if matches!(value(&path.join("idVendor")).as_str(), "add1" | "3801")
-            && value(&path.join("idProduct")) == "0001"
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(openpilot_ssikssik::chestnut_present(usb)?)
 }
 fn setup(paths: &Paths, platform: &impl Platform) -> Result<(), Error> {
     if !platform.mounted(&paths.config)? {

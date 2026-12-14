@@ -4,6 +4,7 @@ import struct
 from types import SimpleNamespace
 
 from opendbc.car.hyundai.carcontroller import apply_steer_angle_limits_physics, calculate_canfd_jerk_limits
+from opendbc.car.hyundai.values import CarControllerParams
 from opendbc.car.hyundai.shudder_damping import AngleStepSmoother, ShudderDamper
 
 
@@ -26,8 +27,11 @@ class Reference:
     cap = self.damper.update(torque, speed, active and not pressed)
     upper, lower = calculate_canfd_jerk_limits(accel, jerk, tracking_error)
     self.count += 1
-    return struct.pack("<18d", self.count == 1, target, speed, measured, active, pressed, torque, wheelbase,
-                       ratio, std, accel, jerk, tracking_error, filtered, self.angle, cap, upper, lower)
+    # CarOutput narrows the command fields to Float32 when building the message.
+    clipped = min(max(accel, CarControllerParams.ACCEL_MIN), CarControllerParams.ACCEL_MAX)
+    outputs = struct.unpack("<ff", struct.pack("<ff", self.angle, clipped))
+    return struct.pack("<20d", self.count == 1, target, speed, measured, active, pressed, torque, wheelbase,
+                       ratio, std, accel, jerk, tracking_error, filtered, self.angle, cap, upper, lower, *outputs)
 
 
 def write_segment(events, output):

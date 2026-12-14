@@ -58,12 +58,16 @@ impl<R: Remote> HybridTiles<R> {
 
     /// The newest stored copy: (version dir, bytes or None for "no tile", age).
     fn stored(&self, z: u8, x: u64, y: u64) -> Option<(String, Option<Vec<u8>>, Duration)> {
+        let preferred = self.version.as_ref().map(|(name, _)| sanitize(name));
         let mut best: Option<(String, PathBuf, SystemTime)> = None;
         for entry in fs::read_dir(&self.root).ok()?.flatten() {
             let dir = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path().join(format!("{z}_{x}_{y}.gz"));
             if let Ok(modified) = path.metadata().and_then(|m| m.modified()) {
-                if best.as_ref().is_none_or(|b| modified > b.2) {
+                // Two rapid writes can share the same mtime. Prefer the last
+                // known archive instead of relying on directory iteration order.
+                let rank = |time, name: &str| (time, preferred.as_deref() == Some(name));
+                if best.as_ref().is_none_or(|b| rank(modified, &dir) > rank(b.2, &b.0)) {
                     best = Some((dir, path, modified));
                 }
             }
@@ -230,6 +234,11 @@ mod tests {
         *version.lock().unwrap() = Some("v2".into());
         *now.lock().unwrap() = 4000.;
         assert_eq!(tiles.tile(15, 1, 2).unwrap().unwrap(), b"v2");
+        // Reproduce coarse filesystem clocks, where directory order must not decide the winner.
+        let old = tiles.path("v1", 15, 1, 2);
+        let current = tiles.path("v2", 15, 1, 2);
+        fs::File::options().write(true).open(old).unwrap()
+            .set_modified(fs::metadata(current).unwrap().modified().unwrap()).unwrap();
         // Offline: the stored copy is used; an unknown tile is unavailable.
         *online.lock().unwrap() = false;
         *now.lock().unwrap() = 9000.;

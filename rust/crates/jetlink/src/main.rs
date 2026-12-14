@@ -268,8 +268,7 @@ fn run() -> Result<(), EntryError> {
         });
     }
     if helper_args == ["--wifi-publisher"] {
-        openpilot_jetlink::wifi::run()?;
-        return Ok(());
+        return Err(EntryError::Arguments("legacy Wi-Fi provisioning disabled"));
     }
     if helper_args.len() == 2 && helper_args[0] == "--mobile-root" {
         openpilot_jetlink::mobile::helper(&helper_args[1])?;

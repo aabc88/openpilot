@@ -10,10 +10,31 @@ pub struct GapParameters {
     pub decel_boost: f64,
 }
 
+pub fn gap_seconds(preset: i32, ev4: bool) -> [f64; 4] {
+    let percent = match preset {
+        -2 => 50,
+        -1 => 70,
+        1 => 120,
+        _ => 100,
+    };
+    std::array::from_fn(|i| {
+        let base = [110, 120, 140, 160][i] * percent / 100;
+        let minimum = if ev4 { [70, 100, 120, 160][i] } else { 0 };
+        f64::from(i32::max(base, minimum)) / 100.
+    })
+}
+pub fn decel_boost(percent: f64, ev4: bool) -> f64 {
+    if ev4 {
+        percent.max(20.) / 100.
+    } else {
+        percent / 100.
+    }
+}
+
 impl Default for GapParameters {
     fn default() -> Self {
         Self {
-            gaps: [1.1, 1.3, 1.45, 1.6],
+            gaps: gap_seconds(0, false),
             speed_factor: 10,
             decel_boost: 0.,
         }

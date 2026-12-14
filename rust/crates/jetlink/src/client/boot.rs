@@ -13,7 +13,6 @@ impl<T: Transport> Client<T> {
         while self.app.as_ref().is_some_and(|app| (app.connected)()) {
             let deadline = Deadline::after(Duration::from_secs(2))?;
             self.send(0x4003, release, deadline)?;
-            self.provision_wifi(false)?;
             let sequence = self.send(12, b"{}", deadline)?;
             let state: Value =
                 serde_json::from_slice(&self.expect_setup(13, sequence, deadline)?.payload)?;

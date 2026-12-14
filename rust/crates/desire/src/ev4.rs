@@ -60,6 +60,8 @@ pub struct Road {
     pub city_signal_sent: u64,
     #[serde(default)]
     pub turn_source: u8,
+    #[serde(default)]
+    pub mainline: bool,
     pub controlled: bool,
     pub prohibited: bool,
     pub junction: bool,
@@ -121,6 +123,19 @@ fn pulse_duration(config: &Config) -> f64 {
 fn window(lanes: u8) -> f64 {
     (2000. + 500. * f64::from(lanes.saturating_sub(1))).min(3500.)
 }
+// Match the EV4 cutoff for both queued and newly detected passes.
+fn pass_speed_ok(speed: f64, cruise: f64, configured_drop: i32) -> bool {
+    let drop = if configured_drop > 0 {
+        configured_drop.min(40)
+    } else {
+        40
+    };
+    speed.is_finite()
+        && cruise.is_finite()
+        && cruise > 0.
+        && speed > cruise * (1. - f64::from(drop) * 0.01) + 1e-6
+}
+
 impl Road {
     pub(crate) fn known(&self) -> bool {
         self.lane > 0 && self.lane <= self.count && self.count < 15
@@ -569,11 +584,12 @@ impl Policy {
                 self.oem_until[s] = now + 0.3;
             }
         }
-        let pre = if cfg.separate && r.stock {
-            cfg.stock_pre_lane
-        } else {
-            cfg.pre_lane
-        };
+        let pre = !(i.indicator.navigation_valid && self.fork_cancel.confirm_left)
+            && if cfg.separate && r.stock {
+                cfg.stock_pre_lane
+            } else {
+                cfg.pre_lane
+            };
         for s in 0..2 {
             self.city_dashed_since[s] = if fresh_line(i) && matches!(lines[s], 10 | 15) {
                 Some(
@@ -797,6 +813,7 @@ impl Policy {
             && self.clear_side(i, r, sides[0], 0, Move::Overtake);
         if self.pass == 1 {
             if !allowed
+                || !pass_speed_ok(i.car.v_ego, r.set_speed, cfg.max_drop)
                 || !r.pass_in_range(i.car.v_ego)
                 || self.queued_track.is_some_and(|id| !r.radar || id != r.id)
             {
@@ -825,8 +842,7 @@ impl Policy {
         let target = r.speed_cap.map_or(r.set_speed, |cap| cap.min(r.set_speed));
         let candidate = r.pass_in_range(i.car.v_ego)
             && r.set_speed >= f64::from(cfg.min_speed) / 3.6
-            && (cfg.max_drop == 0
-                || i.car.v_ego > r.set_speed * (1. - f64::from(cfg.max_drop) / 100.) + 1e-6);
+            && pass_speed_ok(i.car.v_ego, r.set_speed, cfg.max_drop);
         let slow = candidate
             && (target >= r.set_speed || r.speed < target)
             && i.car.v_ego <= target * (1. - f64::from(cfg.drop) / 100.).clamp(0.5, 0.98) + 1e-6;
@@ -1005,6 +1021,31 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ev4_cutoff_cannot_be_disabled_and_rechecks_pending_passes() {
+        for drop in [-1, 0, 40, 80] {
+            assert!(!pass_speed_ok(18., 30., drop));
+            assert!(pass_speed_ok(18.001, 30., drop));
+        }
+        assert!(!pass_speed_ok(23., 30., 20));
+        for value in [f64::NAN, f64::INFINITY, 0.] {
+            assert!(!pass_speed_ok(25., value, 0));
+        }
+        let (mut input, cfg, sides) = scene();
+        let mut policy = Policy::default();
+        policy.pass = 1;
+        input.car.v_ego = 18.;
+        policy.update(
+            &input,
+            &cfg,
+            [&sides[0], &sides[1]],
+            State::Off,
+            false,
+            false,
+        );
+        assert_eq!(policy.pass, 0);
+    }
 
     fn scene() -> (Input, Config, [SideState; 2]) {
         let mut input = Input::default();

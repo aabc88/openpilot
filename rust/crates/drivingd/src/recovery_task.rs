@@ -287,17 +287,54 @@ mod tests {
         }
     }
 
-    fn started(hold: bool) -> Task<Worker> {
-        // Health::default() is not healthy: the internal model has published nothing.
-        Task::start_with_schedule(Arc::new(Health::default()), |_| Ok(Worker), || Ok(()), hold)
+    fn wait_until(mut check: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !check() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recovery worker timed out"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn health_loss_before_loading_still_cancels_a_held_worker() {
+        let task = Task::start_with_schedule(
+            Arc::new(Health::default()),
+            |cancelled| {
+                wait_until(|| cancelled.load(std::sync::atomic::Ordering::Acquire));
+                Ok(Worker)
+            },
+            || Ok(()),
+            true,
+        );
+        wait_until(|| task.finished());
+        assert_eq!(
+            task.error().as_deref(),
+            Some("internal model publication delayed")
+        );
+        assert!(!task.ready());
+        assert!(task.claim().is_none());
     }
 
     #[test]
     fn a_held_startup_worker_survives_while_it_waits_for_handover() {
-        let held = started(true);
-        let retry = started(false);
-        thread::sleep(Duration::from_millis(300));
-        assert!(held.ready(), "held worker must stay loaded");
+        // Health loss during preparation must cancel both kinds of worker.
+        // Exercise loss *after* loading, independent of watcher thread scheduling.
+        let health = Arc::new(Health::default());
+        health.observe(true);
+        let start =
+            |hold| Task::start_with_schedule(Arc::clone(&health), |_| Ok(Worker), || Ok(()), hold);
+        let held = start(true);
+        let retry = start(false);
+        wait_until(|| {
+            health.observe(true);
+            held.ready() && retry.ready()
+        });
+        health.observe(false);
+        wait_until(|| retry.finished());
+        wait_until(|| held.ready());
         assert!(!held.finished());
         assert!(
             !retry.ready(),

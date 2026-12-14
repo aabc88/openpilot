@@ -130,6 +130,7 @@ pub(super) fn road(
         pedal: c.get_brake_pressed() || c.get_gas_pressed(),
         relative: lead.get_v_rel().into(),
         lead_path: lead.get_d_path().into(),
+        mainline: c.get_vehicle_navi_mainline(),
         mainline_clear: c.get_vehicle_navi_mainline()
             && 1 < lane
             && lane < count
