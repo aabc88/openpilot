@@ -22,16 +22,25 @@
 
 ## 내부 모델 선택
 
-기존 실행기가 부팅 시 확정한 `internal-boot-selection.json`만 읽습니다. 부팅 식별값이 오래됐거나 파일이 없거나 손상되면 시작을 중단합니다. 선택한 모델이 없을 때 다른 모델을 대신 실행하지 않습니다. 모델 이름, ONNX SHA-256, 체크포인트, 입력과 출력 구조를 [고정한 정보](models.json)와 대조합니다.
+매니저가 부팅 시 확정한 `internal-boot-selection.json`만 읽습니다. 부팅 식별값이 오래됐거나 파일이 없거나 손상되면 시작을 중단합니다. 선택한 모델이 없을 때 다른 모델을 대신 실행하지 않습니다. 모델 이름, ONNX SHA-256, 체크포인트, 입력과 출력 구조를 [고정한 정보](models.json)와 대조합니다.
 
 | 모델 | 파일을 찾는 디렉터리 | 입력과 출력 처리 |
 | --- | --- | --- |
-| Springbock | `driving-models-springbock` | 영상과 이전 프레임 상태를 GPU에 유지하고 모델의 직접 출력을 사용 |
+| Springbock | `driving-models-springbock` | 콤마 4 전용 그래프에서 두 상태 버퍼를 번갈아 사용 |
 | Cheddar | `driving-models-cheddar` | Springbock과 입력 크기가 같아도 별도 모델로 검증 |
 | CD210 | `driving-models` | 이전 프레임의 특징을 다음 입력으로 전달 |
 | DTR6 | `driving-models-dtr6` | 속도와 측정 지연을 입력하고 다섯 경로에서 하나를 선택 |
 
 DTR6의 속도와 지연 입력은 내부 모델에만 적용합니다. 젯링크와 eGPU에는 기존 예측 시점을 전달합니다. 젯링크는 USB 설정이 켜져 있고 현재 모델의 SHA-256이 일치할 때만 사용합니다. 다음 주행 예약은 기존 매니저가 관리합니다. Rust 프로그램의 젯링크 연결에는 전용 `jetlinkd-rs`가 필요합니다. 기존 Python 젯링크 서비스와 동시에 실행하지 마세요. 기존 Python 서비스의 와이파이 공유나 서버 업데이트까지 이 시험으로 검증할 수는 없습니다.
+
+## 독립 실행기의 젯링크
+
+`openpilot-driving-modeld`가 Springbock 전용 그래프를 직접 로드합니다. 젯링크용 영상 변환은 그래프의 처음 7개 연산만 실행합니다. 이때 내부 모델의 상태 버퍼는 교체하지 않습니다. 외부 모델에서 내부 모델로 돌아올 때는 이전 상태를 초기화합니다. `jetlinkd-rs`가 USB 연결과 젯슨 모델 요청을 담당합니다.
+
+- 카메라 누락률이 0.25%를 넘거나 유효하지 않으면 다시 10프레임 연속 안정될 때까지 전환을 보류합니다. 제어가 활성화됐거나 상태가 불확실하면 새 전환을 막습니다. 외부 모델 사용 중 누락률이 0.75%를 넘으면 내부 모델로 돌아갑니다. 기존 Rust의 응답 속도와 차량 상태 검사도 유지합니다.
+- 주차 확인이 있어야 USB 역할을 바꿀 수 있습니다. 이미 연결됐거나 USB가 일시 정지된 경우에는 복구 동작을 하지 않습니다. 선택한 모델이 젯슨에 없으면 서버가 지원하는 모델을 요청하거나 콤마의 기존 캐시를 검사합니다. 기존 파일은 전체 해시와 크기를 확인한 뒤 전송합니다. 서버와 콤마 양쪽에 없는 특수 모델은 미리 준비해야 할 수 있습니다.
+- N16 지도는 경로 식별값이 같고 경로 안내가 2초 미만, 지도가 0.5초 미만일 때만 허용합니다. 같은 지도는 재사용하고 새 연결과 초기화 때는 다시 보냅니다. 지도 없음과 빈 지도는 구별합니다.
+- 오프라인 비교는 입력 묶음과 전환 조건을 대상으로 합니다. 실제 카메라, GPU 출력, 젯슨 추론과 케이블 복귀, Wi-Fi 공유 및 서버 갱신은 이 시험 범위에서 제외됩니다.
 
 ## 호스트에서 빌드하고 비교하기
 
@@ -40,7 +49,8 @@ DTR6의 속도와 지연 입력은 내부 모델에만 적용합니다. 젯링�
 ```bash
 rust/tools/ssikssik_build.sh modeld-test
 mapfile -t bins < <(rust/tools/ssikssik_build.sh modeld)
-PYTHONPATH="$PWD:$PWD/tinygrad_repo" python3 rust/tools/ssikssik_prediction_parity.py --frames 136 "${bins[2]}"
+PYTHONPATH="$PWD:$PWD/tinygrad_repo" python3 rust/tools/ssikssik_prediction_parity.py --frames 240 "${bins[2]}"
+PYTHONPATH="$PWD" python3 rust/tools/ssikssik_jetlink_parity.py "${bins[4]}"
 ```
 
 CPU에서 ONNX Runtime으로 합성 영상을 처리합니다. 같은 원시 출력으로 Python과 Rust의 모델 입력, 경로, 차선, 선행차, 자세, 정지 판단과 동작 계산을 비교합니다. 정지 판단과 입력은 일치해야 합니다. 연속값은 절대 오차 1e-6과 상대 오차 2e-6을 결합한 허용 범위를 씁니다. 이 비교에는 실제 카메라와 GPU 실행이 포함되지 않습니다.
@@ -52,11 +62,13 @@ out=$(mktemp -d)
 DEV=CPU:LLVM PYTHONPATH="$PWD:$PWD/tinygrad_repo" python3 rust/tools/ssikssik_model_contracts.py \
   --compiler "${bins[3]}" --library "$QCOM_LIBRARY" --output "$out"
 mkdir "$out/selection"
-for model in springbock cheddar cd210 dtr6; do
+for model in cheddar cd210 dtr6; do
   printf '{"boot":"%s","selected":"%s"}\n' "$(cat /proc/sys/kernel/random/boot_id)" "$model" > "$out/selection/internal-boot-selection.json"
   CARROT_BIG_MODEL_DIR="$out/selection" "${bins[0]}" --check --trusted-catalog "$out/driving-models" || exit 1
 done
 ```
+
+Springbock은 위 공통 변환 경로에서 제외됩니다. [전체 패키지 빌드](../../README.md)에서 전용 그래프를 지정하면 기본 선택과 모든 포함 모델을 검사합니다.
 
 `--check`는 선택한 모델의 메타데이터와 가중치, GPU 코드 파일을 검사합니다. 실제 콤마 4에서 카메라 두 개의 동기화, 추론 속도와 프레임 누락, 젯슨 연결과 복귀는 별도 검증이 필요합니다.
 

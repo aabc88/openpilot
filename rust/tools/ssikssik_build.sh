@@ -7,9 +7,9 @@ root=$PWD
 mode=${1:-services}
 case "$mode" in
   runtime)
-    [[ $# == 2 && ( $2 == cd210 || $2 == cheddar || $2 == dtr6 ) ]] || { echo "usage: $0 runtime cd210|cheddar|dtr6" >&2; exit 2; } ;;
+    [[ $# == 2 && ( $2 == cd210 || $2 == cheddar || $2 == dtr6 || $2 == springbock ) ]] || { echo "usage: $0 runtime cd210|cheddar|dtr6|springbock" >&2; exit 2; } ;;
   services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6]" >&2; exit 2 ;;
+  *) echo "usage: $0 [services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -75,7 +75,7 @@ case $mode in
     args=(-p openpilot-driving-modeld -p openpilot-jetlink -p openpilot-usbgpu -p openpilot-model-runtime
           --features openpilot-driving-modeld/ssikssik,openpilot-driving-modeld/visionipc-ion,openpilot-usbgpu/native-skip-miri)
     if [[ $mode == modeld ]]; then
-      args+=(--bin openpilot-driving-modeld --bin jetlinkd-rs --bin offline-qcom-compile --example ssikssik_prediction)
+      args+=(--bin openpilot-driving-modeld --bin jetlinkd-rs --bin offline-qcom-compile --example ssikssik_prediction --example ssikssik_jetlink)
     else
       command=test
       args+=(-p openpilot-modeld -p openpilot-desire -p openpilot-ssikssik --lib --no-fail-fast)
@@ -186,7 +186,7 @@ if [[ $mode == springbock ]]; then
   exit 0
 fi
 if [[ $mode == modeld ]]; then
-  printf '%s\n' "$dest/openpilot-driving-modeld" "$dest/jetlinkd-rs" "$dest/examples/ssikssik_prediction" "$dest/offline-qcom-compile"
+  printf '%s\n' "$dest/openpilot-driving-modeld" "$dest/jetlinkd-rs" "$dest/examples/ssikssik_prediction" "$dest/offline-qcom-compile" "$dest/examples/ssikssik_jetlink"
   exit 0
 fi
 if [[ $mode == sensor-compare ]]; then

@@ -9,6 +9,36 @@ pub struct QcomBundle {
 }
 
 impl QcomBundle {
+    /// The validated C4 worker graph has two policies with alternating history.
+    /// Its first seven calls produce the two warped images, before any policy
+    /// state is touched. Expose that prefix for Jetlink without a second model.
+    pub fn springbock(directory: &Path) -> Result<Self, Error> {
+        let mut bundle = Self::load_verified(
+            directory,
+            "e8151dfd7ae49771f58720cd330b573f065f60e884d36b50cc7d4e91fa5e6481",
+        )?;
+        if !bundle.entrypoints().eq(["even", "odd"])
+            || bundle.input_size("transforms") != Some(72)
+            || bundle.input_size("frames") != Some(3244032)
+            || bundle.input_size("packed_npy_inputs") != Some(48)
+            || bundle.output_size("model") != Some(10320)
+            || bundle.output_size("warped") != Some(393216)
+        {
+            return Err(Error::Contract("Springbock C4 graph contract"));
+        }
+        // Private dispatch alias, added only after authenticating the immutable
+        // partition. Do not permit overlapping entries in serialized graphs.
+        bundle
+            .graph
+            .entrypoints
+            .push(crate::entrypoint::Entrypoint {
+                name: "warp".into(),
+                start: 0,
+                end: 7,
+            });
+        Ok(bundle)
+    }
+
     pub fn load(directory: &Path) -> Result<Self, Error> {
         let mut manifest = Vec::new();
         fs::File::open(directory.join("graph.json"))?

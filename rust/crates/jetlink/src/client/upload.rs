@@ -56,13 +56,19 @@ impl<T: Transport> Client<T> {
     pub(super) fn upload_picked_model(
         &mut self,
         pick: &crate::app_pick::AppPick,
+        orin: bool,
     ) -> Result<Value, Error> {
-        self.require_setup()?;
+        if orin {
+            self.require_parked_setup()?;
+        } else {
+            self.require_setup()?;
+        }
         let app = self
             .app
             .as_ref()
             .ok_or(Error::Contract("App setup missing"))?;
         let (cache, connected) = (app.cache.clone(), app.connected.clone());
+        let parked = app.parked.clone();
         let status = self.status.clone();
         let mut last_progress = 0u64;
         let message = format!("Downloading {} for Jetlink", pick.name);
@@ -71,7 +77,7 @@ impl<T: Transport> Client<T> {
             &pick.spec,
             &pick.url,
             move || {
-                if !(connected)() {
+                if !(connected)() || (orin && !parked() && !crate::park::in_park()) {
                     return Err(Error::Closed);
                 }
                 Ok(())
@@ -91,7 +97,11 @@ impl<T: Transport> Client<T> {
         )?;
         // The download can take minutes: ask again, the App may have the
         // model meanwhile (its owner imported it) or be building it.
-        self.require_setup()?;
+        if orin {
+            self.require_parked_setup()?;
+        } else {
+            self.require_setup()?;
+        }
         let deadline = Deadline::after(Duration::from_secs(60))?;
         let sequence = self.send(
             3,
@@ -103,18 +113,90 @@ impl<T: Transport> Client<T> {
         if state["state"] != "need_upload" {
             return Ok(state);
         }
-        let state = self.upload_model(&path, &pick.spec, &state)?;
+        let state = self.upload_stream(File::open(&path)?, pick.spec.nbytes, &state, orin)?;
         if state["state"] != "failed" {
             let _ = std::fs::remove_file(&path);
         }
         Ok(state)
     }
+    pub(super) fn require_parked_setup(&self) -> Result<(), Error> {
+        self.require_setup()?;
+        if self.app.as_ref().is_some_and(|app| (app.parked)()) || crate::park::in_park() {
+            Ok(())
+        } else {
+            Err(Error::Contract("Orin model preparation requires parking"))
+        }
+    }
+    // Python stores each model under the first 16 hex digits. Verify the
+    // complete identity on the same open descriptor before sending any data.
+    pub(super) fn upload_cached_orin(
+        &mut self,
+        root: &Path,
+        sha: &str,
+        size: u64,
+        state: &Value,
+    ) -> Result<Option<Value>, Error> {
+        use sha2::{Digest, Sha256};
+        use std::io::Seek;
+        use std::os::unix::fs::OpenOptionsExt;
+        self.require_parked_setup()?;
+        if !super::valid_sha(sha) {
+            return Err(Error::Contract("invalid Orin hash"));
+        }
+        let path = root.join(format!("{}.onnx", &sha[..16]));
+        let mut input = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let meta = input.metadata()?;
+        if !meta.is_file() || meta.len() != size {
+            return Err(Error::Contract("Orin cache size"));
+        }
+        let mut digest = Sha256::new();
+        let mut block = vec![0; 4 << 20];
+        loop {
+            self.require_parked_setup()?;
+            let count = input.read(&mut block)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&block[..count]);
+        }
+        if format!("{:x}", digest.finalize()) != sha {
+            return Err(Error::Contract("Orin cache hash"));
+        }
+        drop(block);
+        input.rewind()?;
+        self.upload_stream(input, size, state, true).map(Some)
+    }
+
     fn upload_model(
         &mut self,
         path: &Path,
         spec: &ModelSpec,
         state: &Value,
     ) -> Result<Value, Error> {
+        self.upload_stream(File::open(path)?, spec.nbytes, state, false)
+    }
+    fn upload_stream(
+        &mut self,
+        mut input: File,
+        size_bytes: u64,
+        state: &Value,
+        parked: bool,
+    ) -> Result<Value, Error> {
+        let check = |client: &Self| {
+            if parked {
+                client.require_parked_setup()
+            } else {
+                client.require_setup()
+            }
+        };
         let chunk = match state.get("chunk") {
             None | Some(Value::Null) => 4 << 20,
             Some(value) => match value.as_u64() {
@@ -123,20 +205,19 @@ impl<T: Transport> Client<T> {
                 _ => return Err(Error::Contract("invalid model upload chunk")),
             },
         };
-        self.require_setup()?;
-        let mut input = File::open(path)?;
-        if input.metadata()?.len() != spec.nbytes {
+        check(self)?;
+        if input.metadata()?.len() != size_bytes {
             return Err(Error::Contract("model upload file size changed"));
         }
         let mut buffer = vec![0; chunk + 8];
         let mut sent = 0u64;
         loop {
-            self.require_setup()?;
+            check(self)?;
             let count = input.read(&mut buffer[8..])?;
             if count == 0 {
                 break;
             }
-            if sent.saturating_add(count as u64) > spec.nbytes {
+            if sent.saturating_add(count as u64) > size_bytes {
                 return Err(Error::Contract("model upload file grew"));
             }
             buffer[..8].copy_from_slice(&sent.to_le_bytes());
@@ -147,13 +228,13 @@ impl<T: Transport> Client<T> {
             )?;
             sent += count as u64;
             if let Ok(mut value) = self.status.lock() {
-                value["preparation"] = json!({"stage":"upload","fraction":sent as f64/spec.nbytes as f64,"message":"Uploading verified Jetlink model"});
+                value["preparation"] = json!({"stage":"upload","fraction":sent as f64/size_bytes as f64,"message":"Uploading verified Jetlink model"});
             }
         }
-        if sent != spec.nbytes {
+        if sent != size_bytes {
             return Err(Error::Contract("model upload file truncated"));
         }
-        self.require_setup()?;
+        check(self)?;
         let deadline = Deadline::after(Duration::from_secs(300))?;
         let sequence = self.send(6, b"{}", deadline)?;
         serde_json::from_slice(&self.expect_setup(4, sequence, deadline)?.payload)
@@ -221,6 +302,41 @@ mod tests {
             spec: serde_json::to_value(&spec).unwrap(),
             done: false,
         };
+        let mut cached = Client::app(wire(), root.path().to_owned());
+        let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(data));
+        let path_cached = root.path().join(format!("{}.onnx", &sha[..16]));
+        let state = json!({"chunk":5});
+        cached.app.as_mut().unwrap().parked = std::sync::Arc::new(|| false);
+        assert!(cached
+            .upload_cached_orin(root.path(), &sha, spec.nbytes, &state)
+            .is_err());
+        cached.app.as_mut().unwrap().parked = std::sync::Arc::new(|| true);
+        assert!(cached
+            .upload_cached_orin(root.path(), &sha, spec.nbytes, &state)
+            .unwrap()
+            .is_none());
+        std::fs::write(&path_cached, [0; 20]).unwrap();
+        assert!(cached
+            .upload_cached_orin(root.path(), &sha, spec.nbytes, &state)
+            .is_err());
+        assert!(cached.transport.chunks.is_empty());
+        std::fs::write(&path_cached, data).unwrap();
+        assert!(cached
+            .upload_cached_orin(root.path(), &sha, spec.nbytes, &state)
+            .unwrap()
+            .is_some());
+        assert_eq!(cached.transport.chunks.len(), 4);
+        let mut interrupted = Client::app(wire(), root.path().to_owned());
+        let observations = std::sync::atomic::AtomicUsize::new(0);
+        interrupted.app.as_mut().unwrap().parked = std::sync::Arc::new(move || {
+            observations.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5
+        });
+        assert!(interrupted
+            .upload_cached_orin(root.path(), &sha, spec.nbytes, &state)
+            .is_err());
+        assert_eq!(interrupted.transport.chunks.len(), 1);
+        assert!(!interrupted.transport.done);
+        assert!(path_cached.exists());
         let mut client = Client::app(wire(), root.path().to_owned());
         assert_eq!(
             client

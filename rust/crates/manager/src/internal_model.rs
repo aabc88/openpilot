@@ -47,7 +47,12 @@ pub fn freeze(binaries: &Path, store: &Path, boot: &str) -> Result<(), Error> {
         Some("dtr6") => ("dtr6", "driving-models-dtr6"),
         _ => return Err(Error::Contract("invalid internal model selection")),
     };
-    if !binaries.join(directory).join("current.json").is_file() {
+    let marker = if directory == "driving-models-springbock" {
+        "graph.json"
+    } else {
+        "current.json"
+    };
+    if !binaries.join(directory).join(marker).is_file() {
         return Err(Error::Unavailable(format!(
             "internal model {selected} is not packaged"
         )));
@@ -104,6 +109,14 @@ mod tests {
             assert!(freeze(bin, &store, "c").is_err());
             assert_eq!(fs::read(&path).unwrap(), previous);
         }
+        let graph = bin.join("driving-models-springbock");
+        fs::create_dir_all(&graph).unwrap();
+        fs::write(&pending, r#"{"selected":"springbock"}"#).unwrap();
+        fs::write(graph.join("current.json"), "{}").unwrap();
+        assert!(freeze(bin, &store, "c").is_err());
+        fs::write(graph.join("graph.json"), "{}").unwrap();
+        freeze(bin, &store, "c").unwrap();
+        assert_eq!(read(&path).unwrap().unwrap()["selected"], "springbock");
         fs::write(&path, "not json").unwrap();
         assert!(freeze(bin, &store, "b").is_err());
     }

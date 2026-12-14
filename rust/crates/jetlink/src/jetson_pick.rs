@@ -13,6 +13,15 @@ pub const KR_V8_SHA: &str = "82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2
 
 pub const T6W5_SHA: &str = "2cfe2d7873b56a2b7b53b594a9d14fe51afffccdedf6a63dc566c6a25c7f219a";
 
+// Match DrivingModels.selected_model. These three ONNX exports are prepared
+// on the comma, not by the public model resolver on the Jetson.
+pub fn server_fetch(sha: &str) -> bool {
+    const ETCW: &str = "613f7910e59f3053c98a8656da8fe65b0a82d203f744e9926f2033b31c662d4a";
+    const BEHAVIOR: &str = "8850f52401a6a70d0e4666dc0f2040d25fb1c331c87971bd7d659569406b9061";
+    !matches!(sha, ETCW | BEHAVIOR | T6W5_SHA)
+        && openpilot_ssikssik::MODELS.iter().any(|item| item.0 == sha)
+}
+
 pub(crate) fn supports_v2(spec: &ModelSpec) -> bool {
     spec.stateful()
         && spec.navigation()

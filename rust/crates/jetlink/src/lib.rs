@@ -19,6 +19,8 @@ pub mod physical;
 pub mod plan_hypothesis;
 pub mod platform;
 pub mod protocol_choice;
+pub mod recovery;
+pub mod route_map;
 pub mod rpc;
 pub mod runtime;
 pub mod selection;

@@ -82,6 +82,11 @@ fn run(options: Options) -> Result<(), Error> {
     if options.check {
         use openpilot_driving_modeld::ssikssik;
         let model = ssikssik::selected()?;
+        if model.id == "springbock" {
+            ssikssik::load_springbock(&options.catalog)?;
+            println!("springbock verified, pinned C4 graph");
+            return Ok(());
+        }
         let catalog = ssikssik::load(&options.catalog, model)?;
         let c4 = catalog.select(openpilot_model_runtime::catalog::Kind::Driving, [1344, 760])?;
         openpilot_model_runtime::qcom::QcomBundle::load(&c4.directory)?;

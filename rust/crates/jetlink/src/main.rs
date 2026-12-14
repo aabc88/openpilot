@@ -7,6 +7,7 @@ use openpilot_jetlink::{
         config::Mode as TransportMode,
     },
     owner::{GadgetOwner, Server},
+    recovery::{self, Recovery},
     Error,
 };
 use openpilot_params::Params;
@@ -42,6 +43,16 @@ enum EntryError {
 
 /// Runs the root cut helper; Ok(true) when the zero-current vote was applied.
 fn cut_input() -> std::io::Result<bool> {
+    usb_helper(&["--usb-power"])
+}
+
+fn parked(params: &Params) -> bool {
+    openpilot_jetlink::park::in_park()
+        || (params.get("IsOffroad").ok().flatten().as_deref() == Some(b"1")
+            && params.get("IsOnroad").ok().flatten().as_deref() == Some(b"0"))
+}
+
+fn usb_helper(args: &[&str]) -> std::io::Result<bool> {
     let mut command = if rustix::process::geteuid().is_root() {
         Command::new(env::current_exe()?)
     } else {
@@ -49,14 +60,14 @@ fn cut_input() -> std::io::Result<bool> {
         command.arg("-n").arg(env::current_exe()?);
         command
     };
-    let mut child = command.arg("--usb-power").stdin(Stdio::null()).spawn()?;
+    let mut child = command.args(args).stdin(Stdio::null()).spawn()?;
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = child.try_wait()? {
             return match status.code() {
                 Some(0) => Ok(true),
                 Some(3) => Ok(false),
-                _ => Err(std::io::Error::other("USB input-current helper failed")),
+                _ => Err(std::io::Error::other("USB helper failed")),
             };
         }
         if Instant::now() >= until {
@@ -64,7 +75,7 @@ fn cut_input() -> std::io::Result<bool> {
             child.wait()?;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "USB input-current helper exceeded 5s",
+                "USB helper exceeded 5s",
             ));
         }
         thread::sleep(Duration::from_millis(5));
@@ -251,6 +262,13 @@ fn options(
 
 fn run() -> Result<(), EntryError> {
     let helper_args = env::args().skip(1).collect::<Vec<_>>();
+    if helper_args.len() == 3 && helper_args[0] == "--recover-cable" {
+        if !rustix::process::geteuid().is_root() {
+            return Err(EntryError::Arguments("USB recovery requires root"));
+        }
+        recovery::apply(&helper_args[1], helper_args[2].parse()?)?;
+        return Ok(());
+    }
     if helper_args == ["--usb-power"] {
         if !rustix::process::geteuid().is_root() {
             return Err(EntryError::Arguments(
@@ -367,6 +385,7 @@ fn run() -> Result<(), EntryError> {
     let mut owner = GadgetOwner::default();
     let mut input_power = InputPower::default();
     let clock = Instant::now();
+    let mut recovery = Recovery::default();
     let agnos = Path::new("/AGNOS").is_file();
     let mut link: Option<Link> = None;
     let mut usb_probes = 0usize;
@@ -385,6 +404,29 @@ fn run() -> Result<(), EntryError> {
                     .map(str::trim),
                 cut_input,
             );
+        }
+        if agnos
+            && matches!(transport_mode, TransportMode::Auto | TransportMode::Usb)
+            && (recovery.held() || params.get_bool(openpilot_ssikssik::USB).unwrap_or(false))
+        {
+            let connected = link.as_ref().is_some_and(|peer| {
+                peer.hello.load(Ordering::Acquire)
+                    || peer.tcp.load(Ordering::Acquire)
+                    || peer.session.configured().unwrap_or(true)
+            });
+            let cable = recovery::observe(!connected && parked(&params), connected);
+            recovery.step(clock.elapsed().as_secs_f64(), cable, |action| {
+                let stamp = openpilot_jetlink::now_ns();
+                if !parked(&params) {
+                    return false;
+                }
+                usb_helper(&["--recover-cable", action.name(), &stamp.to_string()]).unwrap_or_else(
+                    |err| {
+                        eprintln!("Jetlink USB {action:?}: {err}");
+                        false
+                    },
+                )
+            });
         }
         if failed && Instant::now() >= reconnect_at {
             failed = false;
@@ -607,11 +649,9 @@ fn run() -> Result<(), EntryError> {
 }
 
 fn main() -> std::process::ExitCode {
-    match openpilot_managed_entry::runtime(
-        "openpilot.selfdrive.modeld.jetlink.daemon",
-        "jetlinkd",
-        || run().map_err(openpilot_managed_entry::StepError::raised),
-    ) {
+    match openpilot_managed_entry::runtime("openpilot.jetlink_adapter", "jetlinkd", || {
+        run().map_err(openpilot_managed_entry::StepError::raised)
+    }) {
         Ok(_) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("jetlinkd: {error}");

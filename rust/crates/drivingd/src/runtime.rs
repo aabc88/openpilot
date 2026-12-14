@@ -126,7 +126,8 @@ impl Backend {
 }
 
 pub struct DrivingRuntime<'a> {
-    bundle: &'a Bundle,
+    bundle: Option<&'a Bundle>,
+    spring: Option<SpringFrames>,
     decoder: Decoder,
     backend: Backend,
     pub inputs: PolicyInputs,
@@ -154,7 +155,93 @@ fn is_recurrent(bundle: &Bundle) -> bool {
         .any(|input| input.name == "state_img_q")
 }
 
+const FRAME: usize = 1408 * (768 + 384);
+
+struct SpringFrames {
+    pixels: Vec<u8>,
+    odd: bool,
+}
+impl SpringFrames {
+    fn new() -> Self {
+        Self {
+            pixels: vec![0; FRAME * 2],
+            odd: false,
+        }
+    }
+    fn bind(
+        &mut self,
+        backend: &mut Backend,
+        main: &Image,
+        extra: &Image,
+        transforms: [[f32; 9]; 2],
+    ) -> Result<(), Error> {
+        let mut matrices = [0u8; 72];
+        for (dst, value) in matrices
+            .chunks_exact_mut(4)
+            .zip(transforms.into_iter().flatten())
+        {
+            if !value.is_finite() {
+                return Err(Error::Contract("invalid Springbock transform"));
+            }
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+        for (dst, image) in self.pixels.chunks_exact_mut(FRAME).zip([main, extra]) {
+            dst.copy_from_slice(
+                image
+                    .bytes()
+                    .get(..FRAME)
+                    .ok_or(Error::Contract("short C4 frame"))?,
+            );
+        }
+        backend.write("transforms", &matrices)?;
+        backend.write("frames", &self.pixels)
+    }
+}
+
 impl<'a> DrivingRuntime<'a> {
+    pub fn springbock(base: &std::path::Path) -> Result<Self, Error> {
+        let graph = crate::ssikssik::load_springbock(base)?;
+        let meta = crate::ssikssik::metadata("springbock")?;
+        let hidden = meta.output_slices["hidden_state"];
+        let inputs = PolicyInputs::new(hidden[1] - hidden[0])?;
+        // SAFETY: only the authenticated graph from load_springbock is allowed.
+        let gpu = unsafe { QcomModel::from_bundle(graph, 8)? };
+        let mut runtime = Self {
+            bundle: None,
+            spring: Some(SpringFrames::new()),
+            backend: Backend::Qcom(gpu),
+            decoder: Decoder::new(meta)?,
+            inputs,
+            hidden,
+            input_bytes: vec![0; 48],
+            output_bytes: vec![0; 10320],
+            output_values: vec![0.; 2580],
+            recurrent: true,
+            usb: None,
+            internal_dirty: false,
+        };
+        runtime.reset_internal()?;
+        runtime.backend.write("transforms", &[0; 72])?;
+        runtime
+            .backend
+            .write("frames", &runtime.spring.as_ref().unwrap().pixels)?;
+        runtime
+            .backend
+            .write("packed_npy_inputs", &runtime.input_bytes)?;
+        for entry in ["even", "odd", "even"] {
+            runtime.backend.execute(entry)?;
+            runtime.backend.read("model", &mut runtime.output_bytes)?;
+            if runtime
+                .output_bytes
+                .chunks_exact(4)
+                .any(|b| !f32::from_le_bytes(b.try_into().unwrap()).is_finite())
+            {
+                return Err(Error::Contract("invalid Springbock warmup"));
+            }
+        }
+        runtime.reset_internal()?;
+        Ok(runtime)
+    }
     /// # Safety
     /// The bundle must contain trusted immutable native kernels satisfying the CPU/QCOM load contracts.
     pub unsafe fn load(bundle: &'a Bundle, priority: u8) -> Result<Self, Error> {
@@ -207,7 +294,8 @@ impl<'a> DrivingRuntime<'a> {
             _ => return Err(Error::Contract("unsupported driving backend")),
         };
         Ok(Self {
-            bundle,
+            bundle: Some(bundle),
+            spring: None,
             decoder,
             backend,
             inputs,
@@ -223,13 +311,18 @@ impl<'a> DrivingRuntime<'a> {
 
     /// The running model's id, as InternalDrivingModelStatus reports it.
     pub fn model_id(&self) -> &'static str {
-        crate::internal_model::identify(self.bundle).id
+        self.bundle.map_or("springbock", |bundle| {
+            crate::internal_model::identify(bundle).id
+        })
     }
 
     pub fn reset_internal(&mut self) -> Result<(), Error> {
         match &mut self.backend {
             Backend::Cpu(model) => model.reset_mutable()?,
             Backend::Qcom(model) => model.reset_mutable()?,
+        }
+        if let Some(spring) = &mut self.spring {
+            spring.odd = false;
         }
         self.inputs = PolicyInputs::new(self.hidden[1] - self.hidden[0])?;
         self.input_bytes.fill(0);
@@ -266,7 +359,20 @@ impl<'a> DrivingRuntime<'a> {
     }
 
     pub fn validate_frame(&self, metadata: &VisionMetadata) -> Result<(), Error> {
-        let descriptor = &self.bundle.descriptor;
+        let Some(bundle) = self.bundle else {
+            if (
+                metadata.width,
+                metadata.height,
+                metadata.stride,
+                metadata.uv_offset,
+            ) != (1344, 760, 1408, 1408 * 768)
+                || metadata.len < FRAME
+            {
+                return Err(Error::Contract("expected comma 4 Springbock camera"));
+            }
+            return Ok(());
+        };
+        let descriptor = &bundle.descriptor;
         if [metadata.width, metadata.height] != descriptor.camera.map(|v| v as usize)
             || metadata.stride != descriptor.nv12.stride
             || metadata.uv_offset != descriptor.nv12.stride * descriptor.nv12.y_height
@@ -289,14 +395,18 @@ impl<'a> DrivingRuntime<'a> {
         if let Some(usb) = &mut self.usb {
             return usb.infer_with_prepare([main.bytes(), extra.bytes()], transforms, prepare_only);
         }
-        self.backend.frame("frame", main)?;
-        self.backend.frame("big_frame", extra)?;
-        for (name, matrix) in ["tfm", "big_tfm"].into_iter().zip(transforms) {
-            let mut bytes = [0; 36];
-            for (target, value) in bytes.chunks_exact_mut(4).zip(matrix) {
-                target.copy_from_slice(&value.to_ne_bytes());
+        if let Some(spring) = &mut self.spring {
+            spring.bind(&mut self.backend, main, extra, transforms)?;
+        } else {
+            self.backend.frame("frame", main)?;
+            self.backend.frame("big_frame", extra)?;
+            for (name, matrix) in ["tfm", "big_tfm"].into_iter().zip(transforms) {
+                let mut bytes = [0; 36];
+                for (target, value) in bytes.chunks_exact_mut(4).zip(matrix) {
+                    target.copy_from_slice(&value.to_ne_bytes());
+                }
+                self.backend.write(name, &bytes)?;
             }
-            self.backend.write(name, &bytes)?;
         }
         let recurrent = self.inputs.recurrent();
         let packed = if self.recurrent {
@@ -309,13 +419,19 @@ impl<'a> DrivingRuntime<'a> {
         }
         self.backend.write("packed_npy_inputs", &self.input_bytes)?;
         self.internal_dirty = true;
-        self.backend.execute("prepare")?;
-        // Cheddar advances its whole history inside the graph, so a catch-up
-        // call is a complete current-frame policy (carrot's CheddarModelState).
-        if prepare_only && !self.recurrent {
-            return Ok(None);
+        if let Some(spring) = &mut self.spring {
+            self.backend
+                .execute(if spring.odd { "odd" } else { "even" })?;
+            spring.odd = !spring.odd;
+        } else {
+            self.backend.execute("prepare")?;
+            // Cheddar advances its whole history inside the graph, so a catch-up
+            // call is a complete current-frame policy (carrot's CheddarModelState).
+            if prepare_only && !self.recurrent {
+                return Ok(None);
+            }
+            self.backend.execute("policy")?;
         }
-        self.backend.execute("policy")?;
         self.backend.read("model", &mut self.output_bytes)?;
         for (value, bytes) in self
             .output_values
@@ -338,15 +454,22 @@ impl<'a> DrivingRuntime<'a> {
         extra: &Image,
         transforms: [[f32; 9]; 2],
     ) -> Result<Vec<u8>, Error> {
-        if self.bundle.backend != "qcom-cl"
-            || !transforms.as_flattened().iter().all(|v| v.is_finite())
-        {
+        if let Some(spring) = &mut self.spring {
+            spring.bind(&mut self.backend, main, extra, transforms)?;
+            self.backend.execute("warp")?;
+            let mut bytes = vec![0; openpilot_jetlink::contract::WARPED_BYTES];
+            self.backend.read("warped", &mut bytes)?;
+            return Ok(bytes);
+        }
+        let bundle = self
+            .bundle
+            .ok_or(Error::Contract("missing internal graph"))?;
+        if bundle.backend != "qcom-cl" || !transforms.as_flattened().iter().all(|v| v.is_finite()) {
             return Err(Error::Contract(
                 "Jetlink requires the verified QCOM warp geometry",
             ));
         }
-        let warped = self
-            .bundle
+        let warped = bundle
             .descriptor
             .outputs
             .iter()

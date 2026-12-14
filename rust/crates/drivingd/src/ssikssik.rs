@@ -97,6 +97,15 @@ fn validate(id: &str, bundle: &Bundle) -> Result<(), Error> {
     Ok(())
 }
 
+pub fn load_springbock(base: &Path) -> Result<openpilot_model_runtime::qcom::QcomBundle, Error> {
+    if base.file_name() != Some(std::ffi::OsStr::new(internal_model::CD210.directory)) {
+        return Err(Error::Contract("expected driving-models base"));
+    }
+    Ok(openpilot_model_runtime::qcom::QcomBundle::springbock(
+        &base.with_file_name("driving-models-springbock"),
+    )?)
+}
+
 pub fn load(base: &Path, model: &Model) -> Result<Catalog, Error> {
     // The manager passes the original driving-models path. Siblings are
     // compile-time constants and never come from the writable JSON file.

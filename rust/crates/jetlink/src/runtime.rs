@@ -79,7 +79,27 @@ pub struct Status {
     pub execution_ms: f64,
     pub validated: bool,
 }
+/// Match JoiningModel's hysteresis. Only a new join needs quiet controls.
+/// An active peer is handed back to the local model on excess camera loss.
+#[derive(Default)]
+pub struct CameraGate(u8);
+
+impl CameraGate {
+    pub fn observe(&mut self, ratio: f64, engaged: bool, active: bool) -> (bool, bool) {
+        if !(0.0..=0.0025).contains(&ratio) {
+            if !active {
+                self.0 = 10;
+            }
+            return (false, active && ratio > 0.0075);
+        }
+        self.0 = self.0.saturating_sub(1);
+        (self.0 == 0 && !engaged, false)
+    }
+}
+
 pub struct FrameInput {
+    pub drop_ratio: f64,
+    pub engaged: bool,
     pub controls: ControlState,
     pub frame: u32,
     pub source_sof: u64,
@@ -200,6 +220,7 @@ pub struct Runtime {
     /// A shadow frame (sent while the internal model is published) answered
     /// within `PROBE_BUDGET` since the last loss. Joining waits for it, so a
     /// peer that stopped answering never blocks the frame thread.
+    camera_gate: CameraGate,
     probe_passed: bool,
     /// Shadow frames in a row answered within WARM_FRAME.
     shadow_streak: u32,
@@ -257,6 +278,7 @@ impl Runtime {
             deadline: Deadline(0),
             started: now,
             slow_logged: None,
+            camera_gate: CameraGate::default(),
             probe_passed: false,
             shadow_streak: 0,
             navigation_model: false,
@@ -405,7 +427,9 @@ impl Runtime {
     }
     pub fn begin(&mut self, input: FrameInput, warp: impl FnOnce() -> Result<Vec<u8>, Error>) {
         let FrameInput {
-            controls,
+            mut controls,
+            drop_ratio,
+            engaged,
             frame,
             source_sof,
             prepare_only,
@@ -419,6 +443,18 @@ impl Runtime {
         self.last_stages = None;
         self.deadline = Deadline(crate::now_ns().saturating_add(FRAME_BUDGET_NS));
         self.frame = frame;
+        if matches!(self.peer, Peer::Selected(_)) {
+            let (allow, demote) = self.camera_gate.observe(
+                drop_ratio,
+                engaged,
+                self.status.decision.source == Source::Jetlink,
+            );
+            controls.join_allowed &= allow;
+            controls.warm_join &= allow;
+            if demote {
+                self.lost("camera frame loss while using Jetlink");
+            }
+        }
         self.controls = controls;
         if matches!(self.peer, Peer::Off) {
             self.status.decision.phase = Phase::Off;
@@ -735,5 +771,26 @@ mod tests {
             slow_frame_line(812, &stages),
             "Jetlink slow frame 812: 63.0 ms; warp 4.2, handoff 0.3, roundtrip 57.0, parse 1.5"
         );
+    }
+}
+
+#[cfg(test)]
+mod camera_gate_tests {
+    use super::CameraGate;
+
+    #[test]
+    fn camera_hysteresis_only_blocks_new_joins() {
+        let mut camera = CameraGate::default();
+        assert_eq!(camera.observe(0., false, false), (true, false));
+        for ratio in [0.01, f64::NAN, -1., 0.0025001] {
+            assert_eq!(camera.observe(ratio, false, false), (false, false));
+            for _ in 0..9 {
+                assert!(!camera.observe(0.0025, false, false).0);
+            }
+        }
+        assert!(!camera.observe(0., true, false).0);
+        assert!(camera.observe(0., false, false).0);
+        assert!(!camera.observe(0.0075, true, true).1);
+        assert!(camera.observe(0.0075001, true, true).1);
     }
 }
