@@ -41,6 +41,20 @@ def load_runner(path: Path, expected_sha256: str, *, float16: int = 1) -> Offlin
         runner = OnnxRunner(path)
         if runner.is_training:
             raise ExportError("offline ONNX training graph is unsupported")
+        # DTR6 encodes fixed axes and reshape sizes as literal Constant
+        # nodes rather than initializers. Treat only those source tensors
+        # as constants. Computed and camera-dependent shapes remain invalid.
+        retained = []
+        for node in runner.graph_nodes:
+            if (node.op == "Constant" and not node.inputs and len(node.outputs) == 1
+                    and set(node.opts) == {"value"} and isinstance(node.opts["value"], Tensor)):
+                name = node.outputs[0]
+                if name in runner.graph_values or name in runner.graph_inputs:
+                    raise ExportError("duplicate literal ONNX tensor")
+                runner.graph_values[name] = node.opts["value"]
+            else:
+                retained.append(node)
+        runner.graph_nodes = tuple(retained)
         original_values = dict(runner.graph_values)
         for node in runner.graph_nodes:
             if node.op not in STATIC_OPERATORS:

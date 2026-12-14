@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [features]
+default = ["ssikssik"]
+ssikssik = []
 visionipc-ion = ["openpilot-msgq/visionipc-ion"]
 
 [lints.rust]

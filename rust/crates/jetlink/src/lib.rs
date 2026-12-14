@@ -16,7 +16,7 @@ pub mod owner;
 pub mod peer;
 pub mod phase;
 pub mod physical;
-mod plan_hypothesis;
+pub mod plan_hypothesis;
 pub mod platform;
 pub mod protocol_choice;
 pub mod rpc;

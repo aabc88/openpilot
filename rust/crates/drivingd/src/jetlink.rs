@@ -63,13 +63,92 @@ pub fn publication(messages: &mut Messages, status: &Status, fresh: bool) -> Res
             root.set_valid(false);
         }
         match root.which()? {
-            event::ModelV2(value) => fill(value?.init_jetlink(), status),
+            event::ModelV2(value) => {
+                let mut model = value?;
+                // selfdrived and the current Python UI consume the flat fields.
+                // The native UI consumes the nested status on the same frame.
+                let running = fresh && status.decision.source == Source::Jetlink;
+                model.set_jetlink_big(running);
+                model.set_jetlink_state(match status.decision.phase {
+                    Phase::Off => "",
+                    Phase::Preparing => "joining",
+                    Phase::Ready => "ready",
+                    Phase::Active if running => "running",
+                    Phase::Active | Phase::Lost => "retrying",
+                });
+                fill(model.init_jetlink(), status);
+            }
             event::DrivingModelData(value) => fill(value?.init_jetlink(), status),
             event::CameraOdometry(_) => {}
             _ => return Err(Error::Contract("Jetlink publication topic")),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_jetlink::transition::Decision;
+
+    #[test]
+    fn python_consumers_see_jetlink_only_on_fresh_external_frames() {
+        for (phase, fresh, state) in [
+            (Phase::Off, true, ""),
+            (Phase::Preparing, true, "joining"),
+            (Phase::Ready, true, "ready"),
+            (Phase::Active, true, "running"),
+            (Phase::Active, false, "retrying"),
+            (Phase::Lost, true, "retrying"),
+        ] {
+            let mut messages = Messages {
+                model: capnp::message::Builder::new_default(),
+                driving: capnp::message::Builder::new_default(),
+                pose: capnp::message::Builder::new_default(),
+            };
+            let mut root = messages.model.init_root::<event::Builder>();
+            root.set_valid(true);
+            root.init_model_v2();
+            messages
+                .driving
+                .init_root::<event::Builder>()
+                .init_driving_model_data();
+            messages
+                .pose
+                .init_root::<event::Builder>()
+                .init_camera_odometry();
+            let source = if phase == Phase::Active {
+                Source::Jetlink
+            } else {
+                Source::Native
+            };
+            let status = Status {
+                decision: Decision {
+                    source,
+                    phase,
+                    loss_latched: false,
+                    reset_required: false,
+                },
+                generation: String::new(),
+                frame: 12,
+                execution_ms: 2.0,
+                validated: fresh,
+            };
+            publication(&mut messages, &status, fresh).unwrap();
+            let event = messages
+                .model
+                .get_root_as_reader::<event::Reader>()
+                .unwrap();
+            assert_eq!(event.get_valid(), fresh);
+            let event::ModelV2(model) = event.which().unwrap() else {
+                panic!()
+            };
+            let model = model.unwrap();
+            assert_eq!(model.get_jetlink_big(), state == "running");
+            assert_eq!(model.get_jetlink_state().unwrap().to_str().unwrap(), state);
+            assert_eq!(model.get_jetlink().unwrap().get_frame_id(), 12);
+        }
+    }
 }
 
 /// Keep display freshness independent of Params' change-only restart flags.

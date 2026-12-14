@@ -14,6 +14,7 @@ pub mod recovery_policy;
 pub mod recovery_prepare;
 pub mod recovery_task;
 pub mod runtime;
+pub mod ssikssik;
 pub mod state;
 pub mod usb_model;
 pub mod usb_selection;

@@ -6,8 +6,8 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 mode=${1:-services}
 case "$mode" in
-  services|pose|sensors|sensor-compare|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|pose|sensors|sensor-compare|all|replay|test|verify]" >&2; exit 2 ;;
+  services|pose|sensors|sensor-compare|modeld|modeld-test|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|pose|sensors|sensor-compare|modeld|modeld-test|all|replay|test|verify]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -60,6 +60,15 @@ done
 bins=(openpilot-logmessaged openpilot-proclogd-runtime statsd-rs)
 command=build
 case $mode in
+  modeld|modeld-test)
+    args=(-p openpilot-driving-modeld -p openpilot-jetlink -p openpilot-usbgpu -p openpilot-model-runtime
+          --features openpilot-driving-modeld/ssikssik,openpilot-driving-modeld/visionipc-ion,openpilot-usbgpu/native-skip-miri)
+    if [[ $mode == modeld ]]; then
+      args+=(--bin openpilot-driving-modeld --bin jetlinkd-rs --bin offline-qcom-compile --example ssikssik_prediction)
+    else
+      command=test
+      args+=(-p openpilot-modeld -p openpilot-desire -p openpilot-ssikssik --lib --no-fail-fast)
+    fi ;;
   services)
     args=(-p openpilot-proclogd -p openpilot-logmessaged -p openpilot-statsd)
     for bin in "${bins[@]}"; do args+=(--bin "$bin"); done ;;
@@ -145,7 +154,11 @@ if [[ $mode == verify ]]; then
   exit 0
 fi
 ssikssik_cargo "$command" "${args[@]}"
-if [[ $mode == test ]]; then exit 0; fi
+if [[ $mode == test || $mode == modeld-test ]]; then exit 0; fi
+if [[ $mode == modeld ]]; then
+  printf '%s\n' "$dest/openpilot-driving-modeld" "$dest/jetlinkd-rs" "$dest/examples/ssikssik_prediction" "$dest/offline-qcom-compile"
+  exit 0
+fi
 if [[ $mode == sensor-compare ]]; then
   echo "$dest/examples/ssikssik_sensors"
   exit 0

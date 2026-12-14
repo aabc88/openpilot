@@ -147,7 +147,37 @@ impl SpeedGate {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Peer {
+    Legacy,
+    Off,
+    Selected(&'static str),
+}
+
+impl Peer {
+    fn ssikssik(params: &openpilot_params::Params) -> Self {
+        // The manager alone promotes the pending slot. Hold the live id for
+        // this run, even if a different model is queued during inference.
+        if !params.get_bool(openpilot_ssikssik::USB).unwrap_or(false) {
+            return Self::Off;
+        }
+        match openpilot_ssikssik::selected(params) {
+            Ok(Some((sha, _, _))) => Self::Selected(sha),
+            _ => Self::Off,
+        }
+    }
+
+    fn accepts(self, sha: &str) -> bool {
+        match self {
+            Self::Legacy => true,
+            Self::Off => false,
+            Self::Selected(expected) => expected == sha,
+        }
+    }
+}
+
 pub struct Runtime {
+    peer: Peer,
     work: Option<SyncSender<Work>>,
     results: Receiver<Result<Complete, Error>>,
     worker: Option<JoinHandle<()>>,
@@ -183,6 +213,11 @@ pub struct Runtime {
     pub detail: String,
 }
 impl Runtime {
+    pub fn for_ssikssik(path: &Path, params: &openpilot_params::Params) -> Result<Self, Error> {
+        let mut runtime = Self::new(path)?;
+        runtime.peer = Peer::ssikssik(params);
+        Ok(runtime)
+    }
     /// Construct before assigning the realtime frame thread's scheduler/affinity.
     pub fn new(path: &Path) -> Result<Self, Error> {
         let (work_tx, work_rx) = mpsc::sync_channel::<Work>(1);
@@ -200,6 +235,7 @@ impl Runtime {
             })?;
         let now = Instant::now();
         Ok(Self {
+            peer: Peer::Legacy,
             work: Some(work_tx),
             results,
             worker: Some(worker),
@@ -286,6 +322,11 @@ impl Runtime {
         }
         match result {
             Ok(Complete::Connected(model)) => {
+                if !self.peer.accepts(&model.client.session.spec.sha256) {
+                    self.detail = "Jetlink model differs from active selection".into();
+                    self.retry_at = Instant::now() + Duration::from_secs(5);
+                    return None;
+                }
                 self.status.generation = crate::rpc::encode_generation(model.client.generation);
                 self.identity = Some(model.client.identity.clone());
                 self.selected_sha = model.client.session.spec.sha256.clone();
@@ -379,6 +420,10 @@ impl Runtime {
         self.deadline = Deadline(crate::now_ns().saturating_add(FRAME_BUDGET_NS));
         self.frame = frame;
         self.controls = controls;
+        if matches!(self.peer, Peer::Off) {
+            self.status.decision.phase = Phase::Off;
+            return;
+        }
         if self.pending || self.connecting {
             match self.results.try_recv() {
                 Ok(result) => {
@@ -609,6 +654,35 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_usb_selection_is_pinned_and_never_reads_next() {
+        use openpilot_ssikssik::{ACTIVE, MODELS, NEXT, USB};
+        let root = tempfile::tempdir().unwrap();
+        let params = openpilot_params::Params::open(root.path(), "d").unwrap();
+        let set = |key, sha: &str| {
+            params
+                .put(
+                    key,
+                    serde_json::json!({"sha256":sha}).to_string().as_bytes(),
+                )
+                .unwrap();
+        };
+        assert!(matches!(Peer::ssikssik(&params), Peer::Off));
+        params.put_bool(USB, true).unwrap();
+        for &(sha, _, _) in MODELS.iter() {
+            set(ACTIVE, sha);
+            let other = MODELS.iter().find(|m| m.0 != sha).unwrap().0;
+            set(NEXT, other);
+            let peer = Peer::ssikssik(&params);
+            assert!(peer.accepts(sha));
+            assert!(!peer.accepts(other));
+            set(ACTIVE, other);
+            assert!(!peer.accepts(other));
+        }
+        set(ACTIVE, "invalid");
+        assert!(matches!(Peer::ssikssik(&params), Peer::Off));
+    }
+
     #[test]
     fn speed_gate_keeps_a_fast_peer_and_benches_a_slow_one() {
         let mut gate = SpeedGate::default();

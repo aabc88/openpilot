@@ -8,6 +8,73 @@ use openpilot_model_runtime::{
 };
 use openpilot_modeld::{inputs::PolicyInputs, parse::RawOutputs, prediction::DrivingPrediction};
 use openpilot_msgq::VisionMetadata;
+use std::collections::BTreeMap;
+
+/// Each binding is resolved once. DTR6 keeps the five raw plans in the
+/// unmodified output and only moves the parser's view to the winning one.
+pub struct Decoder {
+    slices: BTreeMap<String, [usize; 2]>,
+    multi_plan: Option<usize>,
+    count: usize,
+}
+
+impl Decoder {
+    pub fn new(metadata: &openpilot_model_runtime::catalog::Metadata) -> Result<Self, Error> {
+        let mut slices = metadata.output_slices.clone();
+        let [start, end] = *slices.get("plan").ok_or(Error::Contract("missing plan"))?;
+        let count = metadata
+            .output_shapes
+            .values()
+            .next()
+            .and_then(|shape| shape.iter().try_fold(1usize, |a, b| a.checked_mul(*b)))
+            .ok_or(Error::Contract("invalid prediction size"))?;
+        let dtr6 = metadata.input_shapes.contains_key("lateral_control_params");
+        if end > count || end.checked_sub(start) != Some(if dtr6 { 4955 } else { 990 }) {
+            return Err(Error::Contract("invalid plan width"));
+        }
+        if dtr6 {
+            // This fork computes curvature from the winning plan. The extra
+            // desired_curvature head is only used by the 2024 wrapper.
+            slices.remove("desired_curvature");
+        }
+        Ok(Self {
+            slices,
+            count,
+            multi_plan: dtr6.then_some(start),
+        })
+    }
+
+    pub fn decode(&mut self, values: &[f32]) -> Result<DrivingPrediction, Error> {
+        if values.len() != self.count || !values.iter().all(|v| v.is_finite()) {
+            return Err(Error::Contract(
+                "invalid model output size or non-finite prediction",
+            ));
+        }
+        if let Some(start) = self.multi_plan {
+            let winner = openpilot_jetlink::plan_hypothesis::winner(std::array::from_fn(|i| {
+                values[start + i * 991 + 990]
+            }));
+            let offset = start + winner * 991;
+            *self.slices.get_mut("plan").expect("validated plan") = [offset, offset + 990];
+        }
+        Ok(DrivingPrediction::parse(&RawOutputs::new(
+            values,
+            &self.slices,
+        )?)?)
+    }
+
+    pub fn internal_controls(&self, controls: Controls, live_delay: f64) -> Controls {
+        if self.multi_plan.is_some() {
+            Controls {
+                lateral_time: controls.speed.max(0.0),
+                longitudinal_time: live_delay + 0.1,
+                ..controls
+            }
+        } else {
+            controls
+        }
+    }
+}
 
 enum Backend {
     Cpu(CpuModel),
@@ -60,6 +127,7 @@ impl Backend {
 
 pub struct DrivingRuntime<'a> {
     bundle: &'a Bundle,
+    decoder: Decoder,
     backend: Backend,
     pub inputs: PolicyInputs,
     input_bytes: Vec<u8>,
@@ -130,6 +198,7 @@ impl<'a> DrivingRuntime<'a> {
         if output % 4 != 0 || hidden[1] > output / 4 {
             return Err(Error::Contract("invalid float32 model output"));
         }
+        let decoder = Decoder::new(&bundle.descriptor.metadata)?;
         let backend = match bundle.backend.as_str() {
             // SAFETY: the caller guarantees trusted immutable executable kernels.
             "cpu-clang" | "cpu-llvm" => Backend::Cpu(unsafe { CpuModel::load(&bundle.directory) }?),
@@ -139,6 +208,7 @@ impl<'a> DrivingRuntime<'a> {
         };
         Ok(Self {
             bundle,
+            decoder,
             backend,
             inputs,
             input_bytes: vec![0; packed],
@@ -254,15 +324,12 @@ impl<'a> DrivingRuntime<'a> {
         {
             *value = f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         }
+        let prediction = self.decoder.decode(&self.output_values)?;
         if !self.recurrent {
             self.inputs
                 .set_features(&self.output_values[self.hidden[0]..self.hidden[1]])?;
         }
-        let outputs = RawOutputs::new(
-            &self.output_values,
-            &self.bundle.descriptor.metadata.output_slices,
-        )?;
-        Ok(Some(DrivingPrediction::parse(&outputs)?))
+        Ok(Some(prediction))
     }
 
     pub fn warp_for_jetlink(
@@ -309,10 +376,13 @@ impl<'a> DrivingRuntime<'a> {
             .as_ref()
             .map_or(&self.output_bytes, |usb| usb.client.raw_output())
     }
-    pub fn update_inputs(&mut self, controls: Controls) {
+    pub fn update_camera_inputs(&mut self, controls: Controls, live_delay: f64) {
         match &mut self.usb {
             Some(usb) => usb.update(controls),
-            None => controls.apply(&mut self.inputs),
+            None => self
+                .decoder
+                .internal_controls(controls, live_delay)
+                .apply(&mut self.inputs),
         }
     }
     pub fn enable_usb(&mut self, model: UsbModel) {

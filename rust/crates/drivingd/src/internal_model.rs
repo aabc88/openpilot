@@ -2,7 +2,8 @@
 //!
 //! CD210 ships in the runtime bundle (`driving-models`); every other model is
 //! a separate native catalog next to it. A model that fails to load keeps the
-//! drive on CD210, and InternalDrivingModelStatus reports both ids.
+//! drive on CD210 in the upstream profile only. The ssikssik profile pins
+//! one verified catalog for the entire boot, with no fallback to another id.
 use openpilot_model_runtime::catalog::Bundle;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -21,7 +22,7 @@ pub const CD210: Model = Model {
 };
 
 /// Param value -> model. Values not listed select CD210.
-pub const MODELS: [Model; 5] = [
+pub const MODELS: [Model; 6] = [
     CD210,
     // carrot-wip 1a307a02e, ONNX 350a47ea…: recurrent state inside the graph.
     Model {
@@ -51,6 +52,11 @@ pub const MODELS: [Model; 5] = [
         name: "DTR6",
         directory: "driving-models-dtr6",
     },
+    Model {
+        id: "springbock",
+        name: "Springbock (0.11.3)",
+        directory: "driving-models-springbock",
+    },
 ];
 
 /// POPv2's policy checkpoint, as it appears in the combined model metadata.
@@ -74,7 +80,9 @@ pub fn identify(bundle: &Bundle) -> &'static Model {
     let checkpoint = &bundle.descriptor.metadata.model_checkpoint;
     // Checked first: North Dakota and DTR6 also have Cheddar's recurrent
     // state inputs.
-    if checkpoint.contains(NORTH_DAKOTA_POLICY) {
+    if checkpoint.contains("b387361f-2abe-4fd3-b341-2f920dcd4aea") {
+        &MODELS[5]
+    } else if checkpoint.contains(NORTH_DAKOTA_POLICY) {
         &MODELS[3]
     } else if checkpoint.contains(DTR6_POLICY) {
         &MODELS[4]
@@ -103,6 +111,7 @@ mod tests {
         assert_eq!(selected(2).id, "popv2");
         assert_eq!(selected(3).id, "nd");
         assert_eq!(selected(4).id, "dtr6");
+        assert_eq!(selected(5).id, "springbock");
         assert_eq!(selected(7).id, "cd210");
         assert_eq!(selected(-1).id, "cd210");
         assert_eq!(MODELS[0].directory, "driving-models");

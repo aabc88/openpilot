@@ -20,16 +20,24 @@ use std::{
 pub struct Options {
     catalog: PathBuf,
     frames: Option<u64>,
+    ssikssik: bool,
+    check: bool,
 }
 
 fn options() -> Result<Option<Options>, Error> {
     let mut args = env::args_os().skip(1);
     let mut catalog = None;
     let mut frames = None;
+    let mut ssikssik = false;
+    let mut check = false;
     while let Some(arg) = args.next() {
         if arg == "--help" {
-            println!("openpilot-driving-modeld --trusted-catalog PATH [--frames N]\n\nRuns the internal driving VisionIPC/native-model/cereal loop. PATH must contain\ntrusted immutable executable artifacts. Omit --frames to run continuously.\nUses original OPENPILOT_PREFIX, PARAMS_ROOT and SEND_RAW_PRED conventions.");
+            println!("openpilot-driving-modeld --trusted-catalog PATH [--ssikssik] [--check] [--frames N]\n\nPATH names the trusted driving-models catalog. The ssikssik build selects\nits sibling for the frozen boot model. --check verifies that selection and\nits C4 catalog without opening camera, GPU, Params or Jetlink.");
             return Ok(None);
+        } else if arg == "--ssikssik" && !ssikssik {
+            ssikssik = true;
+        } else if arg == "--check" && !check {
+            check = true;
         } else if arg == "--trusted-catalog" && catalog.is_none() {
             catalog = Some(PathBuf::from(
                 args.next().ok_or(Error::Contract("missing catalog path"))?,
@@ -45,9 +53,14 @@ fn options() -> Result<Option<Options>, Error> {
             return Err(Error::Contract("unknown or duplicate option; see --help"));
         }
     }
+    if check && frames.is_some() {
+        return Err(Error::Contract("--check does not run frames"));
+    }
     Ok(Some(Options {
         catalog: catalog.ok_or(Error::Contract("--trusted-catalog is required"))?,
         frames,
+        ssikssik: ssikssik || check || cfg!(feature = "ssikssik"),
+        check,
     }))
 }
 
@@ -66,6 +79,15 @@ fn main() -> ExitCode {
 }
 
 fn run(options: Options) -> Result<(), Error> {
+    if options.check {
+        use openpilot_driving_modeld::ssikssik;
+        let model = ssikssik::selected()?;
+        let catalog = ssikssik::load(&options.catalog, model)?;
+        let c4 = catalog.select(openpilot_model_runtime::catalog::Kind::Driving, [1344, 760])?;
+        openpilot_model_runtime::qcom::QcomBundle::load(&c4.directory)?;
+        println!("{} verified, {} bundles", model.id, catalog.bundles().len());
+        return Ok(());
+    }
     let mut logger = Factory::for_runtime()?.logger();
     logger.emit(
         log_site!(),

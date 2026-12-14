@@ -1,0 +1,426 @@
+{
+  "cd210": {
+    "metadata": {
+      "input_shapes": {
+        "action_t": [
+          1,
+          2
+        ],
+        "big_img": [
+          1,
+          12,
+          128,
+          256
+        ],
+        "desire_pulse": [
+          1,
+          25,
+          8
+        ],
+        "features_buffer": [
+          1,
+          24,
+          512
+        ],
+        "img": [
+          1,
+          12,
+          128,
+          256
+        ],
+        "traffic_convention": [
+          1,
+          2
+        ]
+      },
+      "model_checkpoint": "6a7d09ad-bcc9-43bc-916d-29287e60cee2/200+a27b3122-733e-4a65-938b-acfebebbe5e8/100",
+      "output_shapes": {
+        "outputs": [
+          1,
+          2576
+        ]
+      },
+      "output_slices": {
+        "desire_pred": [
+          55,
+          87
+        ],
+        "desire_state": [
+          2566,
+          2574
+        ],
+        "hidden_state": [
+          1064,
+          1576
+        ],
+        "lane_lines": [
+          117,
+          645
+        ],
+        "lane_lines_prob": [
+          645,
+          653
+        ],
+        "lead": [
+          917,
+          1061
+        ],
+        "lead_prob": [
+          1061,
+          1064
+        ],
+        "meta": [
+          0,
+          55
+        ],
+        "pad": [
+          2574,
+          2576
+        ],
+        "plan": [
+          1576,
+          2566
+        ],
+        "pose": [
+          87,
+          99
+        ],
+        "road_edges": [
+          653,
+          917
+        ],
+        "road_transform": [
+          105,
+          117
+        ],
+        "wide_from_device_euler": [
+          99,
+          105
+        ]
+      }
+    },
+    "sha256": "f73a9e535523d5e9acb9e642c64e33d631825dc8ba74123757d107cedd047bb5"
+  },
+  "cheddar": {
+    "metadata": {
+      "input_shapes": {
+        "action_t": [
+          1,
+          2
+        ],
+        "desire": [
+          8
+        ],
+        "new_img": [
+          2,
+          6,
+          128,
+          256
+        ],
+        "state_desire_q": [
+          132,
+          1,
+          8
+        ],
+        "state_feat_q": [
+          128,
+          1,
+          512
+        ],
+        "state_img_q": [
+          2,
+          5,
+          6,
+          128,
+          256
+        ],
+        "traffic_convention": [
+          1,
+          2
+        ]
+      },
+      "model_checkpoint": "c8198a2a-674c-4c0b-af1d-e7c4bb28cbf8/40960/26ada517-d522-4c97-b358-c91c34bf40b1/16384",
+      "output_shapes": {
+        "outputs": [
+          1,
+          2580
+        ]
+      },
+      "output_slices": {
+        "action": [
+          2062,
+          2066
+        ],
+        "desire_pred": [
+          855,
+          887
+        ],
+        "desire_state": [
+          2054,
+          2062
+        ],
+        "hidden_state": [
+          2066,
+          2578
+        ],
+        "lane_lines": [
+          0,
+          528
+        ],
+        "lane_lines_prob": [
+          528,
+          536
+        ],
+        "lead": [
+          1907,
+          2051
+        ],
+        "lead_prob": [
+          2051,
+          2054
+        ],
+        "meta": [
+          800,
+          855
+        ],
+        "pad": [
+          2578,
+          2580
+        ],
+        "plan": [
+          917,
+          1907
+        ],
+        "pose": [
+          887,
+          899
+        ],
+        "road_edges": [
+          536,
+          800
+        ],
+        "road_transform": [
+          905,
+          917
+        ],
+        "wide_from_device_euler": [
+          899,
+          905
+        ]
+      }
+    },
+    "sha256": "350a47ea36e554fb71634c7361b2c2a2a3da07ecb211a4c6cff3d2c3013d1d82"
+  },
+  "dtr6": {
+    "metadata": {
+      "input_shapes": {
+        "big_img": [
+          1,
+          12,
+          128,
+          256
+        ],
+        "desire_pulse": [
+          1,
+          25,
+          8
+        ],
+        "features_buffer": [
+          1,
+          24,
+          512
+        ],
+        "img": [
+          1,
+          12,
+          128,
+          256
+        ],
+        "lateral_control_params": [
+          1,
+          2
+        ],
+        "traffic_convention": [
+          1,
+          2
+        ]
+      },
+      "model_checkpoint": "055a0882-095f-43a3-b0ee-3dd80a2a5f53/500+a423dec7-7dcc-4523-aaae-a4012d56b9b5/400",
+      "output_shapes": {
+        "outputs": [
+          1,
+          6504
+        ]
+      },
+      "output_slices": {
+        "desire_pred": [
+          55,
+          87
+        ],
+        "desire_state": [
+          6491,
+          6499
+        ],
+        "desired_curvature": [
+          6499,
+          6501
+        ],
+        "hidden_state": [
+          1022,
+          1534
+        ],
+        "lane_lines": [
+          117,
+          645
+        ],
+        "lane_lines_prob": [
+          645,
+          653
+        ],
+        "lead": [
+          917,
+          1019
+        ],
+        "lead_prob": [
+          1019,
+          1022
+        ],
+        "meta": [
+          0,
+          55
+        ],
+        "plan": [
+          1536,
+          6491
+        ],
+        "pose": [
+          87,
+          99
+        ],
+        "road_edges": [
+          653,
+          917
+        ],
+        "road_transform": [
+          105,
+          117
+        ],
+        "wide_from_device_euler": [
+          99,
+          105
+        ]
+      }
+    },
+    "sha256": "3d284c7ff168768ce39c5328521563028e3b323844d8e91773b4550e52028d0c"
+  },
+  "springbock": {
+    "metadata": {
+      "input_shapes": {
+        "action_t": [
+          1,
+          2
+        ],
+        "desire": [
+          8
+        ],
+        "new_img": [
+          2,
+          6,
+          128,
+          256
+        ],
+        "state_desire_q": [
+          132,
+          1,
+          8
+        ],
+        "state_feat_q": [
+          128,
+          1,
+          512
+        ],
+        "state_img_q": [
+          2,
+          5,
+          6,
+          128,
+          256
+        ],
+        "traffic_convention": [
+          1,
+          2
+        ]
+      },
+      "model_checkpoint": "22843c35-4236-4971-bc3b-934fb0cddfc2/40960/b387361f-2abe-4fd3-b341-2f920dcd4aea/1",
+      "output_shapes": {
+        "outputs": [
+          1,
+          2580
+        ]
+      },
+      "output_slices": {
+        "action": [
+          2062,
+          2066
+        ],
+        "desire_pred": [
+          855,
+          887
+        ],
+        "desire_state": [
+          2054,
+          2062
+        ],
+        "hidden_state": [
+          2066,
+          2578
+        ],
+        "lane_lines": [
+          0,
+          528
+        ],
+        "lane_lines_prob": [
+          528,
+          536
+        ],
+        "lead": [
+          1907,
+          2051
+        ],
+        "lead_prob": [
+          2051,
+          2054
+        ],
+        "meta": [
+          800,
+          855
+        ],
+        "pad": [
+          2578,
+          2580
+        ],
+        "plan": [
+          917,
+          1907
+        ],
+        "pose": [
+          887,
+          899
+        ],
+        "road_edges": [
+          536,
+          800
+        ],
+        "road_transform": [
+          905,
+          917
+        ],
+        "wide_from_device_euler": [
+          899,
+          905
+        ]
+      }
+    },
+    "sha256": "962396e7909556af6a9c7bfb7ad6db01a8d2c8da0760379eb71efda004cb3548"
+  }
+}

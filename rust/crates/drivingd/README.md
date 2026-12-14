@@ -1,0 +1,43 @@
+# 콤마 4 주행 모델 프로그램
+
+이 브랜치의 `modeld`는 카메라 수신, 영상 변환, 추론, 상태 갱신, 출력 해석과 메시지 전송을 Rust 실행 파일에서 처리합니다. 기존 모델 가중치를 사용합니다. Python은 호스트에서 모델을 준비하고 비교할 때 사용합니다. 매니저의 `SSIKSSIK_RUST=pose` 설정은 주행 모델을 전환하지 않습니다.
+
+## 내부 모델 선택
+
+기존 실행기가 부팅 시 확정한 `internal-boot-selection.json`만 읽습니다. 부팅 식별값이 오래됐거나 파일이 없거나 손상되면 시작을 중단합니다. 선택한 모델이 없을 때 다른 모델을 대신 실행하지 않습니다. 모델 이름, ONNX SHA-256, 체크포인트, 입력과 출력 구조를 [고정한 정보](models.json)와 대조합니다.
+
+| 모델 | 파일을 찾는 디렉터리 | 입력과 출력 처리 |
+| --- | --- | --- |
+| Springbock | `driving-models-springbock` | 영상과 이전 프레임 상태를 GPU에 유지하고 모델의 직접 출력을 사용 |
+| Cheddar | `driving-models-cheddar` | Springbock과 입력 크기가 같아도 별도 모델로 검증 |
+| CD210 | `driving-models` | 이전 프레임의 특징을 다음 입력으로 전달 |
+| DTR6 | `driving-models-dtr6` | 속도와 측정 지연을 입력하고 다섯 경로에서 하나를 선택 |
+
+DTR6의 속도와 지연 입력은 내부 모델에만 적용합니다. 젯링크와 eGPU에는 기존 예측 시점을 전달합니다. 젯링크는 USB 설정이 켜져 있고 현재 모델의 SHA-256이 일치할 때만 사용합니다. 다음 주행 예약은 기존 매니저가 관리합니다. Rust 프로그램의 젯링크 연결에는 전용 `jetlinkd-rs`가 필요합니다. 기존 Python 젯링크 서비스와 동시에 실행하지 마세요. 기존 Python 서비스의 와이파이 공유나 서버 업데이트까지 이 시험으로 검증할 수는 없습니다.
+
+## 호스트에서 빌드하고 비교하기
+
+저장소 루트에서 [ARM64 빌드 환경](../../README.md)과 저장소의 Python 환경을 사용합니다. `modeld-test`는 내보내기 시험용 임시 공간이 25 GiB 이상 필요합니다. 아래 명령은 기기에 설치하거나 주행 프로그램을 시작하지 않습니다.
+
+```bash
+rust/tools/ssikssik_build.sh modeld-test
+mapfile -t bins < <(rust/tools/ssikssik_build.sh modeld)
+PYTHONPATH="$PWD:$PWD/tinygrad_repo" python3 rust/tools/ssikssik_prediction_parity.py --frames 136 "${bins[2]}"
+```
+
+CPU에서 ONNX Runtime으로 합성 영상을 처리합니다. 같은 원시 출력으로 Python과 Rust의 모델 입력, 경로, 차선, 선행차, 자세, 정지 판단과 동작 계산을 비교합니다. 정지 판단과 입력은 일치해야 합니다. 연속값은 절대 오차 1e-6과 상대 오차 2e-6을 결합한 허용 범위를 씁니다. 이 비교에는 실제 카메라와 GPU 실행이 포함되지 않습니다.
+
+다음 명령은 콤마 4 해상도인 1344×760용 파일을 호스트에 생성합니다. `QCOM_LIBRARY`에 로컬 AGNOS의 검증 대상 `libllvm-qcom.so` 경로를 지정합니다. 코드를 실행할 수 있는 파일이 포함되므로 직접 빌드한 신뢰할 수 있는 디렉터리를 사용하세요.
+
+```bash
+out=$(mktemp -d)
+DEV=CPU:LLVM PYTHONPATH="$PWD:$PWD/tinygrad_repo" python3 rust/tools/ssikssik_model_contracts.py \
+  --compiler "${bins[3]}" --library "$QCOM_LIBRARY" --output "$out"
+mkdir "$out/selection"
+for model in springbock cheddar cd210 dtr6; do
+  printf '{"boot":"%s","selected":"%s"}\n' "$(cat /proc/sys/kernel/random/boot_id)" "$model" > "$out/selection/internal-boot-selection.json"
+  CARROT_BIG_MODEL_DIR="$out/selection" "${bins[0]}" --check --trusted-catalog "$out/driving-models" || exit 1
+done
+```
+
+`--check`는 선택한 모델의 메타데이터와 가중치, GPU 코드 파일을 검사합니다. 실제 콤마 4에서 카메라 두 개의 동기화, 추론 속도와 프레임 누락, 젯슨 연결과 복귀는 별도 검증이 필요합니다.

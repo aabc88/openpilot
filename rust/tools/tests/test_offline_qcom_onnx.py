@@ -37,6 +37,18 @@ def test_original_onnx_loader_retains_weights_when_control_values_are_static(tmp
     assert struct.pack("<16f", *((1.25, -2.5, 3.75, 0.125) * 4)) in tuple(item.data for item in model.initialized)
 
 
+def test_dtr6_literal_shape_node_has_the_same_contract_as_an_initializer(tmp_path: Path) -> None:
+    path = tmp_path / "dtr6-shape.onnx"
+    static_model(path)
+    model = onnx.load(path)
+    literal = helper.make_node("Constant", [], ["shape"], value=model.graph.initializer[1])
+    del model.graph.initializer[1]
+    model.graph.node.insert(0, literal)
+    onnx.save(model, path)
+    exported = load_model(path, hashlib.sha256(path.read_bytes()).hexdigest())
+    assert exported.bindings.outputs["output"].shape == (4, 4)
+
+
 def test_original_onnx_loader_rejects_file_when_pinned_identity_differs(tmp_path: Path) -> None:
     # Given a genuine model whose requested identity does not match its bytes.
     path = tmp_path / "model.onnx"

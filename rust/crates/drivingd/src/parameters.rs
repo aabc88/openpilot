@@ -57,12 +57,21 @@ pub fn use_wide(params: &Params) -> Result<bool, Error> {
     Ok(bytes.as_deref().unwrap_or(b"1") == b"1")
 }
 
+/// Match common/stopping_params.py without writing to Params on the frame thread.
+pub fn stopping_speed(params: &Params) -> Result<f64, Error> {
+    match float(params, "VEgoStopping") {
+        Ok(raw) if raw.is_finite() => Ok(raw.max(10.) * 0.01),
+        Ok(_) | Err(Error::Contract("invalid float parameter")) => Ok(0.5),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn settings(params: &Params) -> Result<Settings, Error> {
     Ok(Settings {
         custom_lateral_delay: float(params, "SteerActuatorDelay")? * 0.01,
         lateral_smooth: float(params, "LatSmoothSec")? * 0.01,
         longitudinal_delay: float(params, "LongActuatorDelay")? * 0.01,
-        v_ego_stopping: float(params, "VEgoStopping")? * 0.01,
+        v_ego_stopping: stopping_speed(params)?,
         camera_yaw_trim: float(params, "CameraYawTrimDeg")? * 0.01,
         jetlink_join_driving: integer(params, "JetlinkJoinDriving")? == 1,
     })

@@ -12,7 +12,7 @@ pub struct Controls {
     pub is_rhd: bool,
     pub lateral_time: f64,
     pub longitudinal_time: f64,
-    /// v_ego; only North Dakota (internal) reads it.
+    /// v_ego for North Dakota and the internal DTR6 context.
     pub speed: f64,
 }
 impl Controls {

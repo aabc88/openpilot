@@ -4,8 +4,9 @@ use openpilot_desire::{command::CommandReader, helper::DesireHelper};
 use openpilot_driving_modeld::{
     bus::{self, Inputs},
     diagnostics::{thread_cpu, FrameTiming},
-    indicator, jetlink, parameters,
+    indicator, internal_model, jetlink, parameters,
     publication::{Output, Publication, Sources},
+    ssikssik,
     state::State,
     usb_selection, Error,
 };
@@ -50,7 +51,15 @@ pub fn run(
         usb: usb_config,
     } = config;
     let params = parameters::open()?;
-    let catalog = Catalog::load(&options.catalog)?;
+    let (wanted, catalog) = if options.ssikssik {
+        let selected = ssikssik::selected()?;
+        (selected, ssikssik::load(&options.catalog, selected)?)
+    } else {
+        let selected = internal_model::selected(
+            parameters::integer(&params, "InternalDrivingModel").unwrap_or(0),
+        );
+        (selected, Catalog::load(&options.catalog)?)
+    };
     let Some((mut main, mut extra, main_wide)) =
         process::cameras(stop, parameters::use_wide(&params)?, logger)?
     else {
@@ -60,23 +69,17 @@ pub fn run(
         .client
         .layout()
         .ok_or(Error::Contract("connected camera has no layout"))?;
-    // InternalDrivingModel selects a model from internal_model::MODELS; each
-    // non-CD210 model is a catalog next to CD210's. Any failure to load it
-    // keeps driving on CD210, and the screen badge and Carrot Web show it
-    // through InternalDrivingModelStatus.
-    let wanted = openpilot_driving_modeld::internal_model::selected(
-        parameters::integer(&params, "InternalDrivingModel").unwrap_or(0),
-    );
+    // Only the legacy profile can substitute CD210. The ssikssik catalog
+    // above is already the exact selected model or startup has failed.
     let mut selection_error = None;
-    let alternative =
-        if wanted.directory == openpilot_driving_modeld::internal_model::CD210.directory {
-            None
-        } else {
-            let path = options.catalog.with_file_name(wanted.directory);
-            Catalog::load(&path)
-                .map_err(|error| selection_error = Some(format!("model files: {error}")))
-                .ok()
-        };
+    let alternative = if options.ssikssik || wanted.directory == internal_model::CD210.directory {
+        None
+    } else {
+        let path = options.catalog.with_file_name(wanted.directory);
+        Catalog::load(&path)
+            .map_err(|error| selection_error = Some(format!("model files: {error}")))
+            .ok()
+    };
     let mut runtime = match alternative
         .as_ref()
         .map(|alternative| process::model(alternative, &layout, logger))
@@ -145,7 +148,7 @@ pub fn run(
     )?;
     let mut state = State::new(
         longitudinal_delay,
-        parameters::float(&params, "VEgoStopping")? * 0.01,
+        parameters::stopping_speed(&params)?,
         parameters::float(&params, "CameraYawTrimDeg")? * 0.01,
     );
     let mut calibration = DrivingCalibration::default();
@@ -198,8 +201,12 @@ pub fn run(
         .map_err(|_| Error::Contract("invalid SIMULATION"))?
         != 0;
     let mut navigation_input = openpilot_driving_modeld::navigation::NavigationInput::default();
-    let mut external =
-        openpilot_jetlink::runtime::Runtime::new(Path::new("/dev/shm/carrot-jetlink.sock"))?;
+    let socket = Path::new("/dev/shm/carrot-jetlink.sock");
+    let mut external = if options.ssikssik {
+        openpilot_jetlink::runtime::Runtime::for_ssikssik(socket, &params)?
+    } else {
+        openpilot_jetlink::runtime::Runtime::new(socket)?
+    };
     let mut external_stored = None;
     let mut external_display = jetlink::ModelStatusWriter::new(std::path::Path::new(
         openpilot_jetlink::status::MODEL_STATUS,
@@ -266,7 +273,8 @@ pub fn run(
             longitudinal_time: longitudinal,
             speed: f64::from(sources.car.get_v_ego()),
         };
-        runtime.update_inputs(model_controls);
+        let live_delay = f64::from(sources.delay.get_lateral_delay());
+        runtime.update_camera_inputs(model_controls, live_delay);
         let start = Instant::now();
         let inference_started = process::monotonic();
         let camera_age_at_run_ms =
@@ -356,7 +364,7 @@ pub fn run(
         } else {
             if internal_stale {
                 runtime.reset_internal()?;
-                runtime.update_inputs(model_controls);
+                runtime.update_camera_inputs(model_controls, live_delay);
                 internal_stale = false;
             }
             runtime.infer(
@@ -401,7 +409,7 @@ pub fn run(
             // lost (the fault file already asks for disengagement), so this
             // frame is answered by the internal model from a cleared history.
             runtime.reset_internal()?;
-            runtime.update_inputs(model_controls);
+            runtime.update_camera_inputs(model_controls, live_delay);
             internal_stale = false;
             prediction = runtime.infer(
                 &frame.buffer,
