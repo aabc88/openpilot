@@ -89,6 +89,41 @@ def cables():
         yield ['port', now, role, parked, configured, scenario == 'egpu', now >= 40, state == 'not attached'], expected
 
 
+def directions():
+  from openpilot.selfdrive.navigation.helpers import NavigationInputTracker
+  tracker = NavigationInputTracker()
+  route = 0
+  last = None
+  now = 1.
+  def step(primary, distance, speed, mapped, extra=(), age=0., dt=.125):
+    nonlocal now, last
+    now += dt
+    if last != route:
+      tracker.reset()
+      last = route
+    entries = [[*primary, distance], *extra] if primary else []
+    steps = [SimpleNamespace(type=t, modifier=m, distance=d) for t, m, d in entries]
+    expected = tracker.update(steps, max(0., speed) * age, now, speed, nav_map_valid=mapped)
+    return ['nav', route, now, speed, age, mapped, entries], expected
+
+  for primary in [('turn', 'right'), ('turn', 'sharp right'), ('turn', 'left'), ('turn', 'sharp left'), ('fork', 'left')]:
+    for mapped in (False, True):
+      for speed in [0., .49, .5, 5., 60 / 3.6, 17.]:
+        route += 1
+        for distance in [0., 62., 60., 2., 1.] + [0.] * 53:
+          yield step(primary, distance, speed, mapped)
+        route += 1
+        yield step(primary, 0., speed, mapped)
+        yield step(primary, 1., speed, mapped, age=.5)
+        yield step(primary, 0., speed, mapped, [('turn', 'right', 0.), ('fork', 'left', 47.)])
+        yield step(primary, 0., speed, mapped, dt=2.)
+  for distance in [0., .01, 1., 2., 60., 61., 3000., 3000.125, 3001., -1.]:
+    for primary in [None, ('depart', ''), ('turn', 'left'), ('merge', ''), ('off ramp', 'right')]:
+      yield step(primary, distance, 1., True, [('turn', 'right', 0.), ('fork', 'left', 38.25)], age=.125)
+  for i in range(65):
+    yield step(('turn', 'right'), 1. if i == 0 else 0., 0., False, dt=1.)
+
+
 def frames():
   rng = np.random.default_rng(386)
   spec = json.loads((Path(__file__).resolve().parents[1] / "crates/jetlink/data/n16.json").read_text())
@@ -134,7 +169,7 @@ def frames():
 
 def compare(command):
   catalog = [[sha, name, size, sha not in (BEHAVIOR, ETCW, N16_T6W5_SHA)] for sha, (name, size, *_) in MODELS.items()]
-  cases = [(['catalog'], catalog), *camera(), *cables(), *frames()]
+  cases = [(['catalog'], catalog), *camera(), *cables(), *directions(), *frames()]
   payload = ''.join(json.dumps(data, allow_nan=False) + '\n' for data, _ in cases)
   result = subprocess.run(command, input=payload, stdout=subprocess.PIPE, text=True, timeout=60, check=True)
   counts = {}
@@ -144,7 +179,9 @@ def compare(command):
     if data[0] == 'frame':
       np.testing.assert_array_equal(np.float32(got[1]), np.float32(expected[1]))
       got, expected = got[0], expected[0]
-    if data[0] == 'output':
+    if data[0] == 'nav':
+      np.testing.assert_array_equal(np.float32(got), expected, err_msg=repr(data))
+    elif data[0] == 'output':
       np.testing.assert_allclose(got, expected, atol=1e-6, rtol=2e-6, equal_nan=False)
       max_error = max(max_error, float(np.max(np.abs(np.subtract(got, expected)))))
     elif got != expected:

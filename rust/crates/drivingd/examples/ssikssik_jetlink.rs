@@ -10,6 +10,7 @@ use openpilot_jetlink::{
 use serde_json::{json, Value};
 use std::io::{self, BufRead};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut tracker = openpilot_driving_modeld::navigation::Tracker::default();
     let mut gate = CameraGate::default();
     let mut port = Recovery::default();
     let mut outputs = 0;
@@ -19,6 +20,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for line in io::stdin().lock().lines() {
         let v: Value = serde_json::from_str(&line?)?;
         let out = match v[0].as_str().unwrap() {
+            "nav" => {
+                let steps = v[6]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|step| {
+                        let command = openpilot_modeld::navigation::valhalla_type(
+                            step[0].as_str().unwrap(),
+                            step[1].as_str().unwrap(),
+                        );
+                        (command.unwrap_or(0), step[2].as_f64().unwrap())
+                    })
+                    .collect::<Vec<_>>();
+                let result = tracker.update(
+                    v[1].as_u64(),
+                    v[2].as_f64().unwrap(),
+                    v[3].as_f64().unwrap(),
+                    v[4].as_f64().unwrap(),
+                    v[5] == true,
+                    &steps,
+                );
+                json!(result.as_slice())
+            }
             "catalog" => json!(openpilot_ssikssik::MODELS
                 .iter()
                 .map(|&(sha, name, bytes)| (sha, name, bytes, jetson_pick::server_fetch(sha)))
