@@ -34,19 +34,21 @@ class DriveModelSelection:
     self.started = None
 
   def update(self, params, started):
+    from openpilot.common import model_policy
     previous, self.started = self.started, started
     parked = started and park.in_park()
-    if (started and previous is True and not parked) or not params.get_bool(USB_KEY):
+    step = model_policy.drive_step(previous, started, parked)
+    if not step or not params.get_bool(USB_KEY):
       return
     request = params.get(NEXT_MODEL_KEY)
     if not isinstance(request, dict):
       return
-    if started and previous is None and not parked:
+    if step == 2:
       # A manager restart during the same drive is not a new drive.
       from openpilot.common.big_model_catalog import boot_id
       origin = request.get("boot")
       boot = boot_id()
-      if not origin or origin == boot or "desktop" in (origin, boot):
+      if not model_policy.new_boot(origin, boot):
         return
     from openpilot.jetlink_models import lookup, selected_sha
     sha = request.get("sha256")

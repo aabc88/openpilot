@@ -4,13 +4,21 @@
 
 ## 콤마 4의 Springbock 전용 실행기
 
-`ssikssik-springbock`은 기존 Python 매니저와 모델 선택, 젯링크, 출력 해석을 유지합니다. 내부 Springbock 경로에서만 영상 변환과 GPU 추론, 이전 프레임 상태 교환을 Rust가 맡습니다. 아래의 독립 실행형 `openpilot-driving-modeld`와 설치 경로가 다릅니다.
+`ssikssik-springbock`은 기존 Python 매니저와 젯링크를 유지합니다. 내부 Springbock 경로에서만 영상 변환과 GPU 추론, 이전 프레임 상태 교환을 Rust가 맡습니다. 아래의 독립 실행형 `openpilot-driving-modeld`와 설치 경로가 다릅니다.
 
 - 기존 공통 ONNX 변환기로 만든 Springbock은 콤마 4에서 기준 출력과 달랐습니다. 해당 카탈로그의 구조 검사만으로 출력 일치를 판정할 수 없습니다.
 - [전용 변환 도구](../../tools/ssikssik_springbock.py)는 기존 Python 실행기와 같은 tinygrad `9ae5c0bd`로 컴파일합니다. 영상과 특징, 방향 지시 이력은 두 버퍼를 번갈아 사용합니다. Rust 실행 파일이 고정한 그래프 SHA-256과 각 커널, 가중치 검사를 통과해야 합니다.
 - 빌드 호스트에서는 `rust/tools/ssikssik_build.sh springbock`으로 실행 파일을 만듭니다. 차량에서 분리한 시험용 콤마 4에서는 Springbock이 선택된 상태로 저장소 루트에서 `PYTHONPATH=/data/openpilot /usr/local/venv/bin/python rust/tools/ssikssik_springbock.py /data/springbock-test`를 실행합니다. 출력 폴더는 새 경로여야 합니다. 이 명령은 설치나 활성화를 수행하지 않습니다.
 - 검증한 기기에서만 `rust/bin/springbock`의 실행 파일과 `enabled.sha256`으로 선택합니다. 대상은 AGNOS 20.8-ssikssik-bt2, Adreno630v2, 1344×760, `SSIKSSIK_RUST=estimators`입니다. 모델 파일이 바뀌거나 실행기 초기화에 실패하면 기존 Python 작업자를 시작합니다. 실행 중 오류가 나면 해당 세션을 닫습니다. 주행 중 다른 모델로 바꾸지 않습니다.
 - 검증 범위는 차량에서 분리한 콤마 4와 합성 영상입니다. EV4 로그 네 건에서 얻은 전방·광각 카메라 보정값 34쌍을 사용했습니다. 기존 24프레임을 포함한 240프레임에서 원시 출력 619,200개와 해석 결과를 바이트 단위로 비교했습니다. 실제 도로 영상, 젯슨 USB 연결 및 차량 제어는 포함하지 않았습니다.
+
+### 콤마 4의 모델 선택과 출력 해석
+
+같은 기기에서 [빌드 스크립트](../../tools/ssikssik_policy.sh)로 만든 `rust/bin/model-policy/libssikssik_policy.so`를 사용할 수 있습니다. Linux AArch64 빌드 호스트에서 Rust 단위 시험을 먼저 실행합니다. 설치 파일의 SHA-256과 ABI, 콤마 4의 bt2 및 `estimators` 설정이 맞아야 라이브러리를 불러옵니다. 파일이 없거나 검증에 실패하면 기존 Python 경로를 유지합니다.
+
+- Rust는 부팅 시 내부·eGPU 모델 선택, 젯링크 모델 식별과 예약 적용 시점, 단일 프레임의 float32 출력 해석을 담당합니다. Python은 파일 잠금, 설정 저장, 주차 상태 재확인, USB 통신 및 메시지 발행을 담당합니다.
+- 차선, 경로 후보, 선행차, 확률, 표준편차와 DTR6 곡률을 해석합니다. 다른 크기나 자료형, 비정상 수치가 들어오면 입력을 바꾸지 않고 기존 파서에 넘깁니다.
+- [동등성 테스트](../../../openpilot/selfdrive/modeld/tests/test_rust_model_policy.py)는 콤마 4에서 Python과 원본 버퍼 및 해석 결과를 바이트 단위로 비교합니다. 검증된 라이브러리가 없으면 네이티브 비교 항목은 건너뜁니다.
 
 ## 내부 모델 선택
 

@@ -119,6 +119,8 @@ def parse_outputs(parser, spec, result):
   # Older queued exports use five plan hypotheses; publishing still consumes
   # the selected 33 x 15 plan, as it does for the direct-plan exports.
   if outputs['plan'].shape[1] == 4955:
+    if hasattr(parser, 'parse_native') and parser.parse_native(outputs, multi_plan=True) is True:
+      return outputs
     parser.parse_mdn('plan', outputs, in_N=5, out_N=1, out_shape=(33, 15))
     plan, stds = outputs.pop('plan'), outputs.pop('plan_stds')
     outputs = parser.parse_vision_outputs(outputs)
