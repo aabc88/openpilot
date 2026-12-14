@@ -23,6 +23,7 @@ pub trait ExitBoundary {
 }
 pub struct NativeRuntime<B> {
     pub params: openpilot_params::Params,
+    pub bt2: openpilot_manager_catalog::Bt2Schedule,
     pub usb: openpilot_ssikssik::UsbAvailability,
     pub drive_model: openpilot_ssikssik::DriveSelection,
     pub processes: Processes,
@@ -242,12 +243,29 @@ impl<B: ExitBoundary> Runtime for NativeRuntime<B> {
                 .available(std::path::Path::new("/sys/bus/usb/devices"));
         // Record every transition, including while a USB GPU owns the port.
         self.drive_model.update(&self.params, started)?;
+        let mut bt2_due = false;
+        if let Some(entry) = self
+            .processes
+            .entries
+            .iter_mut()
+            .find(|e| e.descriptor.name == "ssikssik_bt2" && e.descriptor.enabled)
+        {
+            if let Some(process) = &mut entry.process {
+                let running = process.has_process() && process.exit_code()?.is_none();
+                bt2_due = self.bt2.due(
+                    monotonic().as_millis() as u64,
+                    started,
+                    running,
+                    !started && !running && openpilot_ssikssik::peripherals::bt2_waiting(),
+                );
+            }
+        }
         self.processes.ensure(
             openpilot_manager_catalog::State {
                 started,
                 not_car,
                 hda1_ccnc,
-                bt2_due: false,
+                bt2_due,
                 jetlink_available: available,
             },
             &mut self.params,

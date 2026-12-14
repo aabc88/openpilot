@@ -163,6 +163,7 @@ pub fn run(installation: &Installation) -> Result<(), Error> {
         ),
     };
     let mut runtime = NativeRuntime {
+        bt2: Default::default(),
         usb: Default::default(),
         drive_model: Default::default(),
         params: Params::for_runtime()?,

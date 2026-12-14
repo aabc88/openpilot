@@ -1,4 +1,49 @@
-//! Device-independent inputs only. No OS writes, BLE or camera access.
+//! Shared peripheral policy. No OS writes, BLE or camera access.
+use std::{fs, path::Path};
+
+pub const BT2_MARKER: &str = "/data/ssikssik-bt2-migration";
+pub const RELEASE: &str = "/etc/ssikssik-bluetooth-release";
+
+pub fn c4_variant(root: &Path) -> Option<String> {
+    if fs::read_to_string(root.join("sys/firmware/devicetree/base/model"))
+        .ok()?
+        .trim_end_matches(['\0', '\n'])
+        != "comma mici"
+        || fs::read_to_string(root.join("VERSION")).ok()?.trim() != "20.8"
+    {
+        return None;
+    }
+    let release = root.join(&RELEASE[1..]);
+    if !release.try_exists().ok()? {
+        return Some("20.8".into());
+    }
+    fs::read_to_string(release)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VARIANT=").map(str::to_owned))
+}
+
+/// Namespaced message buses must never authorize physical device access.
+pub fn hardware_context() -> bool {
+    std::env::var_os("OPENPILOT_PREFIX").is_none()
+        && std::env::var_os("PARAMS_ROOT")
+            .is_none_or(|root| Path::new(&root) == Path::new("/data/params"))
+        && !["SIMULATION", "REPLAY"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+pub fn bt2_waiting() -> bool {
+    hardware_context() && migration_pending(Path::new("/"))
+}
+
+fn migration_pending(root: &Path) -> bool {
+    matches!(
+        c4_variant(root).as_deref(),
+        Some("20.8" | "20.8-ssikssik-bt1")
+    ) && matches!(fs::symlink_metadata(root.join(&BT2_MARKER[1..])), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum DropFrame {
     HeldTooLong,
@@ -81,8 +126,7 @@ pub struct Board {
     pub controls_allowed: bool,
     pub rx: [u32; 3],
 }
-/// Detect a stable pair of eligible snapshots. The Python installer remains the
-/// sole owner of disk layout validation, power checks and slot changes.
+/// Detect a stable pair of eligible snapshots. The installer also checks harness orientation.
 #[derive(Clone, Copy)]
 pub struct Snapshot<'a> {
     pub now: u64,
@@ -178,6 +222,29 @@ mod tests {
         assert_eq!(obd_reading(13., 0., 0.), Some(0.));
         assert_eq!(obd_reading(13.1, 1., 4.), None);
         assert_eq!(obd_reading(1., 3., f32::NAN), None);
+    }
+    #[test]
+    fn migration_only_on_verified_mici_without_a_hold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for path in ["sys/firmware/devicetree/base", "etc", "data"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        let model = root.join("sys/firmware/devicetree/base/model");
+        fs::write(&model, b"comma tici\0").unwrap();
+        fs::write(root.join("VERSION"), "20.8\n").unwrap();
+        assert!(!migration_pending(root));
+        fs::write(&model, b"comma mici\0").unwrap();
+        assert!(migration_pending(root));
+        let release = root.join(&RELEASE[1..]);
+        fs::write(&release, "VARIANT=20.8-ssikssik-bt2\n").unwrap();
+        assert!(!migration_pending(root));
+        fs::write(&release, "VARIANT=20.8-ssikssik-bt1\n").unwrap();
+        assert!(migration_pending(root));
+        for state in ["switching", "rollback", "ready old-boot", ""] {
+            fs::write(root.join(&BT2_MARKER[1..]), state).unwrap();
+            assert!(!migration_pending(root));
+        }
     }
     #[test]
     fn bt2_eligibility_fails_closed() {

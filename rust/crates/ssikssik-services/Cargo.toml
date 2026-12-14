@@ -1,0 +1,45 @@
+[package]
+name = "openpilot-ssikssik-services"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+[[bin]]
+name = "ssikssik-ccnc-lane-type"
+path = "src/lane/main.rs"
+
+[[bin]]
+name = "ssikssik-bt2"
+path = "src/bt2/main.rs"
+
+[[bin]]
+name = "ssikssik-obdd"
+path = "src/obd/main.rs"
+
+[features]
+visionipc-ion = ["openpilot-msgq/visionipc-ion"]
+
+[dependencies]
+openpilot-agnos = { path = "../agnos" }
+openpilot-cereal = { path = "../cereal" }
+openpilot-messaging = { path = "../messaging" }
+openpilot-msgq = { path = "../msgq" }
+openpilot-opencv-runtime = { path = "../opencv-runtime", features = ["native-skip-miri"] }
+openpilot-params = { path = "../params" }
+openpilot-ssikssik = { path = "../ssikssik" }
+openpilot-ui-core = { path = "../ui-core" }
+capnp = "=0.27.2"
+dbus = { version = "=0.9.12", features = ["vendored", "stdfd"] }
+hex = "0.4"
+libc = "0.2"
+rustix = { version = "1", features = ["event", "time", "fs", "thread", "process"] }
+serde_json = "1"
+sha2 = "0.10"
+signal-hook = "0.3"
+socket2 = "0.6"
+tempfile = "3"

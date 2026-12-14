@@ -7,7 +7,7 @@ import sys
 from enum import IntFlag
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch  # noqa: TID251 - standalone ARM64 probe uses stdlib mocks without a test runner
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -51,16 +51,16 @@ def python_plan(case):
   api = SimpleNamespace(should_run=lambda *args: True)
   jet = definitions("openpilot/jetlink_adapter.py", {"OWNER", "USB_KEY", "should_run"},
                     hooks=lambda: api if frame["jetlink"] else None)
-  config = dict(PC=pc, TICI=not pc, WEBCAM=case["webcam"], BODYTELEOP_AVAILABLE=case["bodyteleop"],
-                SSIKSSIK_WEB_EXTERNAL=case["external"], HARDWARE=SimpleNamespace(get_device_type=lambda: device),
-                sys=sys, platform=SimpleNamespace(system=lambda: "Darwin" if device == "darwin" else "Linux"),
-                time=SimpleNamespace(monotonic=lambda: frame["now"] / 1000),
-                os=SimpleNamespace(path=SimpleNamespace(exists=lambda path: {
-                  "/dev/ttyHS0": frame["tty"], "/persist/comma/use-quectel-gps": frame["quectel"]}[path])),
-                bt2_status=lambda: "waiting" if frame["waiting"] else None, comma_connect_enabled=lambda: case["connect"],
-                car=SimpleNamespace(CarParams=object), Params=object, jetlink_adapter=jet, runtime_binaries=dict,
-                PythonProcess=Process, NativeProcess=Native,
-                DaemonProcess=lambda name, module, key, enabled: Process(name, module, lambda *_: True, enabled))
+  config = {"PC": pc, "TICI": not pc, "WEBCAM": case["webcam"], "BODYTELEOP_AVAILABLE": case["bodyteleop"],
+            "SSIKSSIK_WEB_EXTERNAL": case["external"], "HARDWARE": SimpleNamespace(get_device_type=lambda: device),
+            "sys": sys, "platform": SimpleNamespace(system=lambda: "Darwin" if device == "darwin" else "Linux"),
+            "time": SimpleNamespace(monotonic=lambda: frame["now"] / 1000),
+            "os": SimpleNamespace(path=SimpleNamespace(exists=lambda path: {
+              "/dev/ttyHS0": frame["tty"], "/persist/comma/use-quectel-gps": frame["quectel"]}[path])),
+            "bt2_status": lambda: "waiting" if frame["waiting"] else None, "comma_connect_enabled": lambda: case["connect"],
+            "car": SimpleNamespace(CarParams=object), "Params": object, "jetlink_adapter": jet, "runtime_binaries": dict,
+            "PythonProcess": Process, "NativeProcess": Native,
+            "DaemonProcess": lambda name, module, key, enabled: Process(name, module, lambda *_: True, enabled)}
   exec(compile(tree, str(path), "exec"), config)
   procs = config["procs"]
   entries = [[p.name, p.enabled, p.restart] for p in procs]
@@ -88,12 +88,12 @@ def cases():
         # Pairwise variation plus explicit parked/update transitions.
         params = {k: ((i * 37 + j * 13 + variant * 7) >> (j % 6)) & 1 for j, k in enumerate(keys)}
         params.update(SignalAssistMode=i % 5-1, ClusterHud=i % 3, CcncLaneTypeDetection=i % 5)
-        frames.append(dict(now=i * 5000, started=8 <= i < 55, not_car=i % 7 == 0,
-                           brand="hyundai" if i % 6 else "other", flags=(0, 8200, 8201, 8192)[i % 4],
-                           tty=bool(i & 1), quectel=bool(i & 2), jetlink=i % 3 != 0,
-                           waiting=device == "mici" and variant == 0 and i < 69, running=i in (4, 5, 8), params=params))
-      yield dict(device=device, webcam=variant == 1, external=variant == 2, connect=variant == 3,
-                 bodyteleop=variant % 2 == 0, frames=frames)
+        frames.append({"now": i * 5000, "started": 8 <= i < 55, "not_car": i % 7 == 0,
+                       "brand": "hyundai" if i % 6 else "other", "flags": (0, 8200, 8201, 8192)[i % 4],
+                       "tty": bool(i & 1), "quectel": bool(i & 2), "jetlink": i % 3 != 0,
+                       "waiting": device == "mici" and variant == 0 and i < 69, "running": i in (4, 5, 8), "params": params})
+      yield {"device": device, "webcam": variant == 1, "external": variant == 2, "connect": variant == 3,
+             "bodyteleop": variant % 2 == 0, "frames": frames}
 
 
 def check(release):
@@ -125,23 +125,24 @@ def check(release):
   if [e["name"] for e in inspection] != names or len(set(names)) != len(names):
     raise ValueError("native manager registration differs from Python")
   missing = [e["name"] for e in inspection if "argv" not in e]
-  if set(missing) != {"ssikssik_bt2", "ccnc_lane_type", "obdd"}:
+  if missing:
     raise ValueError(f"check native coverage {missing}")
   launcher = ["--launcher", str(release / "openpilot-process-child")]
-  extra = {"ssikssik_vision_encoderd": ["--carrot-vision-road"], "stream_encoderd": ["--stream"], "jetlinkd": ["--run"],
+  peripherals = {"ssikssik_bt2": "ssikssik-bt2", "ccnc_lane_type": "ssikssik-ccnc-lane-type", "obdd": "ssikssik-obdd"}
+  extra = {"ssikssik_bt2": ["--auto"], "obdd": [], "ccnc_lane_type": [],
+           "ssikssik_vision_encoderd": ["--carrot-vision-road"], "stream_encoderd": ["--stream"], "jetlinkd": ["--run"],
            "sensord": launcher, "pigeond": launcher}
   for entry in inspection:
-    if "argv" not in entry:
-      continue
     # Rust serializes OsString losslessly as Unix bytes on this platform.
     argv = [os.fsdecode(bytes(arg["Unix"])) for arg in entry["argv"]]
     binary = Path(argv[0])
     if binary.parent != release or binary.name not in binaries:
       raise ValueError(f"missing binary for {entry['name']}")
+    if entry["name"] in peripherals and (binary.name != peripherals[entry["name"]] or not entry["ready"]):
+      raise ValueError(f"check executable and required files for {entry['name']}")
     if entry["name"] in extra and argv[1:] != extra[entry["name"]]:
       raise ValueError(f"incorrect arguments for {entry['name']}")
   print(f"{comparisons} service decisions match, {len(names)-len(missing)}/{len(names)} native bindings")
-  print("No native binary:", ", ".join(missing))
   print("Missing companion files:", ", ".join(e["name"] for e in inspection if "argv" in e and not e["ready"]))
 
 

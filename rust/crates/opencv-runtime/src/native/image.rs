@@ -9,6 +9,13 @@ pub fn resize_linear(input: ImageView<'_>, output: Dimensions) -> Result<Image, 
     Image::from_parts(ImageLayout::new(output, input.layout().format())?, data)
 }
 
+pub fn resize_area(input: ImageView<'_>, output: Dimensions) -> Result<Image, Error> {
+    ready()?;
+    let data = ffi::resize_area(input.data(), layout(input.layout()), size(output))
+        .map_err(|error| native_error("resize", error))?;
+    Image::from_parts(ImageLayout::new(output, input.layout().format())?, data)
+}
+
 pub fn bgr_to_gray(input: ImageView<'_>) -> Result<Image, Error> {
     if input.layout().format() != Format::Bgr {
         return Err(Error::Contract("BGR grayscale conversion needs BGR pixels"));
@@ -108,4 +115,27 @@ pub fn apply_mask(input: ImageView<'_>, mask: ImageView<'_>) -> Result<Image, Er
     let data = ffi::mask_image(input.data(), mask.data(), layout(input.layout()))
         .map_err(|error| native_error("bitwise_and", error))?;
     Image::from_parts(input.layout(), data)
+}
+
+/// Interleaved Y/Cb/Cr samples at luma coordinates with replicated borders.
+pub fn remap_nv12(
+    input: &[u8],
+    dimensions: Dimensions,
+    stride: usize,
+    uv_offset: usize,
+    output: Dimensions,
+    x: &[f32],
+    y: &[f32],
+) -> Result<Vec<u8>, Error> {
+    ready()?;
+    ffi::remap_nv12(
+        input,
+        size(dimensions),
+        stride,
+        uv_offset,
+        size(output),
+        x,
+        y,
+    )
+    .map_err(|error| native_error("remap NV12", error))
 }

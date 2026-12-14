@@ -3854,6 +3854,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "openpilot-ssikssik-services"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "dbus",
+ "hex",
+ "libc",
+ "openpilot-agnos",
+ "openpilot-cereal",
+ "openpilot-messaging",
+ "openpilot-msgq",
+ "openpilot-opencv-runtime",
+ "openpilot-params",
+ "openpilot-ssikssik",
+ "openpilot-ui-core",
+ "rustix",
+ "serde_json",
+ "sha2",
+ "signal-hook",
+ "socket2",
+ "tempfile",
+]
+
+[[package]]
 name = "openpilot-startup-recovery"
 version = "0.1.0"
 dependencies = [

@@ -29,8 +29,11 @@ public:
   std::vector<std::int32_t> report_shape;
   std::vector<std::string> report_names;
 };
+rust::Vec<std::uint8_t> remap_nv12(rust::Slice<const std::uint8_t>, Dimensions, std::size_t, std::size_t, Dimensions,
+  rust::Slice<const float>, rust::Slice<const float>);
 void set_threads(std::int32_t count);
 rust::Vec<std::uint8_t> resize(rust::Slice<const std::uint8_t>, Layout, Dimensions);
+rust::Vec<std::uint8_t> resize_area(rust::Slice<const std::uint8_t>, Layout, Dimensions);
 rust::Vec<std::uint8_t> bgr_gray(rust::Slice<const std::uint8_t>, Dimensions);
 rust::Vec<std::uint8_t> rgb_gray(rust::Slice<const std::uint8_t>, Dimensions);
 rust::Vec<std::uint8_t> rgb_hsv(rust::Slice<const std::uint8_t>, Dimensions);
