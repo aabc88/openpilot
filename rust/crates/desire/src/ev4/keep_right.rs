@@ -14,6 +14,9 @@ pub(super) struct KeepRight {
     until: f64,
 }
 impl KeepRight {
+    pub fn waiting(&self) -> bool {
+        self.active || self.dwell > 0.
+    }
     pub fn tick(&mut self) {
         self.cooldown = (self.cooldown - DT).max(0.);
     }

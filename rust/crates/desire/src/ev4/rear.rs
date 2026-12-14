@@ -19,6 +19,7 @@ pub struct Rear {
     pub receded_out: bool,
     ttc_history: VecDeque<f64>,
     ttc_hold: u8,
+    closing: bool,
     pub receding: bool,
 }
 
@@ -32,6 +33,9 @@ fn append(window: &mut VecDeque<f64>, value: f64) {
 impl Rear {
     pub fn far_blocked(&self) -> bool {
         self.far_hold > 0
+    }
+    pub fn approaching(&self) -> bool {
+        self.closing
     }
     pub fn ttc_blocked(&self) -> bool {
         self.ttc_hold > 0
@@ -66,6 +70,7 @@ impl Rear {
                 .zip(self.bsd_history.iter().skip(1))
                 .all(|(a, b)| (b - a).abs() < 2.)
             && visible - self.bsd_history[0] > 0.5;
+        self.closing = false;
         let approaching = self.far_approaching;
         self.far_approaching = false;
         if ignore_bsd {
@@ -140,6 +145,7 @@ impl Rear {
             let adjacent = !(0.5..=6.).contains(&lateral) || lateral <= 4.6;
             let limit = if speed >= 95. / 3.6 { 5.5 } else { 4.5 };
             if adjacent && -slope >= 1.5 && d / -slope < limit {
+                self.closing = true;
                 self.ttc_hold = 20;
                 return;
             }

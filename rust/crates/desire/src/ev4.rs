@@ -12,6 +12,7 @@ mod lane;
 mod merge;
 pub(crate) mod rear;
 pub mod route;
+pub(crate) mod turn_signal;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -21,6 +22,8 @@ pub struct Settings {
     pub separate: bool,
     pub stock_pre_lane: bool,
     pub kick_model: bool,
+    // Older offline profiles only specify kick_model (mode 2 in the EV4 fixture).
+    pub city_signal: Option<bool>,
     pub pass: bool,
     pub return_after_pass: bool,
     pub min_speed: i32,
@@ -49,6 +52,14 @@ pub struct Exit {
 pub struct Road {
     #[serde(default)]
     pub guidance: route::Guidance,
+    #[serde(default)]
+    pub lat_enabled: bool,
+    #[serde(default)]
+    pub city_signal_valid: bool,
+    #[serde(default)]
+    pub city_signal_sent: u64,
+    #[serde(default)]
+    pub turn_source: u8,
     pub controlled: bool,
     pub prohibited: bool,
     pub junction: bool,
@@ -75,6 +86,15 @@ pub struct Road {
     pub front: [f64; 2],
     pub cruise: bool,
     pub set_speed: f64,
+    pub speed_cap: Option<f64>,
+    #[serde(default)]
+    pub pedal: bool,
+    #[serde(default)]
+    pub relative: f64,
+    #[serde(default)]
+    pub lead_path: f64,
+    #[serde(default)]
+    pub mainline_clear: bool,
     pub lead: bool,
     pub radar: bool,
     pub id: i64,
@@ -86,7 +106,7 @@ pub struct Road {
     pub vision: Vec<[f64; 3]>,
 }
 
-fn fresh_line(i: &Input) -> bool {
+pub(crate) fn fresh_line(i: &Input) -> bool {
     i.car.lane_line_info_mono_time > 0
         && (0.0..0.35).contains(&(i.indicator.now - i.car.lane_line_info_mono_time as f64 * 1e-9))
 }
@@ -163,6 +183,18 @@ fn ordered(value: f64) -> u64 {
 #[derive(Default)]
 pub struct Policy {
     pass: u8,
+    pub(crate) fork_cancel: turn_signal::ForkCancel,
+    pub(crate) city: turn_signal::CitySignal,
+    pub(crate) unverified_lamp: u8,
+    auto_hold: f64,
+    pub(crate) watch: bool,
+    pub(crate) receding: bool,
+    veto_until: [f64; 2],
+    held_stalk: u8,
+    last_stalk: u8,
+    pub(crate) lamp_conflict: u8,
+    queued_track: Option<i64>,
+    pass_start: Option<(u8, u8)>,
     return_pending: bool,
     wait: f64,
     clear: f64,
@@ -203,7 +235,161 @@ pub struct Request {
     pub side: u8,
     pub passing: bool,
 }
+impl Road {
+    fn vision_matches_lead(&self, i: &Input, x: f64, y: f64) -> bool {
+        if !(self.lead
+            && self.radar
+            && self.lead_path.abs() < 1.
+            && (self.distance - (x - 1.52)).abs() <= 3.)
+        {
+            return false;
+        }
+        let boundary = |k: usize| -> Option<f64> {
+            let xs = &i.model.lane_line_x[k];
+            let ys = &i.model.lane_lines[k];
+            let j = xs.partition_point(|&v| v < x);
+            if i.model.lane_line_probs[k] < 0.7
+                || j == 0
+                || j >= xs.len()
+                || j >= ys.len()
+                || xs[j] <= xs[j - 1]
+            {
+                return None;
+            }
+            Some(ys[j - 1] + (ys[j] - ys[j - 1]) * (x - xs[j - 1]) / (xs[j] - xs[j - 1]))
+        };
+        let (Some(l), Some(r)) = (boundary(1), boundary(2)) else {
+            return false;
+        };
+        (2.5..=4.5).contains(&(r - l)) && l + 0.5 < y && y < r - 0.5
+    }
+    fn pass_in_range(&self, ego: f64) -> bool {
+        self.lead
+            && self.relative.is_finite()
+            && self.relative <= 0.5
+            && self.distance > 0.
+            && self.distance <= (ego * 2.5).max(25.) + (-self.relative).max(0.) * 8.
+    }
+}
 impl Policy {
+    pub(crate) fn verify_lamp(&mut self, i: &Input, driver: u8, physical: u8, press: u8) {
+        let car = &i.car;
+        let lever = car.blinker_lever != 0;
+        if !lever {
+            self.held_stalk = 0;
+        }
+        if physical != 0 {
+            self.held_stalk = physical;
+        }
+        if press != 0 {
+            self.last_stalk = press;
+        }
+        let reported = if car.turn_signal_driver_valid {
+            car.turn_signal_driver_direction
+        } else {
+            0
+        };
+        let contrary = [physical, reported, self.held_stalk]
+            .into_iter()
+            .find(|&side| matches!(side, 1 | 2) && side != driver);
+        let both = car.left_blinker && car.right_blinker;
+        if driver != self.unverified_lamp && !both {
+            self.unverified_lamp = 0;
+        }
+        if let Some(opposite) = contrary {
+            if matches!(driver, 1 | 2) {
+                self.unverified_lamp = driver;
+            } else if both {
+                self.unverified_lamp = 3 - opposite;
+            }
+        } else if matches!(driver, 1 | 2)
+            && (physical == driver
+                || reported == driver
+                || lever && (self.last_stalk == 0 || self.last_stalk == driver))
+        {
+            self.unverified_lamp = 0;
+        } else if matches!(self.lamp_conflict, 1 | 2) {
+            self.unverified_lamp = self.lamp_conflict;
+        }
+    }
+    pub(crate) fn inside_lane(i: &Input) -> bool {
+        let lines = &i.model.lane_lines;
+        lines[1].first().is_some_and(|x| x.is_finite() && *x < -1.)
+            && lines[2].first().is_some_and(|x| x.is_finite() && *x > 1.)
+    }
+
+    pub(crate) fn lane_risk(&self, i: &Input, side: &SideState, direction: u8) -> bool {
+        let Some(r) = &i.ev4 else {
+            return true;
+        };
+        let s = usize::from(direction - 1);
+        let blind = [i.car.left_blindspot, i.car.right_blindspot][s] || r.oem_blind[s];
+        i.indicator.now < self.veto_until[s]
+            || blind && !self.receding
+            || r.vision_blind[s]
+            || side.rear.approaching()
+            || (r.rear_available && r.rear_block[s])
+            || (i.indicator.assistant_valid || i.indicator.navigation_valid)
+                && r.radar_valid
+                && r.tracks[s].iter().any(|t| {
+                    let d = t.distance;
+                    let v = t.relative;
+                    t.path.abs() <= 5.2
+                        && d.is_finite()
+                        && v.is_finite()
+                        && if d < 0. {
+                            v > 0. && (d >= -25. || d + v * 3. >= -15.)
+                        } else {
+                            d + v.min(0.) * 3. < 5.
+                        }
+                })
+    }
+
+    pub(crate) fn guard(
+        &mut self,
+        i: &Input,
+        sides: [&SideState; 2],
+        state: State,
+        direction: u8,
+        crossed: bool,
+        driver: bool,
+    ) -> bool {
+        self.auto_hold = (self.auto_hold - DT).max(0.);
+        let executing = matches!(state, State::Starting | State::Finishing);
+        let queued = self.pass != 0 || self.return_pending || self.keep_right.waiting();
+        let moving = if executing {
+            direction
+        } else if self.pass == 1 {
+            1
+        } else if queued {
+            2
+        } else {
+            0
+        };
+        let opposed = i.car.steering_pressed
+            && (moving == 1 && i.car.steering_torque < 0.
+                || moving == 2 && i.car.steering_torque > 0.);
+        self.watch &=
+            state == State::Starting && !i.car.steering_pressed && !crossed && Self::inside_lane(i);
+        let mut veto = false;
+        if self.watch && i.car.can_valid && matches!(direction, 1 | 2) {
+            let s = usize::from(direction - 1);
+            self.receding &= sides[s].rear.receding;
+            if self.lane_risk(i, sides[s], direction) {
+                veto = true;
+                self.veto_until[s] = i.indicator.now + 2.;
+            }
+        }
+        if veto
+            || opposed
+            || driver && ((self.pass != 0 || self.keep_right.active) || !executing && queued)
+        {
+            self.auto_hold = 60.;
+            self.return_pending = false;
+            self.wait = 0.;
+        }
+        veto
+    }
     fn reset_candidate(&mut self) {
         self.slow = 0.;
         self.fast = 0.;
@@ -212,6 +398,8 @@ impl Policy {
     }
     pub fn cancel(&mut self) {
         self.keep_right.reset();
+        self.pass_start = None;
+        self.queued_track = None;
         self.pass = 0;
         self.return_pending = false;
         self.wait = 0.;
@@ -224,8 +412,12 @@ impl Policy {
             self.position.confidence,
         )
     }
-    pub fn crossed_lane(&mut self, direction: u8) {
+    pub fn crossed_lane(&mut self, direction: u8, cfg: &Settings) {
         self.position.completed(direction);
+        if direction == 2 && cfg.pass {
+            self.cooldown = self.cooldown.max(f64::from(cfg.cooldown));
+            self.return_pending = false;
+        }
     }
     fn previous_crossed(&self, r: &Road, direction: u8) -> bool {
         self.started_lane.is_none_or(|(previous, start)| {
@@ -248,8 +440,14 @@ impl Policy {
         fresh_request: bool,
     ) -> bool {
         let Some(r) = &i.ev4 else { return false };
-        let retry = r.known()
-            && r.lane != if direction == 1 { 1 } else { r.count }
+        let needed = if r.known() {
+            r.lane != if direction == 1 { 1 } else { r.count }
+        } else {
+            self.last_busy > self.retry_after - 10.
+                && self.started_lane.is_none()
+                && (side.lane_exist_count.counter > 0 || side.lane_change_available_geom)
+        };
+        let retry = needed
             && self.previous_crossed(r, direction)
             && i.indicator.now - self.last_busy >= 3.0
             && i.indicator.now >= self.retry_after
@@ -275,6 +473,13 @@ impl Policy {
         matches!(direction, 1 | 2) && self.dashed_frames[usize::from(direction - 1)] > 4
     }
     pub fn admitted(&mut self, request: Request, i: &Input) {
+        if request.passing && self.pass == 1 {
+            self.pass_start = i
+                .ev4
+                .as_ref()
+                .filter(|r| i.car.can_valid && r.known())
+                .map(|r| (r.lane, r.count));
+        }
         if !request.passing {
             self.preparing(i, request.side);
             if let Some(r) = &i.ev4 {
@@ -283,13 +488,22 @@ impl Policy {
             self.crossing = LaneCrossing::default();
         }
     }
-    pub fn finished(&mut self, completed: bool, cfg: &Settings) {
+    pub fn finished(&mut self, completed: bool, crossed: bool, i: &Input, cfg: &Settings) {
         self.merge.finish();
         if self.keep_right.active {
             self.keep_right.finish(cfg.keep_right_time, false);
         }
         if self.pass != 0 {
-            self.return_pending = completed && self.pass == 1 && cfg.return_after_pass;
+            // A finished desire does not imply the car left its original lane.
+            let moved_left = i.ev4.as_ref().is_some_and(|r| {
+                i.car.can_valid && r.known() && self.pass_start == Some((r.lane + 1, r.count))
+            });
+            self.return_pending = completed
+                && self.pass == 1
+                && cfg.return_after_pass
+                && !i.car.steering_pressed
+                && (crossed || moved_left);
+            self.pass_start = None;
             self.pass = 0;
             self.wait = 0.;
             self.reset_candidate();
@@ -312,7 +526,9 @@ impl Policy {
         turning: bool,
     ) -> Request {
         let cfg = &config.ev4;
+        self.prepare_direction = 0;
         let Some(r) = &i.ev4 else {
+            self.cancel();
             return Request::default();
         };
         let now = i.indicator.now;
@@ -331,7 +547,7 @@ impl Policy {
             if lines[s] % 10 == 1 {
                 self.solid_until[s] = now + 1.;
             }
-            if cfg.pass {
+            if cfg.pass || s == 1 && cfg.keep_right_time > 0 {
                 self.approach[s].update(now, r.rear[s]);
             } else {
                 self.approach[s] = rear::Approach::default();
@@ -368,15 +584,15 @@ impl Policy {
             } else {
                 None
             };
-            let active = if s == 0 {
-                pre && r.controlled && matches!(kind, "atc left" | "fork left")
-            } else {
-                matches!(kind, "atc right" | "fork right")
-            };
-            let line_ok = matches!(lines[s], 10 | 15)
-                || r.controlled && matches!(lines[s], 20 | 25)
-                || s == 1 && matches!(lines[s], 30 | 35);
+            let active = fork == s as u8 + 1
+                && (if kind.ends_with(" prepare") {
+                    pre && r.controlled && d > 0. && d <= 2000.
+                } else {
+                    s == 1 || pre
+                });
+            let line_ok = matches!(lines[s], 10 | 15 | 30 | 35);
             self.dashed_frames[s] = if active
+                && i.indicator.valid
                 && state == State::PreLaneChange
                 && !busy
                 && config.need_torque == 0
@@ -420,7 +636,18 @@ impl Policy {
             count.saturating_sub(lane)
         };
         let lanes_needed = if known { remaining } else { remaining.max(1) };
+        // Only suppress a move into the exit lane. Interior preparation can proceed.
+        let outer = !known
+            || match fork {
+                1 => r.lane <= 2 || matches!(lines[0], 15 | 25),
+                2 => r.lane.saturating_add(1) >= r.count || matches!(lines[1], 15 | 25),
+                _ => false,
+            };
+        let earlier = kind.starts_with("fork ") && outer && r.earlier_exit(d, fork);
         let preparing = i.lateral_active
+            && !earlier
+            && i.indicator.valid
+            && i.indicator.assistant_valid
             && i.indicator.navigation_valid
             && !self.hold_route_lane(i, state)
             && r.controlled
@@ -428,7 +655,7 @@ impl Policy {
             && fork != 0
             && lanes_needed > 0
             && d > 0.
-            && d <= window(lanes_needed)
+            && d <= 2000.
             && (known || {
                 let side = sides[usize::from(fork - 1)];
                 side.lane_exist_count.counter > 0 || side.lane_change_available_geom
@@ -459,6 +686,7 @@ impl Policy {
             self.keep_right.finish(cfg.keep_right_time, true);
         }
         if busy
+            || !i.indicator.valid
             || !i.lateral_active
             || !i.car.can_valid
             || i.car.trailer_connected
@@ -472,12 +700,17 @@ impl Policy {
             || !i.indicator.assistant_valid
             || !i.indicator.navigation_valid
         {
+            self.prepare_direction = 0;
             self.cancel();
             return Request::default();
         }
         let executing = matches!(state, State::Starting | State::Finishing);
         if executing {
-            return Request::default();
+            // Keep the route cue through finishing without arming a second pass.
+            return Request {
+                side: self.prepare_direction,
+                passing: false,
+            };
         }
         if merge {
             self.keep_right.reset();
@@ -495,11 +728,19 @@ impl Policy {
                 passing: false,
             };
         }
-        if !r.cruise
+        let junction_blocks = cfg.junction_assist
+            && r.junction
+            && (!r.mainline_clear || self.return_pending || self.pass == 2);
+        if !r.cruise {
+            self.cancel();
+            return Request::default();
+        }
+        if self.auto_hold > 0.
+            || r.pedal
+            || i.car.steering_pressed
             || turning
             || r.prohibited
-            || !r.controlled
-            || (cfg.junction_assist && r.junction)
+            || junction_blocks
             || route_blocks
         {
             self.keep_right.reset();
@@ -513,7 +754,8 @@ impl Policy {
                 return Request::default();
             }
             self.wait += DT;
-            let clear = self.clear_side(i, r, sides[1], 1, Move::Overtake);
+            let clear = !(r.known() && r.lane == r.count)
+                && self.clear_side(i, r, sides[1], 1, Move::Overtake);
             self.clear = if clear { self.clear + DT } else { 0. };
             if !clear && self.pass == 2 {
                 self.pass = 0;
@@ -554,8 +796,12 @@ impl Policy {
             && (!r.known() || r.lane > 1)
             && self.clear_side(i, r, sides[0], 0, Move::Overtake);
         if self.pass == 1 {
-            if !allowed {
+            if !allowed
+                || !r.pass_in_range(i.car.v_ego)
+                || self.queued_track.is_some_and(|id| !r.radar || id != r.id)
+            {
                 self.pass = 0;
+                self.cooldown = 0.;
                 self.reset_candidate();
             }
             return Request {
@@ -568,6 +814,7 @@ impl Policy {
             || state != State::Off
             || exit_reserved
             || !matches!(lines[0] % 10, 0 | 5)
+            || (!r.controlled && (!matches!(lines[0], 10 | 15) || !r.known()))
             || lines[0] / 10 == 3 && restricted != Some(false)
             || bus
             || (r.known() && r.lane == 1)
@@ -575,20 +822,25 @@ impl Policy {
             self.reset_candidate();
             return Request::default();
         }
-        let candidate = r.lead
+        let target = r.speed_cap.map_or(r.set_speed, |cap| cap.min(r.set_speed));
+        let candidate = r.pass_in_range(i.car.v_ego)
             && r.set_speed >= f64::from(cfg.min_speed) / 3.6
             && (cfg.max_drop == 0
                 || i.car.v_ego > r.set_speed * (1. - f64::from(cfg.max_drop) / 100.) + 1e-6);
-        let slow =
-            candidate && i.car.v_ego <= r.set_speed * (1. - f64::from(cfg.drop) / 100.) + 1e-6;
+        let slow = candidate
+            && (target >= r.set_speed || r.speed < target)
+            && i.car.v_ego <= target * (1. - f64::from(cfg.drop) / 100.).clamp(0.5, 0.98) + 1e-6;
         let fast = candidate
+            && r.controlled
+            && r.speed.is_finite()
+            && r.accel.is_finite()
             && cfg.fast_diff > 0
             && r.radar
             && r.id >= 0
-            && (25. ..=100.).contains(&r.distance)
+            && (25. ..=130.).contains(&r.distance)
             && r.speed >= 30. / 3.6
             && r.accel >= -1.5
-            && r.set_speed - r.speed >= f64::from(cfg.fast_diff) / 3.6 - 1e-6
+            && target - r.speed >= f64::from(cfg.fast_diff) / 3.6 - 1e-6
             && i.car.v_ego >= r.speed - 5. / 3.6;
         self.slow = if slow { self.slow + DT } else { 0. };
         self.fast = if fast {
@@ -606,9 +858,10 @@ impl Policy {
         } else {
             0.
         };
-        if self.clear + 1e-6 >= 0.3
-            && (self.fast + 1e-6 >= 1.5 || self.slow + 1e-6 >= f64::from(cfg.slow_time))
-        {
+        let slow_ready = self.slow + 1e-6 >= f64::from(cfg.slow_time);
+        if self.clear + 1e-6 >= 0.3 && (self.fast + 1e-6 >= 0.8 || slow_ready) {
+            self.queued_track = (!slow_ready).then_some(self.track);
+            self.cooldown = f64::from(cfg.cooldown);
             self.pass = 1;
             self.reset_candidate();
         }
@@ -633,7 +886,7 @@ impl Policy {
             };
         i.car.can_valid
             && i.indicator.now >= self.retry_after
-            && self.previous_crossed(r, direction)
+            && (!r.controlled || self.previous_crossed(r, direction))
             && i.indicator.navigation_valid
             && i.indicator.assistant_valid
             && !r.prohibited
@@ -656,7 +909,7 @@ impl Policy {
         let passing = matches!(purpose, Move::Overtake | Move::KeepRight);
         let now = i.indicator.now;
         if (!side.lane_change_available && purpose != Move::Opening)
-            || passing && !side.lane_available
+            || passing && (!side.lane_available || s == 1 && r.known() && r.lane == r.count)
             || side.side_object_detected
             || side.bsd_hold_counter > 0
             || i.car.steering_pressed
@@ -672,7 +925,7 @@ impl Policy {
             || side.rear.ttc_blocked()
             || passing
                 && ((r.rear[s] > 0. && r.rear[s] < 20.)
-                    || purpose == Move::Overtake && now < self.approach[s].until
+                    || now < self.approach[s].until
                     || (r.rear[s] >= 24.85 && !side.rear.receded_out))
             || r.front[s] > 0. && r.front[s] < if passing { 15. } else { 7. }
         {
@@ -686,6 +939,17 @@ impl Policy {
         {
             return false;
         }
+        // ATC uses target_front_clearance and the executing lane veto.
+        // The longer passing/return headways belong to voluntary overtakes.
+        if !passing {
+            return r.tracks[s].iter().all(|t| {
+                t.distance.is_finite()
+                    && t.relative.is_finite()
+                    && t.path.is_finite()
+                    && (t.distance < 0. || t.distance + t.relative.min(0.) * 3. >= 5.)
+            });
+        }
+        let return_gap = |d: f64, v: f64| d + v.min(0.) * 10. >= (i.car.v_ego * 2.75).max(25.);
         let min_gap = 25_f64.max(i.car.v_ego * 1.2);
         let front = |d: f64, v: f64| {
             d >= min_gap && d + 3. * v >= min_gap && !(v < -0.5 && d < 65. && d / (-v) < 5.)
@@ -697,18 +961,23 @@ impl Policy {
                 || (t.path.abs() <= 5.2
                     && ((-15. ..=5.).contains(&t.distance)
                         || (-25. ..-15.).contains(&t.distance) && t.relative > -1.
+                        || t.distance < -25. && t.distance + t.relative * 3. >= -15.
+                        || s == 0
+                            && t.distance > 5.
+                            && t.distance + (t.relative * 3.).min(0.) < i.car.v_ego * 1.7
+                        || s == 1 && t.distance > 5. && !return_gap(t.distance, t.relative)
                         || t.distance > 5. && !front(t.distance, t.relative)))
         }) {
             return false;
-        }
-        if !passing {
-            return true;
         }
         let (a, b) = if s == 0 { (0, 1) } else { (2, 3) };
         if !(i.model.lane_line_probs[a] >= 0.5 && i.model.lane_line_probs[b] >= 0.5) {
             return false;
         }
-        let (a, b) = (i.model.lane_lines[a][0], i.model.lane_lines[b][0]);
+        let (Some(&a), Some(&b)) = (i.model.lane_lines[a].first(), i.model.lane_lines[b].first())
+        else {
+            return false;
+        };
         if !(a.is_finite() && b.is_finite() && a < b) {
             return false;
         }
@@ -723,7 +992,12 @@ impl Policy {
             d.is_finite()
                 && y.is_finite()
                 && v.is_finite()
-                && (!(lo..=hi).contains(&y) || front(d, v - i.car.v_ego))
+                && (!(lo..=hi).contains(&y)
+                    || d > min_gap
+                        && front(d, v - i.car.v_ego)
+                        && (s == 0
+                            || return_gap(d, v - i.car.v_ego)
+                            || r.vision_matches_lead(i, d, y)))
         })
     }
 }
@@ -734,6 +1008,7 @@ mod tests {
 
     fn scene() -> (Input, Config, [SideState; 2]) {
         let mut input = Input::default();
+        input.indicator.valid = true;
         input.indicator.assistant_valid = true;
         input.indicator.navigation_valid = true;
         input.car.left_lane_line = 10;
@@ -783,6 +1058,156 @@ mod tests {
     }
 
     #[test]
+    fn preparation_rejects_missing_inputs_and_admits_only_consecutive_dashes() {
+        let (mut i, cfg, sides) = scene();
+        let mut p = Policy::default();
+        i.navigation.atc_type = "fork right prepare".into();
+        i.navigation.x_dist_to_turn = 700.;
+        let step = |p: &mut Policy, i: &mut Input| {
+            // Use the same nanosecond clock for both messages, as in desire_replay.
+            i.car.lane_line_info_mono_time += 50_000_000;
+            i.indicator.now = i.car.lane_line_info_mono_time as f64 * 1e-9;
+            p.update(
+                i,
+                &cfg,
+                [&sides[0], &sides[1]],
+                State::PreLaneChange,
+                false,
+                false,
+            )
+            .side
+        };
+        i.indicator.valid = false;
+        assert_eq!(step(&mut p, &mut i), 0);
+        i.indicator.valid = true;
+        for _ in 0..4 {
+            assert_eq!(step(&mut p, &mut i), 2);
+            assert!(!p.dashed_ready(2));
+        }
+        i.car.right_lane_line = 25;
+        step(&mut p, &mut i);
+        assert!(!p.dashed_ready(2));
+        i.car.right_lane_line = 10;
+        for k in 1..=5 {
+            step(&mut p, &mut i);
+            assert_eq!(p.dashed_ready(2), k == 5);
+        }
+        i.car.lane_line_info_mono_time += 200_000_000;
+        step(&mut p, &mut i);
+        assert!(!p.dashed_ready(2));
+    }
+
+    #[test]
+    fn pass_rechecks_speed_cap_range_and_track() {
+        let (mut i, cfg, sides) = scene();
+        let advance = |p: &mut Policy, i: &mut Input, state| {
+            i.indicator.now += DT;
+            p.update(i, &cfg, [&sides[0], &sides[1]], state, false, false)
+                .side
+        };
+        let mut p = Policy::default();
+        i.ev4.as_mut().unwrap().speed_cap = Some(27.);
+        for _ in 0..20 {
+            assert_eq!(advance(&mut p, &mut i, State::Off), 0);
+        }
+        let road = i.ev4.as_mut().unwrap();
+        road.speed_cap = None;
+        road.relative = 1.;
+        assert!(!road.pass_in_range(29.));
+        road.relative = -1.;
+        road.distance = 81.;
+        assert!(!road.pass_in_range(29.));
+        road.distance = 80.;
+        assert!(road.pass_in_range(29.));
+        for _ in 0..15 {
+            assert_eq!(advance(&mut p, &mut i, State::Off), 0);
+        }
+        i.ev4.as_mut().unwrap().id += 1;
+        for _ in 0..15 {
+            assert_eq!(advance(&mut p, &mut i, State::Off), 0);
+        }
+        assert_eq!(advance(&mut p, &mut i, State::Off), 1);
+        i.ev4.as_mut().unwrap().id += 1;
+        assert_eq!(advance(&mut p, &mut i, State::PreLaneChange), 0);
+    }
+
+    #[test]
+    fn return_needs_evidence_and_no_steering_input() {
+        let (mut i, mut cfg, _) = scene();
+        cfg.ev4.return_after_pass = true;
+        for (completed, crossed, lane, count, pressed, pending) in [
+            (true, false, 2, 4, false, false),
+            (true, true, 2, 4, false, true),
+            (true, false, 1, 4, false, true),
+            (true, false, 1, 3, false, false),
+            (true, true, 1, 4, true, false),
+            (false, true, 1, 4, false, false),
+        ] {
+            let mut policy = Policy {
+                pass: 1,
+                ..Default::default()
+            };
+            let road = i.ev4.as_mut().unwrap();
+            road.lane = 2;
+            road.count = 4;
+            policy.admitted(
+                Request {
+                    side: 1,
+                    passing: true,
+                },
+                &i,
+            );
+            let road = i.ev4.as_mut().unwrap();
+            road.lane = lane;
+            road.count = count;
+            i.car.steering_pressed = pressed;
+            policy.finished(completed, crossed, &i, &cfg.ev4);
+            assert_eq!(policy.return_pending, pending);
+        }
+    }
+
+    #[test]
+    fn route_gap_and_return_gap_are_distinct_and_closing_traffic_vetoes_both() {
+        let (mut i, _, sides) = scene();
+        let p = Policy::default();
+        i.ev4.as_mut().unwrap().tracks[1].push(Track {
+            distance: 16.,
+            relative: 2.,
+            path: -3.,
+            y: -3.,
+        });
+        assert!(p.atc_clear(&i, &sides[1], 2, false));
+        assert!(!p.clear_side(&i, i.ev4.as_ref().unwrap(), &sides[1], 1, Move::Overtake));
+        i.ev4.as_mut().unwrap().tracks[1][0].relative = -4.;
+        assert!(!p.atc_clear(&i, &sides[1], 2, false));
+        assert!(p.lane_risk(&i, &sides[1], 2));
+        i.ev4.as_mut().unwrap().tracks[1][0] = Track {
+            distance: -30.,
+            relative: 6.,
+            path: -3.,
+            y: -3.,
+        };
+        assert!(p.lane_risk(&i, &sides[1], 2));
+        assert!(!p.clear_side(&i, i.ev4.as_ref().unwrap(), &sides[1], 1, Move::Overtake));
+    }
+
+    #[test]
+    fn conflicting_lamp_requires_same_side_confirmation() {
+        let (i, _, _) = scene();
+        let mut p = Policy {
+            lamp_conflict: 2,
+            ..Default::default()
+        };
+        p.verify_lamp(&i, 2, 0, 0);
+        assert_eq!(p.unverified_lamp, 2);
+        p.lamp_conflict = 0;
+        p.verify_lamp(&i, 2, 1, 1);
+        assert_eq!(p.unverified_lamp, 2);
+        p.verify_lamp(&i, 2, 2, 2);
+        assert_eq!(p.unverified_lamp, 0);
+    }
+
+    #[test]
     fn a_queued_pass_rechecks_the_side_and_sensor_freshness() {
         let (mut input, cfg, sides) = scene();
         let mut policy = Policy::default();
@@ -797,7 +1222,7 @@ mod tests {
             assert_eq!(advance(&mut policy, &mut input, State::Off), 0);
         }
         input.car.left_lane_line = 10;
-        for _ in 0..29 {
+        for _ in 0..15 {
             assert_eq!(advance(&mut policy, &mut input, State::Off), 0);
         }
         assert_eq!(advance(&mut policy, &mut input, State::Off), 1);

@@ -19,6 +19,8 @@ use serde::Serialize;
 #[derive(Serialize)]
 pub struct DesireHelper {
     #[serde(skip)]
+    ev4_lamp: crate::ev4::turn_signal::TurnSignal,
+    #[serde(skip)]
     ev4: crate::ev4::Policy,
     #[serde(skip)]
     pub ev4_enabled: bool,
@@ -204,6 +206,7 @@ impl Default for DesireHelper {
             carrot_cmd_index_last: 0,
             atc_type: String::new(),
             atc_active: 0,
+            ev4_lamp: Default::default(),
             ev4: Default::default(),
             ev4_enabled: false,
             auto_lane_change_enable: false,
@@ -869,7 +872,9 @@ impl DesireHelper {
         } else {
             self.atc_active = 0;
         }
+        self.ev4.lamp_conflict = 0;
         if driver != 0 && blinker != 0 && driver != blinker {
+            self.ev4.lamp_conflict = driver;
             blinker = 0;
             if !self.press_unmasked {
                 self.atc_active = 2;
@@ -939,6 +944,16 @@ impl DesireHelper {
                 matches!(side.lane_line_info_mod, 0 | 5)
             } else {
                 side.lane_line_info_raw.div_euclid(10) != 2
+                    || self.ev4_enabled
+                        && matches!(side.lane_line_info_raw, 20 | 25)
+                        && input.ev4.as_ref().is_some_and(|r| {
+                            let known = input.car.can_valid && r.known();
+                            if index == 0 {
+                                r.controlled && known && r.lane > 1
+                            } else {
+                                r.controlled || known && r.lane < r.count
+                            }
+                        })
             };
             side.compute_available(line_allowed, self.config.bsd < 0);
             side.update_triggers();
@@ -957,10 +972,15 @@ impl DesireHelper {
         self.frame = self.frame.wrapping_add(1);
         if self.frame.is_multiple_of(100) || self.ev4_enabled && self.frame == 1 {
             self.config = config();
-            // The reference first enables navigation preparation on its 100th model frame.
+            // Navigation is read at startup. Generic lane and kick options load on frame 100.
             if self.ev4_enabled && self.frame == 1 {
-                self.config.ev4.pre_lane = false;
-                self.config.ev4.stock_pre_lane = false;
+                self.config.ev4.kick_model = false;
+                self.config.need_torque = 0;
+                self.config.bsd = 0;
+                self.config.line_check = 0;
+                self.config.latched_turn = 0.;
+                self.config.delay_tenths = 0.;
+                self.config.lever_wait = false;
             }
         }
         self.update_indicators(input);
@@ -1054,6 +1074,7 @@ impl DesireHelper {
         self.driver_blinker_state = driver;
         let mut driver_enabled = matches!(driver, 1 | 2) && self.config.need_torque >= 0;
         let previous_state = self.lane_change_state;
+        let previously_crossed = self.crossing.since >= 0.;
         let physical_stalk_press = self.stalk_press(car, driver_input_valid);
         let stalk_press = if (self.kick_supported && car.turn_signal_driver_valid)
             || (physical_press != 0 && physical_press == physical_stalk_press)
@@ -1063,6 +1084,18 @@ impl DesireHelper {
             self.boundary_indicator.filter_lamp(physical_stalk_press)
         };
         let lever = car.blinker_lever;
+        if self.ev4_enabled
+            && self.ev4.fork_cancel.mask_lamp(
+                input,
+                driver,
+                physical_stalk_press,
+                self.auto_turn_signal,
+            )
+        {
+            driver = 0;
+            driver_enabled = false;
+            driver_changed = false;
+        }
         let forced_turn = self.lever_forced_turn.update(lever, car.blinker_lamp);
         if self.lever_wait.update(
             self.config.lever_wait,
@@ -1179,6 +1212,29 @@ impl DesireHelper {
         if self.tesla.enabled {
             self.tesla_app_request(input, remote.as_deref(), driver, stalk_press);
         }
+        let physical_driver = driver_enabled
+            && (physical_stalk_press != 0
+                || lever != 0
+                || car.turn_signal_driver_valid && car.turn_signal_driver_direction == driver);
+        let city_side = self.ev4.city.cue(
+            input,
+            self.ev4_enabled
+                && self
+                    .config
+                    .ev4
+                    .city_signal
+                    .unwrap_or(self.config.ev4.kick_model),
+        );
+        let mut city_checked = false;
+        let risk_veto = self.ev4_enabled
+            && self.ev4.guard(
+                input,
+                [&self.left, &self.right],
+                previous_state,
+                self.lane_change_direction,
+                previously_crossed,
+                physical_driver || stalk_press != 0 || remote.is_some(),
+            );
         let ev4 = if self.ev4_enabled {
             let busy = driver_enabled
                 || stalk_press != 0
@@ -1200,6 +1256,10 @@ impl DesireHelper {
         };
         let (atc, atc_enabled) =
             self.atc_blinker(&input.navigation, driver, remote.as_deref(), ev4);
+        if self.ev4_enabled {
+            self.ev4
+                .verify_lamp(input, driver, physical_stalk_press, stalk_press);
+        }
         let ev4_automatic = ev4.side != 0 && atc_enabled && !driver_enabled && atc == ev4.side;
 
         if assistant_direction.is_some() {
@@ -1228,6 +1288,8 @@ impl DesireHelper {
             && atc_enabled
             && !driver_enabled
             && atc != 0
+            && !ev4.passing
+            && ev4.side == atc
             && self.ev4.prepare_direction == atc;
         let atc_requested = atc_enabled
             && self.tesla.app_direction == 0
@@ -1287,7 +1349,7 @@ impl DesireHelper {
             && self.carrot_lane_change_count == 0
             && self.ev4.hold_route_lane(input, self.lane_change_state);
         let atc_auto = if self.ev4_enabled {
-            atc_only
+            (atc_only || freeway_pre)
                 && !hold_route_lane
                 && self.ev4.dashed_ready(blinker)
                 && (!self.next_lane_change || self.atc_repeat_crossed)
@@ -1328,7 +1390,7 @@ impl DesireHelper {
             atc_only && side.is_some_and(|side| !matches!(side.lane_line_info_mod, 0 | 5));
         let mut auto_trigger = false;
         if let Some(side) = side.filter(|_| enabled && !trailer) {
-            auto_trigger = if ev4_automatic
+            auto_trigger = if ev4_automatic && ev4.passing
                 || self.carrot_lane_change_count > 0
                 || (self.tesla.enabled && self.tesla.app_direction != 0)
             {
@@ -1353,7 +1415,8 @@ impl DesireHelper {
             self.auto_lane_change_enable = false;
             self.next_lane_change = false;
         }
-        if !input.lateral_active
+        if risk_veto
+            || !input.lateral_active
             || self.lane_change_timer > 10.0
             || trailer
             || self.desire_disable_count > 0
@@ -1505,8 +1568,14 @@ impl DesireHelper {
                                 && !bsd_active
                                 && !side.rear.far_blocked()
                                 && !side.rear.ttc_blocked();
-                            let line_release = ((atc_requested && driver_enabled)
-                                || ((atc_only || ev4_automatic) && auto_trigger))
+                            let unverified = self.ev4_enabled
+                                && driver_enabled
+                                && self.ev4.unverified_lamp == blinker;
+                            let in_tunnel = self.ev4_enabled
+                                && input.ev4.as_ref().is_some_and(|r| r.prohibited);
+                            let line_release = ((atc_requested && driver_enabled && !unverified)
+                                || (atc_only && auto_trigger))
+                                && !in_tunnel
                                 && clear;
                             if atc_only && (last_lane(side) || stock_last_lane) {
                                 self.auto_lane_change_enable = true;
@@ -1538,9 +1607,12 @@ impl DesireHelper {
                                     } else if side.rear.far_blocked() || side.rear.ttc_blocked() {
                                         torque
                                     } else if self.config.need_torque > 0
+                                        || in_tunnel
                                         || (self.next_lane_change && !atc_auto)
                                     {
                                         torque
+                                    } else if unverified {
+                                        torque && (side.lane_change_available || line_release)
                                     } else if driver_enabled || atc_auto {
                                         side.lane_change_available || line_release
                                     } else {
@@ -1576,20 +1648,76 @@ impl DesireHelper {
                                         && side.edge_available
                                         && (side.lane_appeared || side.lane_available_trigger);
                                     let pure_atc = atc_only && !freeway_pre;
-                                    let stable_required = pure_atc
-                                        && (side.lane_line_info_mod == 5
-                                            || matches!(side.lane_line_info_raw, 10 | 30)
-                                                && (blinker == 2
-                                                    || input
-                                                        .ev4
-                                                        .as_ref()
-                                                        .is_some_and(|r| r.controlled)));
+                                    let stable_required = freeway_pre
+                                        || pure_atc
+                                            && (blinker == 1
+                                                || side.lane_line_info_mod == 5
+                                                || matches!(side.lane_line_info_raw, 10 | 30));
                                     let city = pure_atc
                                         && input.ev4.as_ref().is_some_and(|r| !r.controlled);
                                     can_start = !hold_route_lane
                                         && (!stable_required || atc_auto)
                                         && (!city || self.ev4.city_line_ready(now, blinker))
                                         && self.ev4.atc_clear(input, side, blinker, opening);
+                                }
+                                if can_start && self.ev4_enabled && !torque {
+                                    self.ev4.receding =
+                                        driver_enabled && side.rear.receding && pocket_blindspot;
+                                    can_start = !self.ev4.lane_risk(input, side, blinker);
+                                }
+                                if self.ev4_enabled
+                                    && (city_side != 0 || self.ev4.city.pending())
+                                    && !physical_driver
+                                    && remote.is_none()
+                                    && self.carrot_lane_change_count == 0
+                                    && (!torque || self.ev4.city.pending())
+                                {
+                                    city_checked = atc_only
+                                        && city_side == blinker
+                                        && !driver_enabled
+                                        && !below_speed
+                                        && self.config.need_torque == 0
+                                        && (!self.next_lane_change || self.atc_repeat_crossed)
+                                        && input.indicator.valid
+                                        && input.indicator.assistant_valid
+                                        && input.indicator.navigation_valid
+                                        && car.can_valid
+                                        && car.drive
+                                        && !car.steering_pressed
+                                        && lever == 0
+                                        && physical_stalk_press == 0
+                                        && !car.steer_fault_temporary
+                                        && !car.steer_fault_permanent
+                                        && !car.cruise_cancel_state
+                                        && matches!(side.lane_line_info_raw, 10 | 15 | 30 | 35)
+                                        && side.lane_change_available_geom
+                                        && side.lane_available
+                                        && input.ev4.as_ref().is_some_and(|r| {
+                                            r.city_signal_valid
+                                                && r.radar_valid
+                                                && !r.prohibited
+                                                && r.rear_available
+                                                && !r.oem_blind[usize::from(blinker - 1)]
+                                                && !pocket_blindspot
+                                                && !(blinker == 2 && r.rear_block[1])
+                                                && !(r.known()
+                                                    && r.lane
+                                                        == if blinker == 1 { 1 } else { r.count })
+                                        })
+                                        && crate::ev4::fresh_line(input);
+                                    let ready = city_checked
+                                        && self.ev4.city.ready(
+                                            input,
+                                            blinker,
+                                            self.boundary_indicator.blocked,
+                                        );
+                                    if self.ev4.city.pending() {
+                                        self.boundary_indicator.own(now, blinker);
+                                    }
+                                    can_start &= ready && !side.side_object_detected;
+                                    if can_start {
+                                        self.ev4.city.clear(false);
+                                    }
                                 }
                                 if can_start
                                     && assistant_direction.is_some()
@@ -1615,6 +1743,9 @@ impl DesireHelper {
                                     self.lane_change_direction = 0;
                                 }
                                 if can_start {
+                                    self.ev4.watch = self.ev4_enabled
+                                        && !torque
+                                        && crate::ev4::Policy::inside_lane(input);
                                     if ev4_automatic {
                                         self.ev4.admitted(ev4, input);
                                     }
@@ -1709,7 +1840,8 @@ impl DesireHelper {
                         self.lane_change_ll_prob = minimum(self.lane_change_ll_prob + DT, 1.0);
                         if self.lane_change_ll_prob > 0.99 {
                             if self.ev4_enabled {
-                                self.ev4.crossed_lane(self.lane_change_direction);
+                                self.ev4
+                                    .crossed_lane(self.lane_change_direction, &self.config.ev4);
                             }
                             self.lane_change_direction = 0;
                             if enabled {
@@ -1717,10 +1849,7 @@ impl DesireHelper {
                                 self.next_lane_change =
                                     !(driver_enabled && self.queued_lane_change == blinker);
                                 self.atc_repeat_crossed = self.crossing.since >= 0.0;
-                                if freeway_pre {
-                                    self.next_lane_change = false;
-                                    self.lane_change_delay = self.config.delay_tenths * 0.1;
-                                }
+
                                 self.queued_wait = 0.0;
                             } else {
                                 self.lane_change_state = State::Off;
@@ -1761,6 +1890,13 @@ impl DesireHelper {
         } else {
             0.0
         };
+        if !city_checked && self.ev4.city.pending() {
+            self.ev4.city.clear(true);
+            if self.lane_change_state == State::PreLaneChange && !physical_driver {
+                self.lane_change_state = State::Off;
+                self.lane_change_direction = 0;
+            }
+        }
         if self.ev4_enabled && self.lane_change_state != State::Off {
             self.ev4.note_busy(now);
         }
@@ -1897,7 +2033,33 @@ impl DesireHelper {
             }
         }
         if self.ev4_enabled {
+            let allowed = self.config.ev4.kick_model
+                && !changing
+                && self.desire_disable_count == 0
+                && !driver_enabled
+                && !self.blinker_ignore
+                && self.atc_active != 2;
+            let (lamp, completed) = self.ev4_lamp.update(
+                input,
+                &self.atc_type,
+                self.boundary_indicator.blocked,
+                self.turn_disable_count != 0,
+                allowed,
+            );
+            if lamp != 0 {
+                self.boundary_indicator.own(now, lamp);
+                self.auto_turn_signal = lamp;
+                self.auto_turn_signal_lane_change = false;
+            } else if self.config.ev4.kick_model
+                && !self.auto_turn_signal_lane_change
+                && self.auto_turn_signal == completed
+            {
+                self.auto_turn_signal = 0;
+            }
             if cancelled_maneuver {
+                self.ev4
+                    .fork_cancel
+                    .oppose(input, self.driver_blinker_state);
                 self.ev4.driver_cancel(now, freeway_pre);
             }
             if matches!(previous_state, State::Starting | State::Finishing)
@@ -1905,6 +2067,8 @@ impl DesireHelper {
             {
                 self.ev4.finished(
                     previous_state == State::Finishing && self.lane_change_ll_prob > 0.99,
+                    previously_crossed,
+                    input,
                     &self.config.ev4,
                 );
             }

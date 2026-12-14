@@ -97,7 +97,52 @@ pub(super) fn road(
         )
     };
     let desc = n.get_sz_sdi_descr()?.to_str()?;
+    let (lane, count, mapped) = (
+        c.get_vehicle_navi_current_lane(),
+        c.get_vehicle_navi_lane_count(),
+        c.get_vehicle_navi_mapped_lane_count(),
+    );
+    let count = if mapped == 0 {
+        count
+    } else {
+        count.min(mapped)
+    };
+    let junction_lane = c.get_vehicle_navi_junction_lane();
+    let side = c.get_vehicle_navi_junction_side();
+    let right_of_car = side == 2 && junction_lane == 0
+        || matches!(side, 0 | 2) && lane < junction_lane && junction_lane <= count;
+    let cap = n.get_desired_speed();
     Ok(Road {
+        speed_cap: ((1..=250).contains(&cap)
+            && matches!(
+                n.get_desired_source()?.to_str()?,
+                "route"
+                    | "vturn"
+                    | "hda_curve"
+                    | "hda_ramp"
+                    | "hda"
+                    | "cam"
+                    | "hda_section"
+                    | "section"
+                    | "school"
+            ))
+        .then_some(f64::from(cap) / 3.6),
+        pedal: c.get_brake_pressed() || c.get_gas_pressed(),
+        relative: lead.get_v_rel().into(),
+        lead_path: lead.get_d_path().into(),
+        mainline_clear: c.get_vehicle_navi_mainline()
+            && 1 < lane
+            && lane < count
+            && matches!(c.get_vehicle_navi_junction_type(), 1 | 2)
+            && !c.get_vehicle_navi_curve_is_ramp()
+            && right_of_car
+            && matches!(c.get_vehicle_navi_turn_info(), -1 | 9)
+            && !c.get_vehicle_navi_turn_distance_unconfirmed()
+            && matches!(n.get_x_turn_info(), -1 | 9)
+            && matches!(
+                n.get_atc_type()?.to_str()?,
+                "" | "none" | "none prepare" | "straight" | "straight prepare"
+            ),
         guidance: openpilot_desire::ev4::route::Guidance {
             external: n.get_external_route_active(),
             suggested: n.get_atc_recommended_lane_mask(),
@@ -112,6 +157,10 @@ pub(super) fn road(
                 && c.get_vehicle_navi_turn_source() == 1
                 && !c.get_vehicle_navi_turn_distance_unconfirmed(),
         },
+        lat_enabled: c.get_lat_enabled(),
+        city_signal_valid: c.get_city_signal_inputs_valid(),
+        city_signal_sent: c.get_city_signal_sent_request(),
+        turn_source: c.get_vehicle_navi_turn_source(),
         controlled: c.get_vehicle_navi_controlled_access_road()
             || c.get_vehicle_navi_curve_road_allowed()
             || c.get_navi_motorway(),

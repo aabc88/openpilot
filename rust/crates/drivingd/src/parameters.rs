@@ -74,6 +74,12 @@ pub fn desire_config(params: &Params, ev4: bool) -> Result<Config, Error> {
             openpilot_desire::ev4::Settings {
                 kick_model: params.get_bool("CanfdBlinkerKick")?
                     && integer(params, "CanfdBlinkerKickModelMode")? != 1,
+                city_signal: Some(
+                    params.get_bool("CanfdBlinkerKick")?
+                        && integer(params, "CanfdBlinkerKickModelMode")? != 1
+                        && integer(params, "AutoBlinkerControl")? == 2
+                        && !params.get_bool("CanfdBlinkerControl")?,
+                ),
                 pre_lane: params.get_bool("AtcPreLaneChange")?,
                 separate: params.get_bool("VehicleNaviAtcSeparateSettings")?,
                 keep_right_time: integer(params, "KeepRightLaneTime")?.clamp(0, 120),
