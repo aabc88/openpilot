@@ -368,8 +368,10 @@ def retrieve_initial_lag(params: Params, CP: car.CarParams):
           raise Exception("Car model mismatch")
 
         lag, valid_blocks, status = ld.lateralDelayEstimate, ld.validBlocks, ld.status
-        assert valid_blocks <= BLOCK_NUM, "Invalid number of valid blocks"
-        assert status != log.LiveDelayData.Status.invalid, "Lag estimate is invalid"
+        if not last_lag_msg.valid or not np.isfinite(lag) or lag < 0. or (valid_blocks > 0 and not MIN_LAG <= lag <= MAX_LAG):
+          raise ValueError("Invalid cached delay")
+        if not 0 <= valid_blocks <= BLOCK_NUM or status == log.LiveDelayData.Status.invalid or ld.fromControlsTarget:
+          raise ValueError("Incompatible cached delay")
         return lag, valid_blocks
     except Exception as e:
       cloudlog.error(f"Failed to retrieve initial lag: {e}")
@@ -396,7 +398,8 @@ def main():
 
   while True:
     sm.update()
-    if sm.all_checks():
+    valid = sm.all_checks()
+    if valid:
       for which in sorted(sm.updated.keys(), key=lambda x: sm.logMonoTime[x]):
         if sm.updated[which]:
           t = sm.logMonoTime[which] * 1e-9
@@ -405,10 +408,12 @@ def main():
 
     # 4Hz driven by livePose
     if sm.frame % 5 == 0:
-      lag_learner.update_estimate()
-      lag_msg = lag_learner.get_msg(sm.all_checks(), DEBUG)
+      if valid:
+        lag_learner.update_estimate()
+      lag_msg = lag_learner.get_msg(valid, DEBUG)
       lag_msg_dat = lag_msg.to_bytes()
       pm.send('liveDelay', lag_msg_dat)
 
-      if sm.frame % 1200 == 0: # cache every 60 seconds
+      # Cache only valid samples at the one-minute boundary.
+      if valid and sm.frame % 1200 == 0 and lag_msg.liveDelay.status != log.LiveDelayData.Status.invalid:
         params.put_nonblocking("LiveDelay", lag_msg_dat)

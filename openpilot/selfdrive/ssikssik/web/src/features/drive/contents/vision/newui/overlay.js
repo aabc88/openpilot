@@ -1,5 +1,9 @@
 "use strict";
 
+import { createNooBadge } from "../hud/widgets/noo_badge.js";
+import { createNooStatus } from "../hud/noo_status.js";
+
+
 /* ssikssik Vision "new ui 1": the C3/C3X (tici) NewUi=1 driving HUD ("v10-nui").
  *
  * C3 reference: selfdrive/ui/onroad/v10_nui/hud.py (bottom HUD: current speed,
@@ -241,7 +245,12 @@ export function createNewUiHudOverlay(doc, options = {}) {
   const fullTitle = html(doc, "div", "cnui-full");
   const fullSubtitle = html(doc, "div", "cnui-full");
   const corners = html(doc, "div", "cnui-corners");
-  root.append(svgRoot, fullTitle, fullSubtitle, corners);
+  const noo = createNooBadge(doc);
+  const nooStatus = createNooStatus(target, {
+    guided: () => lastPayload?.navigationGuided === true,
+    onChange: noo.set,
+  });
+  root.append(svgRoot, fullTitle, fullSubtitle, corners, noo.el);
 
   // ---- state ----------------------------------------------------------------
   let width = DEFAULT_WIDTH;
@@ -640,6 +649,8 @@ export function createNewUiHudOverlay(doc, options = {}) {
 
   function syncVisibility() {
     const shown = visible();
+    if (shown) nooStatus.start();
+    else nooStatus.stop();
     root.hidden = !shown;
     under.hidden = !shown;
     const stageNode = stage();
@@ -714,6 +725,7 @@ export function createNewUiHudOverlay(doc, options = {}) {
     if (destroyed) return false;
     active = false;
     destroyed = true;
+    nooStatus.stop();
     suppressions.clear();
     stopLoop();
     resizeObserver?.disconnect?.();

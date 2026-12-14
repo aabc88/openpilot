@@ -6,6 +6,8 @@
  * - 위젯=순수 SVG 컴포넌트(widgets/*), 배치/작은 화면 축소=layout.js, 룩=tokens/style.
  * 아직 구 HUD(#driveHudCard)는 제거하지 않음(비교/안정화 후 정리). */
 
+import { createNooBadge } from "./widgets/noo_badge.js";
+import { createNooStatus } from "./noo_status.js";
 import { injectStyle } from "./style.js";
 import { createNewUiHudOverlay } from "../newui/overlay.js";
 import { applyHudScale, createHudLayoutObserver } from "./layout.js";
@@ -66,6 +68,7 @@ export function mapPayload(p = {}) {
     setSpeed: setSpeed != null && setSpeed > 0 ? toUnit(setSpeed) : null,
     gap: gap != null && gap > 0 ? Math.round(gap) : null,
     gear,
+    navigationGuided: p.navigationGuided === true,
     speedLimit: limit != null && limit > 0 ? toUnit(limit) : null,
     // 클러스터 패리티: EV 텔테일 / LFA 레인 초록 날개 / 크루즈 오버라이드(감속=주황·eco=초록)
     evActive: p.evActive === true,
@@ -94,7 +97,7 @@ export function mapPayload(p = {}) {
   };
 }
 
-export function createHudOverlay(doc) {
+export function createHudOverlay(doc, target = null) {
   injectStyle(doc);
   const root = el(doc, "div", { class: "chud", attrs: { "data-carrot-hud": "overlay" } });
 
@@ -116,6 +119,11 @@ export function createHudOverlay(doc) {
   const tpms = createTpmsBadge(doc);
   const turn = createTurnSignal(doc);
   const devTemp = createDeviceTemp(doc);
+  const noo = createNooBadge(doc);
+  const nooStatus = target && createNooStatus(target, {
+    guided: () => lastData?.navigationGuided === true,
+    onChange: noo.set,
+  });
 
   const zoneTL = el(doc, "div", { class: "chud-zone chud-zone--tl" }, [
     el(doc, "div", { class: "chud-row" }, [lfa.el, wifi.el, clock.el]),
@@ -131,7 +139,7 @@ export function createHudOverlay(doc) {
   const zoneBR = el(doc, "div", { class: "chud-zone chud-zone--br" }, [tpms.el]);
   // 코너 스트립은 존이 아니다: 인셋 0으로 화면 모서리에 밀착하고, 존보다 먼저
   // 붙어 같은 z-index에서 항상 다른 HUD 아래에 깔린다. degradation 대상도 아니다.
-  const cornerBL = el(doc, "div", { class: "chud-corner chud-corner--bl" }, [devTemp.el]);
+  const cornerBL = el(doc, "div", { class: "chud-corner chud-corner--bl" }, [devTemp.el, noo.el]);
   root.append(cornerBL, zoneTL, zoneTC, zoneTR, zoneBL, zoneBR);
 
   const widgets = [lfa, wifi, clock, limit, speed, driveMode, accel, steer, def, tpms, turn, devTemp];
@@ -149,9 +157,11 @@ export function createHudOverlay(doc) {
     if (hidden) {
       root.setAttribute("aria-hidden", "true");
       clock.stop();
+      nooStatus?.stop();
     } else {
       root.removeAttribute("aria-hidden");
       clock.start();
+      nooStatus?.start();
     }
     return !hidden;
   }
@@ -272,7 +282,7 @@ export function installSsikssikHudOverlay(target = globalThis, options = {}) {
   }
 
   const overlay = options.cluster === true
-    ? createHudOverlay(doc)
+    ? createHudOverlay(doc, target)
     : createNewUiHudOverlay(doc, { target });
   stage.appendChild(overlay.root);
   overlay.startLayout(target);

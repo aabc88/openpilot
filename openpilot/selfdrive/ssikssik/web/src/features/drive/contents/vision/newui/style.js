@@ -9,6 +9,11 @@ export const NEWUI_FONT_FAMILY = "SsikssikC3Pretendard";
 export const NEWUI_ASSET_ROOT = "/shared-assets";
 
 export const NEWUI_CSS = `
+.cnui .chud-noo{position:absolute;bottom:0;left:0;padding:.15em .4em;pointer-events:none;
+  background:#000;color:#fff;font-size:calc(32 * var(--cnui-u));font-weight:600}
+.cnui .chud-noo[hidden]{display:none}
+.cnui .chud-noo[data-state="active"]{background:#00c846;color:#000}
+.cnui .chud-noo[data-state="no_map"]{color:#ffa500}
 @font-face{
   font-family:"${NEWUI_FONT_FAMILY}";
   src:url("${NEWUI_ASSET_ROOT}/fonts/Pretendard-SemiBold.ttf") format("truetype");

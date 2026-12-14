@@ -85,6 +85,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"LastUpdateTime", {PERSISTENT, TIME}},
     {"LastUpdateUptimeOnroad", {PERSISTENT, FLOAT, "0.0"}},
     {"LiveDelay", {PERSISTENT, BYTES}},
+    {"LiveDelayRust", {PERSISTENT, BYTES}},
     {"LiveParameters", {PERSISTENT, JSON}},
     {"LiveParametersV2", {PERSISTENT, BYTES}},
     {"LiveTorqueParameters", {PERSISTENT | DONT_LOG, BYTES}},
@@ -260,6 +261,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AutoTurnMapChange", {PERSISTENT, INT, "0"}},
     {"MapCarHeading", {PERSISTENT, INT, "2"}},
     {"NavModelCommand", {PERSISTENT, INT, "0"}},
+    {"NooSignalStop", {PERSISTENT, INT, "0"}},
+    {"NooLaneLineGuard", {PERSISTENT, INT, "0"}},
+    {"AtcLaneChangeTime", {PERSISTENT, INT, "8"}},
+    {"AtcGapSeek", {PERSISTENT, INT, "0"}},
     {"UseHiPass", {PERSISTENT, BOOL, "0"}},
 
     {"AutoNaviSpeedCtrlEnd", {PERSISTENT, INT, "6"}},

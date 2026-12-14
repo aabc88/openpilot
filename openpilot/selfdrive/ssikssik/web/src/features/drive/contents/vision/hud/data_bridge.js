@@ -181,6 +181,7 @@ export function withVehicleHudFields(payload = {}, source = {}) {
   });
   return {
     ...payload,
+    navigationGuided: source.navigationGuided === true,
     evActive: source.evActive === true,
     activeLaneLine: laneMode.controlled,
     laneModeRequested: laneMode.requested,
@@ -197,6 +198,7 @@ export function withVehicleHudFields(payload = {}, source = {}) {
 export function vehicleHudSignature(payload = {}) {
   const override = cruiseOverridePayload(payload.cruiseOverride);
   return [
+    payload.navigationGuided === true ? 1 : 0,
     payload.evActive === true ? 1 : 0,
     payload.activeLaneLine == null ? "-" : (payload.activeLaneLine === true ? 1 : 0),
     payload.laneModeRequested == null ? "-" : (payload.laneModeRequested === true ? 1 : 0),
@@ -335,6 +337,7 @@ export function deriveVehicleHudPayload(state = {}) {
   return {
     gear,
     gearStep,
+    navigationGuided: (finite(state.carrotMan?.nGoPosDist) ?? 0) > 0,
     evActive,
     activeLaneLine: laneMode.controlled,
     laneModeRequested: laneMode.requested,

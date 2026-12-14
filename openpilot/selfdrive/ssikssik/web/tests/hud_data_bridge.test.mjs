@@ -279,6 +279,7 @@ test("final presentation payload retains cluster-only fields", () => {
   assert.deepEqual(payload, {
     vEgoKph: 52,
     gear: "D",
+    navigationGuided: false,
     evActive: true,
     activeLaneLine: false,
     laneModeRequested: true,

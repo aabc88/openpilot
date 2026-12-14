@@ -8,6 +8,9 @@ use std::{
     sync::mpsc,
     thread::{self, JoinHandle},
 };
+// Keep the pre-smoothing estimate separate when a user switches back to Python lagd.
+const TARGET_DELAY: &str = "LiveDelayRust";
+
 pub fn read(params: &Params, key: &str) -> Result<Option<Vec<u8>>, Error> {
     match params.get(key) {
         Ok(value) => Ok(value.filter(|bytes| !bytes.is_empty())),
@@ -21,7 +24,7 @@ pub fn retrieve(
     current: &wire::Car,
     logger: &mut Logger,
 ) -> Result<Option<(f64, i32)>, Error> {
-    let saved = read(params, "LiveDelay")?;
+    let saved = read(params, TARGET_DELAY)?;
     let previous = read(params, "CarParamsPrevRoute")?;
     let Some(bytes) = saved else {
         return Ok(None);
@@ -36,7 +39,7 @@ pub fn retrieve(
                     format!("Failed to retrieve initial lag: {error}"),
                 ),
             )?;
-            match params.remove("LiveDelay") {
+            match params.remove(TARGET_DELAY) {
                 // Cython ignores the native remove return code.
                 Ok(()) | Err(openpilot_params::Error::Io(_)) => (),
                 Err(error) => return Err(error.into()),
@@ -56,8 +59,8 @@ impl Writer {
             .name("lagd-params".into())
             .spawn(move || {
                 for bytes in receiver {
-                    if let Err(error) = params.put("LiveDelay", &bytes) {
-                        eprintln!("lagd: error writing LiveDelay: {error}");
+                    if let Err(error) = params.put(TARGET_DELAY, &bytes) {
+                        eprintln!("lagd: error writing {TARGET_DELAY}: {error}");
                     }
                 }
             })?;

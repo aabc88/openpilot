@@ -12,7 +12,7 @@ from aiohttp import web
 from openpilot.common.params import Params
 from ..config import WEB_DIR
 from ..services.params import get_param_value, set_param_value
-from openpilot.selfdrive.navigation.preview import PREVIEW_PATH, WEB_DEMAND_PATH, preview_fresh, preview_reason
+from openpilot.selfdrive.navigation.preview import PREVIEW_PATH, STATUS_PATH, WEB_DEMAND_PATH, preview_fresh, preview_reason
 
 MAX_RESPONSE = 1024 * 1024
 
@@ -103,6 +103,27 @@ async def clear_destination(request):
   return web.json_response({'destination': None})
 
 
+def _noo_model_active():
+  from openpilot.jetlink_adapter import n16_map_active
+  from openpilot.selfdrive.navigation.jetlink_demand import jetlink_map_demand
+  return jetlink_map_demand() or n16_map_active(Params())
+
+
+async def noo_status(request):
+  # Python mapsd reports the route frame it published to VisionIPC. A display-only
+  # area preview cannot establish that a route frame was available to the model.
+  state = None
+  if _noo_model_active():
+    reason = preview_reason() if preview_fresh(STATUS_PATH) else None
+    if reason == 'ready':
+      state = 'active'
+    elif reason in ('route', 'idle') and request.query.get('guided') != '1':
+      state = 'waiting'
+    else:
+      state = 'no_map'
+  return web.json_response({'state': state}, headers={'Cache-Control': 'no-store'})
+
+
 async def preview(request):
   try:
     WEB_DEMAND_PATH.touch()
@@ -122,3 +143,4 @@ def register(app):
   app.router.add_post('/api/navigation/destination', set_destination)
   app.router.add_delete('/api/navigation/destination', clear_destination)
   app.router.add_get('/api/navigation/map.png', preview)
+  app.router.add_get('/api/navigation/noo', noo_status)

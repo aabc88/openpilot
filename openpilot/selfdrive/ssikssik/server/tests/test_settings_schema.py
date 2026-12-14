@@ -697,7 +697,7 @@ def test_functional_menu_sections(settings):
     ("START_AUTO", "BASIC_AUTOCRUISE"): ["AutoRoadSpeedOnEngage"],
     ("CRUISE", "CRUISE_STOPGO"): ["StopGoLongAssist"],
     ("BUTTON_PRESET", "BUTTON_MODE"): ["PaddleSignalPriority"],
-    ("ATC_GENERAL", "ATC_MODEL"): ["MapCarHeading", "NavModelCommand"],
+    ("ATC_GENERAL", "ATC_MODEL"): ["MapCarHeading", "NavModelCommand", "NooLaneLineGuard", "NooSignalStop", "AtcLaneChangeTime", "AtcGapSeek"],
     ("STEER", "STEER_CENTER"): ["CameraOffset"],
   }.items():
     assert set(names) <= set(sections[location])
@@ -854,8 +854,9 @@ def test_atc_has_one_shared_control_group_and_stock_route_switches(settings):
     "AutoTurnMapChange", "AtcPreLaneChange", "AtcPreLaneChangeDistance", "AtcCityPreLaneChangeDistance",
   }
   assert by_name["AutoTurnControlRightLaneChange"]["detail_parent"] == "AutoTurnControl"
-  assert nav_model["items"] == ["MapCarHeading", "NavModelCommand"]
-  assert general["count"] == 18
+  assert nav_model["items"] == ["MapCarHeading", "NavModelCommand", "NooLaneLineGuard", "NooSignalStop", "AtcLaneChangeTime", "AtcGapSeek"]
+  assert general["count"] == 22
+  assert [by_name[k]["default"] for k in ("NooLaneLineGuard", "NooSignalStop", "AtcLaneChangeTime", "AtcGapSeek")] == [0, 0, 8, 0]
   assert tbt["items"] == ["VehicleNaviRouteDrive", "UseHiPass"]
   assert "UseHiPass" not in lane_change["items"]
   assert by_name["UseHiPass"]["default"] == 0

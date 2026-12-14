@@ -34,10 +34,12 @@ type OverlayKey = (
     Option<TrafficInfo>,
     bool,
     bool,
+    Option<openpilot_mapsd::noo::State>,
 );
 pub struct Hud {
     vehicle: crate::onroad::hud::vehicle_navigation::VehicleHud,
     jetson: crate::onroad::hud::jetson::JetsonHud,
+    noo: crate::onroad::hud::noo::NooHud,
     overlay: openpilot_ui_framework::overlay::PaintLayer<OverlayKey>,
     overlay_state: Option<crate::overlay_state::Shared>,
     traffic: Option<TrafficInfo>,
@@ -74,6 +76,7 @@ impl Hud {
         Ok(Self {
             jetson: Default::default(),
             vehicle: Default::default(),
+            noo: Default::default(),
             overlay: openpilot_ui_framework::overlay::PaintLayer::new(1),
             overlay_state: None,
             traffic: None,
@@ -259,6 +262,7 @@ impl Widget for Hud {
         Ok(())
     }
     fn paint(&mut self, frame: &Frame<'_>, draw: &mut dyn Draw) -> Result<RenderResult, Error> {
+        self.noo.refresh(&self.context);
         let state = self
             .overlay_state
             .as_ref()
@@ -269,6 +273,7 @@ impl Widget for Hud {
             self.traffic.clone(),
             self.top_icons,
             self.critical,
+            self.noo.state,
         );
         let mut overlay = std::mem::replace(
             &mut self.overlay,
@@ -284,7 +289,9 @@ impl Widget for Hud {
             |draw| {
                 self.panel(draw)?;
                 self.draw_wheel(frame, draw)?;
-                common::badge(&self.context, &mut self.jetson, draw, self.state.rect)
+                let rect = self.state.rect;
+                let model = common::badge(&self.context, &mut self.jetson, draw, rect)?;
+                self.noo.paint(draw, rect, model, self.context.big)
             },
         );
         self.overlay = overlay;

@@ -107,3 +107,22 @@ def test_search_reads_fragmented_response_and_keeps_token_server_side(monkeypatc
       assert json.loads(body)['results'][0]['latitude'] == 37.
       assert (await client.get('/api/navigation/search?q=Seoul')).status == 429
   asyncio.run(run())
+
+
+def test_noo_uses_live_route_status_only(monkeypatch):
+  async def run():
+    app = web.Application()
+    navigation.register(app)
+    async with TestClient(TestServer(app)) as client:
+      for active, fresh, reason, guided, expected in (
+        (False, True, 'ready', 1, None), (True, True, 'ready', 1, 'active'),
+        (True, False, 'ready', 1, 'no_map'), (True, True, 'area', 0, 'no_map'),
+        (True, True, 'route', 0, 'waiting'), (True, True, 'route', 1, 'no_map'),
+      ):
+        monkeypatch.setattr(navigation, '_noo_model_active', lambda a=active: a)
+        monkeypatch.setattr(navigation, 'preview_fresh', lambda path, f=fresh: f)
+        monkeypatch.setattr(navigation, 'preview_reason', lambda r=reason: r)
+        response = await client.get(f'/api/navigation/noo?guided={guided}')
+        assert response.headers['Cache-Control'] == 'no-store'
+        assert (await response.json()) == {'state': expected}
+  asyncio.run(run())

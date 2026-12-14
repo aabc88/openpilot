@@ -1,6 +1,7 @@
 import io
 import json
 import re
+import runpy
 import tarfile
 from pathlib import Path
 
@@ -117,3 +118,19 @@ def test_hud_and_cluster_reference_existing_assets():
   script = (runtime.ROOT / "rust/tools/android/carrot-hud/package.sh").read_text()
   for name in re.findall(r"^  (openpilot/selfdrive/\S+)$", script, re.MULTILINE):
     assert (runtime.ROOT / name).is_file(), name
+
+
+def test_rust_messaging_catalog_matches_python():
+  services = runpy.run_path(str(runtime.ROOT / "openpilot/cereal/services.py"))["SERVICE_LIST"]
+  catalog = (runtime.ROOT / "rust/crates/messaging/src/services_generated.rs").read_text()
+  rows = re.findall(r'Service \{\s+name: "(\w+)",(.*?)\n    \}', catalog, re.DOTALL)
+  assert [name for name, _ in rows] == list(services)
+  for name, row in rows:
+    service = services[name]
+    decimation = "None" if service.decimation is None else f"Some({int(service.decimation)})"
+    bounds = "None" if service.frequency_range is None else f"Some({service.frequency_range})"
+    assert f"should_log: {str(service.should_log).lower()}," in row, name
+    assert f"frequency: {service.frequency}," in row, name
+    assert f"decimation: {decimation}," in row, name
+    assert f"queue_size: {int(service.queue_size)}," in row, name
+    assert f"frequency_range: {bounds}," in row, name

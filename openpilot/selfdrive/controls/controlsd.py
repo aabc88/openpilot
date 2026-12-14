@@ -89,6 +89,7 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.desired_curvature_target = 0.0
     self.lateral_startup = LateralStartupGate()
     self.lateral_started = False
 
@@ -309,6 +310,9 @@ class Controls:
         entry_weight = weight if growing else 0.
         laneless_tau += .12 * self.narrow_curve.smoothing_weight(growing, DT_CTRL)
       new_desired_curvature = smooth_value(target_curvature, self.desired_curvature, laneless_tau)
+
+    # Rust lagd measures from the unsmoothed request. Keep the actual controller output unchanged.
+    self.desired_curvature_target = float(target_curvature if CC.latActive and not self.is_vw_meb else new_desired_curvature)
 
     # 횡가속/저크 한도는 ej 탭 파라미터에서 매 사이클 읽는다 (실시간 조절 가능).
     # 파일이 없으면 등록 기본값, 구 빌드에서는 상수 기본값으로 동작한다.
@@ -559,6 +563,7 @@ class Controls:
     cs.longitudinalPlanMonoTime = self.sm.logMonoTime['longitudinalPlan']
     cs.lateralPlanMonoTime = self.sm.logMonoTime['modelV2']
     cs.desiredCurvature = self.desired_curvature
+    cs.desiredCurvatureTarget = self.desired_curvature_target
     cs.longControlState = self.LoC.long_control_state
     cs.upAccelCmd = float(self.LoC.pid.p)
     cs.uiAccelCmd = float(self.LoC.pid.i)

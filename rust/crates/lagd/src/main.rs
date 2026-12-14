@@ -89,13 +89,14 @@ fn run() -> Result<(), Error> {
         }
         let action = loop_state::step(&mut estimator, &subscriber.state)?;
         if action.publish {
+            let packet = message::packet(&estimator, debug)?;
             let bytes = wire::encode(
-                &message::packet(&estimator, debug)?,
+                &packet,
                 openpilot_torqued::platform::timestamp()?,
                 action.valid,
             )?;
             publisher.send("liveDelay", &bytes)?;
-            if action.persist {
+            if action.persist && !matches!(packet.status, message::Status::Invalid) {
                 writer.put(bytes)?;
             }
             if let Some(count) = &mut remaining {
