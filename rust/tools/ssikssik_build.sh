@@ -6,8 +6,8 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 mode=${1:-services}
 case "$mode" in
-  services|sensors|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|sensors|all|replay|test|verify]" >&2; exit 2 ;;
+  services|sensors|sensor-compare|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|sensors|sensor-compare|all|replay|test|verify]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -84,6 +84,7 @@ case $mode in
     done
     args+=(--features openpilot-card/native,openpilot-carrot-man/native-skip-miri,openpilot-carrot-navi/native,openpilot-controlsd/native,openpilot-plannerd/native-skip-miri,openpilot-radard/native-skip-miri
            -- --include-ignored) ;;
+  sensor-compare) args=(-p openpilot-ssikssik --example ssikssik_sensors) ;;
   replay) args=(-p openpilot-driving-modeld --example desire_replay) ;;
 esac
 ssikssik_cargo() {
@@ -139,6 +140,10 @@ if [[ $mode == verify ]]; then
 fi
 ssikssik_cargo "$command" "${args[@]}"
 if [[ $mode == test ]]; then exit 0; fi
+if [[ $mode == sensor-compare ]]; then
+  echo "$dest/examples/ssikssik_sensors"
+  exit 0
+fi
 if [[ $mode == replay ]]; then
   echo "$dest/examples/desire_replay"
   exit 0

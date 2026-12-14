@@ -45,6 +45,7 @@ sha256sum -c rust/bin/ssikssik-services.sha256
 
 - `services`는 진단 서비스 3개를 빌드합니다.
 - `sensors`는 `rust/bin/sensors`에 진단 3개와 센서 8개, 자식 프로세스 실행 도구를 따로 준비합니다. 센서는 `sensord`, `qcomgpsd`, `ubloxd`, `pigeond`, `locationd`, `calibrationd`, `paramsd`, `lagd`입니다.
+- `sensor-compare`는 센서 결과 비교 도구만 빌드하고 실행 파일 경로를 출력합니다. 서비스 실행 폴더에는 복사하지 않습니다.
 - `all`은 [전체 빌드 목록](ci/runtime/build-args.json)을 컴파일합니다. 실행 폴더에 복사하는 것은 같은 진단 서비스 3개뿐입니다.
 - `test`는 진단 서비스, EV4, 젯링크와 주행 판단 관련 패키지 15개의 라이브러리 테스트를 실행합니다.
 - `verify`는 ARM64 실행 파일 89개와 매니저·제어 비교 도구를 빌드하고 서비스 실행 조건 및 라이브러리 테스트를 검사합니다. 선택된 실행 폴더는 변경하지 않습니다. eGPU 시험용 JSON 파일 12개는 [체크섬](ci/runtime/egpu-test.sha256)으로 확인합니다. 로컬 `device-inputs/usbgpu-models` 디렉터리가 없으면 고정된 원본에서 해당 파일만 받습니다. 모델 내보내기 시험을 위해 `TMPDIR`에 25 GiB보다 넉넉한 여유 공간이 필요합니다.
@@ -69,6 +70,30 @@ python3 rust/tools/ssikssik_sensor_probe.py
 ```
 
 기기 종류만 콤마 4 bt2로 가정하고 실제 파일로 검사합니다. 센서 8개의 실행 인자와 로딩을 확인합니다. 이 중 위치·지연·보정·차량 파라미터·GPS 해석기 5개를 임시 메시지 공간에서 함께 실행해 발행 채널 등록과 SIGINT·SIGTERM 종료를 확인합니다. 실제 센서나 모뎀 데이터의 정확도는 별도 검증이 필요합니다.
+
+### 센서 처리 결과 비교
+
+차량과 분리한 ARM64 Linux 개발 환경에서 실행합니다. 이 브랜치의 Python 모듈과 같은 버전으로 빌드한 cereal·msgq·params, rednose와 위치 추정 모델 `libpose.so`·`libcar.so`가 필요합니다. 비교 프로그램은 임시 폴더에서 합성 입력을 사용하고 실제 센서, 모뎀, 통신 채널을 모의 객체로 대체합니다.
+
+```bash
+binary=$(rust/tools/ssikssik_build.sh sensor-compare)
+PYTHONPATH="$PWD" python3 rust/tools/ssikssik_sensor_compare.py "$binary"
+```
+
+| 서비스 | 비교 항목 | 합성 사례 |
+| --- | --- | ---: |
+| sensord | 가속도·각속도·온도, 칩 종류, 데이터 준비 상태 | 384 |
+| qcomgpsd | 이스케이프 처리, CRC 오류, 위치 보고·무효 처리 | 71 |
+| pigeond | 체크섬, 응답 분할, 수락·거부·시간 초과 | 83 |
+| ubloxd | NAV-PVT·NAV-SAT 해석, 분할·연속·손상 패킷 | 122 |
+| locationd | 센서·카메라 융합, 시간 오류, 보조 센서·이상값 거부 | 367 |
+| paramsd | 정차·이동과 조향각 변화, 추정치와 유효 상태 | 480 |
+| calibrationd | 저속·회전·불확실한 관측, 보정 완료까지의 상태 | 750 |
+| lagd | 신호 길이, 지연 시간, 표본 누락에 따른 지연·상관·신뢰도 | 30 |
+
+출력 메시지를 발행한 시각인 `logMonoTime`만 제외합니다. 센서 시각, 필드 구성, 정수와 상태는 정확히 일치해야 합니다. 실수에는 상대·절대 허용 오차 `1e-6`을 적용하고 무한대와 NaN은 실패로 처리합니다. 자세 추정 시작 시 자이로 편향의 초기 표준편차는 Python `PoseKalman`과 동일한 세 축 각각 0.10 rad/s입니다. 원본 모델을 바꿀 때는 `rust/tools/generate_pose_model.py`로 재생성한 뒤 비교합니다.
+
+위 2,287건 외에 잡음 직후 UBX 시작 바이트 `0xB5`와 `0x62`가 서로 다른 수신 덩어리에 들어오는 경우를 따로 검사합니다. 현재 Python은 앞 바이트를 버리고 Rust는 보관합니다. Rust가 완전한 NAV-SAT 패킷을 한 번에 받았을 때와 같은 메시지를 정확히 한 번 복구해야 통과합니다. 실제 장치 초기화, 수신 품질과 실시간 처리 지연은 이 시험으로 확인할 수 없습니다.
 
 ## EV4 오프라인 비교
 

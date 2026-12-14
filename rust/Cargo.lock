@@ -3841,7 +3841,14 @@ dependencies = [
 name = "openpilot-ssikssik"
 version = "0.1.0"
 dependencies = [
+ "openpilot-calibrationd",
+ "openpilot-lagd",
+ "openpilot-locationd",
  "openpilot-params",
+ "openpilot-paramsd",
+ "openpilot-qcomgpsd",
+ "openpilot-sensord",
+ "openpilot-ublox",
  "serde_json",
  "tempfile",
 ]

@@ -223,6 +223,27 @@ impl Estimator {
 mod tests {
     use super::*;
     #[test]
+    fn startup_and_reset_use_the_ssikssik_gyro_bias_prior() {
+        let mut filter = Estimator::new(true).unwrap();
+        for _ in 0..2 {
+            // PoseKalman.initial_P sets 0.10 rad/s standard deviation on all three axes.
+            let pose = filter.pose(true, true, true).unwrap();
+            assert_eq!(&pose.std[9..12], &[0.1; 3]);
+            let input = Input::Sensor {
+                kind: Sensor::Gyroscope,
+                time: 1.,
+                secondary: false,
+                values: [0.005, 0., -0.002],
+            };
+            assert_eq!(filter.handle(1., input).unwrap(), HandleResult::Success);
+            let x = filter.pose(true, true, true).unwrap().x;
+            let expected = 0.002 / (1. + 0.1_f64.powi(2) + 0.025_f64.powi(2));
+            assert!((x[6] - expected).abs() < 1e-12);
+            filter.kf.reset_default(None).unwrap();
+        }
+    }
+
+    #[test]
     fn reject_off_clock_secondary_and_implausible_samples_before_filter_update() {
         let mut filter = Estimator::new(true).unwrap();
         let sample = |time, secondary, v| Input::Sensor {

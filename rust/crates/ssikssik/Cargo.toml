@@ -14,4 +14,11 @@ openpilot-params = { path = "../params" }
 serde_json = "1"
 
 [dev-dependencies]
+openpilot-calibrationd = { path = "../calibrationd", default-features = false }
+openpilot-lagd = { path = "../lagd" }
+openpilot-locationd = { path = "../locationd", default-features = false, features = ["solver"] }
+openpilot-paramsd = { path = "../paramsd", default-features = false, features = ["solver"] }
+openpilot-qcomgpsd = { path = "../qcomgpsd" }
+openpilot-sensord = { path = "../sensord", default-features = false }
+openpilot-ublox = { path = "../ublox", default-features = false }
 tempfile = "3"
