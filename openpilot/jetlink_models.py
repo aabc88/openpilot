@@ -4,6 +4,7 @@ from jetlink.registry.index import NetworkError, Pointer, RegistryError, VerifyE
 from jetlink.registry.lfs import lfs_download
 from jetlink.spec import N16_BYTES, N16_KR5_SHA, N16_KR8_SHA, N16_SHA, N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA
 from openpilot.jetlink_catalog import additions
+from openpilot.common import model_policy
 from openpilot.jetlink_adapter import MODEL_KEY, NEXT_MODEL_KEY, USB_KEY, park
 
 FAIRY = "be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7"
@@ -125,9 +126,7 @@ def lookup(sha):
 
 
 def selected_sha(params) -> str:
-  slot = params.get(MODEL_KEY)
-  sha = slot.get("sha256") if isinstance(slot, dict) else None
-  return sha if lookup(sha) else FAIRY
+  return model_policy.jetlink_sha(params.get(MODEL_KEY), MODELS, additions, FAIRY)
 
 
 def n16_selected(params) -> bool:
@@ -135,14 +134,12 @@ def n16_selected(params) -> bool:
 
 
 def requested_sha(params) -> str | None:
-  request = params.get(NEXT_MODEL_KEY)
-  sha = request.get("sha256") if isinstance(request, dict) else None
-  return sha if lookup(sha) else None
+  return model_policy.jetlink_sha(params.get(NEXT_MODEL_KEY), MODELS, additions)
 
 
 def choose_model(params, sha: str) -> bool:
   from openpilot.common.big_model_catalog import boot_id
-  if not lookup(sha) or not params.get_bool(USB_KEY) or not (params.get_bool("IsOffroad") or params.get_bool("IsOnroad")):
+  if not model_policy.may_schedule(bool(lookup(sha)), params, USB_KEY):
     return False
   current = selected_sha(params)
   params.put(NEXT_MODEL_KEY, {"sha256": sha, "boot": boot_id()})

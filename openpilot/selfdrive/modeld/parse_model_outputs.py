@@ -19,7 +19,28 @@ def softmax(x, axis=-1):
 
 class Parser:
   def __init__(self, ignore_missing=False):
+    from openpilot.common.model_policy import library
     self.ignore_missing = ignore_missing
+    self._native = None if ignore_missing else library()
+    self._layout = None
+    self.native_frames = 0
+
+  def parse_native(self, outs, *, multi_plan=False):
+    if self._native is None:
+      return False
+    from openpilot.selfdrive.modeld.native_outputs import OutputLayout
+    dtr6 = isinstance(self, DTR6Parser)
+    plan = 4955 if dtr6 or multi_plan else 990
+    lead = getattr(outs.get('lead'), 'size', 0)
+    if lead not in (102, 144):
+      return False
+    args = lead, plan, dtr6
+    if self._layout is None or self._layout.args != args:
+      self._layout = OutputLayout(self._native, *args)
+    if not self._layout.apply(outs):
+      return False
+    self.native_frames += 1
+    return True
 
   def check_missing(self, outs, name):
     missing = name not in outs
@@ -115,6 +136,8 @@ class Parser:
     return outs
 
   def parse_outputs(self, outs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    if self.parse_native(outs):
+      return outs
     outs = self.parse_vision_outputs(outs)
     outs = self.parse_policy_outputs(outs)
     return outs

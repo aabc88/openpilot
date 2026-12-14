@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import tempfile
 
+from openpilot.common import model_policy
+
 ROOT = Path(__file__).resolve().parents[2]
 DIRECTORY = ROOT / 'openpilot/selfdrive/modeld/model_catalog'
 DEFAULT = 'n16'
@@ -88,21 +90,28 @@ def boot_id():
 def preferences():
   value = read_json(storage() / 'selection.json')
   models = available()
-  return {'selected': value.get('selected') if isinstance(value.get('selected'), str) and value['selected'] in models else DEFAULT}
+  return {'selected': model_policy.pick(value, models, DEFAULT)}
+
+
+def _frozen(value):
+  boot = boot_id()
+  # Preserve lazy catalog access for absent, corrupt or previous-boot records.
+  options = catalog() if value.get('boot') == boot and isinstance(value.get('selected'), str) else ()
+  return model_policy.pick(value, options, boot=boot)
 
 
 def effective_id():
   value = read_json(storage() / 'boot-selection.json')
   # Missing/corrupt boot state always keeps the branch's known default. Only
   # launch, before delivery/modeld/jetlinkd, may accept the pending preference.
-  return value['selected'] if value.get('boot') == boot_id() and isinstance(value.get('selected'), str) and value['selected'] in catalog() else DEFAULT
+  return _frozen(value) or DEFAULT
 
 
 @synchronized
 def freeze_boot():
   path = storage() / 'boot-selection.json'
   value = read_json(path)
-  if value.get('boot') != boot_id() or not isinstance(value.get('selected'), str) or value['selected'] not in catalog():
+  if _frozen(value) is None:
     value = {'boot': boot_id(), 'selected': preferences()['selected']}
     atomic_json(path, value)
   return value['selected']
@@ -114,7 +123,7 @@ def selected():
 
 @synchronized
 def select(key):
-  if key not in available():
+  if model_policy.pick({'selected': key}, available()) is None:
     raise ValueError('model is not available')
   value = preferences()
   value['selected'] = key
