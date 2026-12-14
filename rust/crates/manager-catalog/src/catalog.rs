@@ -25,7 +25,7 @@ impl ImportConfig {
             mici: tici && model == "comma mici",
             original_tici: model == "comma tici",
             connect: std::env::var_os("COMMA_CONNECT_ENABLED").is_some_and(|v| v == "1"),
-            // Firmware migration remains owned by the Python launcher.
+            // Only the real manager samples migration state. Inspection stays inert.
             bt2_waiting: false,
             pc: !tici,
             tici,
@@ -98,6 +98,9 @@ impl Descriptor {
 
 fn availability(name: &str) -> RustAvailability {
     let (package, binary) = match name {
+        "ssikssik_bt2" => ("openpilot-ssikssik-services", "ssikssik-bt2"),
+        "ccnc_lane_type" => ("openpilot-ssikssik-services", "ssikssik-ccnc-lane-type"),
+        "obdd" => ("openpilot-ssikssik-services", "ssikssik-obdd"),
         "xiaoge_data" => ("openpilot-xiaoge", "openpilot-xiaoge"),
         "ssikssik_cluster" => ("openpilot-cluster", "openpilot-cluster-autorun"),
         "_pandad" => ("openpilot-pandad", "openpilot-pandad"),

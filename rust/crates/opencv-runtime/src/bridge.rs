@@ -74,6 +74,16 @@ pub(crate) mod ffi {
         type Net;
         fn set_threads(count: i32) -> Result<()>;
         fn resize(data: &[u8], layout: Layout, output: Dimensions) -> Result<Vec<u8>>;
+        fn remap_nv12(
+            data: &[u8],
+            input: Dimensions,
+            stride: usize,
+            uv_offset: usize,
+            output: Dimensions,
+            x: &[f32],
+            y: &[f32],
+        ) -> Result<Vec<u8>>;
+        fn resize_area(data: &[u8], layout: Layout, output: Dimensions) -> Result<Vec<u8>>;
         fn bgr_gray(data: &[u8], size: Dimensions) -> Result<Vec<u8>>;
         fn rgb_gray(data: &[u8], size: Dimensions) -> Result<Vec<u8>>;
         fn rgb_hsv(data: &[u8], size: Dimensions) -> Result<Vec<u8>>;

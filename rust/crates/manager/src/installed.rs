@@ -17,7 +17,8 @@ use openpilot_process_supervision::{
 };
 
 pub fn processes(installation: &Installation, factory: &Factory) -> Result<Processes, Error> {
-    let config = ImportConfig::from_environment(binding::bodyteleop_available(installation));
+    let mut config = ImportConfig::from_environment(binding::bodyteleop_available(installation));
+    config.bt2_waiting = config.mici && openpilot_ssikssik::peripherals::bt2_waiting();
     let mut entries = Vec::new();
     for descriptor in catalog(config) {
         let binding = binding::resolve(descriptor, installation);

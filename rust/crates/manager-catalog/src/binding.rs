@@ -126,7 +126,10 @@ pub fn resolve(entry: Descriptor, installation: &Installation) -> Option<Binding
         },
     };
     if let SourceProcess::Native { argv, .. } = entry.source {
-        bound.argv.extend(argv.iter().skip(1).map(OsString::from));
+        // The Python bt2 invocation is source metadata, not a native argument list.
+        if entry.name != "ssikssik_bt2" {
+            bound.argv.extend(argv.iter().skip(1).map(OsString::from));
+        }
     }
     match entry.name {
         "ssikssik_cluster" => cluster(&mut bound, installation),
@@ -142,6 +145,27 @@ pub fn resolve(entry: Descriptor, installation: &Installation) -> Option<Binding
             bound.directory("--root", installation.root.clone());
             bound.directory("--dbc", installation.binaries.join("radarcan-dbc"));
             bound.directory("--numerics", installation.binaries.join("card-numerics"));
+        }
+        "ssikssik_bt2" => {
+            bound.argv.push("--auto".into());
+            for file in [
+                "tools/agnos/c4_bluetooth/agnos-bt2.json",
+                "openpilot/system/hardware/tici/agnos-stock-20.8.json",
+            ] {
+                bound
+                    .requirements
+                    .push(Requirement::File(installation.root.join(file)));
+            }
+        }
+        "ccnc_lane_type" => {
+            let assets = installation
+                .root
+                .join("openpilot/selfdrive/ssikssik/lane_type/assets");
+            for file in ["lane_strip_v4.json", "lane_strip_v4.onnx"] {
+                bound
+                    .requirements
+                    .push(Requirement::File(assets.join(file)));
+            }
         }
         "xiaoge_data" => {
             bound.directory("--root", installation.root.clone());

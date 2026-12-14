@@ -1,0 +1,239 @@
+//! The allowlist is enforced at the dongle boundary, including web queue traffic.
+use openpilot_ssikssik_services::Result;
+use std::time::Duration;
+
+pub const CLEAR: &str = "14FFFFFF";
+pub trait Link {
+    fn drain(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn cmd(&mut self, command: &str, wait: Duration) -> Result<String>;
+}
+pub struct Elm<L> {
+    pub link: L,
+    header: Option<u16>,
+}
+pub fn allowed(ecu: u16, cmd: &str) -> bool {
+    ECUS.contains(&ecu)
+        && cmd
+            .as_bytes()
+            .iter()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())
+        && (cmd == CLEAR
+            || (cmd.starts_with("22") && cmd.len() == 6)
+            || (cmd.starts_with("19") && (4..=14).contains(&cmd.len()) && cmd.len() % 2 == 0)
+            || (cmd.starts_with("01") && cmd.len() == 4))
+}
+fn acknowledged(reply: &str, command: &str) -> bool {
+    let s = reply.trim().to_ascii_uppercase();
+    let s = s.strip_prefix(command).unwrap_or(&s).trim_start();
+    s.strip_prefix("SEARCHING...").unwrap_or(s).trim_start() == "OK"
+}
+impl<L: Link> Elm<L> {
+    pub fn init(mut link: L) -> Result<Self> {
+        let mut reply = String::new();
+        for cmd in ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATCAF1"] {
+            reply = link.cmd(cmd, Duration::from_secs(3))?;
+        }
+        if !reply.contains("OK") {
+            return Err(format!("ELM327 init: {reply}").into());
+        }
+        Ok(Self { link, header: None })
+    }
+    // Ok(None) is a policy refusal. A link error invalidates this connection.
+    pub fn request(
+        &mut self,
+        ecu: u16,
+        cmd: &str,
+        wait: u64,
+        mut parked: impl FnMut() -> bool,
+    ) -> Result<Option<String>> {
+        if !allowed(ecu, cmd) || (cmd == CLEAR && !parked()) {
+            return Ok(None);
+        }
+        if self.header != Some(ecu) {
+            self.header = None;
+            for c in [format!("ATSH{ecu:03X}"), format!("ATCRA{:03X}", ecu + 8)] {
+                let reply = self.link.cmd(&c, Duration::from_secs(2))?;
+                if !acknowledged(&reply, &c) {
+                    return Err(format!("진단 대상 설정 실패 {c} reply={reply:.80}").into());
+                }
+            }
+            self.header = Some(ecu);
+        }
+        if cmd == CLEAR {
+            // Both the header exchange and draining old notifications can block.
+            self.link.drain()?;
+            if !parked() {
+                return Ok(None);
+            }
+        }
+        let wait = Duration::from_millis(wait);
+        let mut reply = self.link.cmd(cmd, wait)?;
+        if cmd != CLEAR
+            && reply
+                .replace(' ', "")
+                .to_ascii_uppercase()
+                .contains("CANERROR")
+        {
+            reply = self.link.cmd(cmd, wait)?;
+        }
+        Ok(Some(reply))
+    }
+}
+
+pub fn parse(resp: &str, req: &str) -> std::result::Result<Vec<u8>, String> {
+    let mut fields = resp.split_ascii_whitespace().peekable();
+    let length = fields
+        .peek()
+        .filter(|s| s.len() == 3)
+        .and_then(|s| usize::from_str_radix(s, 16).ok());
+    if length.is_some() {
+        fields.next();
+    }
+    let mut body = String::new();
+    for s in fields {
+        let text = s
+            .split_once(':')
+            .filter(|(prefix, _)| prefix.bytes().all(|c| c.is_ascii_hexdigit()))
+            .map_or(s, |(_, suffix)| suffix);
+        if text.bytes().all(|c| c.is_ascii_hexdigit()) {
+            body.push_str(text);
+        }
+    }
+    let bytes = hex::decode(body).map_err(|_| "응답 길이 부족")?;
+    let mut echo = hex::decode(req).map_err(|_| "요청 형식 오류")?;
+    let sid = *echo.first().ok_or("요청 형식 오류")?;
+    echo.truncate(match sid {
+        0x22 => 3,
+        0x19 | 1 => 2,
+        0x14 => 1,
+        _ => return Err("허용되지 않는 요청".into()),
+    });
+    echo[0] += 0x40;
+    if let Some(i) = bytes.windows(echo.len()).position(|b| b == echo) {
+        let mut data = &bytes[i + echo.len()..];
+        if let Some(total) = length {
+            data = data
+                .get(..total.checked_sub(echo.len()).ok_or("응답 길이 부족")?)
+                .ok_or("응답 길이 부족")?;
+        }
+        if req == "1902FF" && (data.is_empty() || (data.len() - 1) % 4 != 0) {
+            return Err("불완전한 고장코드 목록".into());
+        }
+        return Ok(data.to_vec());
+    }
+    if let Some(neg) = bytes.windows(3).find(|b| b[..2] == [0x7f, sid]) {
+        return Err(format!("거부 {:02X}: {}", neg[2], nrc(neg[2])));
+    }
+    if bytes.is_empty() {
+        Err("응답 없음".into())
+    } else {
+        Err(format!("알 수 없는 응답: {resp:.60}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[derive(Default)]
+    struct Fake {
+        sent: Vec<String>,
+        bad: bool,
+    }
+    impl Link for Fake {
+        fn cmd(&mut self, c: &str, _: Duration) -> Result<String> {
+            self.sent.push(c.to_owned());
+            Ok(if self.bad && c.starts_with("ATCRA") {
+                "? OK".into()
+            } else if c.starts_with("AT") {
+                format!("{c} SEARCHING... OK")
+            } else {
+                "CAN ERROR".into()
+            })
+        }
+    }
+    #[test]
+    fn reject_before_headers_and_recheck_after() {
+        let mut e = Elm::init(Fake::default()).unwrap();
+        for cmd in ["2E0101", "1101", "220100\r", "190", "010c", "3101", CLEAR] {
+            assert!(e.request(0x7e4, cmd, 1, || false).unwrap().is_none());
+        }
+        assert_eq!(e.link.sent.len(), 7);
+        let mut checks = [true, false].into_iter();
+        assert!(e
+            .request(0x7e4, CLEAR, 1, || checks.next().unwrap())
+            .unwrap()
+            .is_none());
+        assert_eq!(&e.link.sent[7..], ["ATSH7E4", "ATCRA7EC"]);
+        e.request(0x7e4, CLEAR, 1, || true).unwrap();
+        assert_eq!(&e.link.sent[9..], [CLEAR]);
+        e.request(0x7e4, "220101", 1, || false).unwrap();
+        assert_eq!(&e.link.sent[10..], ["220101", "220101"]);
+        e.link.bad = true;
+        assert!(e.request(0x7a0, "22C00B", 1, || false).is_err());
+        assert_eq!(e.header, None);
+        assert_eq!(e.link.sent.last().unwrap(), "ATCRA7A8");
+    }
+    #[test]
+    fn truncated_backup_and_negative_responses() {
+        assert!(parse("5902", "1902FF").is_err());
+        assert!(parse("008 0:5902ABCD", "1902FF").is_err());
+        assert_eq!(parse("41 0C 01 02", "010C").unwrap(), [1, 2]);
+        assert!(parse("7F2278", "220101")
+            .unwrap_err()
+            .starts_with("거부 78"));
+        assert!(parse("NO DATA", "220101").is_err());
+    }
+}
+// Same ECU and watch tables as ssikssik/obd/diag.py.
+const ECUS: &[u16] = &[
+    0x7e0, 0x7e2, 0x7e3, 0x7e4, 0x7e5, 0x7e6, 0x7a0, 0x7b3, 0x7c4, 0x7c6, 0x7d0, 0x7d1, 0x7d2,
+    0x7d4, 0x730,
+];
+pub fn watched(ecu: u16) -> &'static [u16] {
+    match ecu {
+        0x7e4 => &[
+            0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x10a, 0x10b, 0x10c, 0x111,
+            0x114, 0x130, 0x131, 0x132, 0x133, 0x134, 0x135, 0x136, 0x137, 0x138, 0x1f2,
+        ],
+        0x7d0 => &[
+            0x121, 0x123, 0x125, 0x126, 0x127, 0x128, 0x129, 0x131, 0x171,
+        ],
+        0x7b3 => &[0x100, 0x101, 0x102, 0x103, 0x1a0, 0x1a1, 0x1a2, 0x1a3],
+        0x7c6 => &[0x100, 0x101, 0x102, 0x103, 0x10a, 0x110, 0x1a0],
+        0x7d1 => &[0x100, 0x104, 0x105, 0x106, 0x109],
+        0x7c4 => &[0x100, 0x101, 0x102, 0x103],
+        0x7d4 => &[0x101, 0x102, 0x112],
+        0x7d2 => &[0x149, 0x1d0],
+        0x7e6 => &[0x1a0],
+        0x7e3 => &[0xe001],
+        0x7e5 => &[0xe011],
+        0x7a0 => &[0xc00b],
+        _ => &[],
+    }
+}
+fn nrc(code: u8) -> &'static str {
+    match code {
+        0x10 => "일반 거부",
+        0x11 => "지원하지 않는 서비스",
+        0x12 => "지원하지 않는 하위 기능",
+        0x13 => "요청 길이/형식 오류",
+        0x14 => "응답이 너무 김",
+        0x21 => "바쁨 - 다시 시도",
+        0x22 => "지금 조건에서는 안 됨",
+        0x24 => "요청 순서 오류",
+        0x31 => "범위 밖 요청",
+        0x33 => "보안 접근 필요",
+        0x72 => "기록 실패",
+        0x78 => "처리 중 (응답 대기)",
+        0x7e => "이 세션에서 지원 안 함 (하위 기능)",
+        0x7f => "이 세션에서 지원 안 함",
+        0x81 => "회전수 너무 높음",
+        0x83 => "엔진/모터 작동 중",
+        0x88 => "차속 너무 높음",
+        0x8f => "브레이크 스위치 미작동",
+        0x90 => "변속 레버가 P/N 아님",
+        _ => "알 수 없음",
+    }
+}

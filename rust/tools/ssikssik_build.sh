@@ -6,8 +6,8 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 mode=${1:-services}
 case "$mode" in
-  services|pose|estimators|sensors|sensor-compare|modeld|modeld-test|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|pose|estimators|sensors|sensor-compare|modeld|modeld-test|all|replay|test|verify]" >&2; exit 2 ;;
+  services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|modeld|modeld-test|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|modeld|modeld-test|all|replay|test|verify]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -58,8 +58,15 @@ for dir in "$sdk/capnp/usr/lib/aarch64-linux-gnu" "$sdk/ffmpeg/lib" "$sdk/opencv
   RUSTFLAGS+=" -C link-arg=-Wl,-rpath-link,$dir"
 done
 bins=(openpilot-logmessaged openpilot-proclogd-runtime statsd-rs)
+peripheral_bins=(--bin ssikssik-bt2 --bin ssikssik-ccnc-lane-type --bin ssikssik-obdd)
 command=build
 case $mode in
+  peripherals)
+    args=(-p openpilot-ssikssik-services --bins --features openpilot-ssikssik-services/visionipc-ion) ;;
+  peripherals-test)
+    # Use shared memory for the simulated camera on the ARM64 build host.
+    command=test
+    args=(-p openpilot-ssikssik-services --lib --bins --tests) ;;
   modeld|modeld-test)
     args=(-p openpilot-driving-modeld -p openpilot-jetlink -p openpilot-usbgpu -p openpilot-model-runtime
           --features openpilot-driving-modeld/ssikssik,openpilot-driving-modeld/visionipc-ion,openpilot-usbgpu/native-skip-miri)
@@ -99,8 +106,8 @@ case $mode in
     [[ ${args[0]} == -p ]] ;;
   test)
     command=test
-    args=(--lib --no-fail-fast)
-    for crate in desire runtime-launcher proclogd logmessaged statsd jetlink driving-modeld card \
+    args=(--lib "${peripheral_bins[@]}" --no-fail-fast)
+    for crate in desire ssikssik-services runtime-launcher proclogd logmessaged statsd jetlink driving-modeld card \
                  selfdrived controlsd carrot-man carrot-navi plannerd radard managed-entry; do
       args+=(-p "openpilot-$crate")
     done
@@ -156,12 +163,16 @@ if [[ $mode == verify ]]; then
     "$dest/examples/ssikssik_curve" < "$SSIKSSIK_EV4_OBSERVATIONS/curve.bin"
     "$dest/examples/ssikssik_scans" < "$SSIKSSIK_EV4_OBSERVATIONS/scans.bin"
   fi
-  ssikssik_cargo test "${packages[@]}" --lib --no-fail-fast
+  ssikssik_cargo test "${packages[@]}" --lib "${peripheral_bins[@]}" --no-fail-fast
   ssikssik_cargo test "${packages[@]}" --lib curve_settings -- --ignored
   exit 0
 fi
 ssikssik_cargo "$command" "${args[@]}"
-if [[ $mode == test || $mode == modeld-test ]]; then exit 0; fi
+if [[ $mode == test || $mode == modeld-test || $mode == peripherals-test ]]; then exit 0; fi
+if [[ $mode == peripherals ]]; then
+  printf '%s\n' "$dest/ssikssik-bt2" "$dest/ssikssik-ccnc-lane-type" "$dest/ssikssik-obdd"
+  exit 0
+fi
 if [[ $mode == modeld ]]; then
   printf '%s\n' "$dest/openpilot-driving-modeld" "$dest/jetlinkd-rs" "$dest/examples/ssikssik_prediction" "$dest/offline-qcom-compile"
   exit 0
