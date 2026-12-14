@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 mod bus_lane;
 mod keep_right;
 mod lane;
+mod mainline_exit;
 mod merge;
 pub(crate) mod rear;
 pub mod route;
@@ -219,6 +220,8 @@ pub struct Policy {
     cooldown: f64,
     solid_until: [f64; 2],
     oem_until: [f64; 2],
+    echo_side: u8,
+    mainline_exit: Option<mainline_exit::MainlineExit>,
     approach: [rear::Approach; 2],
     position: lane::Position,
     keep_right: keep_right::KeepRight,
@@ -287,6 +290,51 @@ impl Road {
     }
 }
 impl Policy {
+    // Only an actual lane request can start the OEM hold. A distant
+    // "prepare" cue by itself must not mask an ordinary driver blinker.
+    pub(crate) fn update_oem_hold(&mut self, i: &Input, requested: u8) {
+        let Some(road) = &i.ev4 else { return };
+        let now = i.indicator.now;
+        for (s, until) in self.oem_until.iter_mut().enumerate() {
+            if road.oem_blind[s] && (requested == s as u8 + 1 || now < *until) {
+                *until = until.max(now + 0.3);
+            }
+        }
+    }
+
+    // The first flash after an OEM veto may be our own lamp returning on CAN.
+    // A real stalk press takes precedence even before the lamp goes dark.
+    pub(crate) fn mask_bsd_echo(
+        &mut self,
+        i: &Input,
+        driver: u8,
+        changed: bool,
+        physical: u8,
+        press: u8,
+    ) -> bool {
+        let car = &i.car;
+        if press != 0 {
+            self.last_stalk = press;
+        }
+        if driver != self.echo_side {
+            self.echo_side = 0;
+        }
+        if !matches!(driver, 1 | 2) {
+            return false;
+        }
+        let confirmed = car.can_valid
+            && (physical == driver
+                || car.blinker_lever != 0 && self.last_stalk == driver
+                || car.turn_signal_driver_valid && car.turn_signal_driver_direction == driver);
+        let s = usize::from(driver - 1);
+        if confirmed {
+            self.echo_side = 0;
+        } else if changed && i.indicator.now < self.oem_until[s].max(self.veto_until[s]) {
+            self.echo_side = driver;
+        }
+        self.echo_side != 0
+    }
+
     pub(crate) fn verify_lamp(&mut self, i: &Input, driver: u8, physical: u8, press: u8) {
         let car = &i.car;
         let lever = car.blinker_lever != 0;
@@ -579,11 +627,6 @@ impl Policy {
             "fork right" | "atc right" => 2,
             _ => 0,
         };
-        for s in 0..2 {
-            if r.oem_blind[s] && (fork == s as u8 + 1 || now < self.oem_until[s]) {
-                self.oem_until[s] = now + 0.3;
-            }
-        }
         let pre = !(i.indicator.navigation_valid && self.fork_cancel.confirm_left)
             && if cfg.separate && r.stock {
                 cfg.stock_pre_lane
@@ -950,7 +993,9 @@ impl Policy {
         let line = side.lane_line_info_raw;
         if (!matches!(line, 10 | 15 | 20 | 25 | 30 | 35) && purpose != Move::Opening)
             || (!passing
-                && ((purpose != Move::Dashed && now < self.solid_until[s])
+                && ((purpose != Move::Dashed
+                    && now < self.solid_until[s]
+                    && !(purpose == Move::Navigation && self.exit_ready(i, s)))
                     || s == 0 && line / 10 == 3))
         {
             return false;
@@ -1021,6 +1066,129 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oem_echo_requires_a_real_request_and_ends_on_dark_or_physical_input() {
+        let (mut i, _, _) = scene();
+        i.car.can_valid = true;
+        i.indicator.now = 1.;
+        let mut p = Policy::default();
+        i.ev4.as_mut().unwrap().oem_blind[1] = true;
+        p.update_oem_hold(&i, 0);
+        assert!(!p.mask_bsd_echo(&i, 2, true, 0, 0));
+        p.update_oem_hold(&i, 2);
+        assert!(!p.mask_bsd_echo(&i, 1, true, 0, 0));
+        assert!(p.mask_bsd_echo(&i, 2, true, 0, 0));
+        i.indicator.now = 1.4;
+        assert!(p.mask_bsd_echo(&i, 2, false, 0, 0));
+        assert!(!p.mask_bsd_echo(&i, 0, true, 0, 0));
+        assert!(!p.mask_bsd_echo(&i, 2, true, 0, 0));
+        p.update_oem_hold(&i, 2);
+        assert!(p.mask_bsd_echo(&i, 2, true, 0, 0));
+        assert!(!p.mask_bsd_echo(&i, 2, false, 2, 2));
+        i.car.turn_signal_driver_valid = true;
+        i.car.turn_signal_driver_direction = 2;
+        assert!(!p.mask_bsd_echo(&i, 2, true, 0, 0));
+    }
+
+    #[test]
+    fn receding_evidence_is_not_a_blanket_bsd_release() {
+        let (mut i, _, sides) = scene();
+        let mut p = Policy::default();
+        let r = i.ev4.as_mut().unwrap();
+        r.oem_blind[0] = true;
+        assert!(p.lane_risk(&i, &sides[0], 1));
+        p.receding = true;
+        assert!(!p.lane_risk(&i, &sides[0], 1));
+        assert!(!p.atc_clear(&i, &sides[0], 1, false));
+        i.ev4.as_mut().unwrap().vision_blind[0] = true;
+        assert!(p.lane_risk(&i, &sides[0], 1));
+        i.ev4.as_mut().unwrap().rear_block[1] = true;
+        assert!(p.lane_risk(&i, &sides[1], 2));
+    }
+
+    fn exit_observation(
+        p: &mut Policy,
+        i: &mut Input,
+        side: &mut SideState,
+        ms: u64,
+        expanded: bool,
+    ) {
+        let r = i.ev4.as_mut().unwrap();
+        r.mainline = true;
+        r.controlled = true;
+        r.stock = true;
+        r.lane = 3;
+        r.count = if expanded { 4 } else { 3 };
+        i.indicator.now = ms as f64 * 0.001 + 0.01;
+        i.car.lane_line_info_mono_time = ms * 1_000_000;
+        i.car.can_valid = true;
+        i.lateral_active = true;
+        i.navigation.atc_type = "fork right".into();
+        i.navigation.x_dist_to_turn = 80.;
+        i.navigation.x_turn_info = 4;
+        side.update_line(if expanded { 15 } else { 11 });
+        p.dashed_frames[1] = if expanded { 6 } else { 0 };
+        p.solid_until[1] = 2.2;
+        p.observe_exit(i, Some(side), 2, true);
+    }
+
+    #[test]
+    fn mainline_exit_requires_fresh_dashes_and_preserves_obstacle_checks() {
+        let (mut i, _, mut sides) = scene();
+        let mut p = Policy::default();
+        for t in [1000, 1100, 1200, 1250] {
+            exit_observation(&mut p, &mut i, &mut sides[1], t, false);
+        }
+        for t in [1300, 1350, 1400, 1450, 1450, 1450] {
+            exit_observation(&mut p, &mut i, &mut sides[1], t, true);
+            assert!(!p.atc_clear(&i, &sides[1], 2, false));
+        }
+        exit_observation(&mut p, &mut i, &mut sides[1], 1510, true);
+        assert!(p.atc_clear(&i, &sides[1], 2, false));
+        i.ev4.as_mut().unwrap().oem_blind[1] = true;
+        assert!(!p.atc_clear(&i, &sides[1], 2, false));
+        i.ev4.as_mut().unwrap().oem_blind[1] = false;
+        i.ev4.as_mut().unwrap().rear_block[1] = true;
+        assert!(!p.atc_clear(&i, &sides[1], 2, false));
+        i.ev4.as_mut().unwrap().rear_block[1] = false;
+        exit_observation(&mut p, &mut i, &mut sides[1], 1710, true);
+        assert!(!p.atc_clear(&i, &sides[1], 2, false));
+    }
+
+    #[test]
+    fn no_exit_credit_across_lost_cue_and_conflicting_junction() {
+        for reason in ["wrong_side", "lost", "stale", "countersteer", "hold"] {
+            let (mut i, _, mut sides) = scene();
+            let mut p = Policy::default();
+            for t in [1000, 1100, 1200, 1250] {
+                exit_observation(&mut p, &mut i, &mut sides[1], t, false);
+            }
+            for t in [1300, 1350, 1400, 1450] {
+                exit_observation(&mut p, &mut i, &mut sides[1], t, true);
+            }
+            match reason {
+                "wrong_side" => {
+                    let r = i.ev4.as_mut().unwrap();
+                    r.is_exit = true;
+                    r.junction_side = 1;
+                    r.junction_distance = 80.;
+                }
+                "lost" => i.indicator.navigation_valid = false,
+                "stale" => i.indicator.now += 0.3,
+                "countersteer" => {
+                    i.car.steering_pressed = true;
+                    i.car.steering_torque = 1.;
+                }
+                _ => (),
+            }
+            p.observe_exit(&i, Some(&sides[1]), 2, reason != "hold");
+            i.indicator.navigation_valid = true;
+            i.car.steering_pressed = false;
+            exit_observation(&mut p, &mut i, &mut sides[1], 1510, true);
+            assert!(!p.atc_clear(&i, &sides[1], 2, false), "{reason}");
+        }
+    }
 
     #[test]
     fn ev4_cutoff_cannot_be_disabled_and_rechecks_pending_passes() {

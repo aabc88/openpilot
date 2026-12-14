@@ -199,7 +199,9 @@ pub(super) fn road(
             c.get_right_rear_lat_dist().into(),
         ],
         rear_available: c.get_tbt_rear_inputs_available(),
-        rear_block: [c.get_left_blindspot_oem(), c.get_tbt_right_rear_blocked()],
+        // The schema has only tbtRightRearBlocked. Left OEM BSD is
+        // already in oem_blind, not a second independent TBT warning.
+        rear_block: [false, c.get_tbt_right_rear_blocked()],
         rear: [
             c.get_left_rear_long_dist().into(),
             c.get_right_rear_long_dist().into(),

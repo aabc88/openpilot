@@ -1143,6 +1143,19 @@ impl DesireHelper {
         };
         let lever = car.blinker_lever;
         if self.ev4_enabled
+            && self.ev4.mask_bsd_echo(
+                input,
+                driver,
+                driver_changed,
+                physical_stalk_press,
+                stalk_press,
+            )
+        {
+            driver = 0;
+            driver_enabled = false;
+            driver_changed = false;
+        }
+        if self.ev4_enabled
             && self.ev4.fork_cancel.mask_lamp(
                 input,
                 driver,
@@ -1364,6 +1377,17 @@ impl DesireHelper {
         // 요구했다. ATC 차선 변경은 좌우·연속 모두 운전자 깜박이와 같은 안전 조건
         // (차선 형상, 옆 차, 사각지대, 대기 시간)만 보고 스스로 시작한다.
         let atc_only = atc_requested && !driver_enabled;
+        if self.ev4_enabled {
+            let nav_request = self.carrot_lane_change_count == 0
+                && atc_enabled
+                && (atc == self.ev4.prepare_direction
+                    || matches!(
+                        self.atc_type.as_str(),
+                        "fork left" | "fork right" | "atc left" | "atc right"
+                    ));
+            self.ev4
+                .update_oem_hold(input, if nav_request { atc } else { 0 });
+        }
         // Turn pocket: navigation asks for the lane toward a turn ("atc left/
         // right", never a fork or a driver's lever). A pocket behind centre-line
         // bollards only opens just before the junction, usually while the car
@@ -1413,6 +1437,18 @@ impl DesireHelper {
             && !driver_enabled
             && self.carrot_lane_change_count == 0
             && self.ev4.hold_route_lane(input, self.lane_change_state);
+        if self.ev4_enabled {
+            let tracking = atc_only
+                && !self.next_lane_change
+                && self.lane_change_state == State::PreLaneChange
+                && self.desire_disable_count == 0;
+            self.ev4.observe_exit(
+                input,
+                side.filter(|_| tracking),
+                blinker,
+                !hold_route_lane && self.lane_change_delay == 0.,
+            );
+        }
         let atc_auto = if self.ev4_enabled {
             (atc_only || freeway_pre)
                 && !hold_route_lane
@@ -1642,7 +1678,9 @@ impl DesireHelper {
                                 self.ev4.preparing(input, blinker);
                             }
                             self.lane_change_state = State::PreLaneChange;
-                            self.lane_change_direction = blinker;
+                            if !self.ev4_enabled {
+                                self.lane_change_direction = blinker;
+                            }
                             self.lane_change_ll_prob = 1.0;
                             self.lane_change_delay = self.config.delay_tenths * 0.1;
                             self.auto_lane_change_enable = last_lane(side) || stock_last_lane;
@@ -1960,7 +1998,9 @@ impl DesireHelper {
                             self.lane_change_direction = 0;
                             if enabled {
                                 self.lane_change_state = State::PreLaneChange;
-                                self.lane_change_direction = blinker;
+                                if !self.ev4_enabled {
+                                    self.lane_change_direction = blinker;
+                                }
                                 self.next_lane_change =
                                     !(driver_enabled && self.queued_lane_change == blinker);
                                 self.atc_repeat_crossed = self.crossing.since >= 0.0;
@@ -1987,14 +2027,12 @@ impl DesireHelper {
         self.left.commit_last();
         self.right.commit_last();
         self.prev_desire_enabled = enabled;
-        let cancel_direction = if self.ev4_enabled && matches!(self.lane_change_direction, 1 | 2) {
-            self.lane_change_direction
-        } else {
-            blinker
-        };
+        // A retained EV4 direction must never hide an opposing push against
+        // the current blinker. Python checks both sources independently.
+        let indicates = |d| blinker == d || (self.ev4_enabled && self.lane_change_direction == d);
         let against = car.steering_pressed
-            && ((car.steering_torque < 0.0 && cancel_direction == 1)
-                || (car.steering_torque > 0.0 && cancel_direction == 2));
+            && ((car.steering_torque < 0.0 && indicates(1))
+                || (car.steering_torque > 0.0 && indicates(2)));
         // An ATC fork change ends only on a held push (carrot-man fork_cancel.rs uses
         // the same 0.5 s): a one-frame touch on the wheel at the start of the change
         // dropped the 문막 exit (00000d0e 75:09, closed-loop lane sim). A driver's own
@@ -2052,7 +2090,9 @@ impl DesireHelper {
         } else {
             self.clear_turn_hold();
         }
-        if self.lane_change_state == State::Off && self.turn_direction == 0 {
+        // The EV4 Python helper retains the last turn direction while idle.
+        // A direction alone is neither a request nor an active maneuver.
+        if !self.ev4_enabled && self.lane_change_state == State::Off && self.turn_direction == 0 {
             self.lane_change_direction = 0;
         }
         self.lever_turn = lever_decided_turn && self.turn_direction != 0;
@@ -3537,6 +3577,28 @@ mod pocket_tests {
             helper.desire_disable_count = 0;
             step(&mut helper, &turning(20., "none", -0.3, -60.));
             assert_eq!(helper.desire, 0, "{reason}");
+        }
+    }
+
+    #[test]
+    fn ev4_waits_one_frame_for_direction_and_never_requests_an_idle_turn() {
+        for side in [1, 2] {
+            let mut helper = DesireHelper::new(false, None).with_ev4(true);
+            let mut frame = middle_lane(60., "none");
+            frame.ev4 = Some(Default::default());
+            run(&mut helper, &frame, 10);
+            frame.car.left_blinker = side == 1;
+            frame.car.right_blinker = side == 2;
+            step(&mut helper, &frame);
+            assert_eq!(helper.lane_change_state, State::PreLaneChange);
+            assert_eq!(helper.lane_change_direction, 0);
+            assert_eq!(helper.desire, 0);
+            step(&mut helper, &frame);
+            assert_eq!(helper.lane_change_direction, side);
+            frame.lateral_active = false;
+            step(&mut helper, &frame);
+            assert_eq!(helper.lane_change_direction, 0);
+            assert_eq!(helper.desire, 0);
         }
     }
 

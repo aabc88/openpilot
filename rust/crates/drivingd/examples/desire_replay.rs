@@ -17,8 +17,10 @@
 //! to check an on-ramp merge against a recorded one.
 //! REPLAY_FORK_CANCEL=1 drops the recorded " canceled" from atcType and
 //! applies carrot-man's current fork cancel (`serv/fork_cancel.rs`) instead.
+//! REPLAY_RECORDED_LAMPS=1 leaves both recorded lamp inputs intact, as in
+//! drivingd, instead of suppressing a lamp for 1 s after a recorded command.
 //! REPLAY_DUMP=PATH also writes each frame's desire input as one JSON line
-//! (`{"t": seconds, "input": Input}`, recorded comma lamp already dropped)
+//! (`{"t": seconds, "input": Input}`, lamp handling as selected above)
 //! for the closed-loop lane simulator (`examples/desire_step.rs`).
 use capnp::message::ReaderOptions;
 use openpilot_cereal::log_capnp::event;
@@ -87,6 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None::<Owned>,
     );
     let mut own_until = [0u64; 2];
+    let recorded_lamps = env::var("REPLAY_RECORDED_LAMPS").is_ok_and(|v| v == "1");
     let refork = env::var("REPLAY_FORK_CANCEL").is_ok_and(|v| v == "1");
     let merges: Vec<(f64, f64, bool)> = env::var("REPLAY_MERGE")
         .unwrap_or_default()
@@ -218,8 +221,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let (own_left, own_right) = (now <= own_until[0], now <= own_until[1]);
                     let driver_lamp = (input.car.left_blinker && !own_left)
                         || (input.car.right_blinker && !own_right);
-                    input.car.left_blinker &= !own_left;
-                    input.car.right_blinker &= !own_right;
+                    if !recorded_lamps {
+                        input.car.left_blinker &= !own_left;
+                        input.car.right_blinker &= !own_right;
+                    }
                     if let Some(dump) = dump.as_mut() {
                         writeln!(
                             dump,
