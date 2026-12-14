@@ -90,9 +90,10 @@ pub fn desire_config(params: &Params, ev4: bool) -> Result<Config, Error> {
                         && !params.get_bool("CanfdBlinkerControl")?,
                 ),
                 pre_lane: params.get_bool("AtcPreLaneChange")?,
-                separate: params.get_bool("VehicleNaviAtcSeparateSettings")?,
+                // Python shares AtcPreLaneChange across navigation sources.
+                separate: false,
                 keep_right_time: integer(params, "KeepRightLaneTime")?.clamp(0, 120),
-                stock_pre_lane: params.get_bool("VehicleNaviAtcPreLaneChange")?,
+                stock_pre_lane: false,
                 return_after_pass: params.get_bool("AutoOvertakeReturnEnabled")?,
                 pass: params.get_bool("AutoOvertakeEnabled")?,
                 min_speed: integer(params, "AutoOvertakeMinSpeed")?.clamp(40, 110),
@@ -121,4 +122,36 @@ pub fn desire_config(params: &Params, ev4: bool) -> Result<Config, Error> {
             .get("LaneChangeLeverWait")?
             .is_some_and(|value| value == b"1"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ev4_model_startup_and_reload_use_the_shared_atc_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let params = Params::open(tmp.path(), "ev4-camera").unwrap();
+        use_wide(&params).unwrap();
+        settings(&params).unwrap();
+        desire_config(&params, false).unwrap();
+        assert!(!desire_config(&params, true).unwrap().ev4.pre_lane);
+
+        // A stale key left over from an old installation must not select a
+        // different policy when stock navigation becomes the active source.
+        for key in [
+            "VehicleNaviAtcSeparateSettings",
+            "VehicleNaviAtcPreLaneChange",
+        ] {
+            std::fs::write(params.directory().join(key), b"1").unwrap();
+        }
+        for enabled in [true, false] {
+            params
+                .put("AtcPreLaneChange", if enabled { b"1" } else { b"0" })
+                .unwrap();
+            let cfg = desire_config(&params, true).unwrap();
+            assert_eq!(cfg.ev4.pre_lane, enabled);
+            assert!(!cfg.ev4.separate);
+        }
+    }
 }
