@@ -8,8 +8,8 @@ mode=${1:-services}
 case "$mode" in
   runtime)
     [[ $# == 2 && ( $2 == cd210 || $2 == cheddar || $2 == dtr6 || $2 == springbock ) ]] || { echo "usage: $0 runtime cd210|cheddar|dtr6|springbock" >&2; exit 2; } ;;
-  services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock]" >&2; exit 2 ;;
+  services|support|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|support|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -80,6 +80,14 @@ case $mode in
       command=test
       args+=(-p openpilot-modeld -p openpilot-desire -p openpilot-ssikssik --lib --no-fail-fast)
     fi ;;
+  support)
+    bins=(journald-rs openpilot-feedbackd openpilot-micd openpilot-timed openpilot-deleter
+          openpilot-cweb-push openpilot-tombstoned openpilot-pigeond openpilot-process-child)
+    args=()
+    for crate in journald feedbackd micd timed deleter cweb-push tombstoned ublox process-supervision; do
+      args+=(-p "openpilot-$crate")
+    done
+    for bin in "${bins[@]}"; do args+=(--bin "$bin"); done ;;
   services)
     args=(-p openpilot-proclogd -p openpilot-logmessaged -p openpilot-statsd)
     for bin in "${bins[@]}"; do args+=(--bin "$bin"); done ;;
@@ -199,7 +207,7 @@ if [[ $mode == replay ]]; then
 fi
 # The extended opt-in bundle lives separately; no mode overwrites another.
 directory=rust/bin
-if [[ $mode == sensors || $mode == estimators || $mode == pose ]]; then directory=rust/bin/$mode; fi
+if [[ $mode == support || $mode == sensors || $mode == estimators || $mode == pose ]]; then directory=rust/bin/$mode; fi
 mkdir -p "$directory"
 rm -f "$directory/ssikssik-services.sha256"
 for bin in "${bins[@]}"; do

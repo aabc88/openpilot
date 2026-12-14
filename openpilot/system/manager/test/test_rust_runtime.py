@@ -162,6 +162,48 @@ class TestRustDiagnostics(unittest.TestCase):
       (self.root / child).unlink()
       self.assertEqual(runtime.runtime_binaries(self.root), {})
 
+  def test_support_requires_verified_base_decoder_and_exact_bundle(self):
+    paths, child = self.build_profile("estimators", runtime.ESTIMATORS)
+    decoder = "rust/bin/estimators/openpilot-ubloxd"
+    directory = self.root / "rust/bin/support"
+    directory.mkdir()
+    extra = {k: f"rust/bin/support/{v}" for k, v in runtime.SUPPORT.items()}
+    self.assertEqual(set(extra), {"journald", "feedbackd", "micd", "timed", "deleter", "cweb_push", "tombstoned", "pigeond"})
+    support_child = f"rust/bin/support/{runtime.CHILD}"
+    for path in (*extra.values(), support_child, decoder):
+      (self.root / path).write_bytes(self.exe.read_bytes())
+      (self.root / path).chmod(0o755)
+    manifest = directory / "ssikssik-services.sha256"
+    schema = "\n".join(f"{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}" for name in runtime.SCHEMAS)
+    digest = hashlib.sha256(self.exe.read_bytes()).hexdigest()
+    record = "".join(f"{digest}  {name}\n" for name in (*extra.values(), support_child)) + schema + "\n"
+    manifest.write_text(record)
+    base = paths | {"ubloxd": decoder}
+    with (patch.object(runtime, "UBLOX_DECODER_SHA256", digest),
+          patch.object(runtime, "UBLOX_SCHEMA_HASHES", {hashlib.sha256(schema.encode()).hexdigest()})):
+      self.assertEqual(runtime.runtime_binaries(self.root), base)
+      with patch.object(runtime, "SUPPORT_MANIFEST_SHA256", hashlib.sha256(record.encode()).hexdigest()):
+        self.assertEqual(runtime.runtime_binaries(self.root), base | extra)
+        self.assertEqual(runtime.runtime_command("pigeond", extra["pigeond"]), [extra["pigeond"], "--launcher", support_child])
+        self.assertEqual(runtime.runtime_command("deleter", extra["deleter"]), [extra["deleter"], "--whole-segments"])
+        with patch.object(runtime, "c4_variant", return_value="20.8"):
+          self.assertEqual(runtime.runtime_binaries(self.root), paths)
+        (self.root / decoder).chmod(0o644)
+        self.assertEqual(runtime.runtime_binaries(self.root), paths)
+        (self.root / decoder).chmod(0o755)
+        manifest.write_text(record + "extra\n")
+        self.assertEqual(runtime.runtime_binaries(self.root), base)
+        manifest.write_text(record)
+        binary = self.root / extra["timed"]
+        binary.write_bytes(b"changed")
+        self.assertEqual(runtime.runtime_binaries(self.root), base)
+        binary.unlink()
+        self.assertEqual(runtime.runtime_binaries(self.root), base)
+        binary.symlink_to(self.exe)
+        self.assertEqual(runtime.runtime_binaries(self.root), base)
+        (self.root / child).unlink()
+        self.assertEqual(runtime.runtime_binaries(self.root), {})
+
   def test_extended_profile_is_separate_and_atomic(self):
     paths, child = self.build_profile("sensors", runtime.SENSORS)
     self.assertEqual(set(paths) - set(self.paths), {"sensord", "locationd", "calibrationd", "paramsd", "lagd",

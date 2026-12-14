@@ -73,13 +73,21 @@ pub struct Cycle {
 
 pub struct Deleter {
     root: PathBuf,
+    whole_segments: bool,
 }
 
 impl Deleter {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
+            whole_segments: false,
         }
+    }
+
+    /// Match the Python manager's retention policy, including camera files.
+    pub fn whole_segments(mut self) -> Self {
+        self.whole_segments = true;
+        self
     }
 
     fn directories(&self) -> Vec<OsString> {
@@ -90,7 +98,7 @@ impl Deleter {
             let mut names = Vec::new();
             for entry in fs::read_dir(&self.root)? {
                 let entry = entry?;
-                if entry.path().is_dir() {
+                if entry.file_type()?.is_dir() {
                     names.push(entry.file_name());
                 }
             }
@@ -144,11 +152,13 @@ impl Deleter {
         let preserved = self.preserved_from(&directories)?;
         directories
             .sort_by_key(|name| (name == "boot" || name == "crash", preserved.contains(name)));
-        if let Some(directory) = self.drop_oldest_video(&directories, &preserved) {
-            return Ok(Cycle {
-                deleted: Some(directory),
-                wait: Duration::from_millis(100),
-            });
+        if !self.whole_segments {
+            if let Some(directory) = self.drop_oldest_video(&directories, &preserved) {
+                return Ok(Cycle {
+                    deleted: Some(directory),
+                    wait: Duration::from_millis(100),
+                });
+            }
         }
         let mut deleted = None;
         for directory in directories {
@@ -262,6 +272,28 @@ mod tests {
     }
 
     const PRESSURE: (u128, f64) = (MIN_BYTES - 1, 50.0);
+
+    #[test]
+    fn python_policy_keeps_locked_segments_and_removes_one_complete_segment() {
+        let root = tempfile::tempdir().unwrap();
+        segment(root.path(), "00000001--a--0", &[("rlog.lock", 1)]);
+        for name in ["00000001--a--1", "00000001--a--2", "boot", "crash"] {
+            segment(root.path(), name, &[("fcamera.hevc", 10), ("rlog.zst", 1)]);
+        }
+        let mut deleter = Deleter::new(root.path()).whole_segments();
+        assert!(deleter
+            .cycle(MIN_BYTES, MIN_PERCENT)
+            .unwrap()
+            .deleted
+            .is_none());
+        let cycle = deleter.cycle(MIN_BYTES, MIN_PERCENT - 0.1).unwrap();
+        assert_eq!(cycle.deleted.as_deref(), Some("00000001--a--1".as_ref()));
+        assert!(!root.path().join("00000001--a--1").exists());
+        assert_eq!(names(root.path(), "00000001--a--0"), ["rlog.lock"]);
+        for name in ["00000001--a--2", "boot", "crash"] {
+            assert_eq!(names(root.path(), name).len(), 2);
+        }
+    }
 
     #[test]
     fn plenty_of_space_deletes_nothing() {

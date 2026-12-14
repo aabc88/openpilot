@@ -1,4 +1,4 @@
-"""Opt-in C4 diagnostics, pose, estimator, and bench bundles. No control or model processes."""
+"""Opt-in C4 diagnostics, pose, estimator, support and bench bundles. No control or model processes."""
 import hashlib
 import os
 import platform
@@ -28,8 +28,20 @@ SENSORS = {
   "ubloxd": "openpilot-ubloxd",
   "pigeond": "openpilot-pigeond",
 }
+SUPPORT = {
+  "journald": "journald-rs",
+  "feedbackd": "openpilot-feedbackd",
+  "micd": "openpilot-micd",
+  "timed": "openpilot-timed",
+  "deleter": "openpilot-deleter",
+  "cweb_push": "openpilot-cweb-push",
+  "tombstoned": "openpilot-tombstoned",
+  "pigeond": "openpilot-pigeond",
+}
+# Only accept an independently tested set with the pinned decoder and matching schema.
+SUPPORT_MANIFEST_SHA256 = "e5cfcb6bd1947f275691146a05cdc78e14c5e717d41b76ae0dd5fe98827c2964"
 PROFILES = {"1": {}, "pose": POSE, "estimators": ESTIMATORS, "sensors": SENSORS}
-# Optional decoder only. The existing receiver still owns the serial port and GPS power.
+# The decoder alone does not take ownership of the GPS receiver.
 UBLOX_DECODER_SHA256 = "5a01f62607b3b86db1805045f9cfbbc82e0301ea3057c06bb77bf9091898f24c"
 UBLOX_SCHEMA_HASHES = frozenset({
   "b2e4114dd81aeab76db5c136b0944730abca831b0cd2828498dac6a5874875f3",
@@ -50,6 +62,47 @@ def _verified_decoder(path: Path) -> bool:
     return False
 
 
+def _verified_bundle(root: Path, relative_dir: str, services: dict[str, str],
+                     pin: str | None = None) -> tuple[dict[str, str], str] | None:
+  directory = root / relative_dir
+  manifest = directory / "ssikssik-services.sha256"
+  commands = {name: f"{relative_dir}/{binary}" for name, binary in services.items()}
+  executables = list(commands.values())
+  if "sensord" in services or "pigeond" in services:
+    executables.append(f"{relative_dir}/{CHILD}")
+  try:
+    # statsd needs build metadata even if its socket is already bound.
+    if not (root / "build.json").is_file() and not (root / ".git").exists():
+      return None
+    if any(p.is_symlink() for p in (root / "rust", root / "rust/bin", directory, manifest)) or not manifest.is_file():
+      return None
+    if manifest.stat().st_size > 2048:
+      return None
+    data = manifest.read_bytes()
+    if pin is not None and hashlib.sha256(data).hexdigest() != pin:
+      return None
+    expected = data.decode("ascii").splitlines()
+    actual = []
+    for relative in (*executables, *SCHEMAS):
+      path = root / relative
+      if not path.is_file() or path.is_symlink():
+        return None
+      with path.open("rb") as stream:
+        if relative in executables:
+          header = stream.read(20)
+          if not os.access(path, os.X_OK) or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
+            return None
+          stream.seek(0)
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+      actual.append(f"{digest}  {relative}")
+    if actual != expected:
+      return None
+    schema = "\n".join(actual[-len(SCHEMAS):]).encode()
+    return commands, hashlib.sha256(schema).hexdigest()
+  except (OSError, UnicodeError):
+    return None
+
+
 def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
   """Resolve the entire set once at manager startup. Never follow paths from the manifest."""
   mode = os.getenv("SSIKSSIK_RUST", "")
@@ -60,48 +113,24 @@ def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
     return {}
 
   relative_dir = "rust/bin" if mode == "1" else f"rust/bin/{mode}"
-  directory = root / relative_dir
-  manifest = directory / "ssikssik-services.sha256"
   services = SERVICES | PROFILES[mode]
-  commands = {name: f"{relative_dir}/{binary}" for name, binary in services.items()}
-  executables = list(commands.values())
-  if "sensord" in services:
-    executables.append(f"{relative_dir}/{CHILD}")
-  try:
-    # statsd needs build metadata even if its socket is already bound.
-    if not (root / "build.json").is_file() and not (root / ".git").exists():
-      return {}
-    if any(p.is_symlink() for p in (root / "rust", root / "rust/bin", directory, manifest)) or not manifest.is_file():
-      return {}
-    if manifest.stat().st_size > 2048:
-      return {}
-    expected = manifest.read_text(encoding="ascii").splitlines()
-    actual = []
-    for relative in (*executables, *SCHEMAS):
-      path = root / relative
-      if not path.is_file() or path.is_symlink():
-        return {}
-      with path.open("rb") as stream:
-        if relative in executables:
-          header = stream.read(20)
-          if not os.access(path, os.X_OK) or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
-            return {}
-          stream.seek(0)
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-      actual.append(f"{digest}  {relative}")
-    if actual != expected:
-      return {}
-    if mode == "estimators" and variant == "20.8-ssikssik-bt2":
-      decoder = f"{relative_dir}/openpilot-ubloxd"
-      schema = "\n".join(actual[-len(SCHEMAS):]).encode()
-      if hashlib.sha256(schema).hexdigest() in UBLOX_SCHEMA_HASHES and _verified_decoder(root / decoder):
-        commands["ubloxd"] = decoder
-    return commands
-  except (OSError, UnicodeError):
+  base = _verified_bundle(root, relative_dir, services)
+  if base is None:
     return {}
+  commands, schema = base
+  if mode == "estimators" and variant == "20.8-ssikssik-bt2" and schema in UBLOX_SCHEMA_HASHES:
+    decoder = f"{relative_dir}/openpilot-ubloxd"
+    if _verified_decoder(root / decoder):
+      commands["ubloxd"] = decoder
+      support = _verified_bundle(root, "rust/bin/support", SUPPORT, SUPPORT_MANIFEST_SHA256)
+      if support is not None and support[1] == schema:
+        commands.update(support[0])
+  return commands
 
 
 def runtime_command(name: str, binary: str) -> list[str]:
+  if name == "deleter":
+    return [binary, "--whole-segments"]
   if name in ("sensord", "pigeond"):
     return [binary, "--launcher", str(Path(binary).with_name(CHILD))]
   return [binary]
