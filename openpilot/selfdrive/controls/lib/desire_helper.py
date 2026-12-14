@@ -29,6 +29,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SIDE_REAR_FAR_MIN_DIST, SideState
 from openpilot.selfdrive.controls.lib.desire_lib.lane_estimator import (
+  ATC_PRE_LANE_MAX_DIST_M, freeway_prep_distance,
   HybridLaneEstimator, LanePositionEstimate, atc_lane_change_unneeded, ev4_late_atc_move, stock_fork_matches,
 )
 from openpilot.selfdrive.controls.lib.desire_lib.bus_lane import (
@@ -66,9 +67,6 @@ EARLIER_EXIT_MIN_GAP_M = 100.0
 EARLIER_EXIT_MARGIN_M = 30.0
 EARLIER_EXIT_TAPER_SEARCH_M = 450.0
 
-ATC_PRE_LANE_MAX_DIST_M = 2000.0
-ATC_PRE_LANE_EXTRA_LANE_DIST_M = 500.0
-ATC_PRE_LANE_MAX_SCALED_DIST_M = 3500.0
 CITY_PRE_LANE_MIN_DIST_M = 40.0
 CITY_PRE_LANE_MAX_DIST_M = 500.0
 ATC_LANE_CHANGE_TYPES = ("fork left", "fork right", "atc left", "atc right")
@@ -128,6 +126,7 @@ AUTO_OVERTAKE_FAST_MIN_LEAD_SPEED_KPH = 30.0
 AUTO_OVERTAKE_FAST_MIN_LEAD_ACCEL_MPS2 = -1.5
 AUTO_OVERTAKE_BLUE_LANE_HOLD_S = 10.0
 EV4_PASS_HEADWAY_S = 2.5
+EV4_PASS_MAX_DROP_PCT = 40
 EV4_PASS_LOOKAHEAD_S = 8.0
 EV4_PASS_LEFT_GAP_S = 1.7
 EV4_PASS_SPEED_TOLERANCE_MS = 0.5
@@ -676,12 +675,29 @@ class DesireHelper:
     return (math.isfinite(relative) and relative <= EV4_PASS_SPEED_TOLERANCE_MS and
             0. < distance <= gap + max(0., -relative) * EV4_PASS_LOOKAHEAD_S)
 
-  def _ev4_queued_pass_valid(self, radar, v_ego):
+  @staticmethod
+  def _pass_cruise_ms(cs):
+    # card publishes km/h (255 means unset), stock cruise publishes m/s.
+    kph = getattr(cs, "vCruise", 0.0)
+    return kph * CV.KPH_TO_MS if 0.0 < kph <= 250.0 else cs.cruiseState.speed
+
+  def _too_slow_to_pass(self, v_ego, cruise_ms):
+    drop = int(getattr(self, "autoOvertakeMaxDropPct", 0))
+    if self.ev4_lane_checks:
+      # Keep stricter user limits. A stored 0 disables only the optional cutoff.
+      drop = min(drop, EV4_PASS_MAX_DROP_PCT) if drop > 0 else EV4_PASS_MAX_DROP_PCT
+      if not (math.isfinite(cruise_ms) and cruise_ms > 0. and math.isfinite(v_ego)):
+        return True
+    return drop > 0 and v_ego <= cruise_ms * (1.0 - drop * 0.01) + 1e-6
+
+  def _ev4_queued_pass_valid(self, radar, cs):
+    if self._too_slow_to_pass(cs.vEgo, self._pass_cruise_ms(cs)):
+      return False
     lead = getattr(radar, "leadOne", None)
     if self.auto_overtake_fast_triggered and not (getattr(lead, "radar", False) and
                                                   getattr(lead, "radarTrackId", -1) == self.auto_overtake_fast_track_id):
       return False
-    return self._ev4_pass_in_range(lead, v_ego)
+    return self._ev4_pass_in_range(lead, cs.vEgo)
 
   def _ev4_return_would_catch_up(self, distance, relative, v_ego, obj=None):
     # A return needs more room than a pass so the same traffic cannot immediately
@@ -1285,9 +1301,7 @@ class DesireHelper:
     if self.auto_overtake_cooldown > 0.0 or self.auto_overtake_in_progress or self.auto_overtake_return_in_progress:
       return
 
-    # card publishes vCruise in km/h (255 means unset); stock cruise speed is already in m/s.
-    v_cruise_kph = getattr(carstate, "vCruise", 0.0)
-    v_cruise_ms = v_cruise_kph * CV.KPH_TO_MS if 0.0 < v_cruise_kph <= 250.0 else carstate.cruiseState.speed
+    v_cruise_ms = self._pass_cruise_ms(carstate)
     # Keep configured cruise eligibility, but account for active speed caps when judging a slow lead.
     pass_speed = min(v_cruise_ms, curve_speed_kph(carrotMan) * CV.KPH_TO_MS)
     lead_one = getattr(radarState, "leadOne", None)
@@ -1301,12 +1315,10 @@ class DesireHelper:
 
     min_cruise_ms = float(self.autoOvertakeMinSpeedKph) * CV.KPH_TO_MS
     speed_ratio = max(0.5, min(0.98, 1.0 - float(self.autoOvertakeSpeedDropPct) * 0.01))
-    max_drop_pct = int(getattr(self, "autoOvertakeMaxDropPct", 0))
-    min_ego_ratio = (1.0 - float(max_drop_pct) * 0.01) if max_drop_pct > 0 else 0.0
     slow_time_s = float(self.autoOvertakeSlowTime)
     cooldown_s = float(self.autoOvertakeCooldown)
 
-    too_slow_for_overtake = (max_drop_pct > 0 and carstate.vEgo <= v_cruise_ms * min_ego_ratio + 1e-6)
+    too_slow_for_overtake = self._too_slow_to_pass(carstate.vEgo, v_cruise_ms)
     # A lead already at or above the curve cap cannot be passed under that cap.
     lead_passable = pass_speed >= v_cruise_ms or getattr(lead_one, "vLead", math.inf) < pass_speed
     slow_candidate = (v_cruise_ms >= min_cruise_ms and lead_active and lead_passable and not too_slow_for_overtake and
@@ -1814,13 +1826,7 @@ class DesireHelper:
       return est.current_lane, est.total_lanes
     return 0, 0
 
-  @staticmethod
-  def _atc_pre_lane_distance(lanes_needed, base_distance=ATC_PRE_LANE_MAX_DIST_M):
-    base = max(0.0, float(base_distance))
-    if base <= 0.0:
-      return 0.0
-    cap = max(base, ATC_PRE_LANE_MAX_SCALED_DIST_M)
-    return min(cap, base + max(0, lanes_needed - 1) * ATC_PRE_LANE_EXTRA_LANE_DIST_M)
+  _atc_pre_lane_distance = staticmethod(freeway_prep_distance)
 
   def _right_exit_blocks_left_overtake(self, cs, nav):
     if not self._controlled_access_road(cs):
@@ -2275,6 +2281,8 @@ class DesireHelper:
     if self.fork_cancel is not None:
       self.fork_cancel.update(carrotMan, carstate, lateral_active, atc_valid, indicator_valid and carstate.canValid,
                               physical_stalk_press, driver_st, commanded_lamps, time.monotonic())
+      if atc_valid and self.fork_cancel.confirm_left:
+        pre_lane_enabled = False
       if driver_st and driver_st in (self.fork_cancel.side, self.fork_cancel.tail):
         driver_st = BLINKER_NONE
         driver_enabled = driver_changed = False
@@ -2927,7 +2935,7 @@ class DesireHelper:
                 if (
                   route_blocks_overtake or bus_blocked_now or
                   (self.auto_overtake_near_junction and not (atc_valid and self._mainline_pass_clear_of_junction(carstate, carrotMan))) or
-                  (self.ev4_lane_checks and not self._ev4_queued_pass_valid(radarState, v_ego)) or
+                  (self.ev4_lane_checks and not self._ev4_queued_pass_valid(radarState, carstate)) or
                   not self._overtake_lane_confirmed(carstate, allow_blue_dashed=gyeongbu_off_now) or
                   not self._auto_overtake_left_safe(carstate, modeldata, radarState)
                 ):

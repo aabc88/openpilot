@@ -129,6 +129,7 @@ RAMP_CONNECTOR_CONFIRM_SEC = 4.0
 RAMP_CONNECTOR_HOLD_SEC = 11.0
 RAMP_CONNECTOR_HOLD_M = 230.0
 RAMP_CONNECTOR_NEXT_MAX_M = 1000.0
+RAMP_PROFILE_SKEW_SEC = 0.20  # EV4 0x098 can advance before the 0x2A3 distance resets.
 # A freeway "fork left" whose diverging road stock navi places on the right keeps the route on the mainline:
 # 000003c7 2026-12-04 17:42 slowed 105 -> 85 km/h there and the driver had to press the accelerator.
 # City turns follow the real junction angle mapsd measures on the Mapbox road graph (stock navi only):
@@ -364,6 +365,7 @@ class SsikssikServ:
     self._params_refresh_time = now
 
   def update_params(self):
+    self.is_ev4 = self.params.get("CarName") == "KIA_EV4"
     self.autoNaviSpeedBumpSpeed = float(self.params.get_int("AutoNaviSpeedBumpSpeed"))
     self.autoNaviSpeedBumpTime = float(self.params.get_int("AutoNaviSpeedBumpTime"))
     self.autoNaviSpeedBumpEndDistance = float(min(5000, max(0, self.params.get_int("AutoNaviSpeedBumpEndDistance")))) * 0.01
@@ -1931,11 +1933,28 @@ class SsikssikServ:
       return 250.0
 
     dist = self.xDistToTurn
+    floor = round(max(v_ego_kph, CS.vEgoCluster * 3.6))
+    apex = prev.get("apex") if self.is_ev4 and prev is not None and prev["start"] is None else None
+    single_exit = False
+    if self.is_ev4 and (dist <= 20.0 or apex is not None) and CS.vehicleNaviTurnNextDistance == 0:
+      exits = [p for p in CS.vehicleNaviExitPoints if 0 <= p.distance <= ATC_EXIT_TAPER_TBT_MAX_GAP_M]
+      single_exit = len(exits) == 1 and exits[0].side == 2 and exits[0].distance <= ATC_POST_EXIT_ARM_DIST_M
+    if apex is not None and not (single_exit and prev["mono"] <= now <= apex[0] + RAMP_PROFILE_SKEW_SEC and delta_dist <= 5.0):
+      prev.pop("apex")
+      apex = None
     if (0 < dist <= ATC_POST_EXIT_ARM_DIST_M and CS.vehicleNaviJunctionType == 1 and CS.vehicleNaviJunctionSide in (0, 2) and
         CS.vehicleNaviCurveRouteState == 0 and CS.vehicleNaviCurveIsRamp and
         0 <= CS.vehicleNaviCurveDistance <= ATC_POST_EXIT_ARM_DIST_M and self._vehicle_navi_curve_enabled(CS) and
         0.0 < self.atcSpeed < 250.0):
       self.ramp_connector = {"speed": max(v_ego_kph, self.atcSpeed), "dist": dist, "mono": now, "start": None}
+      # A new, faster profile can arrive while the old right turn is still at
+      # the gore. Defer only the rise, only at one nearby right exit. Never
+      # refresh the original timestamp while waiting for the distance reset.
+      if single_exit and dist <= 20.0 and CS.vehicleNaviCurveDistance <= 5.0:
+        if apex is not None and dist <= prev["dist"] and self.atcSpeed > apex[1]:
+          self.ramp_connector["apex"] = apex
+          return max(apex[1], floor)
+        self.ramp_connector["apex"] = (now, self.ramp_connector["speed"])
       return 250.0
 
     if prev is None or not 0.0 <= now - prev["mono"] <= ATC_POST_EXIT_ARM_MAX_AGE_S:
@@ -1948,8 +1967,8 @@ class SsikssikServ:
         return 250.0
       # The planner compares integer cluster speeds. A distance reset must not
       # ask for braking if the car was already above the outgoing limit.
-      floor = round(max(v_ego_kph, CS.vEgoCluster * 3.6))
-      prev.update(speed=max(prev["speed"], floor), start=now, remaining=RAMP_CONNECTOR_HOLD_M)
+      speed = apex[1] if apex is not None else prev["speed"]
+      prev.update(speed=max(speed, floor), start=now, remaining=RAMP_CONNECTOR_HOLD_M)
     elif dist <= ATC_POST_EXIT_ARM_DIST_M or dist > prev["dist"] + ATC_POST_EXIT_ARM_DIST_M:
       return 250.0
 

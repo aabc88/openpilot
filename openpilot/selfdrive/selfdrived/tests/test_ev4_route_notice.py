@@ -30,6 +30,21 @@ def test_preparation_notice_only_once_and_only_for_confirmed_approach(approach, 
   assert list(EVENTS[EventName.checkExitLane]) == [ET.WARNING]
 
 
+@pytest.mark.parametrize('lane, count, limit, first', [
+  (3, 5, 2000, 2500), (2, 5, 2000, 3000), (1, 6, 2000, 3500), (2, 4, 3400, 3500),
+])
+def test_manual_exit_reminder_scales_only_with_confirmed_lane_count(approach, lane, count, limit, first):
+  notice, cs, nav = approach
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount, cs.vehicleNaviMappedLaneCount = lane, count, count
+  alerts = []
+  for i in range(100):
+    cs.vehicleNaviTurnDistance = nav.xDistToTurn = first + 20 - i
+    if notice.update(cs, nav, True, limit, i / 20.) == EventName.checkExitLane:
+      alerts.append(i)
+  assert alerts == [30]
+  assert nav.atcType == 'fork right prepare'
+
+
 @pytest.mark.parametrize('case', ['expected', 'no_history', 'no_exit', 'too_far', 'external', 'invalid', 'gap', 'brief'])
 def test_withdrawn_guidance_notice_never_infers_direction(approach, case):
   notice, cs, nav = approach

@@ -2,6 +2,8 @@
 
 Automatic passes and returns remain available during curve slowing. The passing speed difference uses the lower of set speed and the current route, vision, or stock navigation curve or ramp target. During a lane change and for 1.5 seconds afterward, acceleration tapers near the live curve target and positive acceleration is blocked at or above it. A return requires a normally completed left pass and either a detected lane crossing or a one-lane decrease in the navigation lane number with the same lane count. A cancelled or unconfirmed pass does not schedule a return.
 
+EV4 holds new and pending passes when speed falls at least 40% below cruise. A stored `AutoOvertakeMaxDropPct` from 1% through 40% takes precedence. A value of 0% or above 40% uses the 40% limit. Return decisions stay unchanged.
+
 Open **ATC · vNAVI** under **Driving**. Ordinary lane-change torque, delay, lane-line and BSD settings remain under **Driving → Steering → Lane Change**. Moving the menus does not change saved values or defaults.
 
 ATC can use Mapbox routes and turn instructions together with Waze speed limits and camera alerts. A connected ssikssik navigator takes priority for speed and route guidance, even when its route is empty. If Mapbox instructions become unavailable, their ATC turn guidance is cleared while Waze speed information remains available.
@@ -268,3 +270,7 @@ This fallback covers 45–135-degree left/right turns on ordinary roads. It does
 Hyundai/Kia CAN-FD can receive compatible 24-byte TBT without a model whitelist, checking length, bus, CRC, reserved fields and freshness. Existing 32-byte camera decoding is preserved. Synthetic CAN checks passed for Ioniq 5, EV6 and EV9; reception of this message on those actual vehicles is not confirmed. EV4 current/total lane decoding and empirical distance corrections remain vehicle-specific.
 
 ssikssik and stock navigation share the existing general ATC values. Previous vNAVI overrides remain stored but are ignored. Restart after updating and first verify instruction direction, distance and lane indications. Automated checks do not replace vehicle validation.
+
+### EV4 native exit preparation
+
+After the driver steers against a right exit, a nearby left fork immediately following it requires driver confirmation. With automatic preparation off, the exit-lane reminder on a confirmed freeway approach adds 500 m per additional lane beyond the first, up to 3,500 m. It requires at least two lane moves and only displays a message.

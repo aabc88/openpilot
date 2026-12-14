@@ -11,6 +11,35 @@ class ForkCancel:
     self.dark_since = None
     self.nav_canceled = False
     self.released = False
+    self._handoff_time = -1e9
+    self._handoff_limit = 0
+    self.confirm_left = False
+
+  def _update_handoff(self, nav, cs, now):
+    # A cancelled exit can immediately turn into a left merge instruction.
+    # Keep the latter available for driver confirmation, without treating it
+    # as permission for an additional automatic move in the other direction.
+    self.confirm_left = False
+    if not getattr(cs, 'canValid', False) or getattr(nav, 'externalRouteActive', False):
+      self._handoff_limit = 0
+      return
+    native = (getattr(nav, 'vehicleNaviAtcActive', False) and getattr(cs, 'vehicleNaviMainline', False) and
+              getattr(cs, 'vehicleNaviTurnSource', 0) == 1)
+    if (native and self.nav_canceled and self.side == BLINKER_RIGHT and nav.atcType == 'fork right canceled' and
+        0 < self.distance <= 100):
+      self._handoff_time, self._handoff_limit = now, 500
+    elif not 0 <= now - self._handoff_time <= .5:
+      self._handoff_limit = 0
+    elif self.fork == BLINKER_NONE and nav.atcType == 'none':
+      # The two instructions can have a brief blank frame between them.
+      return
+    elif (native and self.fork == BLINKER_LEFT and nav.atcType in ('fork left', 'fork left prepare') and
+          0 < self.distance <= self._handoff_limit):
+      self.confirm_left = True
+      self._handoff_time = now
+      self._handoff_limit = min(self._handoff_limit, self.distance + 100)
+    else:
+      self._handoff_limit = 0
 
   def update(self, nav, cs, active, valid, fresh_driver, stalk, lamp, commanded, now):
     if not active:
@@ -32,6 +61,7 @@ class ForkCancel:
         self.nav_canceled = True
       if not canceled:
         self.nav_canceled = False
+      self._update_handoff(nav, cs, now)
     if not fresh_driver:
       self.dark_since = None
       return

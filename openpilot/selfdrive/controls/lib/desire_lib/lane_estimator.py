@@ -17,6 +17,20 @@ from dataclasses import dataclass
 from typing import Iterable, Optional
 
 
+ATC_PRE_LANE_MAX_DIST_M = 2000.0
+ATC_PRE_LANE_EXTRA_LANE_DIST_M = 500.0
+ATC_PRE_LANE_MAX_SCALED_DIST_M = 3500.0
+
+
+def freeway_prep_distance(lanes_needed: int, base_distance: float = ATC_PRE_LANE_MAX_DIST_M) -> float:
+  """Distance reserved for lane preparation. This does not authorize a lane change."""
+  base = max(0.0, float(base_distance))
+  if base <= 0.0:
+    return 0.0
+  cap = max(base, ATC_PRE_LANE_MAX_SCALED_DIST_M)
+  return min(cap, base + max(0, lanes_needed - 1) * ATC_PRE_LANE_EXTRA_LANE_DIST_M)
+
+
 @dataclass(frozen=True)
 class LanePositionEstimate:
   current_lane: int = 0       # 1 = leftmost lane .. total_lanes = rightmost lane (0 = unknown)

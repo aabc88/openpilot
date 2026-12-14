@@ -195,6 +195,8 @@ The gap button and voice commands use the vehicle’s three or four supported le
 | 100% Normal (default) | 1.10 s | 1.20 s | 1.40 s | 1.60 s |
 | 120% Grandpa | 1.32 s | 1.44 s | 1.68 s | 1.92 s |
 
+**EV4** applies minimum base gaps of 0.70, 1.00, 1.20 and 1.60 seconds for levels 1–4 after scaling. At 70%, level 1 stays at 0.77 seconds. The settings preview shows the resulting times. Longer gaps are preserved.
+
 These times precede speed, drive mode and deceleration adjustments. The two shorter settings leave less time to respond to sudden braking.
 
 Hyundai/Kia configurations can expose all four personalities. Other vehicles can be limited to three. A time gap is not a fixed distance: at 100 km/h, 1.20 seconds is about 33 m before braking-distance and fixed-distance terms are included.
@@ -243,9 +245,9 @@ The normally selected leadOne/leadTwo at lane-change entry form the reference pa
 
 ### `TFollowDecelBoost`
 
-The margin is added once to baseline TF and does not accumulate during sustained deceleration. As braking eases, or the setting is changed to zero, applied extra margin releases at 0.10 seconds per second. Increasing braking margin is not delayed by this release rate.
+The margin is added once to baseline TF and does not accumulate during sustained deceleration. As braking eases or the effective percentage decreases, excess margin releases at 0.10 seconds per second. Increasing braking margin is not delayed by this release rate.
 
-The default is `0%`, which adds no extra time gap based on deceleration strength. Existing saved vehicle settings are preserved after an update.
+The stored default is `0%`. EV4 applies a minimum of 20% and retains higher settings. On other cars 0% disables the extra time gap. Existing saved vehicle settings are preserved after an update.
 
 At ego acceleration around -0.2 m/s² or below, the code first prevents speed adjustment from reducing the target gap. This prevention works even when the setting is zero. The setting then adds gap based on deceleration strength.
 

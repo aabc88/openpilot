@@ -194,6 +194,52 @@ def test_invalid_gap_preset_keeps_original_times(preset):
   from types import SimpleNamespace
   params = SimpleNamespace(get=lambda *args, **kwargs: preset)
   assert read_gap_times_cs(params) == (110, 120, 140, 160)
+  assert read_gap_times_cs(params, is_ev4=True) == (110, 120, 140, 160)
+
+
+@pytest.mark.parametrize("preset, expected", [
+  (-2, (0.70, 1.00, 1.20, 1.60)),
+  (-1, (0.77, 1.00, 1.20, 1.60)),
+  (0, (1.10, 1.20, 1.40, 1.60)),
+  (1, (1.32, 1.44, 1.68, 1.92)),
+])
+def test_ev4_time_gaps_survive_refresh_and_release(monkeypatch, preset, expected):
+  from openpilot.selfdrive.ssikssik import ssikssik_functions
+
+  values = {"TFollowPreset": preset, "MyDrivingMode": DrivingMode.Normal.value, "TFollowDecelBoost": 0, "SpeedTFFactor": 10}
+
+  class Params:
+    def get(self, key, return_default=False):
+      return values.get(key)
+
+    def get_int(self, key):
+      return values.get(key, 0)
+
+    get_float = get_bool = get_int
+
+  monkeypatch.setattr(ssikssik_functions, "Params", Params)
+  planner = SsikssikPlanner(object(), object(), object(), is_ev4=True)
+  assert planner.tFollowDecelBoost == pytest.approx(.20)
+  values["TFollowPreset"] = 1 if preset != 1 else -2
+  for boost, factor in [(0, .20), (10, .20), (20, .20), (50, .50), (0, .20)]:
+    values["TFollowDecelBoost"] = boost
+    planner.params_count = 19
+    planner._params_update()
+    assert planner.tFollowDecelBoost == pytest.approx(factor)
+    assert values["TFollowDecelBoost"] == boost
+  for level, seconds in enumerate(expected):
+    assert planner._get_base_t_follow(level, 20.) == pytest.approx(seconds)
+  for _ in range(100):
+    gap = planner.get_T_FOLLOW(v_ego=20., a_ego=-1.)
+  assert gap == pytest.approx(expected[1] + .05)
+  assert planner.get_T_FOLLOW(v_ego=20., a_ego=0.) == pytest.approx(gap - .005)
+  for _ in range(100):
+    gap = planner.get_T_FOLLOW(v_ego=20., a_ego=0.)
+  assert gap == pytest.approx(expected[1])
+  other = SsikssikPlanner(object(), object(), object())
+  other.params_count = 19
+  other._params_update()
+  assert other.tFollowDecelBoost == 0.
 
 
 @pytest.mark.parametrize("setting,speed,expected", [

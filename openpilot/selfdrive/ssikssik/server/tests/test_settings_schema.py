@@ -187,6 +187,26 @@ def test_gap_preset_catalog_shows_all_four_times():
     assert item["gap_times_cs"][item["min"] + i] == tuple(base * percent // 100 for base in (110, 120, 140, 160))
 
 
+def test_ev4_limit_preview_is_scoped_to_the_vehicle():
+  from openpilot.selfdrive.ssikssik.server.services.settings import read_settings_file
+  from openpilot.selfdrive.ssikssik.t_follow import read_gap_times_cs
+  from types import SimpleNamespace
+
+  groups, by_name, group_list = group_index(read_settings_file(str(SETTINGS_PATH)))
+  for fingerprint in ("KIA_EV4", "GENESIS_GV80", ""):
+    catalog, *_ = filter_settings_catalog_for_brand(groups, group_list, None, "hyundai", fingerprint=fingerprint)
+    items = {item["name"]: item for group in catalog.values() for item in group}
+    ev4 = fingerprint == "KIA_EV4"
+    for preset in (-2, -1, 0, 1):
+      params = SimpleNamespace(get=lambda *args, value=preset, **kwargs: value)
+      assert items["TFollowPreset"]["gap_times_cs"][preset] == read_gap_times_cs(params, is_ev4=ev4)
+    for name in ("TFollowPreset", "TFollowDecelBoost", "AutoOvertakeMaxDropPct"):
+      for field in ("descr", "edescr", "cdescr"):
+        assert ("EV4" in items[name][field]) == ev4
+        assert "EV4" not in by_name[name][field]
+      assert items[name]["default"] == by_name[name]["default"]
+
+
 @pytest.mark.asyncio
 async def test_gap_preset_save_rejects_invalid_choice(monkeypatch, settings):
   from openpilot.selfdrive.ssikssik.server.features import params as api

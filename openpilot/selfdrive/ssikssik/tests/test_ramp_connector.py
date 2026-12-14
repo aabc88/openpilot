@@ -161,3 +161,92 @@ def test_no_downward_speed_step_at_distance_reset(ramp):
   cs.vehicleNaviCurveSpeed = 92.4
   msg = step(650)
   assert msg.desiredSpeed == 84
+
+
+def _ev4_approach(cs, values):
+  values['CarName'] = 'KIA_EV4'
+  cs.vehicleNaviExitPoints = [{'side': 2, 'distance': 21.}, {'side': 2, 'distance': 1369.}]
+
+
+@pytest.mark.parametrize('early_frames', [0, 1, 2])
+def test_ev4_ramp_profile_can_advance_before_the_distance_reset(ramp, early_frames):
+  serv, _, cs, values, step = ramp
+  _ev4_approach(cs, values)
+  assert step(9).desiredSpeed == 76
+  cs.vehicleNaviCurveSpeed, cs.vehicleNaviCurveDistance = 71.36, 2.28
+  for _ in range(early_frames):
+    msg = step(9)
+    assert (msg.xDistToTurn, msg.desiredSpeed) == (9, 76)
+  msg = step(655)
+  assert (msg.xDistToTurn, msg.desiredSpeed, msg.desiredSource) == (655, 76, 'hda_ramp')
+  assert step(635, 1., 20.).desiredSpeed == 76
+  cs.vehicleNaviCurveSpeed = 52.
+  assert step(634).desiredSpeed == 62
+  cs.brakePressed = True
+  step(633)
+  assert serv.ramp_connector is None
+
+
+@pytest.mark.parametrize('reason', ['other_car', 'unknown_car', 'second_exit', 'wrong_side', 'no_exit', 'far_exit',
+                                    'next_turn', 'too_early', 'far_curve', 'distance_increase', 'stale', 'clock', 'odometer'])
+def test_ramp_speed_rise_still_applies_without_a_single_fresh_ev4_exit(ramp, reason):
+  _, _, cs, values, step = ramp
+  _ev4_approach(cs, values)
+  if reason == 'other_car':
+    values['CarName'] = 'KIA_EV6'
+  if reason == 'unknown_car':
+    values.pop('CarName')
+  if reason == 'second_exit':
+    cs.vehicleNaviExitPoints[1].distance = 150.
+  if reason == 'wrong_side':
+    cs.vehicleNaviExitPoints[0].side = 1
+  if reason == 'no_exit':
+    cs.vehicleNaviExitPoints = []
+  if reason == 'far_exit':
+    cs.vehicleNaviExitPoints[0].distance = 99.
+  if reason == 'next_turn':
+    cs.vehicleNaviTurnNextDistance = 110.
+  distance = 40 if reason == 'too_early' else 9
+  assert step(distance).desiredSpeed == 76
+  cs.vehicleNaviCurveSpeed = 71.36
+  cs.vehicleNaviCurveDistance = 30. if reason == 'far_curve' else 2.
+  dt = {'clock': -.1, 'stale': .3}.get(reason, .05)
+  assert step(distance + int(reason == 'distance_increase'), dt, 10. if reason == 'odometer' else 1.).desiredSpeed == 85
+  assert step(655).desiredSpeed == 85
+
+
+@pytest.mark.parametrize('release', ['time', 'reset_late', 'rollback', 'slower', 'driver', 'cluster', 'nearby', 'second_exit', 'second_at_reset'])
+def test_ev4_ramp_skew_is_short_and_cannot_initiate_braking(ramp, release):
+  serv, _, cs, values, step = ramp
+  _ev4_approach(cs, values)
+  assert step(9).desiredSpeed == 76
+  cs.vehicleNaviCurveSpeed, cs.vehicleNaviCurveDistance = 71.36, 2.
+  assert step(9).desiredSpeed == 76
+  if release == 'time':
+    for _ in range(6):
+      msg = step(9)
+    assert msg.desiredSpeed == 85
+  elif release == 'reset_late':
+    assert step(655, .3).desiredSpeed == 85
+  elif release == 'rollback':
+    assert step(8, -.01).desiredSpeed == 85
+    assert step(655).desiredSpeed == 85
+  elif release == 'slower':
+    cs.vehicleNaviCurveSpeed = 52.
+    assert step(8).desiredSpeed == 62
+  elif release == 'driver':
+    cs.gasPressed = True
+    step(8)
+    assert serv.ramp_connector is None
+  elif release == 'cluster':
+    cs.vEgoCluster = 81. / 3.6
+    assert step(8).desiredSpeed == 81
+    assert step(655).desiredSpeed == 81
+  elif release == 'nearby':
+    step(140)
+    assert serv.ramp_connector is None
+  elif release in ('second_exit', 'second_at_reset'):
+    cs.vehicleNaviExitPoints[1].distance = 125.
+    if release == 'second_exit':
+      assert step(8).desiredSpeed == 85
+    assert step(655).desiredSpeed == 85

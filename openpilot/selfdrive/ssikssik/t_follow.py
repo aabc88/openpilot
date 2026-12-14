@@ -9,14 +9,27 @@ GAP_PRESETS_CS = {
   key: tuple(base * percent // 100 for base in BASE_GAPS_CS)
   for key, percent in ((-2, 50), (-1, 70), (0, 100), (1, 120))
 }
+# The EV4 previously used independent time gaps. Applying the common scale
+# to all four positions must not shorten those gaps, even on a saved preset.
+EV4_MIN_GAPS_CS = (70, 100, 120, 160)
+EV4_GAP_PRESETS_CS = {
+  key: tuple(max(gap, minimum) for gap, minimum in zip(gaps, EV4_MIN_GAPS_CS, strict=True))
+  for key, gaps in GAP_PRESETS_CS.items()
+}
+EV4_MIN_DECEL_BOOST_PCT = 20
 
 
-def read_gap_times_cs(params):
+def read_gap_times_cs(params, *, is_ev4=False):
   try:
     preset = params.get("TFollowPreset", return_default=True)
   except Exception:  # Older Params builds do not register the preset.
     return BASE_GAPS_CS
-  return GAP_PRESETS_CS.get(preset, BASE_GAPS_CS) if type(preset) is int else BASE_GAPS_CS
+  presets = EV4_GAP_PRESETS_CS if is_ev4 else GAP_PRESETS_CS
+  return presets.get(preset, BASE_GAPS_CS) if type(preset) is int else BASE_GAPS_CS
+
+
+def decel_boost_factor(value: float, *, is_ev4: bool = False) -> float:
+  return (max(EV4_MIN_DECEL_BOOST_PCT, value) if is_ev4 else value) / 100.
 
 
 def get_t_follow_mode_factor(accel_comfort_factor: float) -> float:

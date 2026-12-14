@@ -1259,6 +1259,66 @@ def stock_fork(drive, monkeypatch):
   return d
 
 
+def _left_after_right_cancel(d, *, gap=1, distance=341, cancel=True):
+  d.h.fork_cancel = ForkCancel()
+  d.h.atcPreLaneChange = True
+  d.cs.vehicleNaviForkLaneHold = False
+  d.cs.vehicleNaviCurrentLane = d.cs.vehicleNaviLaneCount = d.cs.vehicleNaviMappedLaneCount = 4
+  d.cs.vehicleNaviTurnDistance = d.nav.xDistToTurn = 26
+  d.nav.atcType = 'fork right canceled'
+  d.cs.steeringPressed, d.cs.steeringTorque = cancel, 350 if cancel else 0
+  d.step()
+  d.cs.steeringPressed, d.cs.steeringTorque = False, 0
+  d.nav.atcType, d.nav.xTurnInfo, d.nav.xDistToTurn = 'none', -1, 0
+  d.step(gap)
+  d.nav.atcType = 'fork left'
+  d.cs.vehicleNaviTurnInfo = d.nav.xTurnInfo = 3
+  d.cs.vehicleNaviTurnDistance = d.nav.xDistToTurn = distance
+
+
+def test_ev4_near_left_merge_after_vetoed_right_exit_waits_for_driver(stock_fork):
+  d = stock_fork
+  _left_after_right_cancel(d)
+  for _ in range(125):
+    assert d.step() in (LCS.off, LCS.preLaneChange)
+    assert not d.h.atc_pre_lane_move
+  d.cs.steeringPressed, d.cs.steeringTorque = True, 300
+  assert d.step(4) == LCS.laneChangeStarting
+  assert d.h.lane_change_direction == log.LaneChangeDirection.left
+
+
+@pytest.mark.parametrize('case', ['no_veto', 'far', 'late', 'external', 'reroute', 'inactive', 'right'])
+def test_ev4_right_cancel_does_not_suppress_an_independent_next_fork(stock_fork, case):
+  d = stock_fork
+  _left_after_right_cancel(d, gap=12 if case == 'late' else 1, distance=600 if case == 'far' else 341, cancel=case != 'no_veto')
+  if case == 'external':
+    d.nav.externalRouteActive = True
+  if case in ('reroute', 'inactive', 'right'):
+    d.step(2)
+    assert d.h.fork_cancel.confirm_left
+    if case == 'reroute':
+      d.cs.vehicleNaviTurnDistance = d.nav.xDistToTurn = 450
+    elif case == 'inactive':
+      d.lateral = False
+      d.step()
+      assert not d.h.fork_cancel.confirm_left
+      d.nav.atcType, d.nav.xTurnInfo, d.nav.xDistToTurn = 'none', -1, 0
+      d.lateral = True
+      d.step(3)
+      d.nav.atcType, d.nav.xTurnInfo, d.nav.xDistToTurn = 'fork left', 3, 341
+    else:
+      d.nav.atcType = 'fork right prepare'
+      d.cs.vehicleNaviTurnInfo = d.nav.xTurnInfo = 4
+      d.cs.vehicleNaviTurnDistance = d.nav.xDistToTurn = 1993
+      d.cs.vehicleNaviCurrentLane = 3
+      d.cs.vehicleNaviLaneCount = d.cs.vehicleNaviMappedLaneCount = 5
+  assert d.step(35) == LCS.laneChangeStarting
+  assert not d.h.fork_cancel.confirm_left
+  assert d.h.atc_pre_lane_move
+  expected = log.LaneChangeDirection.right if case == 'right' else log.LaneChangeDirection.left
+  assert d.h.lane_change_direction == expected
+
+
 @pytest.mark.parametrize('phase', ['fork left prepare', 'fork left'])
 def test_ev4_stock_fork_stops_at_second_lane_on_left_split(stock_fork, phase):
   d = stock_fork

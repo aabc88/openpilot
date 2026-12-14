@@ -1,6 +1,7 @@
 """Display-only notices. Never infer an exit direction from a road junction."""
 
 from openpilot.cereal import log
+from openpilot.selfdrive.controls.lib.desire_lib.lane_estimator import freeway_prep_distance
 
 EventName = log.OnroadEvent.EventName
 
@@ -22,11 +23,12 @@ class EV4RouteNotice:
       lane, count = cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount
       if cs.vehicleNaviTurnInfo > 0 and distance > 0:
         self.last_guidance = now
-      # Even with automatic preparation disabled, make a multi-lane approach
-      # visible while there is still time to position the car manually.
+      # Only extend the manual reminder on a confirmed multi-lane approach.
+      # Keep the automatic start distance, direction and driver veto separate.
       if (nav.vehicleNaviAtcActive and nav.atcType == 'fork right prepare' and nav.xTurnInfo == cs.vehicleNaviTurnInfo == 4 and
-          not cs.vehicleNaviTurnDistanceUnconfirmed and 500 < distance <= prep_distance and abs(nav.xDistToTurn - distance) <= 30 and
-          1 <= lane <= count - 2 and count == cs.vehicleNaviMappedLaneCount < 15 and not cs.vehicleNaviForkLaneHold):
+          not cs.vehicleNaviTurnDistanceUnconfirmed and abs(nav.xDistToTurn - distance) <= 30 and
+          1 <= lane <= count - 2 and count == cs.vehicleNaviMappedLaneCount < 15 and not cs.vehicleNaviForkLaneHold and
+          500 < distance <= freeway_prep_distance(count - lane, prep_distance)):
         candidate = EventName.checkExitLane
       # The head unit can explicitly withdraw guidance (0x08) as an exit
       # approaches. Keep the stale direction out of both steering and speech.

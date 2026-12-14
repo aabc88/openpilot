@@ -8,6 +8,7 @@ from openpilot.cereal import car, log
 from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
 from openpilot.selfdrive.ssikssik.radar import effective_radar_track_mode
 from openpilot.selfdrive.ssikssik.radar_motion.timing import front_radar_distance_delay_s
+from openpilot.selfdrive.controls.lib.lane_avoidance import LaneAvoidanceGuard
 from openpilot.selfdrive.controls.lib.longitudinal_fast_radar import RadarStateOverride
 from openpilot.selfdrive.controls.lib.longitudinal_stopping_lead import StoppingLeadFilter
 
@@ -16,7 +17,7 @@ class EndOfInputs(Exception):
   pass
 
 
-def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopping=False, gas_pressed=False):
+def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopping=False, gas_pressed=False, fingerprint=""):
   model_times = list(range(0, 1000, 50))
   radar_times = list(range(20, 1000, radar_period_ms))
   events = iter(sorted(set(model_times + radar_times)))
@@ -67,7 +68,7 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
 
   sm = SubMaster()
   sub_master_factory = mocker.Mock(return_value=sm)
-  cp = SimpleNamespace(brand=brand, flags=0, radarUnavailable=False, radarDelay=0.8, openpilotLongitudinalControl=True)
+  cp = SimpleNamespace(brand=brand, carFingerprint=fingerprint, flags=0, radarUnavailable=False, radarDelay=0.8, openpilotLongitudinalControl=True)
   params = mocker.Mock()
   params.get_int.return_value = configured_mode
   fast_radar = mocker.Mock()
@@ -76,6 +77,7 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
     radar_state=radar_state, lead_mask=1, lead_one_track_id=35, lead_one_reason='active',
   )
   planner = mocker.Mock()
+  planner_factory = mocker.Mock(return_value=SimpleNamespace(mode='acc'))
   calls = []
   planner.publish.side_effect = lambda *args, **kwargs: calls.append((sm.now, kwargs))
   namespace = {
@@ -92,7 +94,8 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
     'RadarStateOverride': RadarStateOverride,
     'StoppingLeadFilter': StoppingLeadFilter,
     'LaneDepartureWarning': mocker.Mock(),
-    'SsikssikPlanner': lambda: SimpleNamespace(mode='acc'),
+    'LaneAvoidanceGuard': LaneAvoidanceGuard,
+    'SsikssikPlanner': planner_factory,
     'effective_radar_track_mode': effective_radar_track_mode,
     'front_radar_distance_delay_s': front_radar_distance_delay_s,
     'messaging': SimpleNamespace(
@@ -110,6 +113,7 @@ def run_planner_events(mocker, brand, configured_mode, radar_period_ms, *, stopp
   exec(compile(tree, str(path), 'exec'), namespace)
   with pytest.raises(EndOfInputs):
     namespace['main']()
+  planner_factory.assert_called_once_with(is_ev4=fingerprint == 'KIA_EV4')
   assert planner.update.call_count == len(calls)
   return calls, sub_master_factory.call_args.kwargs['poll'], fast_radar, planner
 
@@ -128,8 +132,9 @@ def test_other_brands_plan_at_model_cadence_with_a_stable_radar_lead(mocker, bra
 
 
 @pytest.mark.parametrize('configured_mode', (1, 2, 3))
-def test_hyundai_keeps_current_radar_cadence_and_overlay(mocker, configured_mode):
-  calls, poll, fast_radar, _ = run_planner_events(mocker, 'hyundai', configured_mode, 50)
+@pytest.mark.parametrize('fingerprint', ('GENESIS_GV80', 'KIA_EV4'))
+def test_hyundai_keeps_current_radar_cadence_and_overlay(mocker, configured_mode, fingerprint):
+  calls, poll, fast_radar, _ = run_planner_events(mocker, 'hyundai', configured_mode, 50, fingerprint=fingerprint)
 
   # The first model arrives before radar; subsequent plans use the radar clock.
   expected = [10.0, *(10.0 + ms / 1000.0 for ms in range(70, 1000, 50))]
