@@ -132,6 +132,27 @@ def compile_model(release, output, kind, model):
   publish(output, [OfflinePipelineSpec(kind, model, digest(model), (1344, 760))], backend)
 
 
+SPRINGBOCK_GRAPH = "e8151dfd7ae49771f58720cd330b573f065f60e884d36b50cc7d4e91fa5e6481"
+
+
+def springbock(bin_dir, source):
+  """Package only the pinned C4 worker graph, never the surrounding cache."""
+  target = bin_dir / "driving-models-springbock"
+  target.mkdir()
+
+  def copy(name, expected):
+    path = source / name
+    if path.is_symlink() or not path.is_file():
+      raise ValueError(f"missing or invalid Springbock asset: {path}")
+    shutil.copyfile(path, target / name)
+    return checked(target / name, expected)
+
+  graph = json.loads(copy("graph.json", SPRINGBOCK_GRAPH).read_bytes())
+  copy("weights.bin", graph["weights_sha256"])
+  for i, kernel in enumerate(graph["kernels"]):
+    copy(f"kernel-{i}.bin", kernel["binary_sha256"])
+
+
 def local_models(bin_dir, release, local, cache):
   for name, (kind, filename, generation) in LOCAL_CATALOGS.items():
     model = ROOT / "openpilot/selfdrive/modeld/models" / filename
@@ -268,6 +289,8 @@ def build(release, model, base):
     copy_source(root)
     bin_dir = root / "rust/bin"
     local_models(bin_dir, release, local, store / "ssikssik-models")
+    if model == "springbock" or os.environ.get("SSIKSSIK_SPRINGBOCK_DIR"):
+      springbock(bin_dir, Path(os.environ.get("SSIKSSIK_SPRINGBOCK_DIR") or local / "springbock"))
     for line in (PINS / "egpu-test.sha256").read_text().splitlines():
       expected, name = line.split()
       dest = bin_dir / "usbgpu-assets/models" / name
@@ -294,7 +317,7 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("release", type=Path)
   modes = parser.add_mutually_exclusive_group(required=True)
-  modes.add_argument("--model", choices=("cd210", "cheddar", "dtr6"))
+  modes.add_argument("--model", choices=("cd210", "cheddar", "dtr6", "springbock"))
   modes.add_argument("--check", type=Path)
   parser.add_argument("--base")
   args = parser.parse_args()

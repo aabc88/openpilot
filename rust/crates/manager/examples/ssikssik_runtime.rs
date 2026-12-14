@@ -23,7 +23,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let c4 = driver.select(Kind::Driver, [1344, 760])?;
     QcomBundle::load(&c4.directory)?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-    for id in [None, Some("cd210"), Some("cheddar"), Some("dtr6")] {
+    let mut profiles = vec![None, Some("cd210"), Some("cheddar"), Some("dtr6")];
+    if bin.join("driving-models-springbock").exists() {
+        profiles.push(Some("springbock"));
+    }
+    for id in profiles {
         let store = tempfile::tempdir()?;
         if let Some(id) = id {
             fs::write(

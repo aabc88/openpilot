@@ -49,6 +49,18 @@ macro_rules! topic {
 }
 
 impl<'a> Inputs<'a> {
+    pub fn engaged(&self, state: &State) -> bool {
+        let read = || -> Result<bool, Error> {
+            let sd = topic!(state, "selfdriveState", SelfdriveState);
+            Ok(self.control.get_enabled()
+                || self.control.get_lat_active()
+                || self.control.get_long_active()
+                || sd.get_enabled()
+                || sd.get_active())
+        };
+        read().unwrap_or(true)
+    }
+
     pub fn read(state: &'a State) -> Result<Self, Error> {
         Ok(Self {
             device: topic!(state, "deviceState", DeviceState),

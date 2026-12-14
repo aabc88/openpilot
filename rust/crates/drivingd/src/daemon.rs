@@ -53,12 +53,19 @@ pub fn run(
     let params = parameters::open()?;
     let (wanted, catalog) = if options.ssikssik {
         let selected = ssikssik::selected()?;
-        (selected, ssikssik::load(&options.catalog, selected)?)
+        (
+            selected,
+            if selected.id == "springbock" {
+                None
+            } else {
+                Some(ssikssik::load(&options.catalog, selected)?)
+            },
+        )
     } else {
         let selected = internal_model::selected(
             parameters::integer(&params, "InternalDrivingModel").unwrap_or(0),
         );
-        (selected, Catalog::load(&options.catalog)?)
+        (selected, Some(Catalog::load(&options.catalog)?))
     };
     let Some((mut main, mut extra, main_wide)) =
         process::cameras(stop, parameters::use_wide(&params)?, logger)?
@@ -80,16 +87,23 @@ pub fn run(
             .map_err(|error| selection_error = Some(format!("model files: {error}")))
             .ok()
     };
-    let mut runtime = match alternative
-        .as_ref()
-        .map(|alternative| process::model(alternative, &layout, logger))
-    {
-        Some(Ok(runtime)) => runtime,
-        Some(Err(error)) => {
-            selection_error = Some(format!("load: {error}"));
-            process::model(&catalog, &layout, logger)?
+    let mut runtime = if let Some(catalog) = &catalog {
+        match alternative
+            .as_ref()
+            .map(|alternative| process::model(alternative, &layout, logger))
+        {
+            Some(Ok(runtime)) => runtime,
+            Some(Err(error)) => {
+                selection_error = Some(format!("load: {error}"));
+                process::model(catalog, &layout, logger)?
+            }
+            None => process::model(catalog, &layout, logger)?,
         }
-        None => process::model(&catalog, &layout, logger)?,
+    } else {
+        if (layout.width, layout.height) != (1344, 760) {
+            return Err(Error::Contract("Springbock requires comma 4"));
+        }
+        openpilot_driving_modeld::runtime::DrivingRuntime::springbock(&options.catalog)?
     };
     if let Some(error) = &selection_error {
         logger.emit(
@@ -338,6 +352,8 @@ pub fn run(
         }
         external.begin(
             openpilot_jetlink::runtime::FrameInput {
+                drop_ratio: dropped.ratio,
+                engaged: !join_valid.into_iter().all(|v| v) || sources.engaged(&subscribers.state),
                 controls,
                 frame: frame.metadata.frame_id,
                 source_sof: frame.metadata.timestamp_sof,

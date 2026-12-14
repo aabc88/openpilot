@@ -96,6 +96,8 @@ sha256sum -c rust/bin/ssikssik-services.sha256
 
 ```bash
 rust/tools/ssikssik_build.sh runtime cd210
+# 콤마 4에서 내보낸 전용 그래프가 있을 때
+SSIKSSIK_SPRINGBOCK_DIR=/path/to/springbock rust/tools/ssikssik_build.sh runtime springbock
 ```
 
 마지막 줄에 출력되는 디렉터리가 검사에 통과한 묶음입니다. 기본 위치는 `$OPENPILOT_BUILD_STORE/target/ssikssik-runtimes/`이며 `CARGO_TARGET_DIR`을 지정하면 그 아래에 만듭니다. 현재 저장소의 `rust/bin`, 판다 빌드 폴더, 기기 설정은 그대로 둡니다. 설치나 자동 기동 단계는 없습니다. [독립 Rust 실행기](crates/runtime-launcher/src/bootstrap/system.rs)는 기기에서 콤마 4와 정확히 `20.8`인 AGNOS 버전을 요구합니다. 기존 Python 매니저의 bt1·bt2 호환 조건은 그대로입니다.
@@ -109,7 +111,9 @@ rust/tools/ssikssik_build.sh runtime cd210
 
 [입력 파일 13개](ci/runtime/ssikssik-assets.sha256)는 `device-inputs` 또는 `SSIKSSIK_RUNTIME_INPUTS` 경로에서 찾고, 없으면 고정된 커밋에서 받아 캐시에 보관합니다. 미리 만든 `driver-models`와 `driving-models-dtr6`도 같은 입력 폴더에 둘 수 있습니다. 지정한 인덱스 해시와 저장소의 ONNX가 일치해야 합니다. [빌드 도구](tools/ssikssik_runtime.py)는 검사에 실패한 묶음을 결과 폴더로 옮기지 않습니다.
 
-독립 Rust 매니저는 이 묶음에만 있는 `ssikssik-internal-model.json`을 처음 선택할 때 사용합니다. 같은 부팅에서 이미 확정한 모델, 다음 부팅에 사용하도록 저장한 모델, 빌드할 때 지정한 모델 순으로 확인합니다. 손상된 선택 파일이나 제공되지 않는 모델을 만나면 시작을 중단합니다. [Springbock 전용 실행기](crates/drivingd/README.md)는 기존 Python 매니저와 함께 쓰는 경로에 유지합니다. 기준 출력과 달랐던 공통 변환본은 이 묶음에 넣지 않습니다.
+독립 Rust 매니저는 이 묶음에만 있는 `ssikssik-internal-model.json`을 처음 선택할 때 사용합니다. 같은 부팅에서 이미 확정한 모델, 다음 부팅에 사용하도록 저장한 모델, 빌드할 때 지정한 모델 순으로 확인합니다. 손상된 선택 파일이나 제공되지 않는 모델을 만나면 시작을 중단합니다. Springbock을 쓸 때는 [콤마 4 전용 변환 도구](tools/ssikssik_springbock.py)로 만든 디렉터리를 지정합니다. 기본값은 입력 폴더 아래의 `springbock`입니다. `SSIKSSIK_SPRINGBOCK_DIR`을 지정하면 다른 모델을 기본값으로 빌드해도 같이 들어갑니다. 패키지에는 해시가 일치하는 그래프와 가중치, 커널 87개만 복사합니다. 공통 변환본은 허용하지 않습니다.
+
+[독립 실행기의 젯링크 비교 절차](crates/drivingd/README.md)는 모델 전환과 N16 전송 데이터를 Python과 대조합니다. 기존 Python 매니저에 연결된 전용 실행기와 독립 실행기는 각각 별도로 검증해야 합니다.
 
 다시 검사할 때는 `package`에 위의 결과 디렉터리를 지정합니다. 실행기에서 파일 목록과 해시를 검증한 뒤 Rust 매니저의 `--inspect`로 64개 서비스의 기동 전 조건을 확인합니다. 서비스가 동시에 실행되거나 차량에서 정상 작동한다는 뜻은 아닙니다.
 

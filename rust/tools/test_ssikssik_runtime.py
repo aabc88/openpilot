@@ -117,3 +117,35 @@ def test_hud_and_cluster_reference_existing_assets():
   script = (runtime.ROOT / "rust/tools/android/carrot-hud/package.sh").read_text()
   for name in re.findall(r"^  (openpilot/selfdrive/\S+)$", script, re.MULTILINE):
     assert (runtime.ROOT / name).is_file(), name
+
+
+def test_springbock_copies_only_pinned_worker_assets(tmp_path, monkeypatch):
+  source = tmp_path / "worker"
+  source.mkdir()
+  weights = source / "weights.bin"
+  kernel = source / "kernel-0.bin"
+  weights.write_bytes(b"weights")
+  kernel.write_bytes(b"kernel")
+  graph = source / "graph.json"
+  graph.write_text(json.dumps({"weights_sha256": runtime.digest(weights),
+                               "kernels": [{"binary_sha256": runtime.digest(kernel)}]}))
+  (source / "unrelated").write_bytes(b"not a runtime dependency")
+  monkeypatch.setattr(runtime, "SPRINGBOCK_GRAPH", runtime.digest(graph))
+
+  def package(name):
+    target = tmp_path / name
+    target.mkdir()
+    runtime.springbock(target, source)
+    return target / "driving-models-springbock"
+
+  assert sorted(p.name for p in package("good").iterdir()) == ["graph.json", "kernel-0.bin", "weights.bin"]
+  for path in (graph, kernel, weights):
+    original = path.read_bytes()
+    path.write_bytes(original + b"!")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+      package(path.name)
+    path.write_bytes(original)
+  kernel.unlink()
+  kernel.symlink_to(weights)
+  with pytest.raises(ValueError, match="invalid Springbock"):
+    package("link")
