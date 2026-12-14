@@ -4,9 +4,9 @@
 //! must not join modeld's ordinary input checks.
 use crate::Error;
 use openpilot_cereal::log_capnp::event;
-use openpilot_mapsd::output::DEMAND_PATH;
+use openpilot_mapsd::output::{self, DEMAND_PATH};
 use openpilot_messaging::{runtime::SubMaster, state::Options as SubscriberOptions};
-use openpilot_modeld::navigation::{navigation_input, Maneuver, NAVIGATION_LEN};
+use openpilot_modeld::navigation::{valhalla_type, MAX_NAVIGATION_DISTANCE_M, NAVIGATION_LEN};
 use openpilot_params::Params;
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ pub struct NavigationInput {
     demand_at: f64,
     params: Option<Params>,
     mode: i64,
+    tracker: Tracker,
 }
 
 impl NavigationInput {
@@ -56,6 +57,7 @@ impl NavigationInput {
     ) -> Result<[f32; NAVIGATION_LEN], Error> {
         if !wanted {
             self.subscriber = None;
+            self.tracker = Tracker::default();
             return Ok([0.; NAVIGATION_LEN]);
         }
         let now = crate::clock::monotonic();
@@ -64,47 +66,243 @@ impl NavigationInput {
             let _ = std::fs::write(DEMAND_PATH, b"1");
             self.mode = self.read_mode();
         }
-        if self.mode == 3 {
-            self.subscriber = None;
-            return Ok(noo());
-        }
         if self.mode != 1 {
             self.subscriber = None;
-            return Ok([0.; NAVIGATION_LEN]);
+            self.tracker = Tracker::default();
+            return Ok(if self.mode == 3 {
+                noo()
+            } else {
+                [0.; NAVIGATION_LEN]
+            });
         }
         let subscriber = match &mut self.subscriber {
             Some(subscriber) => subscriber,
             None => self.subscriber.insert(SubMaster::for_runtime(
-                &["navInstructionCarrot"],
+                &["navInstructionCarrot", "navRoute"],
                 SubscriberOptions::default(),
             )?),
         };
         subscriber.update(Duration::ZERO)?;
         let topic = subscriber.state.topic("navInstructionCarrot")?;
+        let now = crate::clock::monotonic();
         let age = now - topic.receive_time;
         if !topic.seen || !topic.valid || !(0. ..2.).contains(&age) {
+            self.tracker = Tracker::default();
             return Ok([0.; NAVIGATION_LEN]);
         }
         let event::Which::NavInstructionCarrot(instruction) = topic.event()?.which()? else {
+            self.tracker = Tracker::default();
             return Ok([0.; NAVIGATION_LEN]);
         };
         let maneuvers = instruction?.get_all_maneuvers()?;
-        let mut owned = Vec::with_capacity(maneuvers.len() as usize);
+
+        let mut steps = Vec::with_capacity(maneuvers.len() as usize);
         for maneuver in maneuvers.iter() {
-            owned.push((
-                maneuver.get_distance(),
-                maneuver.get_type()?.to_str().unwrap_or("").to_owned(),
-                maneuver.get_modifier()?.to_str().unwrap_or("").to_owned(),
-            ));
+            let cmd = valhalla_type(
+                maneuver.get_type()?.to_str().unwrap_or(""),
+                maneuver.get_modifier()?.to_str().unwrap_or(""),
+            );
+            steps.push((cmd.unwrap_or(0), f64::from(maneuver.get_distance())));
         }
-        let traveled = (speed.max(0.) * age) as f32;
-        Ok(navigation_input(
-            owned.iter().map(|(distance, kind, modifier)| Maneuver {
-                distance: *distance,
-                kind,
-                modifier,
-            }),
-            traveled,
-        ))
+        let route = subscriber.state.topic("navRoute")?;
+        let route = if route.seen && route.valid {
+            match route.event()?.which()? {
+                event::Which::NavRoute(r) => Some(r?.get_carrot_route_id()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // The map only extends the arrival window. Avoid reading the image
+        // on ordinary approach frames or for tight right turns.
+        let crossing = steps.first().is_some_and(|&(cmd, raw)| {
+            cmd > 6 && !matches!(cmd, 10 | 11) && (raw == 0. || raw < speed * age)
+        });
+        let mapped = crossing
+            && route.is_some_and(|id| {
+                id != 0
+                    && output::read(std::path::Path::new(output::PATH)).is_some_and(|m| {
+                        m.valid
+                            && m.route_id == id
+                            && (0. ..0.5).contains(&(now - m.rendered_ns as f64 * 1e-9))
+                    })
+            });
+        Ok(self.tracker.update(route, now, speed, age, mapped, &steps))
+    }
+}
+
+#[derive(Default)]
+struct Arrival {
+    command: usize,
+    start: f64,
+    moving: f64,
+    distance: f64,
+}
+
+/// Mirror NavigationInputTracker. Only an approach on the same route may
+/// justify repeating a zero-distance command. Distance arithmetic stays f64
+/// up to the final model input, including the 0 m and 3000 m boundaries.
+#[derive(Default)]
+pub struct Tracker {
+    route: Option<u64>,
+    last: Option<f64>,
+    approach: Option<(usize, f64)>,
+    arrival: Option<Arrival>,
+}
+
+fn vector(command: usize, distance: f64) -> [f32; NAVIGATION_LEN] {
+    let mut out = [0.; NAVIGATION_LEN];
+    out[command] = 1.;
+    out[NAVIGATION_LEN - 1] = (distance / 100.) as f32;
+    out
+}
+
+impl Tracker {
+    pub fn update(
+        &mut self,
+        route: Option<u64>,
+        now: f64,
+        speed: f64,
+        age: f64,
+        mapped: bool,
+        steps: &[(usize, f64)],
+    ) -> [f32; NAVIGATION_LEN] {
+        if self.route != route || self.last.is_some_and(|t| !(0. ..2.).contains(&(now - t))) {
+            *self = Self::default();
+        }
+        self.route = route;
+        let dt = now - self.last.replace(now).unwrap_or(now);
+        let speed = if speed.is_finite() { speed.max(0.) } else { 0. };
+        let traveled = speed * age;
+        let limit = f64::from(MAX_NAVIGATION_DISTANCE_M);
+        let upcoming = || {
+            steps.iter().skip(1).find_map(|&(cmd, raw)| {
+                let d = raw - traveled;
+                (raw > 0. && (7..NAVIGATION_LEN - 1).contains(&cmd) && (0. ..=limit).contains(&d))
+                    .then(|| vector(cmd, d))
+            })
+        };
+        let fallback = || upcoming().unwrap_or([0.; NAVIGATION_LEN]);
+        let Some(&(cmd, raw)) = steps.first().filter(|&&(c, d)| {
+            (7..NAVIGATION_LEN - 1).contains(&c) && (0. ..=limit + traveled).contains(&d)
+        }) else {
+            *self = Self::default();
+            return fallback();
+        };
+        let same_arrival = self.arrival.as_ref().is_some_and(|a| a.command == cmd);
+        if !same_arrival && self.approach.map(|p| p.0) != Some(cmd) {
+            self.approach = None;
+            self.arrival = None;
+        }
+        if raw > 0. && raw >= traveled {
+            self.approach = (raw <= 60.).then_some((cmd, now));
+            if raw > 2. {
+                self.arrival = None;
+            }
+            return vector(cmd, raw - traveled);
+        }
+        let city = matches!(cmd, 10 | 11 | 14 | 15);
+        if !city {
+            if let Some(next) = upcoming() {
+                self.arrival = None;
+                return next;
+            }
+        }
+        let approached = self
+            .approach
+            .is_some_and(|(c, t)| c == cmd && (same_arrival || (0. ..=5.).contains(&(now - t))));
+        if !(approached || (raw > 0. && raw <= 60.)) {
+            self.arrival = None;
+            return fallback();
+        }
+        if !same_arrival {
+            self.arrival = Some(Arrival {
+                command: cmd,
+                start: now,
+                moving: 0.,
+                distance: (traveled - raw).max(0.),
+            });
+        }
+        let Some(a) = self.arrival.as_mut() else {
+            return fallback();
+        };
+        if speed >= 0.5 {
+            a.moving += dt;
+            if same_arrival {
+                a.distance += speed * dt;
+            }
+        }
+        let (meters, seconds) = if mapped && !matches!(cmd, 10 | 11) {
+            (35., 6.)
+        } else {
+            (20., 4.)
+        };
+        if !(city && speed > 60. / 3.6)
+            && a.distance <= meters
+            && a.moving <= seconds
+            && (0. ..=60.).contains(&(now - a.start))
+        {
+            return vector(cmd, 0.);
+        }
+        fallback()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_to_noo_drops_the_previous_arrival() {
+        let mut input = NavigationInput {
+            demand_at: crate::clock::monotonic(),
+            mode: 3,
+            ..Default::default()
+        };
+        input
+            .tracker
+            .update(Some(1), 0., 3., 0., false, &[(15, 1.)]);
+        let sent = input.update(true, 3., || [0.5; NAVIGATION_LEN]).unwrap();
+        assert_eq!(sent, [0.5; NAVIGATION_LEN]);
+        assert_eq!(
+            input
+                .tracker
+                .update(Some(1), 0.1, 3., 0., false, &[(15, 0.)])[15],
+            0.
+        );
+    }
+
+    #[test]
+    fn only_a_recent_approach_on_this_route_can_hold_zero() {
+        let mut t = Tracker::default();
+        let mut turn = |r, now, d| t.update(Some(r), now, 3., 0., false, &[(15, d)])[15];
+        assert_eq!(turn(1, 0., 0.), 0.);
+        assert_eq!(turn(1, 0.1, 1.), 1.);
+        assert_eq!(turn(1, 0.2, 0.), 1.);
+        assert_eq!(turn(2, 0.3, 0.), 0.);
+        assert_eq!(turn(2, 0.4, 1.), 1.);
+        assert_eq!(turn(2, 2.5, 0.), 0.);
+    }
+
+    #[test]
+    fn a_map_can_extend_left_turns_but_not_tight_right_turns() {
+        for (cmd, mapped, held) in [(15, true, 1.), (15, false, 0.), (10, true, 0.)] {
+            let mut t = Tracker::default();
+            t.update(Some(1), 0., 5., 0., mapped, &[(cmd, 2.)]);
+            for i in 1..=5 {
+                let nav = t.update(
+                    Some(1),
+                    f64::from(i),
+                    5.,
+                    0.,
+                    mapped,
+                    &[(cmd, 0.), (22, 100.)],
+                );
+                if i == 5 {
+                    assert_eq!(nav[cmd], held);
+                    assert_eq!(nav[22], 1. - held);
+                }
+            }
+        }
     }
 }
