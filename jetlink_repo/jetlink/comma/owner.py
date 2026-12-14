@@ -769,6 +769,10 @@ class Owner:
     if self.switch_mode(offroad, ios):
       return
     self.attached = gadget.host_attached()
+    recovery = getattr(getattr(self.settings, 'keys', None), 'usb_recovery', None)
+    if (recovery is not None and not ios and not self.dormant and not self.attached
+        and not self.configured and not self.shutting_down and gadget.pending_shutdown() is None):
+      self.port.recover_jetson(lambda: recovery(self.settings.params))
     self.watch_the_port()
     self.ensure_steered(offroad)
 

@@ -68,6 +68,13 @@ def _adapter_class():
   class SsikssikKeys(Keys):
     wifi_sync = WIFI_KEY
     usb_updates = True
+
+    @staticmethod
+    def usb_recovery(params):
+      # Settings.offroad() treats missing params at boot as parked. Recovery
+      # needs a positive signal, or a fresh stationary, disengaged P sample.
+      return ((params.raw("IsOffroad") == b"1" and params.raw("IsOnroad") == b"0") or park.in_park())
+
     park_service = staticmethod(park.servicing)
     park_request = staticmethod(park.pending)
     park_done = staticmethod(park.complete)

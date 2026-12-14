@@ -91,6 +91,10 @@ DROPS_TO_BLAME_CABLE = 2
 # a second within about 6.5 s is not. modeld forgives the frame of a handover
 # too, so the drops that decided it never reach selfdrived
 DROP_LIMIT = 0.0075
+# Keep a ready connection warm while a burst of camera drops decays. Leave
+# room for a single dropped frame (~0.5% at 20 Hz) after promotion.
+JOIN_DROP_LIMIT = 0.0025
+JOIN_STABLE_FRAMES = 10
 # the small model drives the first frames of every modeld start, even with the
 # large model ready: its first run in a process costs ~1.3 s, which the first
 # fallback frame would pay (25 dropped frames, commIssue) if the large model
@@ -188,6 +192,7 @@ class JoiningModelState:
     self._lagging = False
     # modeld's share of dropped camera frames, for the frame about to run
     self._frame_drop_ratio = 0.0
+    self._join_wait = 0
     # set by the large model's first frame: the join thread clears the
     # progress, which is params IO and not the frame thread's
     self._announce = False
@@ -304,6 +309,8 @@ class JoiningModelState:
     # modeld's frameDropPerc / 100, written before every run(). Read here, by
     # the lag rule; no small model reads it
     self._frame_drop_ratio = value
+    if self._active is self._small and not 0 <= value <= JOIN_DROP_LIMIT:
+      self._join_wait = JOIN_STABLE_FRAMES
 
   @property
   def in_control(self) -> bool:
@@ -405,6 +412,12 @@ class JoiningModelState:
     Its first frame resets the host's history. A build that fails is backed
     off like a demote, or one that fails the same way every time is a connect
     and a build per second for the drive."""
+    if not 0 <= self._frame_drop_ratio <= JOIN_DROP_LIMIT:
+      return
+    if self._join_wait:
+      self._join_wait -= 1
+      if self._join_wait:
+        return
     if self._paused.is_set() or self._joined is None or self._in_control or self._small_frames < SMALL_WARMUP_FRAMES:
       return
     with self._lock:

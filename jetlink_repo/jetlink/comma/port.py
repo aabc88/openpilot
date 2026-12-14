@@ -121,6 +121,9 @@ RELEASE_AFTER = 5.0
 # how long the port reads empty before a plug counts as gone. A device let go
 # by a hold reattaches in a DRP toggle and a CC debounce, well under this
 UNPLUGGED = 1.5
+# The Jetson gadget may appear tens of seconds after the first role hold.
+JETSON_GADGET = frozenset({(0x0955, 0x7020)})
+JETSON_ENUM_WAIT = 12.0
 ATTACHED = ('source', 'sink')
 
 
@@ -160,6 +163,10 @@ def hottest(zones: list[Path]) -> float | None:
 
 def chestnut_attached(chestnut_ids: frozenset[tuple[int, int]]) -> bool:
   """Is a chestnut enumerated, running or in its ROM? It can only be on this port."""
+  return _usb_present(chestnut_ids)
+
+
+def _usb_present(ids_wanted: frozenset[tuple[int, int]]) -> bool:
   try:
     names = os.listdir(USB_DEVICES)
   except OSError:
@@ -171,7 +178,7 @@ def chestnut_attached(chestnut_ids: frozenset[tuple[int, int]]) -> bool:
       ids = tuple(int((USB_DEVICES / name / f).read_text(), 16) for f in ('idVendor', 'idProduct'))
     except (OSError, ValueError):
       continue   # a device going away
-    if ids in chestnut_ids:
+    if ids in ids_wanted:
       return True
   return False
 
@@ -221,6 +228,7 @@ class Port:
     self.asks = 0          # this plug's: SWAP_TRIES DR_Swaps, then a hard reset
     self.next_ask = 0.0
     self.next_start = 0.0
+    self._reset_recovery()
     # this plug's phone charging: asked for (once a plug), the swap went
     # through, said once that the comma is too hot to ask yet, and the
     # smoothed temperature while waiting to ask
@@ -250,7 +258,10 @@ class Port:
     now = time.monotonic() if now is None else now
     role = power_role()
     data = data_role() if role in ATTACHED else None
+    if configured:
+      self.unattached_since = None
     if (role, data) != self.roles:
+      self.unattached_since = self.jetson_since = None
       if role is not None:
         self._note(role, data)
       if self.charging and (role, data) == ('sink', 'ufp'):
@@ -299,7 +310,59 @@ class Port:
                     gadget.read(CONTRACT) or 'unknown', gadget.read(TYPEC_MODE) or 'unknown',
                     gadget.read(CHARGER) or 'unknown')
 
+  def _reset_recovery(self) -> None:
+    self.jetson_since = None
+    self.next_probe = 0.0
+    self.unattached_since = None
+    self.retried_role = False
+    self.retried_udc = False
+
+  def recover_jetson(self, parked) -> None:
+    """One late role retry and one device restart per cable, never a host reset."""
+    now = time.monotonic()
+    if self.roles == ('source', 'dfp') and self.settled and not self.held and not self.retried_role:
+      if now < self.next_probe:
+        return
+      self.next_probe = now + RETRY_AFTER
+      if not _usb_present(JETSON_GADGET):
+        self.jetson_since = None
+        return
+      if self.jetson_since is None:
+        self.jetson_since = now
+        return
+      if now - self.jetson_since < SWAP_AFTER or chestnut_attached(self.chestnut_ids):
+        return
+      if parked() and not gadget.host_attached() and (power_role(), data_role()) == self.roles:
+        self.retried_role = True
+        gadget.log.warning("jetlink: Jetson booted as 0955:7020 after role negotiation, retrying once")
+        self._hold(now - self.roles_since)
+      return
+
+    # Only after a C-to-C role hold. Leave ordinary USB hosts, unbound
+    # gadgets, enumeration in progress and suspended/configured links alone.
+    if (not self.held or self.retried_udc or self.roles != ('sink', 'ufp')
+        or now < self.next_probe):
+      return
+    self.next_probe = now + RETRY_AFTER
+    if gadget.udc_state() != 'not attached':
+      self.unattached_since = None
+      return
+    if self.unattached_since is None:
+      self.unattached_since = now
+      return
+    if (now - self.unattached_since < JETSON_ENUM_WAIT or gadget.read(UDC_MODE) != 'peripheral' or gadget.cc_orientation() not in (1, 2)
+        or chestnut_attached(self.chestnut_ids) or not parked()
+        or (power_role(), data_role()) != self.roles or gadget.udc_state() != 'not attached'):
+      return
+    self.retried_udc = True
+    gadget.log.warning("jetlink: device role but no USB enumeration after hold, restarting peripheral once")
+    if run_udc('stop') and (power_role(), data_role()) == self.roles:
+      run_udc('start')
+
   def _unplugged(self) -> None:
+    # The hold itself disconnects CC. Do not rearm our own retry on that edge.
+    if not self.held:
+      self._reset_recovery()
     self.plugged = False
     self.asks = 0            # the next plug is asked afresh
     self.charge_asked = self.charging = self.said_hot = False

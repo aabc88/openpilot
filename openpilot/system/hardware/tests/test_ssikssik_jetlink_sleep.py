@@ -49,10 +49,12 @@ class TestJetlinkSleep(unittest.TestCase):
     usb.step()
     self.transport.close.assert_called_once_with()
     self.assertTrue(gadget.dormant())
+    usb.port.recover_jetson.assert_not_called()
     self.attached.return_value = False
     self.clock.return_value += 31 * 3600
     usb.step()
     usb.open_link.assert_not_called()
+    usb.port.recover_jetson.assert_not_called()
     self.assertIsNone(gadget.pending_shutdown())
     self.params.put_bool("IsOffroad", False)
     usb.step()
@@ -88,6 +90,12 @@ class TestJetlinkSleep(unittest.TestCase):
     self.usb.step()
     self.clock.return_value += 600
     self.params.put_bool("IsOffroad", True)
+    self.usb.step()
+    # The offroad edge requests a server update check. Simulate that worker
+    # finishing now so the mock does not report a new host on every poll.
+    self.usb.spawn_worker.assert_called_once_with("a jetson turned up")
+    self.usb.worker = Mock(returncode=0)
+    self.usb.worker.poll.return_value = 0
     self.usb.step()
     self.clock.return_value += 299.5
     self.usb.step()

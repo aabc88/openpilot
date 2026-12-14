@@ -1,0 +1,145 @@
+"""C-to-C boot and camera timing regressions. No device or root access."""
+from threading import Event, Lock
+from unittest.mock import Mock, call
+
+import pytest
+
+from jetlink.comma import gadget, port
+from jetlink.openpilot import joining
+from openpilot import jetlink_adapter, jetlink_park
+
+
+@pytest.fixture
+def cable(monkeypatch, tmp_path):
+  for name, value in [('USB_DEVICES', tmp_path), ('POWER_ROLE', tmp_path / 'pr'),
+                      ('DATA_ROLE', tmp_path / 'dr'), ('UDC_MODE', tmp_path / 'mode')]:
+    monkeypatch.setattr(port, name, value)
+  port.UDC_MODE.write_text('peripheral')
+  monkeypatch.setattr(gadget, 'cc_orientation', lambda: 1)
+  monkeypatch.setattr(gadget, 'udc_state', lambda: 'not attached')
+  monkeypatch.setattr(port, 'run_script', Mock(return_value=True))
+  monkeypatch.setattr(port, 'run_udc', Mock(return_value=True))
+  controller = port.Port({(0xadd1, 1)})
+
+  def step(now, pr='source', dr='dfp', parked=True, configured=False):
+    port.POWER_ROLE.write_text(pr)
+    port.DATA_ROLE.write_text(dr)
+    monkeypatch.setattr(port.time, 'monotonic', lambda: now)
+    controller.update(configured=configured)
+    if not configured:
+      controller.recover_jetson(lambda: parked)
+
+  return step
+
+
+def attach(name, vendor, product):
+  device = port.USB_DEVICES / name
+  device.mkdir()
+  (device / 'idVendor').write_text(vendor)
+  (device / 'idProduct').write_text(product)
+
+
+def test_late_jetson_after_first_hold_expires(cable):
+  cable(0)
+  cable(3)
+  cable(4, 'none', 'none')
+  cable(9, 'none', 'none')
+  cable(10)
+  cable(39)
+  assert port.run_script.call_args_list == [call('off'), call('hold'), call('off')]
+  attach('4-1', '0955', '7020')
+  cable(40, parked=False)
+  cable(42, parked=False)
+  cable(46, parked=False)
+  assert port.run_script.call_count == 3
+  cable(48)
+  assert port.run_script.call_args_list[-1] == call('hold')
+  cable(49, 'none', 'none')
+  cable(54, 'none', 'none')
+  for now in (55, 60, 90, 150):
+    cable(now)
+  assert port.run_script.call_args_list.count(call('hold')) == 2
+
+
+def test_leave_chestnut_and_other_hosts_alone(cable):
+  attach('3-1', 'add1', '0001')
+  attach('4-1', '0955', '7020')
+  for now in (0, 3, 6, 10, 20):
+    cable(now)
+  assert port.run_script.call_args_list == [call('off')]
+  cable(22, 'sink', 'ufp')
+  cable(40, 'sink', 'ufp')
+  port.run_udc.assert_not_called()
+
+
+@pytest.mark.parametrize('state', [None, 'configured', 'suspended', 'default', 'addressed', 'not attached'])
+def test_restart_only_a_stalled_device_after_hold(cable, monkeypatch, state):
+  cable(0)
+  cable(3)
+  cable(5, 'sink', 'ufp')
+  cable(16, 'sink', 'ufp')
+  cable(20, 'sink', 'ufp', parked=False)
+  port.run_udc.assert_not_called()
+  monkeypatch.setattr(gadget, 'udc_state', lambda: state)
+  for now in (25, 30, 50):
+    cable(now, 'sink', 'ufp')
+  assert port.run_udc.call_args_list == ([call('stop'), call('start')] if state == 'not attached' else [])
+
+
+def test_recovery_waits_again_after_usb_was_configured(cable):
+  cable(0)
+  cable(3)
+  cable(5, 'sink', 'ufp')
+  cable(15, 'sink', 'ufp', configured=True)
+  cable(30, 'sink', 'ufp')
+  cable(40, 'sink', 'ufp')
+  port.run_udc.assert_not_called()
+  cable(42, 'sink', 'ufp')
+  assert port.run_udc.call_args_list == [call('stop'), call('start')]
+
+
+def test_park_permission_requires_fresh_confirmation(monkeypatch):
+  check = jetlink_adapter.owner_config().keys.usb_recovery
+  params = Mock()
+  values = {}
+  params.raw.side_effect = values.get
+  monkeypatch.setattr(jetlink_park, 'in_park', lambda: False)
+  assert not check(params)
+  values.update(IsOnroad=b'0', IsOffroad=b'1')
+  assert check(params)
+  values.update(IsOnroad=b'1', IsOffroad=b'0')
+  assert not check(params)
+  monkeypatch.setattr(jetlink_park, 'in_park', lambda: True)
+  assert check(params)
+
+
+def test_camera_burst_waits_on_one_ready_link():
+  s = joining.JoiningModelState.__new__(joining.JoiningModelState)
+  s._small = s._active = Mock()
+  s._joined = (Mock(), Mock())
+  s._lock, s._paused = Lock(), Event()
+  s._handovers, s._small_frames, s._join_wait = 0, 20, 0
+  s._in_control = False
+  s._log, s._build = Mock(), Mock()
+
+  def frame(ratio):
+    s.frame_drop_ratio = ratio
+    s._maybe_swap()
+
+  for ratio in (0.0344, 0.021, 0.0078, 0.004, float('nan')):
+    frame(ratio)
+  for _ in range(9):
+    frame(0.001)
+  frame(0.005)
+  for _ in range(9):
+    frame(0.0025)
+  s._build.assert_not_called()
+  assert s._joined and s._handovers == 0
+  s.in_control = True
+  frame(0.001)
+  s._build.assert_not_called()
+  s.in_control = False
+  frame(0.001)
+  assert s._active is s._build.return_value and s._handovers == 1
+  s._build.assert_called_once()
+  assert joining.DROP_LIMIT == 0.0075
