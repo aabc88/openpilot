@@ -29,9 +29,22 @@ SENSORS = {
   "pigeond": "openpilot-pigeond",
 }
 PROFILES = {"1": {}, "pose": POSE, "estimators": ESTIMATORS, "sensors": SENSORS}
+# Optional decoder only. The existing receiver still owns the serial port and GPS power.
+UBLOX_DECODER_SHA256 = "5a01f62607b3b86db1805045f9cfbbc82e0301ea3057c06bb77bf9091898f24c"
+UBLOX_SCHEMA_SHA256 = "b2e4114dd81aeab76db5c136b0944730abca831b0cd2828498dac6a5874875f3"
 CHILD = "openpilot-process-child"
 SCHEMAS = ("openpilot/cereal/log.capnp", "openpilot/cereal/custom.capnp", "openpilot/cereal/deprecated.capnp",
            "opendbc_repo/opendbc/car/car.capnp", "openpilot/cereal/services.py")
+
+
+def _verified_decoder(path: Path) -> bool:
+  try:
+    if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+      return False
+    with path.open("rb") as stream:
+      return hashlib.file_digest(stream, "sha256").hexdigest() == UBLOX_DECODER_SHA256
+  except OSError:
+    return False
 
 
 def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
@@ -39,7 +52,8 @@ def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
   mode = os.getenv("SSIKSSIK_RUST", "")
   if mode not in PROFILES or platform.system() != "Linux" or platform.machine() != "aarch64":
     return {}
-  if c4_variant() not in ("20.8", "20.8-ssikssik-bt1", "20.8-ssikssik-bt2"):
+  variant = c4_variant()
+  if variant not in ("20.8", "20.8-ssikssik-bt1", "20.8-ssikssik-bt2"):
     return {}
 
   relative_dir = "rust/bin" if mode == "1" else f"rust/bin/{mode}"
@@ -72,7 +86,14 @@ def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
           stream.seek(0)
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
       actual.append(f"{digest}  {relative}")
-    return commands if actual == expected else {}
+    if actual != expected:
+      return {}
+    if mode == "estimators" and variant == "20.8-ssikssik-bt2":
+      decoder = f"{relative_dir}/openpilot-ubloxd"
+      schema = "\n".join(actual[-len(SCHEMAS):]).encode()
+      if hashlib.sha256(schema).hexdigest() == UBLOX_SCHEMA_SHA256 and _verified_decoder(root / decoder):
+        commands["ubloxd"] = decoder
+    return commands
   except (OSError, UnicodeError):
     return {}
 
