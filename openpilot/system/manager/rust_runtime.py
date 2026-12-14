@@ -1,4 +1,4 @@
-"""Opt-in C4 diagnostics, pose, and bench bundles. No control or model processes."""
+"""Opt-in C4 diagnostics, pose, estimator, and bench bundles. No control or model processes."""
 import hashlib
 import os
 import platform
@@ -16,15 +16,19 @@ POSE = {
   "sensord": "openpilot-sensord",
   "locationd": "openpilot-locationd",
 }
-SENSORS = {
+ESTIMATORS = {
   **POSE,
   "calibrationd": "openpilot-calibrationd",
   "paramsd": "openpilot-paramsd",
   "lagd": "openpilot-lagd",
+}
+SENSORS = {
+  **ESTIMATORS,
   "qcomgpsd": "openpilot-qcomgpsd",
   "ubloxd": "openpilot-ubloxd",
   "pigeond": "openpilot-pigeond",
 }
+PROFILES = {"1": {}, "pose": POSE, "estimators": ESTIMATORS, "sensors": SENSORS}
 CHILD = "openpilot-process-child"
 SCHEMAS = ("openpilot/cereal/log.capnp", "openpilot/cereal/custom.capnp", "openpilot/cereal/deprecated.capnp",
            "opendbc_repo/opendbc/car/car.capnp", "openpilot/cereal/services.py")
@@ -32,8 +36,8 @@ SCHEMAS = ("openpilot/cereal/log.capnp", "openpilot/cereal/custom.capnp", "openp
 
 def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
   """Resolve the entire set once at manager startup. Never follow paths from the manifest."""
-  mode = os.getenv("SSIKSSIK_RUST")
-  if mode not in ("1", "pose", "sensors") or platform.system() != "Linux" or platform.machine() != "aarch64":
+  mode = os.getenv("SSIKSSIK_RUST", "")
+  if mode not in PROFILES or platform.system() != "Linux" or platform.machine() != "aarch64":
     return {}
   if c4_variant() not in ("20.8", "20.8-ssikssik-bt1", "20.8-ssikssik-bt2"):
     return {}
@@ -41,7 +45,7 @@ def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
   relative_dir = "rust/bin" if mode == "1" else f"rust/bin/{mode}"
   directory = root / relative_dir
   manifest = directory / "ssikssik-services.sha256"
-  services = SERVICES | {"1": {}, "pose": POSE, "sensors": SENSORS}[mode]
+  services = SERVICES | PROFILES[mode]
   commands = {name: f"{relative_dir}/{binary}" for name, binary in services.items()}
   executables = list(commands.values())
   if "sensord" in services:

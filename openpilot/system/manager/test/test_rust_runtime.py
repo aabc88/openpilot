@@ -114,6 +114,20 @@ class TestRustDiagnostics(unittest.TestCase):
     os.environ["SSIKSSIK_RUST"] = "1"
     self.assertEqual(runtime.runtime_binaries(self.root), self.paths)
 
+  def test_estimators_keep_gps_model_and_controls_out(self):
+    paths, child = self.build_profile("estimators", runtime.ESTIMATORS)
+    self.assertEqual(set(paths), {"logmessaged", "statsd", "proclogd", "sensord", "locationd", "calibrationd", "paramsd", "lagd"})
+    for name in ("calibrationd", "paramsd", "lagd"):
+      self.assertEqual(runtime.runtime_command(name, paths[name]), [paths[name]])
+      binary = self.root / paths[name]
+      binary.chmod(0o644)
+      self.assertEqual(runtime.runtime_binaries(self.root), {})
+      binary.chmod(0o755)
+    (self.root / child).unlink()
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
+    os.environ["SSIKSSIK_RUST"] = "sensors"
+    self.assertEqual(runtime.runtime_binaries(self.root), {})
+
   def test_extended_profile_is_separate_and_atomic(self):
     paths, child = self.build_profile("sensors", runtime.SENSORS)
     self.assertEqual(set(paths) - set(self.paths), {"sensord", "locationd", "calibrationd", "paramsd", "lagd",
