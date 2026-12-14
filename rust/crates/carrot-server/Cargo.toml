@@ -14,7 +14,7 @@ allocator-skip-miri = []
 unsafe_code = "deny"
 
 [dependencies]
-openpilot-ssikssik = { path = "../ssikssik" }
+openpilot-ssikssik = { path = "../ssikssik", features = ["peripheral-input"] }
 openpilot-hardware-control = { path = "../hardware-control" }
 openpilot-jetlink = { path = "../jetlink" }
 regex = "1"

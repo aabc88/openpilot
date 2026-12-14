@@ -9,7 +9,7 @@ use openpilot_messaging::{
 };
 use openpilot_msgq::{VisionLayout, VisionMetadata, VisionServer, VisionStream};
 use openpilot_params::Params;
-use openpilot_ssikssik::peripherals::Marking;
+use openpilot_ssikssik::{lane_input::LaneReader, peripherals::Marking};
 use std::{
     path::Path,
     process::{Child, Command},
@@ -170,6 +170,7 @@ fn isolated_services() -> Result<()> {
     params.put("CcncLaneTypeDetection", b"3")?;
     let mut lane = Service(command(env!("CARGO_BIN_EXE_ssikssik-ccnc-lane-type")).spawn()?);
     let mut seen = 0;
+    let mut reader = LaneReader::default();
     for id in 1..=80 {
         let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         let stamp = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
@@ -198,7 +199,16 @@ fn isolated_services() -> Result<()> {
             panic!()
         };
         let payload = payload?;
-        assert!(Marking::packet(payload, topic.log_mono_time).is_some());
+        let received = (topic.receive_time * 1e9).round() as u64;
+        let packet = Marking::packet(payload, received).expect("valid marking");
+        assert!(payload.len() <= 4096);
+        for (line, paint) in packet
+            .into_iter()
+            .zip(reader.read(&outputs.state, received))
+        {
+            assert_eq!([paint.kind, paint.color], line.current(received));
+            assert_eq!(paint.reset_ns, line.reset_ns);
+        }
         let json: serde_json::Value = serde_json::from_slice(payload)?;
         if json["timing"]["frameMatch"] != "exact" {
             continue;

@@ -23,6 +23,7 @@ pub const TOPICS: &[&str] = &[
     "radarState",
     "livePose",
     "carrotNavi",
+    openpilot_ssikssik::peripherals::LANE_TOPIC,
 ];
 pub const OUTPUTS: &[&str] = &["modelV2", "drivingModelData", "cameraOdometry"];
 

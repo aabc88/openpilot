@@ -19,6 +19,10 @@ use serde::Serialize;
 #[derive(Serialize)]
 pub struct DesireHelper {
     #[serde(skip)]
+    lane_colors: Option<[Option<&'static str>; 2]>,
+    #[serde(skip)]
+    yellow_seen: [Option<f64>; 2],
+    #[serde(skip)]
     ev4_lamp: crate::ev4::turn_signal::TurnSignal,
     #[serde(skip)]
     ev4: crate::ev4::Policy,
@@ -206,6 +210,8 @@ impl Default for DesireHelper {
             carrot_cmd_index_last: 0,
             atc_type: String::new(),
             atc_active: 0,
+            lane_colors: None,
+            yellow_seen: [None; 2],
             ev4_lamp: Default::default(),
             ev4: Default::default(),
             ev4_enabled: false,
@@ -906,7 +912,39 @@ impl DesireHelper {
         (blinker, enabled)
     }
 
-    fn sides(&mut self, input: &Input) {
+    /// Only an observed yellow is a veto. Neither shape nor display memory is a control input.
+    pub fn set_lane_colors(&mut self, colors: Option<[Option<&'static str>; 2]>) {
+        self.lane_colors = colors;
+    }
+
+    fn recognised_yellow(&mut self, input: &Input) -> [bool; 2] {
+        let now = input.indicator.now;
+        let changing = input.car.left_blinker
+            || input.car.right_blinker
+            || self.lane_change_state != State::Off;
+        if self.crossing.since >= 0. || self.lane_colors.is_none() {
+            self.yellow_seen = [None; 2];
+        }
+        let colors = self.lane_colors.take().unwrap_or_default();
+        std::array::from_fn(|side| {
+            let seen = &mut self.yellow_seen[side];
+            match colors[side] {
+                Some("yellow") => *seen = Some(now),
+                Some("white") => *seen = None,
+                _ => (),
+            }
+            let live = seen.is_some_and(|t| (0.0..=5.).contains(&(now - t)));
+            if !live {
+                *seen = None;
+            } else if changing {
+                *seen = Some(now);
+            }
+            let raw = [input.car.left_lane_line, input.car.right_lane_line][side];
+            live && self.config.line_check == 0 && raw.div_euclid(10) == 0
+        })
+    }
+
+    fn sides(&mut self, input: &Input, yellow: [bool; 2]) {
         let model = &input.model;
         for (index, side) in [&mut self.left, &mut self.right].into_iter().enumerate() {
             let (outer, current) = if index == 0 { (0, 1) } else { (3, 2) };
@@ -955,7 +993,7 @@ impl DesireHelper {
                             }
                         })
             };
-            side.compute_available(line_allowed, self.config.bsd < 0);
+            side.compute_available(line_allowed && !yellow[index], self.config.bsd < 0);
             side.update_triggers();
         }
         self.lane_change_available_left = self.left.lane_change_available;
@@ -989,7 +1027,8 @@ impl DesireHelper {
         let car = &input.car;
         let below_speed = car.v_ego < MIN_SPEED;
         let trailer = car.trailer_connected;
-        self.sides(input);
+        let yellow = self.recognised_yellow(input);
+        self.sides(input, yellow);
         if trailer {
             self.left.lane_change_available = false;
             self.right.lane_change_available = false;
@@ -1629,7 +1668,10 @@ impl DesireHelper {
                                     || (self.tesla.signal_request_id != 0
                                         && car.auto_turn_signal_ready_request_id
                                             == self.tesla.signal_request_id);
+                                // ATC geometry or a matching blinker can otherwise bypass
+                                // lane_change_available through line_release. Only gate entry.
                                 let mut can_start = gate
+                                    && !yellow[usize::from(blinker == 2)]
                                     && start
                                     && !lever_undecided
                                     && signal_ready
@@ -2784,6 +2826,84 @@ mod pocket_tests {
         input.model.lane_line_probs = [0.9; 4];
         input.model.road_edges = [vec![-8.75; N], vec![8.75; N]];
         input
+    }
+
+    #[test]
+    fn ccnc_yellow_only_vetoes_missing_camera_color_in_mode_zero() {
+        let mut helper = DesireHelper::new(false, None);
+        let mut car = middle_lane(60., "");
+        run(&mut helper, &car, 25);
+        assert!(helper.lane_change_available_left && helper.lane_change_available_right);
+        for (mode, camera, fresh, left) in [
+            (0, 0, Some("yellow"), false),
+            (0, 0, None, false),
+            (0, 0, Some("white"), true),
+            (0, 10, Some("yellow"), true),
+            (0, 20, Some("white"), false),
+            (1, 0, Some("yellow"), true),
+            (1, 1, Some("white"), false),
+        ] {
+            helper.config.line_check = mode;
+            car.car.left_lane_line = camera;
+            helper.set_lane_colors(Some([fresh, None]));
+            step(&mut helper, &car);
+            assert_eq!(helper.lane_change_available_left, left);
+            assert!(helper.lane_change_available_right);
+            assert_eq!(helper.left.lane_line_info_raw, camera);
+            assert!(!helper.left.lane_line_info_edge_detect);
+        }
+    }
+
+    #[test]
+    fn ccnc_yellow_blocks_atc_geometry_and_matching_blinker_until_white() {
+        for cue in ["atc left", "fork left"] {
+            for driver in [false, true] {
+                let mut h = DesireHelper::new(false, None);
+                let mut started = false;
+                for f in 0..150 {
+                    let turn = if f < 10 { "" } else { cue };
+                    let mut car = merging(70., turn, driver || f >= 70, f == 30);
+                    car.car.left_blinker = driver && f >= 85;
+                    car.indicator.now = f64::from(f) * 0.05;
+                    let color = if f < 95 { "yellow" } else { "white" };
+                    h.set_lane_colors(Some([Some(color), None]));
+                    step(&mut h, &car);
+                    if h.lane_change_state == State::Starting {
+                        assert!(f >= 95, "{cue}, driver={driver}, frame={f}");
+                        started = true;
+                        break;
+                    }
+                }
+                assert!(
+                    started,
+                    "{cue}, driver={driver}: white must release the veto"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ccnc_yellow_wait_only_extends_live_observations() {
+        let mut h = DesireHelper::new(false, None);
+        let mut car = middle_lane(60., "");
+        let mut test = |h: &mut DesireHelper, now, yellow, blinker| {
+            car.indicator.now = now;
+            car.car.left_blinker = blinker;
+            h.set_lane_colors(Some([if yellow { Some("yellow") } else { None }, None]));
+            h.recognised_yellow(&car)[0]
+        };
+        assert!(test(&mut h, 1., true, false));
+        assert!(test(&mut h, 6., false, true));
+        h.lane_change_state = State::PreLaneChange;
+        assert!(test(&mut h, 10., false, false));
+        assert!(!test(&mut h, 15.001, false, true));
+        assert!(test(&mut h, 16., true, true));
+        h.crossing.since = 0.;
+        assert!(!test(&mut h, 17., false, true));
+        h.crossing.since = -1.;
+        assert!(test(&mut h, 18., true, false));
+        h.set_lane_colors(None);
+        assert_eq!(h.recognised_yellow(&car), [false; 2]);
     }
 
     #[test]

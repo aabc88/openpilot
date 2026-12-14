@@ -3,6 +3,7 @@ use super::{
     decode::Key,
     elm::{self, Elm, Link, CLEAR},
 };
+pub use openpilot_ssikssik::obd::DIR;
 use openpilot_ssikssik_services::{seconds, Result};
 use serde_json::{json, Value};
 use std::{
@@ -12,7 +13,6 @@ use std::{
     path::Path,
     time::Duration,
 };
-pub const DIR: &str = "/dev/shm/obd_diag";
 pub fn write(dir: &Path, name: &str, data: &Value) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(&mut tmp, data)?;

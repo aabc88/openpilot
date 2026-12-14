@@ -1,13 +1,11 @@
 //! UDS and Mode 01 decoding. Missing blocks retain their indices and NaNs.
 use openpilot_cereal::log_capnp::event;
+use openpilot_ssikssik::obd::{did_data, word, CELLS, DET};
+pub use openpilot_ssikssik::obd::{Key, TIRES};
 use openpilot_ssikssik::peripherals::stale_after;
 use openpilot_ssikssik_services::Result;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-pub type Key = (u16, u16);
-pub const TIRES: Key = (0x7a0, 0xc00b);
-const CELLS: [u16; 6] = [0x102, 0x103, 0x104, 0x10a, 0x10b, 0x10c];
-const DET: [u16; 2] = [0x135, 0x136];
 pub fn schedule(ev: bool) -> Vec<(Key, u64)> {
     let mut list = vec![(TIRES, 10), ((0x7b3, 0x100), 10)];
     if ev {
@@ -39,18 +37,6 @@ pub struct Readings {
     pub raw: Vec<(Key, Vec<u8>, u64)>,
     pub tires_mono: u64,
 }
-fn word(b: &[u8], i: usize) -> f64 {
-    f64::from(u16::from_be_bytes([b[i], b[i + 1]]))
-}
-fn signed(b: &[u8], i: usize) -> f64 {
-    f64::from(i16::from_be_bytes([b[i], b[i + 1]]))
-}
-fn counter(b: &[u8], i: usize) -> f64 {
-    f64::from(u32::from_be_bytes(b[i..i + 4].try_into().unwrap()))
-}
-fn temp(v: u8) -> f64 {
-    f64::from(v as i8)
-}
 impl Readings {
     pub fn record(&mut self, key: Key, data: Vec<u8>, now: u64) {
         if key == TIRES && data.len() >= 21 {
@@ -75,60 +61,34 @@ impl Readings {
                 .map_or(&[][..], |(b, _)| b.as_slice())
         };
         let mut v = json!({"tiresMonoTime":self.tires_mono});
-        let b = get(TIRES);
-        if b.len() >= 21 {
-            v["tires"] =
-                json!([4, 9, 14, 19]
-                    .map(|i: usize| [f64::from(b[i]) / 5., f64::from(b[i + 1]) - 50.]));
-        }
-        let b = get((0x7b3, 0x100));
-        if b.len() >= 7 {
-            v["indoorTemp"] = json!(f64::from(b[5]) / 2. - 40.);
-            v["outdoorTemp"] = json!(f64::from(b[6]) / 2. - 40.);
-        }
-        let b = get((0x7e3, 0xe001));
-        if b.len() >= 26 {
-            v["dcLinkVoltage"] = json!(f64::from(u16::from_le_bytes([b[6], b[7]])) * 0.02);
-            v["motorTorque"] = json!(f64::from(i16::from_le_bytes([b[18], b[19]])) * 0.1);
-            v["mcuTemp"] = json!(f64::from(u16::from_le_bytes([b[24], b[25]])) / 100.);
-        }
-        let mut temps = [f64::NAN; 16];
-        let b = get((0x7e4, 0x101));
-        if b.len() >= 59 {
-            let volts = word(b, 12) / 10.;
-            let amps = signed(b, 10) / 10.;
-            v.as_object_mut().unwrap().extend(json!({
-                "socBms":f64::from(b[4])/2.,"requestedChargeCurrent":word(b,7)/10.,
-                "packCurrent":amps,"packVoltage":volts,"packPower":volts*amps/1000.,
-                "battTempMax":temp(b[14]),"battTempMin":temp(b[15]),
-                "cellVoltageMax":f64::from(b[23])/50.,"cellVoltageMaxNo":b[24],
-                "cellVoltageMin":f64::from(b[25])/50.,"cellVoltageMinNo":b[26],
-                "auxBatteryVoltage":f64::from(b[29])/10.,
-                "cumChargeAh":counter(b,30)/10.,"cumDischargeAh":counter(b,34)/10.,
-                "cumEnergyCharged":counter(b,38)/10.,"cumEnergyDischarged":counter(b,42)/10.,
-                "operatingHours":counter(b,46)/3600.,"inverterCapVoltage":word(b,51),
-                "motorRpmRear":signed(b,53),"motorRpmFront":signed(b,55),"isolationKohm":word(b,57)
-            }).as_object().unwrap().clone());
-            for i in 0..5 {
-                temps[i] = temp(b[16 + i]);
+        for key in [
+            TIRES,
+            (0x7b3, 0x100),
+            (0x7e3, 0xe001),
+            (0x7e4, 0x101),
+            (0x7e4, 0x105),
+        ] {
+            let data = get(key);
+            if data.is_empty() || (key == TIRES && data.len() < 21) {
+                continue;
+            }
+            if let Value::Object(values) = did_data(key, data) {
+                v.as_object_mut().unwrap().extend(values);
             }
         }
-        let b = get((0x7e4, 0x105));
-        if b.len() >= 43 {
-            v["availChargePower"] = json!(word(b, 16) / 100.);
-            v["availDischargePower"] = json!(word(b, 18) / 100.);
-            v["battHeaterTemp"] = json!(temp(b[23]));
-            v["soh"] = json!(word(b, 25) / 10.);
-            v["remainingEnergy"] = json!(word(b, 28) * 2. / 1000.);
-            v["socDisplay"] = json!(f64::from(b[31]) / 2.);
-            v["deteriorationMinCellNo"] = json!(b[27]);
-            v["deteriorationMaxCellNo"] = json!(b[30]);
-            for (i, j) in (9..16).chain(39..43).enumerate() {
-                temps[i + 5] = temp(b[j]);
+        let out = v.as_object_mut().unwrap();
+        let low = out.remove("moduleTemps");
+        let high = out.remove("moduleTempsHigh");
+        if low.is_some() || high.is_some() {
+            let mut temps = vec![Value::Null; 16];
+            for (offset, values) in [(0, low), (5, high)] {
+                if let Some(Value::Array(values)) = values {
+                    for (i, value) in values.into_iter().enumerate() {
+                        temps[offset + i] = value;
+                    }
+                }
             }
-        }
-        if temps.iter().any(|v| v.is_finite()) {
-            v["moduleTemps"] = json!(temps);
+            v["moduleTemps"] = Value::Array(temps);
         }
         let mut cells = [f64::NAN; 192];
         for (block, did) in CELLS.into_iter().enumerate() {

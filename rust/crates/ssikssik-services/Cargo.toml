@@ -31,7 +31,7 @@ openpilot-messaging = { path = "../messaging" }
 openpilot-msgq = { path = "../msgq" }
 openpilot-opencv-runtime = { path = "../opencv-runtime", features = ["native-skip-miri"] }
 openpilot-params = { path = "../params" }
-openpilot-ssikssik = { path = "../ssikssik" }
+openpilot-ssikssik = { path = "../ssikssik", features = ["peripheral-input"] }
 openpilot-ui-core = { path = "../ui-core" }
 capnp = "=0.27.2"
 dbus = { version = "=0.9.12", features = ["vendored", "stdfd"] }

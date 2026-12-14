@@ -2352,6 +2352,7 @@ dependencies = [
  "openpilot-msgq",
  "openpilot-params",
  "openpilot-runtime-core",
+ "openpilot-ssikssik",
  "rustix",
  "serde",
  "serde_json",
@@ -2826,6 +2827,7 @@ dependencies = [
  "openpilot-modeld",
  "openpilot-msgq",
  "openpilot-params",
+ "openpilot-ssikssik",
  "openpilot-usbgpu",
  "rustix",
  "serde",
@@ -3190,6 +3192,7 @@ version = "0.1.0"
 dependencies = [
  "openpilot-beepd",
  "openpilot-params",
+ "openpilot-ssikssik",
  "serde",
  "serde_json",
  "tempfile",
@@ -3841,9 +3844,12 @@ dependencies = [
 name = "openpilot-ssikssik"
 version = "0.1.0"
 dependencies = [
+ "capnp",
  "openpilot-calibrationd",
+ "openpilot-cereal",
  "openpilot-lagd",
  "openpilot-locationd",
+ "openpilot-messaging",
  "openpilot-params",
  "openpilot-paramsd",
  "openpilot-qcomgpsd",

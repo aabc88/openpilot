@@ -6,10 +6,9 @@ mod queue;
 use bluez::{Dongle, Radio};
 use decode::{schedule, Key, Readings};
 use elm::{Elm, Link};
-use openpilot_cereal::{
-    car_capnp::{car_params, car_state},
-    log_capnp::event,
-};
+use openpilot_cereal::car_capnp::car_params;
+#[cfg(test)]
+use openpilot_cereal::{car_capnp::car_state, log_capnp::event};
 use openpilot_messaging::runtime::{PubMaster, SubMaster};
 use openpilot_params::Params;
 use openpilot_ssikssik::peripherals::obd_ev;
@@ -38,19 +37,8 @@ fn parked(params: &Params, sm: &mut SubMaster) -> Result<bool> {
     // Do not use a cached enable flag for a destructive request.
     sm.update(Duration::ZERO)?;
     let topic = sm.state.topic("carState")?;
-    let event::CarState(cs) = topic.event()?.which()? else {
-        return Ok(false);
-    };
-    let cs = cs?;
     Ok(fs::read(params.directory().join("ObdBleDongle"))? == b"1"
-        && topic.seen
-        && topic.alive
-        && topic.valid
-        && nanos()
-            .checked_sub(topic.log_mono_time)
-            .is_some_and(|age| age <= 100_000_000)
-        && cs.get_standstill()
-        && cs.get_gear_shifter()? == car_state::GearShifter::Park)
+        && openpilot_ssikssik::obd::parked(topic, nanos()))
 }
 
 struct Output {

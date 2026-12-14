@@ -5,6 +5,7 @@ use super::{
     Error,
 };
 
+#[cfg_attr(test, derive(Default))]
 pub struct HudInput {
     pub frame: u32,
     pub dm_alert: u8,
@@ -238,10 +239,12 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
     display.gap_popup(data, hdp, i.gap, i.frame)?;
     cluster_fields::driver_monitoring_alert(data, i.dm_alert, &stock)?;
     // An unseen line is drawn as nothing (14), a dashed camera line dashed.
-    let lane_display = ccnc.display && !ccnc.lane_wip_car;
+    let lane_display = i.lane_lines.map(|raw| {
+        !ccnc.lane_wip_car && (ccnc.display || (ccnc.markings.is_some() && raw.div_euclid(10) == 0))
+    });
     let mut seen = i.lane_visible;
-    if lane_display {
-        for (index, seen) in seen.iter_mut().enumerate() {
+    for (index, seen) in seen.iter_mut().enumerate() {
+        if lane_display[index] {
             // Hide only when both miss: the model drops all lines for 2-3 s
             // mid lane change, the camera drops them in 26% of stops.
             let unseen = ccnc
@@ -260,6 +263,13 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
         };
         let color = if warn || i.blindspot[index] {
             4.
+        } else {
+            color
+        };
+        let color = if !i.trailer && i.lane_lines[index].div_euclid(10) == 0 {
+            let changing =
+                i.blinker.contains(&true) || matches!(i.desire, 3 | 4) || ccnc.lane_change_active;
+            display.paint_lane(index, color, i.frame, changing, ccnc)
         } else {
             color
         };
@@ -283,7 +293,7 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
             // Departure/BSD/boundary and availability colors win; the camera's
             // orange also beats the green availability cue (carrot 6a9225b5).
             stock
-        } else if lane_display {
+        } else if lane_display[index] {
             // An orange warning line stays.
             if seen[index] || color == 4. {
                 ccnc_display::dashed_lane_line(color, i.lane_lines[index], ccnc.non_dbc_car)
@@ -346,5 +356,109 @@ pub fn background(
         3.
     } else {
         7.
+    }
+}
+
+#[cfg(test)]
+mod recognition_tests {
+    use super::*;
+    use openpilot_ssikssik::lane_input::Paint;
+    const WHITE: Paint = Paint {
+        kind: Some("dashed"),
+        color: Some("white"),
+        reset_ns: None,
+    };
+    const YELLOW: Paint = Paint {
+        kind: None,
+        color: Some("yellow"),
+        reset_ns: None,
+    };
+    const EMPTY: Paint = Paint {
+        kind: None,
+        color: None,
+        reset_ns: None,
+    };
+
+    fn lanes(display: &mut CcncDisplay, input: &HudInput) -> [f64; 2] {
+        let mut data = Values::default();
+        for n in 1..=6 {
+            data.insert(format!("ALERTS_{n}").into(), 0.);
+            data.insert(format!("SOUNDS_{n}").into(), 0.);
+        }
+        hud(&mut data, input, display).unwrap();
+        [data["LANELINE_LEFT"], data["LANELINE_RIGHT"]]
+    }
+
+    #[test]
+    fn ccnc_paint_preserves_warnings_camera_and_trailer() {
+        let mut display = CcncDisplay::default();
+        let mut input = HudInput {
+            lane_visible: [true; 2],
+            change_available: [false, true],
+            ..Default::default()
+        };
+        assert_eq!(lanes(&mut display, &input), [2., 6.]);
+        input.ccnc.markings = Some([EMPTY; 2]);
+        assert_eq!(lanes(&mut display, &input), [14., 14.]);
+        input.ccnc.markings = Some([WHITE; 2]);
+        assert_eq!(lanes(&mut display, &input), [8., 10.]);
+        input.ccnc.markings = Some([WHITE, YELLOW]);
+        input.blindspot[0] = true;
+        assert_eq!(lanes(&mut display, &input), [4., 4.]);
+        input.blindspot[0] = false;
+        input.lane_lines = [20, 10];
+        assert_eq!(lanes(&mut display, &input), [4., 6.]);
+        // The option must not enable camera dash codes on a side with stock data.
+        input.ccnc.non_dbc_car = true;
+        input.lane_lines = [10, 0];
+        assert_eq!(lanes(&mut display, &input), [2., 4.]);
+        input.lane_lines = [0, 0];
+        input.frame = 50;
+        input.lane_depart[0] = true;
+        input.stock_lane_lines = Some([None, Some(4.)]);
+        assert_eq!(lanes(&mut display, &input), [1., 4.]);
+        input.trailer = true;
+        assert_eq!(lanes(&mut display, &input), [2., 2.]);
+    }
+
+    #[test]
+    fn ccnc_separate_expiry_slow_hold_and_generation_reset() {
+        let mut display = CcncDisplay::default();
+        let mut input = HudInput {
+            lane_visible: [true; 2],
+            ..Default::default()
+        };
+        let mut show = |frame, left, right, slow, changing| {
+            input.frame = frame;
+            input.ccnc.markings = Some([left, right]);
+            input.ccnc.slow = slow;
+            input.ccnc.lane_change_active = changing;
+            lanes(&mut display, &input)
+        };
+        assert_eq!(show(0, WHITE, YELLOW, false, false), [8., 4.]);
+        assert_eq!(show(500, EMPTY, EMPTY, false, false), [8., 4.]);
+        assert_eq!(
+            show(
+                501,
+                Paint {
+                    kind: None,
+                    ..WHITE
+                },
+                EMPTY,
+                false,
+                false
+            ),
+            [0., 0.]
+        );
+        assert_eq!(show(502, EMPTY, EMPTY, true, false), [0., 0.]);
+        assert_eq!(show(503, EMPTY, EMPTY, false, true), [8., 4.]);
+        assert_eq!(show(1100, EMPTY, EMPTY, true, false), [8., 4.]);
+        let reset = Paint {
+            reset_ns: Some(1),
+            ..EMPTY
+        };
+        assert_eq!(show(1101, reset, EMPTY, false, false), [14., 4.]);
+        assert_eq!(show(1102, WHITE, EMPTY, false, false), [8., 4.]);
+        assert_eq!(show(1103, reset, EMPTY, false, false), [8., 4.]);
     }
 }

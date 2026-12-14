@@ -174,6 +174,11 @@ pub fn run(
                 || (brand == "hyundai" && flags & HYUNDAI_NATIVE == HYUNDAI_NATIVE));
         (brand == "tesla" && flags & 32 != 0, native) // TeslaFlags.AUTO_TURN_SIGNALS
     };
+    let cp = car_params.get_root::<car_params::Reader>()?;
+    let hda1 =
+        openpilot_ssikssik::peripherals::hda1_ccnc(cp.get_brand()?.to_str()?, cp.get_flags());
+    let mut lane_reader = openpilot_ssikssik::lane_input::LaneReader::default();
+    let mut lane_enabled = false;
     let mut publication = Publication::new(
         DesireHelper::new(
             supported,
@@ -444,6 +449,21 @@ pub fn run(
                 None
             };
             let now = process::timestamp()?;
+            if hda1 && (publication.desire.frame == 0 || config.is_some()) {
+                // Generic lane settings normally load on frame 100. Do not
+                // apply the default mode 0 to a mode 1/2 car during startup.
+                lane_enabled = openpilot_ssikssik::peripherals::lane_rate(&params)? > 0
+                    && match &config {
+                        Some(settings) => settings.line_check == 0,
+                        None => parameters::integer(&params, "LaneLineCheck")? == 0,
+                    };
+            }
+            // Type is display-only. It cannot create a lane-line edge or authorize a change.
+            publication.desire.set_lane_colors(lane_enabled.then(|| {
+                lane_reader
+                    .read(&subscribers.state, now)
+                    .map(|line| line.color)
+            }));
             let mut messages = publication.build(
                 &mut state,
                 Output {

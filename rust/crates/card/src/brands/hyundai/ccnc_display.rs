@@ -98,6 +98,9 @@ fn lane_highlight(lat_hud: u8) -> Option<f64> {
 /// What one 0x161 frame reads for the display options.
 #[derive(Clone, Debug, Default)]
 pub struct CcncInput {
+    pub markings: Option<[openpilot_ssikssik::lane_input::Paint; 2]>,
+    pub slow: bool,
+    pub lane_change_active: bool,
     pub display: bool,
     pub traffic_background: bool,
     pub traffic_state: i16,
@@ -113,6 +116,7 @@ pub struct CcncInput {
 /// The state carrot keeps on `create_ccnc_messages` and its helpers.
 #[derive(Debug, Default)]
 pub struct CcncDisplay {
+    paint: [SidePaint; 2],
     lane_unseen: [(bool, Option<u32>); 2],
     traffic_last: i16,
     green_until: u32,
@@ -342,5 +346,85 @@ mod tests {
         assert_eq!(dashed_lane_line(6., 15, true), 10.);
         assert_eq!(dashed_lane_line(2., 11, true), 2.);
         assert_eq!(dashed_lane_line(2., 10, false), 2.);
+    }
+}
+
+// SideDisplay in ccnc_lane_marking.py. Only its paint outputs are read by
+// _vision_lane_line. Green, warnings and visibility remain owned by the HUD.
+#[derive(Debug, Default)]
+struct Head {
+    last: Option<&'static str>,
+    held_at: Option<u32>,
+}
+impl Head {
+    fn show(
+        &mut self,
+        value: Option<&'static str>,
+        frame: u32,
+        slow: bool,
+        changing: bool,
+    ) -> Option<&'static str> {
+        if value.is_some() {
+            self.last = value;
+            self.held_at = Some(frame);
+        } else if changing && self.last.is_some() || slow && self.held_at.is_some() {
+            // Only the cluster can restore a lapsed line during a change.
+            self.held_at = Some(frame);
+        } else if self.held_at.is_some_and(|t| frame.wrapping_sub(t) > 500) {
+            self.held_at = None;
+        }
+        self.held_at.and(self.last)
+    }
+}
+
+#[derive(Debug, Default)]
+struct SidePaint {
+    reset_ns: u64,
+    kind: Head,
+    color: Head,
+}
+impl CcncDisplay {
+    pub fn clear_paint(&mut self) {
+        self.paint = Default::default();
+    }
+
+    pub fn paint_lane(
+        &mut self,
+        side: usize,
+        base: f64,
+        frame: u32,
+        changing: bool,
+        input: &CcncInput,
+    ) -> f64 {
+        let Some(markings) = input.markings else {
+            return base;
+        };
+        let line = markings[side];
+        let memory = &mut self.paint[side];
+        if let Some(reset_ns) = line.reset_ns.filter(|t| *t > memory.reset_ns) {
+            *memory = SidePaint {
+                reset_ns,
+                ..Default::default()
+            };
+        }
+        let kind = memory.kind.show(line.kind, frame, input.slow, changing);
+        let color = memory.color.show(line.color, frame, input.slow, changing);
+        if base != 2. && base != 6. {
+            return base;
+        }
+        match color {
+            None if memory.color.last.is_none() => LANE_LINE_UNSEEN,
+            None => 0.,
+            Some("yellow") => 4.,
+            Some("white") if kind == Some("dashed") => {
+                if base == 6. {
+                    10.
+                } else {
+                    8.
+                }
+            }
+            Some("white") if kind.is_none() && memory.kind.last.is_some() => 0.,
+            _ => base,
+        }
     }
 }

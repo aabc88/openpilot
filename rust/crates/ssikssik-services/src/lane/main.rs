@@ -12,7 +12,9 @@ use openpilot_messaging::{
 };
 use openpilot_msgq::{VisionClient, VisionMetadata, VisionStream};
 use openpilot_params::Params;
-use openpilot_ssikssik::peripherals::{check_buffer, due, lead_distance, DropFrame};
+use openpilot_ssikssik::peripherals::{
+    check_buffer, due, lane_rate as rate, lead_distance, DropFrame, LANE_TOPIC as CHANNEL,
+};
 use openpilot_ssikssik_services::{nanos, Result, Stop};
 use serde_json::json;
 use std::{
@@ -21,15 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 use strip::{Frame, Line, Model, Prediction};
-const CHANNEL: &str = "customReservedRawData2";
-fn rate(p: &Params) -> Result<u32> {
-    Ok(match p.get("CcncLaneTypeDetection")?.as_deref() {
-        Some(b"1") => 5,
-        Some(b"2") => 10,
-        Some(b"3") => 20,
-        _ => 0,
-    })
-}
 fn intrinsics(device: DeviceType, sensor: ImageSensor) -> Result<[f64; 3]> {
     use DeviceType as D;
     use ImageSensor as S;

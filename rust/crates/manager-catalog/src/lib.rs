@@ -84,13 +84,7 @@ pub struct State {
     pub jetlink_available: bool,
 }
 
-/// Mirrors opendbc.car.hyundai.values.is_hda1_ccnc, using CarParams.flags.
-pub fn hda1_ccnc(brand: &str, flags: u32) -> bool {
-    const CANFD: u32 = 1 << 13;
-    const CAMERA_SCC: u32 = 1 << 3;
-    const HDA2: u32 = 1;
-    brand == "hyundai" && flags & (CANFD | CAMERA_SCC | HDA2) == CANFD | CAMERA_SCC
-}
+pub use openpilot_ssikssik::peripherals::hda1_ccnc;
 
 /// The owner of the OS update process supplies the monotonic clock and marker.
 /// Never install, touch a slot, or read the live marker from a simulated run.

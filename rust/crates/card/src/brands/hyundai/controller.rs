@@ -20,6 +20,8 @@ use openpilot_cereal::car_capnp::{car_control, car_state};
 use std::collections::BTreeMap;
 
 pub struct Controller {
+    lane_reader: openpilot_ssikssik::lane_input::LaneReader,
+    lane_enabled: bool,
     pub frame: u32,
     pub writer: CanWriter,
     /// carrot `hudControl.physicalBlinkerHold`: 0 none, 1 release, 2 left, 3 right.
@@ -51,6 +53,8 @@ pub struct Controller {
 impl Controller {
     pub fn new(state: &State) -> Result<Self, Error> {
         Ok(Self {
+            lane_reader: Default::default(),
+            lane_enabled: false,
             frame: 0,
             external_hold: 0,
             writer: CanWriter::from_dbc(std::sync::Arc::clone(&state.inputs.pt.dbc)),
@@ -169,6 +173,23 @@ impl Controller {
         self.settings
             .lane_change(cc.get_hud_control()?.get_model_desire());
         let mut model = Model::read(input.model, input.radar)?;
+        if self.frame.is_multiple_of(100) {
+            self.lane_enabled =
+                openpilot_ssikssik::peripherals::hda1_ccnc("hyundai", state.config.flags)
+                    && openpilot_ssikssik::peripherals::lane_rate(&state.settings)? > 0;
+            if !self.lane_enabled {
+                self.cluster.display.clear_paint();
+                self.lane_reader = Default::default();
+            }
+        }
+        if self.lane_enabled {
+            model.markings = Some(
+                input
+                    .subscribers
+                    .map(|bus| self.lane_reader.read(bus, input.monotonic_ns))
+                    .unwrap_or_default(),
+            );
+        }
         model.nav = input.subscribers.and_then(|subscribers| {
             super::cluster_extras::NavLimit::read(
                 subscribers,

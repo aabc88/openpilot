@@ -17,6 +17,7 @@ pub type Body = Full<Bytes>;
 
 pub struct Application {
     pub config: Config,
+    pub(crate) obd: crate::obd::Service,
     pub params: Mutex<Backend>,
     pub history: History,
     live_snapshot: Mutex<Option<Value>>,
@@ -117,6 +118,7 @@ impl Application {
         crate::web_settings::forget_stored_upload_default(&config.state.join("web_settings.json"));
         crate::egpu_library::ensure_default_app_pick(&config.repository);
         let mut application = Self {
+            obd: crate::obd::Service::new(params.native_params()),
             terminal: crate::terminal::Config::original()
                 .and_then(crate::terminal::Service::start)
                 .ok(),

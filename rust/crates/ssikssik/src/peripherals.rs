@@ -58,6 +58,24 @@ pub fn check_buffer(id: u64, current: u64, recv: u64, now: u64) -> Result<(), Dr
         Ok(())
     }
 }
+/// Mirrors opendbc.car.hyundai.values.is_hda1_ccnc, using CarParams.flags.
+pub fn hda1_ccnc(brand: &str, flags: u32) -> bool {
+    const CANFD: u32 = 1 << 13;
+    const CAMERA_SCC: u32 = 1 << 3;
+    const HDA2: u32 = 1;
+    brand == "hyundai" && flags & (CANFD | CAMERA_SCC | HDA2) == CANFD | CAMERA_SCC
+}
+
+pub const LANE_TOPIC: &str = "customReservedRawData2";
+pub fn lane_rate(p: &openpilot_params::Params) -> Result<u32, openpilot_params::Error> {
+    Ok(match p.get("CcncLaneTypeDetection")?.as_deref() {
+        Some(b"1") => 5,
+        Some(b"2") => 10,
+        Some(b"3") => 20,
+        _ => 0,
+    })
+}
+
 pub fn due(last: Option<u64>, stamp: u64, hz: u32) -> bool {
     if hz == 0 {
         return false;

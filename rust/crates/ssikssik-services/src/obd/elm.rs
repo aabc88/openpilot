@@ -2,7 +2,7 @@
 use openpilot_ssikssik_services::Result;
 use std::time::Duration;
 
-pub const CLEAR: &str = "14FFFFFF";
+pub use openpilot_ssikssik::obd::{allowed, watched, CLEAR};
 pub trait Link {
     fn drain(&mut self) -> Result<()> {
         Ok(())
@@ -12,17 +12,6 @@ pub trait Link {
 pub struct Elm<L> {
     pub link: L,
     header: Option<u16>,
-}
-pub fn allowed(ecu: u16, cmd: &str) -> bool {
-    ECUS.contains(&ecu)
-        && cmd
-            .as_bytes()
-            .iter()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())
-        && (cmd == CLEAR
-            || (cmd.starts_with("22") && cmd.len() == 6)
-            || (cmd.starts_with("19") && (4..=14).contains(&cmd.len()) && cmd.len() % 2 == 0)
-            || (cmd.starts_with("01") && cmd.len() == 4))
 }
 fn acknowledged(reply: &str, command: &str) -> bool {
     let s = reply.trim().to_ascii_uppercase();
@@ -184,33 +173,6 @@ mod tests {
             .unwrap_err()
             .starts_with("거부 78"));
         assert!(parse("NO DATA", "220101").is_err());
-    }
-}
-// Same ECU and watch tables as ssikssik/obd/diag.py.
-const ECUS: &[u16] = &[
-    0x7e0, 0x7e2, 0x7e3, 0x7e4, 0x7e5, 0x7e6, 0x7a0, 0x7b3, 0x7c4, 0x7c6, 0x7d0, 0x7d1, 0x7d2,
-    0x7d4, 0x730,
-];
-pub fn watched(ecu: u16) -> &'static [u16] {
-    match ecu {
-        0x7e4 => &[
-            0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x10a, 0x10b, 0x10c, 0x111,
-            0x114, 0x130, 0x131, 0x132, 0x133, 0x134, 0x135, 0x136, 0x137, 0x138, 0x1f2,
-        ],
-        0x7d0 => &[
-            0x121, 0x123, 0x125, 0x126, 0x127, 0x128, 0x129, 0x131, 0x171,
-        ],
-        0x7b3 => &[0x100, 0x101, 0x102, 0x103, 0x1a0, 0x1a1, 0x1a2, 0x1a3],
-        0x7c6 => &[0x100, 0x101, 0x102, 0x103, 0x10a, 0x110, 0x1a0],
-        0x7d1 => &[0x100, 0x104, 0x105, 0x106, 0x109],
-        0x7c4 => &[0x100, 0x101, 0x102, 0x103],
-        0x7d4 => &[0x101, 0x102, 0x112],
-        0x7d2 => &[0x149, 0x1d0],
-        0x7e6 => &[0x1a0],
-        0x7e3 => &[0xe001],
-        0x7e5 => &[0xe011],
-        0x7a0 => &[0xc00b],
-        _ => &[],
     }
 }
 fn nrc(code: u8) -> &'static str {

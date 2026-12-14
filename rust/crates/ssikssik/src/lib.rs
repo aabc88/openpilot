@@ -7,6 +7,9 @@ use std::{
     sync::LazyLock,
     time::{Duration, Instant},
 };
+#[cfg(feature = "peripheral-input")]
+pub mod lane_input;
+pub mod obd;
 pub mod peripherals;
 
 pub const USB: &str = "SsikssikJetlinkUSB";
