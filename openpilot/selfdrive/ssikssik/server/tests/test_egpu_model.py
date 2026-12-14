@@ -352,7 +352,7 @@ def test_jetlink_web_selection_matches_the_device_store(feature, monkeypatch, tm
     assert (data['orin_next_model'] or active) == sha
     session.update(params, False)
     assert selected_sha(params) == sha
-  assert len(N16_SHAS) == 3
+  assert len(N16_SHAS) == 4
   assert request('orin', 'unknown-model').status == 409
   params.put_bool('IsOffroad', False)
   assert request('orin', FAIRY).status == 409  # no known session

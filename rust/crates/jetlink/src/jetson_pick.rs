@@ -11,10 +11,15 @@ pub const N16_SHA: &str = "01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb9296
 pub const KR_V5_SHA: &str = "479ab23e959685058272f45bc2b87ff3b2314f92f712ef87a5a8fae2782456c5";
 pub const KR_V8_SHA: &str = "82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e";
 
+pub const T6W5_SHA: &str = "2cfe2d7873b56a2b7b53b594a9d14fe51afffccdedf6a63dc566c6a25c7f219a";
+
 pub(crate) fn supports_v2(spec: &ModelSpec) -> bool {
     spec.stateful()
         && spec.navigation()
-        && matches!(spec.sha256.as_str(), N16_SHA | KR_V5_SHA | KR_V8_SHA)
+        && matches!(
+            spec.sha256.as_str(),
+            N16_SHA | KR_V5_SHA | KR_V8_SHA | T6W5_SHA
+        )
 }
 
 pub fn read(cache: &Path) -> std::io::Result<String> {
@@ -70,6 +75,7 @@ pub fn navigation_pick(sha: &str) -> Result<Option<AppPick>, Error> {
     let key = match sha {
         KR_V5_SHA => "n16-kr-v5",
         KR_V8_SHA => "n16-kr-v8",
+        T6W5_SHA => "n16-kr-t6w5",
         N16_SHA => "n16",
         _ => return Ok(None),
     }
@@ -79,14 +85,19 @@ pub fn navigation_pick(sha: &str) -> Result<Option<AppPick>, Error> {
         "n16" => ("N16 Nav", "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx"),
         "n16-kr-v5" => ("N16 KR v5", ""),
         "n16-kr-v8" => ("N16 KR v8", ""),
+        "n16-kr-t6w5" => ("N16 KR T6w5 (v9)", "https://lunabox.myqnapcloud.com/share.cgi?ssid=a23dac96ecbe45f5b3a3d7dbb420dd3f&fid=a23dac96ecbe45f5b3a3d7dbb420dd3f&open=normal&ep="),
         _ => return Err(Error::Contract("unknown Orin model preference")),
     };
     let mut spec = ModelSpec::parse(include_bytes!("../data/n16.json"))?;
-    spec.sha256 = match key.as_str() {
-        "n16-kr-v5" => KR_V5_SHA.into(),
-        "n16-kr-v8" => KR_V8_SHA.into(),
-        _ => spec.sha256,
-    };
+    spec.sha256 = sha.into();
+    if sha == T6W5_SHA {
+        // The T6w5 export keeps the N16 checkpoint and appends 17 auxiliary outputs.
+        spec.nbytes = 817_151_022;
+        spec.output_shapes.insert("outputs".into(), vec![1, 18_597]);
+        spec.output_slices
+            .insert("noo_aux".into(), vec![Some(18_580), Some(18_597)]);
+        spec.validate()?;
+    }
     Ok(Some(AppPick {
         model: key,
         name: name.into(),
@@ -110,10 +121,22 @@ mod tests {
             ("n16", N16_SHA),
             ("n16-kr-v5", KR_V5_SHA),
             ("n16-kr-v8", KR_V8_SHA),
+            ("n16-kr-t6w5", T6W5_SHA),
         ] {
             save(cache, key).unwrap();
             let pick = resolve(cache).unwrap().unwrap();
             assert_eq!(pick.spec.sha256, sha);
+            assert_eq!(
+                openpilot_ssikssik::model(key),
+                Some((sha, pick.name.as_str(), pick.spec.nbytes))
+            );
+            if sha == T6W5_SHA {
+                assert_eq!(pick.spec.output_count().unwrap(), 18_597);
+                assert_eq!(pick.spec.range("noo_aux").unwrap(), [18_580, 18_597]);
+                assert!(pick.url.starts_with("https://lunabox.myqnapcloud.com/"));
+            } else {
+                assert_eq!(pick.spec.output_count().unwrap(), 18_580);
+            }
             assert_eq!(pick.spec.packed_count(Version::V2).unwrap(), 59);
             assert_eq!(pick.spec.packed_count(Version::V3).unwrap(), 59);
             assert!(save(cache, "unknown").is_err());

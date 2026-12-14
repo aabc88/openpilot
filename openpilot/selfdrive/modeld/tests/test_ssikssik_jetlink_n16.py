@@ -20,7 +20,7 @@ from jetlink.openpilot.parts import Parts
 from jetlink.openpilot.provision import ProvisioningRun
 from jetlink.registry.index import RegistryError, VerifyError
 from jetlink.registry.lfs import Pointer
-from jetlink.spec import N16_KR5_SHA, N16_KR8_SHA, N16_SHAS, ModelSpec
+from jetlink.spec import N16_KR5_SHA, N16_KR8_SHA, N16_SHAS, N16_T6W5_SHA, ModelSpec
 from jetlink.transport.base import LinkError, LinkTimeout
 from openpilot import jetlink_adapter as bridge
 from openpilot.common.params import ParamKeyFlag, Params
@@ -135,7 +135,7 @@ class TestPicker(unittest.TestCase):
 
   def test_catalog_has_distinct_choices_and_cache_files(self):
     keys = [sha for group in MODEL_GROUPS.values() for sha in group]
-    self.assertEqual(len(keys), 40)
+    self.assertEqual(len(keys), 41)
     self.assertEqual(list(MODELS), keys)
     self.assertEqual(len({sha[:16] for sha in keys}), len(keys))
     self.assertEqual(len({name for name, _, _ in MODELS.values()}), len(keys))
@@ -202,9 +202,9 @@ class TestPicker(unittest.TestCase):
       self.assertFalse(source.exists())
 
   def test_ssikssik_exports_are_distinct_and_pinned(self):
-    self.assertEqual({MODELS[sha][0] for sha in N16_SHAS}, {"N16 Nav", "N16 KR v5", "N16 KR v8"})
+    self.assertEqual({MODELS[sha][0] for sha in N16_SHAS}, {"N16 Nav", "N16 KR v5", "N16 KR v8", "N16 KR T6w5 (v9)"})
     paths, urls = set(), set()
-    for sha in (N16_SHA, N16_KR5_SHA, N16_KR8_SHA):
+    for sha in N16_SHAS:
       self.params.put(bridge.MODEL_KEY, {"sha256": sha})
       models = self.parts.models
       model = models.selected_model()
@@ -214,9 +214,12 @@ class TestPicker(unittest.TestCase):
         self.assertEqual(models._fetch_once(Pointer(sha, model["size"]), path, None, None), path)
         url, pointer, dest = fetch.call_args.args
         self.assertTrue(url.startswith("https://"))
-        self.assertEqual((pointer.oid, pointer.size, dest), (sha, 814591107, path))
+        if sha == N16_T6W5_SHA:
+          self.assertFalse(model["server_fetch"])
+          self.assertIn("ssid=a23dac96ecbe45f5b3a3d7dbb420dd3f", url)
+        self.assertEqual((pointer.oid, pointer.size, dest), (sha, 817151022 if sha == N16_T6W5_SHA else 814591107, path))
         urls.add(url)
-    self.assertEqual((len(paths), len(urls)), (3, 3))
+    self.assertEqual((len(paths), len(urls)), (4, 4))
 
   def test_server_only_fetches_public_engine_hashes(self):
     for sha in (BEHAVIOR, FAIRY):
@@ -341,6 +344,21 @@ class TestFrames(unittest.TestCase):
         parts = self.tx.send.call_args.args[2]
         self.assertEqual(P.unpack_infer_req(parts[0])[1] & 48, 16)
         self.assertEqual(bytes(parts[3]), self.map)
+
+  def test_t6w5_requires_its_own_size_and_auxiliary_output(self):
+    self.c.n16 = True
+    spec = replace(self.spec, sha256=N16_T6W5_SHA, nbytes=817151022, output_shapes={"outputs": (1, 18597)},
+                   output_slices={"hidden_state": slice(2066, 18450), "noo_aux": slice(18580, 18597)})
+    def ensure(candidate):
+      reply = json.dumps({"state": "ready", "spec": candidate.to_dict()}).encode()
+      with patch.object(self.c, "_expect", return_value=SimpleNamespace(payload=reply)):
+        return self.c.ensure_engine(candidate.sha256, candidate.nbytes)
+    ready = ensure(spec)
+    self.assertEqual((ready.packed_nelem, ready.reply_nelem), (59, 2213))
+    for bad in (replace(spec, nbytes=self.spec.nbytes), replace(spec, output_shapes=self.spec.output_shapes),
+                replace(spec, output_slices={}), replace(spec, sha256=N16_KR8_SHA, nbytes=self.spec.nbytes)):
+      with self.assertRaisesRegex(LinkError, "wrong N16 layout"):
+        ensure(bad)
 
   def test_malformed_korean_export_is_refused(self):
     self.c.n16 = True

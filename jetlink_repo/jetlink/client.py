@@ -31,7 +31,7 @@ from typing import NamedTuple
 import numpy as np
 
 from jetlink import protocol as P
-from jetlink.spec import CHUNK, DEFAULT_FRAME_SKIP, N16_BYTES, N16_SHAS, ModelSpec
+from jetlink.spec import CHUNK, DEFAULT_FRAME_SKIP, N16_BYTES, N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA, ModelSpec
 from jetlink.transport.base import LinkError, LinkTimeout, Message, Transport
 
 
@@ -391,9 +391,12 @@ class JetlinkClient:
     if spec.sha256 != sha256:
       raise LinkError(f"server answered for {spec.sha256[:16]}, we asked for {sha256[:16]}")
     if sha256 in N16_SHAS:
+      # T6w5 appends 17 auxiliary values after the original N16 outputs.
+      t6w5 = sha256 == N16_T6W5_SHA
       if not (spec.stateful and spec.input_shapes.get('nav_map') == (1, 1, 256, 256)
-              and spec.input_shapes.get('navigation') == (1, 47) and spec.output_shapes.get('outputs') == (1, 18580)
-              and spec.nbytes == N16_BYTES):
+              and spec.input_shapes.get('navigation') == (1, 47) and spec.output_shapes.get('outputs') == (1, 18597 if t6w5 else 18580)
+              and (not t6w5 or spec.output_slices.get('noo_aux') == slice(18580, 18597))
+              and spec.nbytes == (N16_T6W5_BYTES if t6w5 else N16_BYTES)):
         raise LinkError("wrong N16 layout")
     elif 'nav_map' in spec.input_shapes or 'navigation' in spec.input_shapes:
       raise LinkError("unknown navigation model")

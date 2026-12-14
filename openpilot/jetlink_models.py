@@ -2,7 +2,7 @@
 from jetlink.openpilot.models import Models
 from jetlink.registry.index import NetworkError, Pointer, RegistryError, VerifyError
 from jetlink.registry.lfs import lfs_download
-from jetlink.spec import N16_BYTES, N16_KR5_SHA, N16_KR8_SHA, N16_SHA, N16_SHAS
+from jetlink.spec import N16_BYTES, N16_KR5_SHA, N16_KR8_SHA, N16_SHA, N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA
 from openpilot.jetlink_catalog import additions
 from openpilot.jetlink_adapter import MODEL_KEY, NEXT_MODEL_KEY, USB_KEY, park
 
@@ -16,7 +16,7 @@ BEHAVIOR = "8850f52401a6a70d0e4666dc0f2040d25fb1c331c87971bd7d659569406b9061"
 
 
 def _kr_export(share: str) -> str:
-  # Model links published in Jetlink ssikssik .71. The cache verifies the full SHA-256.
+  # Model links published in Jetlink carrot .71 and .87. The cache verifies the full SHA-256.
   return f"https://lunabox.myqnapcloud.com/share.cgi?ssid={share}&fid={share}&open=normal&ep="
 
 
@@ -38,6 +38,7 @@ MODEL_GROUPS: dict[str, dict[str, tuple[str, int, str | None]]] = {
     N16_SHA: ("N16 Nav", N16_BYTES, "96244b1f-6c4e-4adc-848d-eccd0b44b182/12800"),
     N16_KR5_SHA: ("N16 KR v5", N16_BYTES, _kr_export("ec8b9abb6b5d427b9989c723c326d71e")),
     N16_KR8_SHA: ("N16 KR v8", N16_BYTES, _kr_export("457bbc977e3342c3bb6688927c638312")),
+    N16_T6W5_SHA: ("N16 KR T6w5 (v9)", N16_T6W5_BYTES, _kr_export("a23dac96ecbe45f5b3a3d7dbb420dd3f")),
   },
   "Sep - Oct": {
     "6274eb4a3f3eb7ad1ab341d222bbba2ba709b06645dbbd15ac4971d6cb22ab21": ("Light Speed v1.1", 792305602, "f22b8b34-0983-4185-a453-a87b73798d61/16384"),
@@ -159,7 +160,7 @@ class DrivingModels(Models):
     sha = selected_sha(self.op)
     name, size, _ = lookup(sha)
     # The comma supplies new exports by USB even if the Jetson has internet but lacks their catalog.
-    return {"oid": sha, "name": name, "size": size, "ref": None, "server_fetch": sha in MODELS and sha not in (BEHAVIOR, ETCW)}
+    return {"oid": sha, "name": name, "size": size, "ref": None, "server_fetch": sha in MODELS and sha not in (BEHAVIOR, ETCW, N16_T6W5_SHA)}
 
   def adopt(self):
     pass

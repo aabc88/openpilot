@@ -93,6 +93,7 @@ impl JetsonHud {
         let name = match sha {
             openpilot_jetlink::jetson_pick::KR_V5_SHA => "N16 v5".into(),
             openpilot_jetlink::jetson_pick::KR_V8_SHA => "N16 v8".into(),
+            openpilot_jetlink::jetson_pick::T6W5_SHA => "N16 T6w5 (v9)".into(),
             openpilot_jetlink::jetson_pick::N16_SHA => "N16 Nav".into(),
             other => status::model_name(other),
         };

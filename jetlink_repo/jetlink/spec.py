@@ -45,11 +45,13 @@ CHUNK = 4 << 20  # model upload chunk
 DRIVING_OUTPUT = 'outputs'
 # the slice of it that stays on the server; 16384 of the 18452
 HIDDEN_STATE = 'hidden_state'
-# Nav and the two Korean exports share the wire layout but have distinct engines.
+# Nav and the Korean exports share the wire layout but have distinct engines.
 N16_SHA = '01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a'
 N16_KR5_SHA = '479ab23e959685058272f45bc2b87ff3b2314f92f712ef87a5a8fae2782456c5'
 N16_KR8_SHA = '82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e'
-N16_SHAS = frozenset((N16_SHA, N16_KR5_SHA, N16_KR8_SHA))
+N16_T6W5_SHA = '2cfe2d7873b56a2b7b53b594a9d14fe51afffccdedf6a63dc566c6a25c7f219a'
+N16_T6W5_BYTES = 817151022
+N16_SHAS = frozenset((N16_SHA, N16_KR5_SHA, N16_KR8_SHA, N16_T6W5_SHA))
 N16_BYTES = 814591107
 # the input only a stateful graph has; see the module docstring
 STATEFUL_FRAME = 'new_img'

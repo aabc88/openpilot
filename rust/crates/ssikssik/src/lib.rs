@@ -22,6 +22,7 @@ pub fn model(key: &str) -> Option<Model> {
         "n16" => "N16 Nav",
         "n16-kr-v5" => "N16 KR v5",
         "n16-kr-v8" => "N16 KR v8",
+        "n16-kr-t6w5" => "N16 KR T6w5 (v9)",
         _ => return MODELS.iter().copied().find(|m| m.0 == key),
     };
     MODELS.iter().copied().find(|m| m.1 == name)

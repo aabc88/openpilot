@@ -49,6 +49,8 @@ type HelloCheck = Box<dyn Fn(&Value) -> Result<(), Error> + Send>;
 /// INFER_REQ flag: a uint8 256x256 route map follows the packed floats
 /// (the modified Jetlink app; the server keeps it until the next one).
 pub const NAV_MAP_FLAG: u32 = 1 << 3;
+const SSIKSSIK_MAP: u32 = 1 << 4;
+const SSIKSSIK_REUSE_MAP: u32 = 1 << 5;
 pub struct Client<T: Transport> {
     transport: T,
     sequence: u32,
@@ -62,6 +64,7 @@ pub struct Client<T: Transport> {
     /// after a blank one; None when the server's copy is unknown (new
     /// session or a reset), so the next frame sends the current map.
     map_sent: Option<u64>,
+    ssikssik_n16: bool,
     idle_at: u64,
     hello_timeout: Duration,
     hello_check: Option<HelloCheck>,
@@ -123,6 +126,10 @@ impl<T: Transport> Client<T> {
         nonce: &str,
     ) -> Result<(Vec<u8>, Option<crate::app_pick::AppPick>), Error> {
         let mut hello = json!({"client":{"name":"jetlinkd-rs","nonce":nonce}});
+        if self.transport.gadget() && self.transport.version() == wire::Version::V3 {
+            hello["client"]["ssikssik_n16"] = json!(1);
+            hello["client"]["ssik_n16"] = json!(1);
+        }
         let pick = self
             .app
             .as_ref()
@@ -157,6 +164,7 @@ impl<T: Transport> Client<T> {
             app: None,
             telemetry_at: 0,
             map_sent: None,
+            ssikssik_n16: false,
             idle_at: 0,
             hello_timeout: Duration::from_secs(5),
             hello_check: None,
@@ -650,8 +658,15 @@ impl<T: Transport> Client<T> {
         // The App answers with the newer of its pick and ours; when that is
         // ours, ask for it whatever the App has loaded (hot swap), else
         // follow the App's own choice.
+        // ssikssik Jetsons advertise navigation in HELLO without carrot_host.
+        let n16_v3 = self.transport.version() == wire::Version::V3
+            && hello
+                .get("ssikssik_n16")
+                .or_else(|| hello.get("ssik_n16"))
+                .and_then(Value::as_u64)
+                == Some(1);
         let orin_id = if path == "usb"
-            && hello["carrot_host"] == "jetson"
+            && (hello["carrot_host"] == "jetson" || n16_v3)
             && hello["backend"] == "trt"
             && crate::physical::legacy_usb_peer(&hello)
         {
@@ -667,7 +682,14 @@ impl<T: Transport> Client<T> {
             Some((sha, _, _)) => crate::jetson_pick::navigation_pick(sha)?,
             None => None,
         };
+        self.ssikssik_n16 = n16_v3 && orin.is_some();
         if let Some((sha, _, _)) = orin_id {
+            if sha == crate::jetson_pick::T6W5_SHA
+                && self.transport.version() == wire::Version::V3
+                && !n16_v3
+            {
+                return Err(Error::Contract("T6w5 requires ssikssik N16 support"));
+            }
             if orin.is_some()
                 && self.transport.version() == wire::Version::V2
                 && (hello["stateful_v2"] != true || hello["carrot_nav_u8_v1"] != true)
@@ -1045,6 +1067,12 @@ impl<T: Transport> Client<T> {
         // A stateful graph's hidden_state never feeds back from the comma: ask
         // the server to leave it out (64 KB a frame) and zero-fill it below.
         let omitted = self.omitted_hidden();
+        let map_flags = match (self.ssikssik_n16, map.is_some()) {
+            (true, true) => SSIKSSIK_MAP, // compact route map follows the 59 floats
+            (true, false) => SSIKSSIK_REUSE_MAP, // reuse only on this negotiated USB stream
+            (false, true) => NAV_MAP_FLAG,
+            (false, false) => 0,
+        };
         let flags = u32::from(reset)
             | if self.transport.version() == wire::Version::V3 && omitted.is_none() {
                 4
@@ -1052,7 +1080,7 @@ impl<T: Transport> Client<T> {
                 0
             }
             | if want_state { 2 } else { 0 }
-            | if map.is_some() { NAV_MAP_FLAG } else { 0 };
+            | map_flags;
         payload.extend(flags.to_le_bytes());
         payload.extend(warped);
         if let (true, Some(image)) = (v2_map, &map) {
@@ -1067,7 +1095,7 @@ impl<T: Transport> Client<T> {
                 payload.extend_from_slice(&image);
             }
         }
-        let map_sent = flags & NAV_MAP_FLAG != 0;
+        let map_sent = map_flags & (NAV_MAP_FLAG | SSIKSSIK_MAP) != 0;
         let seq = self.send(8, &payload, deadline)?;
         let sent_at = std::time::Instant::now();
         if self.phase_enabled {
@@ -1615,7 +1643,7 @@ mod tests {
         for &(sha, _, bytes) in openpilot_ssikssik::MODELS.iter() {
             crate::jetson_pick::save(cache.path(), sha).unwrap();
             for parked in [false, true] {
-                let hello = json!({"protocol":3,"backend":"trt","device":"NVIDIA Orin","carrot_wifi_v1":true,"carrot_host":"jetson","loaded":null});
+                let hello = json!({"protocol":3,"backend":"trt","device":"NVIDIA Orin","carrot_wifi_v1":true,"carrot_host":"jetson","ssikssik_n16":1,"loaded":null});
                 let wire = AppWire {
                     version: wire::Version::V3,
                     replies: [json_reply(2, 1, hello)].into(),
@@ -1669,9 +1697,69 @@ mod tests {
         }
     }
     #[test]
-    fn orin_v2_ready_sends_compact_map_before_navigation() {
+    fn t6w5_v3_negotiates_map_and_restores_aux_after_hidden_state() {
         let cache = tempfile::tempdir().unwrap();
-        crate::jetson_pick::save(cache.path(), "n16-kr-v8").unwrap();
+        crate::jetson_pick::save(cache.path(), "n16-kr-t6w5").unwrap();
+        let spec = crate::jetson_pick::resolve(cache.path())
+            .unwrap()
+            .unwrap()
+            .spec;
+        let hello = json!({"protocol":3,"backend":"trt","device":"Orin-sm87",
+                           "ssikssik_n16":1,"loaded":spec.sha256});
+        let mut wire = AppWire {
+            version: wire::Version::V3,
+            replies: [
+                json_reply(2, 1, hello),
+                json_reply(4, 2, json!({"state":"ready","spec":spec})),
+            ]
+            .into(),
+            sent: vec![],
+            closed: false,
+        };
+        let mut output = vec![0.; 2213];
+        output[2212] = 7.;
+        for frame in 0..=10 {
+            wire.replies.push_back(reply(3 + frame, frame, 0, &output));
+        }
+        let mut client = Client::app(wire, cache.path().to_owned());
+        client.connect().unwrap();
+        let packet = &client.transport.sent[0];
+        let header =
+            Header::decode_version(packet[..32].try_into().unwrap(), wire::Version::V3).unwrap();
+        let sent: Value = serde_json::from_slice(&packet[32..32 + header.length as usize]).unwrap();
+        assert_eq!(sent["client"]["ssikssik_n16"], 1);
+        let first = &client.transport.sent[2][32..];
+        assert_eq!(wire::word(first, 4) & 56, 16);
+        assert!(first.len() >= 8 + contract::WARPED_BYTES + 59 * 4 + 65536);
+        let values = client
+            .infer_inner(
+                10,
+                &vec![0; contract::WARPED_BYTES],
+                &[0.; 59],
+                Deadline::after(Duration::from_secs(1)).unwrap(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(values.len(), 18597);
+        assert_eq!(values[18596], 7.);
+        crate::adapter::Adapter::for_spec(&spec)
+            .unwrap()
+            .parse(&values, Deadline::after(Duration::from_secs(1)).unwrap())
+            .unwrap();
+        let last = &client.transport.sent.last().unwrap()[32..];
+        assert_eq!(wire::word(last, 4) & 56, 32);
+    }
+
+    #[test]
+    fn orin_v2_ready_sends_compact_map_before_navigation() {
+        for key in ["n16-kr-v8", "n16-kr-t6w5"] {
+            check_orin_v2_map(key);
+        }
+    }
+
+    fn check_orin_v2_map(key: &str) {
+        let cache = tempfile::tempdir().unwrap();
+        crate::jetson_pick::save(cache.path(), key).unwrap();
         let spec = crate::jetson_pick::resolve(cache.path())
             .unwrap()
             .unwrap()
