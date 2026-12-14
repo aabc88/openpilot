@@ -36,7 +36,7 @@ impl ClusterUiRenderer {
         for (kind, path, label) in [
             (
                 StaticImage::FollowVehicle,
-                "openpilot/selfdrive/assets/icons_mici/carrot_cruse_gap_trimmed.png",
+                "openpilot/selfdrive/assets/icons_mici/ssikssik_cruse_gap_trimmed.png",
                 "Follow gap vehicle",
             ),
             (
@@ -56,17 +56,17 @@ impl ClusterUiRenderer {
             ),
             (
                 StaticImage::Lfa,
-                "openpilot/selfdrive/assets/icons_mici/carrot_wheel_org.png",
+                "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_org.png",
                 "LFA",
             ),
             (
                 StaticImage::LfaActive,
-                "openpilot/selfdrive/assets/icons_mici/carrot_wheel_org.png",
+                "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_org.png",
                 "LFA active",
             ),
             (
                 StaticImage::LfaLane,
-                "openpilot/selfdrive/assets/icons_mici/carrot_wheel_lane.png",
+                "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_lane.png",
                 "LFA lane mode",
             ),
             (

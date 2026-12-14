@@ -1,0 +1,110 @@
+//! A standalone runtime has no Python startup step to freeze model selection.
+//! Only the staged profile supplies a first-boot choice. A stored choice wins.
+use crate::Error;
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Write},
+    path::Path,
+};
+
+fn read(path: &Path) -> Result<Option<Value>, Error> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn freeze(binaries: &Path, store: &Path, boot: &str) -> Result<(), Error> {
+    let Some(profile) = read(&binaries.join("ssikssik-internal-model.json"))? else {
+        return Ok(());
+    };
+    if boot.is_empty() {
+        return Err(Error::Contract("missing boot id"));
+    }
+    fs::create_dir_all(store)?;
+    let lock = File::options()
+        .create(true)
+        .append(true)
+        .open(store.join(".library.lock"))?;
+    lock.lock()?;
+    let path = store.join("internal-boot-selection.json");
+    let frozen = read(&path)?;
+    let current = frozen
+        .as_ref()
+        .filter(|value| value["boot"].as_str() == Some(boot));
+    let pending = if current.is_none() {
+        read(&store.join("internal-selection.json"))?
+    } else {
+        None
+    };
+    let choice = current.or(pending.as_ref()).unwrap_or(&profile);
+    let (selected, directory) = match choice["selected"].as_str() {
+        Some("cd210") => ("cd210", "driving-models"),
+        Some("cheddar") => ("cheddar", "driving-models-cheddar"),
+        Some("springbock") => ("springbock", "driving-models-springbock"),
+        Some("dtr6") => ("dtr6", "driving-models-dtr6"),
+        _ => return Err(Error::Contract("invalid internal model selection")),
+    };
+    if !binaries.join(directory).join("current.json").is_file() {
+        return Err(Error::Unavailable(format!(
+            "internal model {selected} is not packaged"
+        )));
+    }
+    if current.is_none() {
+        let mut temp = tempfile::NamedTempFile::new_in(store)?;
+        writeln!(temp, "{}", json!({"boot":boot, "selected":selected}))?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path).map_err(|error| error.error)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_is_opt_in_and_never_overrides_a_saved_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path();
+        let store = bin.join("store");
+        freeze(bin, &store, "a").unwrap();
+        assert!(!store.exists());
+        for name in ["driving-models", "driving-models-cheddar"] {
+            fs::create_dir(bin.join(name)).unwrap();
+            fs::write(bin.join(name).join("current.json"), "{}").unwrap();
+        }
+        fs::write(
+            bin.join("ssikssik-internal-model.json"),
+            r#"{"selected":"cd210"}"#,
+        )
+        .unwrap();
+        freeze(bin, &store, "a").unwrap();
+        let path = store.join("internal-boot-selection.json");
+        let pending = store.join("internal-selection.json");
+        assert_eq!(read(&path).unwrap().unwrap()["selected"], "cd210");
+        fs::write(&pending, r#"{"selected":"cheddar"}"#).unwrap();
+        freeze(bin, &store, "a").unwrap();
+        assert_eq!(read(&path).unwrap().unwrap()["selected"], "cd210");
+        freeze(bin, &store, "b").unwrap();
+        let previous = fs::read(&path).unwrap();
+        assert_eq!(
+            read(&path).unwrap().unwrap(),
+            json!({"boot":"b","selected":"cheddar"})
+        );
+        for value in [
+            r#"{"selected":"springbock"}"#,
+            r#"{"selected":"dtr6"}"#,
+            r#"{"selected":"../x"}"#,
+            "bad",
+        ] {
+            fs::write(&pending, value).unwrap();
+            assert!(freeze(bin, &store, "c").is_err());
+            assert_eq!(fs::read(&path).unwrap(), previous);
+        }
+        fs::write(&path, "not json").unwrap();
+        assert!(freeze(bin, &store, "b").is_err());
+    }
+}

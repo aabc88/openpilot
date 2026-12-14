@@ -96,13 +96,19 @@ def cases():
              "bodyteleop": variant % 2 == 0, "frames": frames}
 
 
-def check(release):
+def binary_names():
   build = json.loads((ROOT / "rust/ci/runtime/build-args.json").read_text())
   binaries = {build[i+1] for i, arg in enumerate(build) if arg == "--bin"}
-  if not binaries:
-    raise ValueError("empty native build list")
+  if not binaries or any(Path(name).name != name or name in ("", "..") for name in binaries):
+    raise ValueError("invalid native build list")
+  return binaries
+
+
+def check(release, *, package=None):
+  binaries = binary_names()
+  directory = release if package is None else package / "rust/bin"
   for name in sorted(binaries):
-    path = release / name
+    path = directory / name
     with path.open("rb") as stream:
       header = stream.read(20)
     if not os.access(path, os.X_OK) or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
@@ -120,14 +126,15 @@ def check(release):
           raise ValueError(f"{case['device']} {i}/{key}/{j}: Python={want}, Rust={got}")
     comparisons += len(python["entries"]) * len(python["decisions"])
   names = [name for name, _, _ in python["entries"]]
-  inspection = json.loads(subprocess.check_output([release / "openpilot-manager", "--inspect",
-                                                  "--root", ROOT, "--bin-dir", release]))
+  env = None if package is None else dict(os.environ, LD_LIBRARY_PATH=str(directory / "lib"))
+  inspection = json.loads(subprocess.check_output([directory / "openpilot-manager", "--inspect",
+                                                  "--root", package or ROOT, "--bin-dir", directory], env=env))
   if [e["name"] for e in inspection] != names or len(set(names)) != len(names):
     raise ValueError("native manager registration differs from Python")
   missing = [e["name"] for e in inspection if "argv" not in e]
   if missing:
     raise ValueError(f"check native coverage {missing}")
-  launcher = ["--launcher", str(release / "openpilot-process-child")]
+  launcher = ["--launcher", str(directory / "openpilot-process-child")]
   peripherals = {"ssikssik_bt2": "ssikssik-bt2", "ccnc_lane_type": "ssikssik-ccnc-lane-type", "obdd": "ssikssik-obdd"}
   extra = {"ssikssik_bt2": ["--auto"], "obdd": [], "ccnc_lane_type": [],
            "ssikssik_vision_encoderd": ["--carrot-vision-road"], "stream_encoderd": ["--stream"], "jetlinkd": ["--run"],
@@ -136,14 +143,19 @@ def check(release):
     # Rust serializes OsString losslessly as Unix bytes on this platform.
     argv = [os.fsdecode(bytes(arg["Unix"])) for arg in entry["argv"]]
     binary = Path(argv[0])
-    if binary.parent != release or binary.name not in binaries:
+    if binary.parent != directory or binary.name not in binaries:
       raise ValueError(f"missing binary for {entry['name']}")
     if entry["name"] in peripherals and (binary.name != peripherals[entry["name"]] or not entry["ready"]):
       raise ValueError(f"check executable and required files for {entry['name']}")
     if entry["name"] in extra and argv[1:] != extra[entry["name"]]:
       raise ValueError(f"incorrect arguments for {entry['name']}")
   print(f"{comparisons} service decisions match, {len(names)-len(missing)}/{len(names)} native bindings")
-  print("Missing companion files:", ", ".join(e["name"] for e in inspection if "argv" in e and not e["ready"]))
+  unavailable = [e for e in inspection if not e["ready"]]
+  print(f"{len(names) - len(unavailable)}/{len(names)} services ready for startup checks")
+  if unavailable:
+    if package is not None:
+      raise ValueError("\n".join(f"{e['name']}: {e['error']}" for e in unavailable))
+    print("Missing companion files:", ", ".join(e["name"] for e in unavailable))
 
 
 if __name__ == "__main__":

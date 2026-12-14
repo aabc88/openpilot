@@ -13,9 +13,9 @@ pub(crate) const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub(crate) const SOURCE_ASSETS: [&str; 19] = [
     "openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf",
-    "openpilot/selfdrive/assets/icons_mici/carrot_cruse_gap_trimmed.png",
-    "openpilot/selfdrive/assets/icons_mici/carrot_wheel_lane.png",
-    "openpilot/selfdrive/assets/icons_mici/carrot_wheel_org.png",
+    "openpilot/selfdrive/assets/icons_mici/ssikssik_cruse_gap_trimmed.png",
+    "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_lane.png",
+    "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_org.png",
     "openpilot/selfdrive/assets/icons_mici/settings/network/wifi_strength_full.png",
     "openpilot/selfdrive/assets/images/speed_bg.png",
     "openpilot/selfdrive/assets/images/traffic_green.png",

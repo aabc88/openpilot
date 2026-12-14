@@ -5,6 +5,7 @@ pub mod boot_lock;
 pub mod diagnostics;
 pub mod initialization;
 pub mod installed;
+pub mod internal_model;
 pub mod lifecycle;
 pub mod main_loop;
 pub mod native_boot;

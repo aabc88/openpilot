@@ -5,12 +5,7 @@ use crate::{
 };
 use openpilot_model_runtime::catalog::{Bundle, Catalog, Dtype, Kind, Metadata};
 use serde::Deserialize;
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    path::{Path, PathBuf},
-    sync::LazyLock,
-};
+use std::{collections::BTreeMap, fs, path::Path, sync::LazyLock};
 
 #[derive(Deserialize)]
 struct Contract {
@@ -42,14 +37,8 @@ fn resolve(bytes: &[u8], boot: &str) -> Result<&'static Model, Error> {
 }
 
 pub fn selected() -> Result<&'static Model, Error> {
-    let root = if let Some(path) = env::var_os("CARROT_BIG_MODEL_DIR").filter(|p| !p.is_empty()) {
-        PathBuf::from(path)
-    } else if Path::new("/TICI").is_file() {
-        PathBuf::from("/data/media/0/carrot/models")
-    } else {
-        PathBuf::from(env::var_os("HOME").ok_or(Error::Contract("no model directory"))?)
-            .join(".comma/models")
-    };
+    let root =
+        openpilot_ssikssik::internal_model_store().ok_or(Error::Contract("no model directory"))?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     resolve(
         &fs::read(root.join("internal-boot-selection.json"))?,
@@ -180,7 +169,7 @@ mod tests {
         })).unwrap();
         Bundle {
             descriptor,
-            directory: PathBuf::new(),
+            directory: std::path::PathBuf::new(),
             backend: "qcom-cl".into(),
         }
     }

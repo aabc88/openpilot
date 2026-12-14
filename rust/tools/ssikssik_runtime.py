@@ -1,0 +1,311 @@
+"""Build an isolated ARM64 runtime tree. Never activate it or run a vehicle service."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+if __package__:
+  from . import ssikssik_manager as manager
+else:
+  import ssikssik_manager as manager
+
+ROOT = manager.ROOT
+PINS = ROOT / "rust/ci/runtime"
+FIRMWARE = ("panda.bin.signed", "panda_h7.bin.signed", "panda_tesla_wake.bin.signed", "panda_h7_tesla_wake.bin.signed",
+            "bootstub.panda.bin", "bootstub.panda_h7.bin")
+# The upstream driver and DTR6 catalogs were compiled from different ONNX files.
+# Index hashes cover descriptors, graphs and (via the graphs) kernels and weights.
+LOCAL_CATALOGS = {
+  "driver-models": ("driver", "dmonitoring_model.onnx", "bc7a93a9b2a6b1cebe98fc31dda25ee65496f9eaf37dcde580def0e4d823818c"),
+  "driving-models-dtr6": ("driving", "driving_dtr6.onnx", "b8fcc5702669ad8ed7aa697cd8feb0615fd197cfc703f6bfa7395d009cb51afe"),
+}
+CWD = ("openpilot/system/camerad", "openpilot/cereal/messaging", "openpilot/system/loggerd", "openpilot/selfdrive/pandad", "openpilot/system/ui")
+# Only tracked runtime data. In particular, don't snapshot a checkout, local model cache, build outputs or Params.
+SOURCE_DATA = (
+  "LICENSE", "RELEASES.md", "openpilot/common/version.h", "openpilot/system/hardware/tici/agnos*.json",
+  "tools/agnos/c4_bluetooth/agnos-bt2.json", "openpilot/selfdrive/selfdrived/alerts_offroad.json",
+  "openpilot/selfdrive/assets", "openpilot/selfdrive/ui/translations", "openpilot/selfdrive/modeld/model_catalog",
+  "openpilot/selfdrive/ssikssik_settings.json",
+  "openpilot/selfdrive/ssikssik/cluster/assets", "openpilot/selfdrive/ssikssik/web",
+  "openpilot/selfdrive/ssikssik/lane_type/assets", "openpilot/selfdrive/ssikssik/xiaoge/assets",
+  "openpilot/selfdrive/ssikssik/xiaoge/v_asm_web.html", "opendbc_repo/opendbc/car/torque_data", "opendbc_repo/opendbc/dbc/*.dbc",
+)
+
+
+def digest(path):
+  with path.open("rb") as stream:
+    if not path.is_file() or path.stat().st_size == 0 or stream.read(42) == b"version https://git-lfs.github.com/spec/v1":
+      raise ValueError(f"missing data or Git LFS pointer: {path}")
+    stream.seek(0)
+    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def checked(path, expected):
+  if digest(path) != expected:
+    raise ValueError(f"SHA-256 mismatch: {path}")
+  return path
+
+
+def inputs(base, local, cache, pins):
+  # Never trust a MANIFEST downloaded alongside its payload.
+  parts = {"assets": [], "cheddar": []}
+  for line in pins.read_text().splitlines():
+    expected, name = line.split()
+    group = name.split(".")[0]
+    if group not in parts or name != f"{group}.tar.zst.{len(parts[group]):03d}" or not re.fullmatch("[0-9a-f]{64}", expected):
+      raise ValueError(f"invalid or unordered runtime part: {name}")
+    path = local / name
+    if not path.exists():
+      path = cache / name
+      if not path.exists():
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=cache) as tmp:
+          subprocess.run(["curl", "--proto", "=https", "--proto-redir", "=https", "-fLsS", "--retry", "2", f"{base}/{name}"],
+                         stdout=tmp, check=True)
+          checked(Path(tmp.name), expected)
+          try:
+            os.link(tmp.name, path)
+          except FileExistsError:
+            pass  # A concurrent build published this part. Check its bytes below.
+    parts[group].append(checked(path, expected))
+  if not all(parts.values()):
+    raise ValueError("missing runtime archive")
+  return parts
+
+
+def extract(stream, root):
+  # The upstream bundle also carries its own older Panda firmware, startup
+  # binaries and carrot/ assets. Only take companions under rust/bin.
+  with tarfile.open(fileobj=stream, mode="r|", bufsize=1024 * 1024) as archive:
+    for member in archive:
+      path = Path(member.name)
+      if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"invalid archive path: {path}")
+      if (not path.is_relative_to("rust/bin") or member.isdir() or path.name.startswith("openpilot-")
+          or path.is_relative_to("rust/bin/driver-models")):
+        continue
+      if member.issym():
+        if path.parent != Path("rust/bin/lib") or Path(member.linkname).name != member.linkname or member.linkname in ("", ".."):
+          raise ValueError(f"unexpected library link: {path}")
+      elif not member.isfile():
+        raise ValueError(f"unexpected archive member: {path}")
+      archive.extract(member, path=root, filter="data")
+
+
+def unpack(parts, root):
+  with subprocess.Popen(["cat", *parts], stdout=subprocess.PIPE) as cat:
+    with subprocess.Popen(["zstd", "-dc"], stdin=cat.stdout, stdout=subprocess.PIPE) as zstd:
+      cat.stdout.close()
+      with zstd.stdout as stream:
+        extract(stream, root)
+        while stream.read(1024 * 1024):
+          pass
+      if zstd.wait() or cat.wait():
+        raise ValueError(f"incomplete archive: {parts[0]}")
+
+
+def compile_model(release, output, kind, model):
+  library = Path(os.environ.get("QCOM_LIBRARY", "/usr/lib/aarch64-linux-gnu/libllvm-qcom.so"))
+  if not library.is_file():
+    raise FileNotFoundError(f"set QCOM_LIBRARY or supply a verified {output.name} catalog")
+  compiler = release / "offline-qcom-compile"
+  if kind == "driving":
+    # Reuse the fork's contract checks in a fresh process. tinygrad numbers kernel
+    # names across builds, so sharing the driver export would change their hashes.
+    subprocess.run([sys.executable, ROOT / "rust/tools/ssikssik_model_contracts.py", "--compiler", compiler,
+                    "--library", library, "--output", output.parent, "--model", "dtr6"], check=True)
+    return
+
+  from model_export.offline_compiler import CompilerCommand, OfflineQcomCompiler
+  from model_export.offline_pipeline import OfflinePipelineSpec
+  from model_export.offline_publish import publish
+
+  backend = OfflineQcomCompiler(CompilerCommand((str(compiler), "--library", str(library.resolve())), 60))
+  publish(output, [OfflinePipelineSpec(kind, model, digest(model), (1344, 760))], backend)
+
+
+def local_models(bin_dir, release, local, cache):
+  for name, (kind, filename, generation) in LOCAL_CATALOGS.items():
+    model = ROOT / "openpilot/selfdrive/modeld/models" / filename
+    source = local / name if (local / name / generation).is_dir() else cache / name
+    if not (source / generation).exists():
+      compile_model(release, source, kind, model)
+      if not (source / generation).is_dir():
+        raise ValueError(f"{name} export differs from the verified catalog {generation}")
+    folder = source / generation
+    target = bin_dir / name
+    shutil.copytree(folder, target / generation, symlinks=True)
+    checked(target / generation / "index.json", generation)
+    (target / "current.json").write_text(json.dumps({"generation": generation, "version": 1}) + "\n")
+    pipeline = json.loads((target / generation / f"{kind}-1344x760/pipeline.json").read_text())
+    checked(model, pipeline["sources"]["onnx"])
+
+
+def firmware(root, scratch):
+  # Use the project's standard development build, in a fresh object directory.
+  # Never reuse a board image from a different safety source tree.
+  source = ROOT / "panda"
+  panda = scratch / "panda"
+  panda.mkdir()
+  for name in ("SConstruct", "SConscript", "firmware_version.py"):
+    shutil.copyfile(source / name, panda / name)
+  for name in ("board", "crypto"):
+    shutil.copytree(source / name, panda / name, ignore=shutil.ignore_patterns("obj", "__pycache__", "*.o", "*.os", "*.elf", "*.bin", "*.signed"))
+  (panda / "certs").symlink_to(source / "certs", target_is_directory=True)
+  (scratch / "opendbc").symlink_to(ROOT / "opendbc_repo/opendbc", target_is_directory=True)
+  obj = Path("board/obj")
+  (panda / obj).mkdir()
+  env = {k: v for k, v in os.environ.items() if k not in ("CERT", "RELEASE", "DEBUG", "ENABLE_SPI", "SCONSFLAGS")}
+  subprocess.run(["scons", "-s", "--minimal", "-j4", *(obj / name for name in FIRMWARE)], cwd=panda, env=env, check=True)
+  version = runpy.run_path(str(source / "firmware_version.py"))["firmware_source_version"](source, ROOT / "opendbc_repo/opendbc/safety")
+  expected = f"DEV-{version}-DEBUG".encode()
+  destination = root / "panda" / obj
+  destination.mkdir(parents=True)
+  for name in FIRMWARE:
+    data = (panda / obj / name).read_bytes()
+    if expected not in data or (name.endswith(".signed") and int.from_bytes(data[:4], "little") + 128 != len(data)):
+      raise ValueError(f"incorrect firmware build: {name}")
+    (destination / name).write_bytes(data)
+  print(f"Panda development firmware: {version}, {len(FIRMWARE)} images")
+
+
+def git(*args):
+  return subprocess.check_output(["git", *args], cwd=ROOT, text=True).rstrip("\n")
+
+
+def copy_source(root):
+  for name in CWD:
+    (root / name).mkdir(parents=True, exist_ok=True)
+  for entry in git("ls-files", "-z", "--", *SOURCE_DATA).split("\0"):
+    path = Path(entry)
+    if not entry or "tests" in path.parts or path.name.startswith(".") or path.suffix in (".py", ".mjs"):
+      continue
+    if path.suffix == ".dbc":
+      if path.parent != Path("opendbc_repo/opendbc/dbc"):
+        continue
+      target = root / "rust/bin/radarcan-dbc" / path.name
+    elif path.is_relative_to("opendbc_repo"):
+      target = root / path.relative_to("opendbc_repo")
+    else:
+      target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / path, target)
+
+
+def metadata(root, commit):
+  version = (root / "openpilot/common/version.h").read_text().split('"')[1]
+  notes = (root / "RELEASES.md").read_text().split("\n\n", 1)[0]
+  details = {"version": version, "git_commit": commit, "git_commit_date": git("show", "-s", "--format=%cI", commit),
+             "git_origin": "https://github.com/ssikssik/ssikssik-pilot", "build_style": "ssikssik-rust", "release_notes": notes}
+  (root / "build.json").write_text(json.dumps({"channel": git("branch", "--show-current") or "detached", "openpilot": details}) + "\n")
+
+
+def manifest(root, commit):
+  artifacts = []
+  for path in sorted(root.rglob("*")):
+    if path.is_symlink() and (not path.resolve().is_relative_to(root) or not path.is_file()):
+      raise ValueError(f"invalid runtime link: {path}")
+    if path.is_file():
+      artifacts.append({"path": str(path.relative_to(root)), "sha256": digest(path), "executable": bool(path.stat().st_mode & 0o111)})
+  data = {"schema": 1, "source_commit": commit, "agnos_version": "20.8", "files": artifacts}
+  output = root / "rust/runtime-manifest.json"
+  output.write_text(json.dumps(data, separators=(",", ":")) + "\n")
+  return digest(output)
+
+
+def verify(root, release):
+  bin_dir = root / "rust/bin"
+  if (root / "rust/.device-built").exists():
+    raise ValueError("a standalone runtime must use the package manifest")
+  # Verify with the build host's launcher before loading libraries from the package.
+  subprocess.run([release / "openpilot-launch", "--verify-package", "--root", root], env=dict(os.environ, LD_LIBRARY_PATH=""), check=True)
+  data = json.loads((root / "rust/runtime-manifest.json").read_text())
+  print(f"{len(data['files'])} packaged files verified for {data['source_commit']}")
+  env = dict(os.environ, LD_LIBRARY_PATH=str(bin_dir / "lib"))
+  subprocess.run([release / "examples/ssikssik_runtime", root], env=env, check=True)
+  loader = "/lib/ld-linux-aarch64.so.1"
+  for name in sorted(manager.binary_names() | {"ffmpeg", "ffprobe", "openssl"}):
+    deps = subprocess.check_output([loader, "--list", bin_dir / name], env=env, text=True)
+    if "/sdk/" in deps:
+      raise ValueError(f"build SDK leaked into runtime dependencies: {name}")
+  for directory, key in (("brotli", "files"), ("carrot-geos", "libraries")):
+    source = bin_dir / directory
+    libs = json.loads((source / "manifest.json").read_text())[key]
+    if isinstance(libs, list):
+      libs = {lib["name"]: lib["sha256"] for lib in libs}
+    if not libs:
+      raise ValueError(f"empty library manifest: {directory}")
+    for name, expected in libs.items():
+      path = checked(source / name, expected)
+      subprocess.run([loader, "--library-path", source, "--list", path], env=env, check=True, stdout=subprocess.DEVNULL)
+  for name, flag in (("ffmpeg", "-version"), ("ffprobe", "-version"), ("openssl", "version")):
+    subprocess.run([bin_dir / name, flag], env=env, check=True, stdout=subprocess.DEVNULL)
+  print("ARM64 dependencies, Brotli, GEOS and media tools verified")
+  manager.check(release, package=root)
+
+
+def build(release, model, base):
+  store = Path(os.environ["OPENPILOT_BUILD_STORE"])
+  local = Path(os.environ.get("SSIKSSIK_RUNTIME_INPUTS", ROOT / "device-inputs"))
+  parts = inputs(base, local, store / "runtime-inputs", PINS / "ssikssik-assets.sha256")
+  commit = git("rev-parse", "--verify", "HEAD")
+  output = Path(os.environ["CARGO_TARGET_DIR"]).resolve() / "ssikssik-runtimes"
+  output.mkdir(parents=True, exist_ok=True)
+  with tempfile.TemporaryDirectory(dir=output, prefix=".stage-") as scratch:
+    root = Path(scratch) / "root"
+    root.mkdir()
+    firmware(root, Path(scratch))
+    for group in parts.values():
+      unpack(group, root)
+    copy_source(root)
+    bin_dir = root / "rust/bin"
+    local_models(bin_dir, release, local, store / "ssikssik-models")
+    for line in (PINS / "egpu-test.sha256").read_text().splitlines():
+      expected, name = line.split()
+      dest = bin_dir / "usbgpu-assets/models" / name
+      dest.parent.mkdir(parents=True, exist_ok=True)
+      shutil.copyfile(checked(Path(os.environ["SSIKSSIK_EGPU_FIXTURES"]) / name, expected), dest)
+    for name in sorted(manager.binary_names()):
+      shutil.copy(release / name, bin_dir / name)
+    (bin_dir / "ssikssik-internal-model.json").write_text(json.dumps({"selected": model}) + "\n")
+    metadata(root, commit)
+    identity = manifest(root, commit)
+    dest = output / f"{commit[:12]}-{model}-{identity[:16]}"
+    if dest.exists():
+      if dest.is_symlink():
+        raise ValueError(f"unexpected runtime link: {dest}")
+      checked(dest / "rust/runtime-manifest.json", identity)
+      verify(dest, release)
+    else:
+      verify(root, release)
+      root.rename(dest)
+    return dest
+
+
+def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("release", type=Path)
+  modes = parser.add_mutually_exclusive_group(required=True)
+  modes.add_argument("--model", choices=("cd210", "cheddar", "dtr6"))
+  modes.add_argument("--check", type=Path)
+  parser.add_argument("--base")
+  args = parser.parse_args()
+  release = args.release.resolve()
+  if args.check:
+    verify(args.check.resolve(), release)
+  else:
+    if not args.base:
+      parser.error("--base is required for runtime preparation")
+    print(build(release, args.model, args.base))
+
+
+if __name__ == "__main__":
+  main()

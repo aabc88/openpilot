@@ -65,16 +65,6 @@ impl Hud {
                 origin,
             },
         )?;
-        paint::image(
-            draw,
-            Image {
-                texture: self.wheel_cap,
-                rect: destination,
-                tint: WHITE,
-                rotation,
-                origin,
-            },
-        )?;
         if self.critical {
             let rect = Rect {
                 x: math::float(

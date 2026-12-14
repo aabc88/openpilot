@@ -1,0 +1,119 @@
+import io
+import json
+import re
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from rust.tools import ssikssik_runtime as runtime
+
+
+def archive(*items):
+  stream = io.BytesIO()
+  with tarfile.open(fileobj=stream, mode="w") as out:
+    for path, data in items:
+      entry = tarfile.TarInfo(path)
+      if isinstance(data, str):
+        entry.type, entry.linkname = tarfile.SYMTYPE, data
+      else:
+        entry.size = len(data)
+      out.addfile(entry, None if isinstance(data, str) else io.BytesIO(data))
+  stream.seek(0)
+  return stream
+
+
+def test_pins_accept_only_ordered_verified_parts(tmp_path):
+  cache, pins = tmp_path / "cache", tmp_path / "pins"
+  cache.mkdir()
+  parts = [tmp_path / "assets.tar.zst.000", cache / "cheddar.tar.zst.000"]
+  for part in parts:
+    part.write_bytes(part.name.encode())
+  pins.write_text("".join(f"{runtime.digest(part)}  {part.name}\n" for part in parts))
+  assert runtime.inputs("unused", tmp_path, cache, pins) == {"assets": parts[:1], "cheddar": parts[1:]}
+  parts[1].write_bytes(b"damaged")
+  with pytest.raises(ValueError, match="SHA-256"):
+    runtime.inputs("unused", tmp_path, cache, pins)
+  pins.write_text(pins.read_text().replace("assets.tar.zst.000", "assets.tar.zst.001"))
+  with pytest.raises(ValueError, match="unordered"):
+    runtime.inputs("unused", tmp_path, cache, pins)
+
+
+def test_archive_never_replaces_checkout_firmware_or_driver(tmp_path):
+  runtime.extract(archive(("./panda/board/obj/panda.bin.signed", b"old"), ("./rust/bin/openpilot-manager", b"old"),
+                          ("./rust/bin/driver-models/current.json", b"old"), ("./rust/bin/lib/libsample.so.1", b"library"),
+                          ("./rust/bin/lib/libsample.so", "libsample.so.1")), tmp_path)
+  assert not (tmp_path / "panda").exists()
+  assert not (tmp_path / "rust/bin/openpilot-manager").exists()
+  assert not (tmp_path / "rust/bin/driver-models").exists()
+  assert (tmp_path / "rust/bin/lib/libsample.so").read_bytes() == b"library"
+
+
+@pytest.mark.parametrize("item", [("rust/bin/../../../outside", b"bad"), ("/absolute", b"bad"), ("rust/bin/lib/escape", "../../../../outside"),
+                                  ("rust/bin/other", "sibling")])
+def test_unsafe_archive_paths_and_links_are_rejected(tmp_path, item):
+  with pytest.raises(ValueError):
+    runtime.extract(archive(item), tmp_path)
+
+
+def test_rejects_empty_files_lfs_and_broken_links(tmp_path):
+  path = tmp_path / "model"
+  for data in (b"", b"version https://git-lfs.github.com/spec/v1\noid sha256:abcd"):
+    path.write_bytes(data)
+    with pytest.raises(ValueError):
+      runtime.manifest(tmp_path, "a" * 40)
+  path.unlink()
+  path.symlink_to("missing")
+  with pytest.raises(ValueError):
+    runtime.manifest(tmp_path, "a" * 40)
+
+
+def test_current_dbc_overlay_and_manifest(tmp_path, monkeypatch):
+  root = tmp_path / "package"
+  dbc = Path("opendbc_repo/opendbc/dbc/sample.dbc")
+  source = tmp_path / dbc
+  source.parent.mkdir(parents=True)
+  source.write_bytes(b"current")
+  destination = root / "rust/bin/radarcan-dbc" / dbc.name
+  destination.parent.mkdir(parents=True)
+  destination.write_bytes(b"old")
+  monkeypatch.setattr(runtime, "ROOT", tmp_path)
+  monkeypatch.setattr(runtime, "git", lambda *args: f"{dbc}\0")
+  runtime.copy_source(root)
+  assert destination.read_bytes() == b"current"
+  runtime.manifest(root, "a" * 40)
+  entry, = json.loads((root / "rust/runtime-manifest.json").read_bytes())["files"]
+  assert entry["sha256"] == runtime.digest(source)
+  assert entry["path"] == "rust/bin/radarcan-dbc/sample.dbc"
+  assert all((root / path).is_dir() for path in runtime.CWD)
+
+
+def test_local_catalog_must_match_repository_model(tmp_path, monkeypatch):
+  model = tmp_path / "openpilot/selfdrive/modeld/models/driver.onnx"
+  model.parent.mkdir(parents=True)
+  model.write_bytes(b"source")
+  base = tmp_path / "inputs/driver-models"
+  folder = base / "build"
+  bundle = folder / "driver-1344x760"
+  bundle.mkdir(parents=True)
+  (bundle / "pipeline.json").write_text(json.dumps({"sources": {"onnx": runtime.digest(model)}}))
+  (folder / "index.json").write_bytes(b"index")
+  generation = runtime.digest(folder / "index.json")
+  folder.rename(base / generation)
+  monkeypatch.setattr(runtime, "ROOT", tmp_path)
+  monkeypatch.setattr(runtime, "LOCAL_CATALOGS", {"driver-models": ("driver", model.name, generation)})
+  runtime.local_models(tmp_path / "bin", None, tmp_path / "inputs", tmp_path / "cache")
+  assert json.loads((tmp_path / "bin/driver-models/current.json").read_text())["generation"] == generation
+  model.write_bytes(b"changed")
+  with pytest.raises(ValueError, match="SHA-256"):
+    runtime.local_models(tmp_path / "other", None, tmp_path / "inputs", tmp_path / "cache")
+
+
+def test_hud_and_cluster_reference_existing_assets():
+  assets = runtime.ROOT / "openpilot/selfdrive/assets"
+  for source in (runtime.ROOT / "rust/crates/ui-application/src").rglob("*.rs"):
+    for name in re.findall(r'"((?:icons_mici|icons|images|fonts)/[A-Za-z0-9_./-]+[.](?:png|ttf))"', source.read_text()):
+      assert (assets / name).is_file(), (source, name)
+  script = (runtime.ROOT / "rust/tools/android/carrot-hud/package.sh").read_text()
+  for name in re.findall(r"^  (openpilot/selfdrive/\S+)$", script, re.MULTILINE):
+    assert (runtime.ROOT / name).is_file(), name

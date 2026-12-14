@@ -8,11 +8,12 @@ from model_export import ExportError
 from model_export.offline_pipeline import OfflinePipelineSpec, build_pipeline
 
 
-def test_exact_driver_pipeline_preserves_source_warp_when_camera_is_supported() -> None:
+@pytest.mark.parametrize("camera", [(1344, 760), (1928, 1208)])
+def test_exact_driver_pipeline_preserves_source_warp_when_camera_is_supported(camera: tuple[int, int]) -> None:
     # Given the exact source driver model and original TICI camera dimensions.
     source = Path(__file__).resolve().parents[3] / "openpilot/selfdrive/modeld/models/dmonitoring_model.onnx"
     spec = OfflinePipelineSpec("driver", source,
-                               "dee5a294e8afaacc9295ac5d100e00733ecac278e79264b96331e40a3ede1b04", (1928, 1208))
+                               "107163fb8f7846310db4e4b1a2354dd9cd19ef707647463225c8049c3b5c2af0", camera)
 
     # When the original warp and model graph are captured without numeric input execution.
     pipeline = build_pipeline(spec)

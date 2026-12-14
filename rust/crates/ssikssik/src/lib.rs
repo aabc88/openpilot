@@ -12,6 +12,18 @@ pub mod lane_input;
 pub mod obd;
 pub mod peripherals;
 
+/// Same storage as openpilot.common.big_model_catalog, including isolated host tests.
+pub fn internal_model_store() -> Option<std::path::PathBuf> {
+    use std::{env, path::PathBuf};
+    if let Some(path) = env::var_os("CARROT_BIG_MODEL_DIR").filter(|p| !p.is_empty()) {
+        Some(PathBuf::from(path))
+    } else if Path::new("/TICI").is_file() {
+        Some(PathBuf::from("/data/media/0/carrot/models"))
+    } else {
+        env::var_os("HOME").map(|p| PathBuf::from(p).join(".comma/models"))
+    }
+}
+
 pub const USB: &str = "SsikssikJetlinkUSB";
 pub const ACTIVE: &str = "SsikssikJetlinkModel";
 pub const NEXT: &str = "SsikssikJetlinkNextModel";

@@ -161,7 +161,7 @@ impl Home {
             pressed_previous: false,
             carrot_pressed: false,
             settings: paint::texture(canvas, "icons_mici/settings.png", (48, 48))?,
-            carrot: paint::texture(canvas, "icons/carrot_web.png", (48, 48))?,
+            carrot: paint::texture(canvas, "icons/ssikssik_web.png", (48, 48))?,
             experimental_icon: paint::texture(
                 canvas,
                 "icons_mici/experimental_mode.png",

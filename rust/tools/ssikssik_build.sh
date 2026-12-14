@@ -1,26 +1,28 @@
 #!/usr/bin/env bash
 # Build on AArch64 Linux. This script never installs an OS, flashes a board,
-# changes CPU settings or starts a service. No weights or Panda bundles needed.
+# changes CPU settings or starts a service. Only runtime stages weights and firmware.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
 mode=${1:-services}
 case "$mode" in
+  runtime)
+    [[ $# == 2 && ( $2 == cd210 || $2 == cheddar || $2 == dtr6 ) ]] || { echo "usage: $0 runtime cd210|cheddar|dtr6" >&2; exit 2; } ;;
   services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify]" >&2; exit 2 ;;
+  *) echo "usage: $0 [services|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
 mkdir -p "$store"
 store=$(cd "$store" && pwd -P)
 sdk=$store/sdk
+base=https://raw.githubusercontent.com/ajouatom/openpilot/dc2179ef31dc07d33ea692b7002702c76799b4b5/device-inputs
 if [[ ! -x $sdk/rust/bin/cargo ]]; then
   # Only fetch the two pinned compiler/vendor chunks. Do not replace a
   # different toolchain, extract a camera model or overwrite vehicle files.
   [[ ! -e $sdk ]] || { echo "Incomplete SDK at $sdk" >&2; exit 1; }
   tmp=$(mktemp -d "$store/.sdk.XXXXXXXX")
   trap 'rm -rf -- "$tmp"' EXIT
-  base=https://raw.githubusercontent.com/ajouatom/openpilot/dc2179ef31dc07d33ea692b7002702c76799b4b5/device-inputs
   for part in sdk.tar.zst.000 sdk.tar.zst.001; do
     if [[ -f device-inputs/$part ]]; then
       cp "device-inputs/$part" "$tmp/"
@@ -103,7 +105,7 @@ case $mode in
     done
     for bin in "${bins[@]}"; do args+=(--bin "$bin"); done
     args+=(--features openpilot-sensord/native,openpilot-locationd/native,openpilot-calibrationd/native-skip-miri,openpilot-paramsd/native,openpilot-ublox/native) ;;
-  all|verify)
+  all|verify|runtime)
     mapfile -t args < <(python3 -c 'import json; args=json.load(open("rust/ci/runtime/build-args.json")); print(*args[args.index("-p"):],sep="\n")')
     [[ ${args[0]} == -p ]] ;;
   test)
@@ -126,20 +128,19 @@ ssikssik_cargo() {
     -j "${CARGO_BUILD_JOBS:-4}" "$@"
 }
 dest="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release"
-if [[ $mode == verify ]]; then
+if [[ $mode == verify || $mode == runtime ]]; then
   # The upstream eGPU package test uses descriptors only, never weights.
   fixtures="$store/egpu-test"
   if [[ -d device-inputs/usbgpu-models ]]; then
     fixtures="$root/device-inputs/usbgpu-models"
   else
-    base=https://raw.githubusercontent.com/ajouatom/openpilot/dc2179ef31dc07d33ea692b7002702c76799b4b5/device-inputs/usbgpu-models
     while read -r digest file; do
       [[ $file =~ ^[0-9a-f]{64}/(manifest|model[.]hcq(-meta)?)[.]json$ ]] || exit 1
       if [[ ! -f "$fixtures/$file" ]]; then
         mkdir -p "$(dirname "$fixtures/$file")"
         tmpfile=$(mktemp "$fixtures/$file.XXXXXXXX")
         trap 'rm -f -- "$tmpfile"' EXIT
-        curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 "$base/$file" -o "$tmpfile"
+        curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 "$base/usbgpu-models/$file" -o "$tmpfile"
         echo "$digest  $tmpfile" | sha256sum -c -
         mv "$tmpfile" "$fixtures/$file"
         trap - EXIT
@@ -148,6 +149,11 @@ if [[ $mode == verify ]]; then
   fi
   (cd "$fixtures" && sha256sum -c "$root/rust/ci/runtime/egpu-test.sha256")
   export SSIKSSIK_EGPU_FIXTURES="$fixtures"
+  if [[ $mode == runtime ]]; then
+    ssikssik_cargo build "${args[@]}" --bin offline-qcom-compile -p openpilot-manager-catalog --example ssikssik_plan --example ssikssik_runtime
+    export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+    exec python3 rust/tools/ssikssik_runtime.py "$dest" --model "$2" --base "$base"
+  fi
   # Test in the build directory. Never replace a selected runtime during verification.
   export OPENCV_TEST_LANE_MODEL="$root/openpilot/selfdrive/ssikssik/xiaoge/assets/lane.onnx"
   mapfile -t packages < <(python3 -c 'import json; a=json.load(open("rust/ci/runtime/build-args.json")); print(*(a[a.index("-p"):a.index("--bin")] + a[-2:]),sep="\n")')

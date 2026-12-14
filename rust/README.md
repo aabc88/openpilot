@@ -20,7 +20,7 @@
 | --- | --- |
 | Python 매니저가 선택할 수 있는 Rust 서비스 | 진단 3개, 자세 추정 포함 5개, 보정·차량 특성·지연 추정 포함 8개 또는 센서 시험용 11개 |
 | Rust 매니저 후보에 실행 파일이 연결된 서비스 | 64개 모두 연결 |
-| ARM64 호스트에서 실행 파일과 필요한 자료의 사전 검사 통과 | 52개. 나머지 12개는 모델·솔버·판다 펌웨어 등 추가 파일이 필요합니다. |
+| ARM64 호스트에서 실행 파일과 필요한 자료의 사전 검사 통과 | Cargo 빌드 결과만으로 52개, 별도 `runtime` 묶음에서 64개 전부 |
 | Python과 Rust 매니저의 서비스 실행 판단 비교 | 기기·설정 20개 조합에서 각 96회, 총 122,880건 일치 |
 
 [비교 도구](tools/ssikssik_manager.py)는 기기 상태와 설정을 모의로 넣어 순서와 실행 조건을 대조합니다. GPS 선택과 bt2 대기 시간도 포함합니다. 실제 기기 부팅과 각 서비스의 전체 기능은 별도 검증이 필요합니다.
@@ -62,7 +62,7 @@ HDA1 CCNC 차량에서 `CcncLaneTypeDetection`이 1·2·3일 때만 [차선 메�
 | `POST /api/obd/request` | ECU 한 곳에 데이터·고장코드·OBD 표준 조회만 요청합니다. |
 | `POST /api/obd/clear` | 화면에서 두 번 확인한 뒤 서버가 P단 정차 여부를 확인합니다. 고장코드가 있으면 원문과 목록을 `/data/media/0/obd_diag`에 저장하고 정차 여부를 다시 확인합니다. 읽기나 백업이 실패하면 삭제 요청을 보내지 않습니다. |
 
-ARM64에서 Python 기준과 계기판 표시 8,000건, OBD 응답 해석 2,348건과 ECU 목록을 대조했습니다. 임시 디렉터리와 모의 동글로 웹 요청부터 백업과 응답까지 확인했습니다. Rust 매니저의 사전 검사에는 웹 서버용 `brotli` 디렉터리와 각 서비스의 모델·솔버 등 추가 파일이 필요합니다.
+ARM64에서 Python 기준과 계기판 표시 8,000건, OBD 응답 해석 2,348건과 ECU 목록을 대조했습니다. 임시 디렉터리와 모의 동글로 웹 요청부터 백업과 응답까지 확인했습니다. 아래의 `runtime` 묶음에 웹 서버용 Brotli와 웹 화면 자료를 포함합니다.
 
 ## ARM64 Linux에서 빌드
 
@@ -83,11 +83,41 @@ sha256sum -c rust/bin/ssikssik-services.sha256
 - `peripherals`는 블루투스 OS 설치 관리, 순정 내비 차선 인식, OBD 동글의 실행 파일을 빌드하고 경로를 출력합니다. 콤마의 실행 구성을 바꾸지 않습니다.
 - `peripherals-test`는 세 서비스의 단위 시험과 격리 실행 시험을 수행합니다. 카메라 입력에는 Linux 공유 메모리를 사용합니다.
 - `all`은 [전체 빌드 목록](ci/runtime/build-args.json)을 컴파일합니다. 실행 폴더에 복사하는 것은 같은 진단 서비스 3개뿐입니다.
+- `runtime cd210`, `runtime cheddar`, `runtime dtr6`는 첫 부팅에 사용할 내부 모델을 명시해 아래의 전체 Rust 시험 묶음을 만듭니다. 현재 사용 중인 실행 폴더를 변경하지 않습니다.
 - `test`는 진단 서비스, EV4, 젯링크와 주행 판단 관련 라이브러리 및 위 세 실행 파일의 단위 시험을 수행합니다.
 - `verify`는 ARM64 실행 파일 92개와 매니저·제어 비교 도구를 빌드하고 서비스 실행 조건 및 라이브러리 테스트를 검사합니다. 선택된 실행 폴더는 변경하지 않습니다. eGPU 시험용 JSON 파일 12개는 [체크섬](ci/runtime/egpu-test.sha256)으로 확인합니다. 로컬 `device-inputs/usbgpu-models` 디렉터리가 없으면 고정된 원본에서 해당 파일만 받습니다. 모델 내보내기 시험을 위해 `TMPDIR`에 25 GiB보다 넉넉한 여유 공간이 필요합니다.
 - `replay`는 EV4 차로변경 비교용 `desire_replay` 실행 파일 경로를 출력합니다.
 
 빌드 도구는 OS·판다·CPU 설정을 변경하지 않습니다. 실행 파일과 SDK는 Git에 포함하지 않습니다. 원본의 `device_build.sh`는 이 브랜치의 빌드 경로에서 사용하지 않습니다.
+
+### 전체 Rust 기동용 파일 준비
+
+차량에서 분리한 Ubuntu 24.04 ARM64 호스트에서 실행합니다. Python 3.12, SCons, `arm-none-eabi-gcc`와 binutils, newlib 헤더, PyCryptodome이 추가로 필요합니다. 운전자 감시와 DTR6 모델을 처음 변환할 때는 저장소의 Python 의존성 및 tinygrad, 호스트 LLVM과 AGNOS에서 가져온 `libllvm-qcom.so`를 사용합니다. `QCOM_LIBRARY`에 해당 파일 경로를 지정하세요. [오프라인 컴파일러](crates/model-runtime/src/qcom_compiler.rs)가 사용 전에 SHA-256을 검사합니다.
+
+```bash
+rust/tools/ssikssik_build.sh runtime cd210
+```
+
+마지막 줄에 출력되는 디렉터리가 검사에 통과한 묶음입니다. 기본 위치는 `$OPENPILOT_BUILD_STORE/target/ssikssik-runtimes/`이며 `CARGO_TARGET_DIR`을 지정하면 그 아래에 만듭니다. 현재 저장소의 `rust/bin`, 판다 빌드 폴더, 기기 설정은 그대로 둡니다. 설치나 자동 기동 단계는 없습니다. [독립 Rust 실행기](crates/runtime-launcher/src/bootstrap/system.rs)는 기기에서 콤마 4와 정확히 `20.8`인 AGNOS 버전을 요구합니다. 기존 Python 매니저의 bt1·bt2 호환 조건은 그대로입니다.
+
+| 구성 | 준비 및 확인 방법 |
+| --- | --- |
+| 실행 파일과 라이브러리 | 이 브랜치에서 빌드한 92개 실행 파일, FFmpeg·FFprobe·OpenSSL, Brotli·GEOS와 공유 라이브러리를 묶습니다. SDK 없이 의존성을 확인하고 수치 계산 라이브러리 4개와 조향·가감속 솔버를 불러옵니다. |
+| 모델 | CD210과 Cheddar는 고정한 배포본을 사용합니다. 운전자 감시와 DTR6는 배포본의 원본 모델이 달라 저장소의 ONNX에서 콤마 4 해상도용으로 다시 만듭니다. [기존 주행 모델 변환기](tools/ssikssik_model_contracts.py)와 `modeld --check`를 사용합니다. |
+| 차량별 자료 | 현재 브랜치의 DBC와 토크 자료를 반영합니다. 판다 펌웨어 4개와 부트스텁 2개는 임시 폴더에서 이 브랜치의 안전 코드로 개발용 빌드를 하고 파일에 들어간 버전을 확인합니다. |
+| 웹·화면·차선 인식 | 저장소의 웹 파일, 글꼴, 아이콘, 음향, 계기판 자료, 차선 인식 및 Xiaoge 모델과 OS 검사에 필요한 JSON을 포함합니다. |
+
+[입력 파일 13개](ci/runtime/ssikssik-assets.sha256)는 `device-inputs` 또는 `SSIKSSIK_RUNTIME_INPUTS` 경로에서 찾고, 없으면 고정된 커밋에서 받아 캐시에 보관합니다. 미리 만든 `driver-models`와 `driving-models-dtr6`도 같은 입력 폴더에 둘 수 있습니다. 지정한 인덱스 해시와 저장소의 ONNX가 일치해야 합니다. [빌드 도구](tools/ssikssik_runtime.py)는 검사에 실패한 묶음을 결과 폴더로 옮기지 않습니다.
+
+독립 Rust 매니저는 이 묶음에만 있는 `ssikssik-internal-model.json`을 처음 선택할 때 사용합니다. 같은 부팅에서 이미 확정한 모델, 다음 부팅에 사용하도록 저장한 모델, 빌드할 때 지정한 모델 순으로 확인합니다. 손상된 선택 파일이나 제공되지 않는 모델을 만나면 시작을 중단합니다. [Springbock 전용 실행기](crates/drivingd/README.md)는 기존 Python 매니저와 함께 쓰는 경로에 유지합니다. 기준 출력과 달랐던 공통 변환본은 이 묶음에 넣지 않습니다.
+
+다시 검사할 때는 `package`에 위의 결과 디렉터리를 지정합니다. 실행기에서 파일 목록과 해시를 검증한 뒤 Rust 매니저의 `--inspect`로 64개 서비스의 기동 전 조건을 확인합니다. 서비스가 동시에 실행되거나 차량에서 정상 작동한다는 뜻은 아닙니다.
+
+```bash
+store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
+release="${CARGO_TARGET_DIR:-$store/target}/aarch64-unknown-linux-gnu/release"
+python3 rust/tools/ssikssik_runtime.py "$release" --check "$package"
+```
 
 ## 선택 조건과 복귀
 

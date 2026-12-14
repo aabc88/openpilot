@@ -194,7 +194,20 @@ pub fn resolve(entry: Descriptor, installation: &Installation) -> Option<Binding
                 ));
             }
         }
-        "ui" => bound.directory("--source-root", installation.root.clone()),
+        "ui" => {
+            bound.directory("--source-root", installation.root.clone());
+            let assets = installation.root.join("openpilot/selfdrive/assets");
+            for name in [
+                "icons/ssikssik_web.png",
+                "icons_mici/wheel.png",
+                "icons_mici/wheel_critical.png",
+                "icons_mici/ssikssik_wheel_lane.png",
+            ] {
+                bound
+                    .requirements
+                    .push(Requirement::File(assets.join(name)));
+            }
+        }
         "modeld" => bound.directory(
             "--trusted-catalog",
             installation.binaries.join("driving-models"),
@@ -277,12 +290,12 @@ fn cluster(bound: &mut Binding, installation: &Installation) {
     for name in [
         "rust/bin/cluster-replay/freesansbold.ttf",
         "openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf",
-        "openpilot/selfdrive/assets/icons_mici/carrot_cruse_gap_trimmed.png",
+        "openpilot/selfdrive/assets/icons_mici/ssikssik_cruse_gap_trimmed.png",
         "openpilot/selfdrive/assets/images/speed_bg.png",
         "openpilot/selfdrive/assets/images/traffic_red.png",
         "openpilot/selfdrive/assets/images/traffic_green.png",
-        "openpilot/selfdrive/assets/icons_mici/carrot_wheel_org.png",
-        "openpilot/selfdrive/assets/icons_mici/carrot_wheel_lane.png",
+        "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_org.png",
+        "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_lane.png",
         "openpilot/selfdrive/assets/icons_mici/settings/network/wifi_strength_full.png",
         "openpilot/selfdrive/ssikssik/cluster/assets/images/tpms_toy_car.png",
     ] {

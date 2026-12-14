@@ -27,6 +27,18 @@ pub fn run(installation: &Installation) -> Result<(), Error> {
     std::env::set_var("BASEDIR", &installation.root);
     std::env::set_var("OPENPILOT_BASEDIR", &installation.root);
     std::env::set_var("OPENPILOT_ROOT", &installation.root);
+    if installation
+        .binaries
+        .join("ssikssik-internal-model.json")
+        .try_exists()?
+    {
+        openpilot_manager::internal_model::freeze(
+            &installation.binaries,
+            &openpilot_ssikssik::internal_model_store()
+                .ok_or(Error::Contract("no model directory"))?,
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
+        )?;
+    }
     if std::env::var_os("USBGPU_ASSETS_ROOT").is_none() {
         std::env::set_var(
             "USBGPU_ASSETS_ROOT",

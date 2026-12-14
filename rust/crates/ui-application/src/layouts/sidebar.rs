@@ -150,7 +150,7 @@ impl Sidebar {
                 Ok(seconds * 1_000_000_000 + nanos)
             }),
             settings: paint::texture(canvas, "images/button_settings.png", (200, 117))?,
-            home: paint::texture(canvas, "icons/carrot_web.png", (180, 180))?,
+            home: paint::texture(canvas, "icons/ssikssik_web.png", (180, 180))?,
             mic: paint::texture(canvas, "icons/microphone.png", (30, 30))?,
             microphone_rect: Rect::default(),
             on_settings: None,

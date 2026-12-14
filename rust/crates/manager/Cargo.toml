@@ -38,5 +38,10 @@ rustix = { version = "1", features = ["time", "fs", "event", "process", "stdio"]
 signal-hook = "0.3"
 
 [dev-dependencies]
+openpilot-control-policy = { path = "../control-policy" }
+openpilot-model-runtime = { path = "../model-runtime" }
+openpilot-plannerd = { path = "../plannerd" }
+openpilot-radarcan = { path = "../radarcan" }
+openpilot-torqued = { path = "../torqued" }
 serde = { version = "1", features = ["derive"] }
 zmq = "0.10"
