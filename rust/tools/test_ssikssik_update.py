@@ -74,6 +74,48 @@ def test_parked_window_and_cancellation(monkeypatch, tmp_path):
     assert spawn.call_count == 4
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_return_to_prepared_checkout(monkeypatch, tmp_path, interrupted):
+  monkeypatch.setenv("SSIKSSIK_RUST", "1")
+  state = SimpleNamespace(started=False, thermalStatus="green")
+  panda = SimpleNamespace(ignitionLine=False, ignitionCan=False, controlsAllowed=False, pandaType="tres")
+
+  class Messages(dict):
+    valid = {"deviceState": True, "pandaStates": True}
+
+  sm = Messages(deviceState=state, pandaStates=[panda])
+  scheduler = RustUpdate(tmp_path)
+
+  def tick(t, head):
+    sm.logMonoTime = dict.fromkeys(sm.valid, t * 10**9)
+    scheduler.update(sm, head, t)
+
+  with patch("subprocess.Popen") as spawn, patch("os.killpg") as kill:
+    tick(0, "a")
+    tick(10, "a")
+    spawn.return_value.poll.return_value = 0
+    tick(11, "a")
+    assert scheduler.done == "a"
+    spawn.return_value.poll.return_value = None
+    tick(12, "b")
+    if interrupted:
+      tick(22, "b")  # prepare(b) may already have discarded pending(a)
+      tick(23, "a")
+      kill.assert_called_once()
+      tick(32, "a")
+      assert spawn.call_count == 2
+      tick(33, "a")
+      assert spawn.call_count == 3
+      assert spawn.call_args.args[0][-2:] == ["prepare", "a"]
+    else:
+      tick(21, "a")
+      tick(22, "b")
+      assert spawn.call_count == 1  # a different checkout broke the parked window
+      tick(32, "b")
+      assert spawn.call_count == 2
+      assert spawn.call_args.args[0][-2:] == ["prepare", "b"]
+
+
 def git(*args):
   return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
                                  text=True).strip()
@@ -144,7 +186,8 @@ def checkout(tmp_path, monkeypatch):
     a.rename(tmp)
     b.rename(a)
     tmp.rename(b)
-  monkeypatch.setattr(update, "exchange", swap)
+  if update.sys.platform != "linux":
+    monkeypatch.setattr(update, "exchange", swap)
   return head, sources, outputs
 
 
@@ -185,6 +228,24 @@ def test_failures_leave_live_files(checkout, monkeypatch, fault):
       monkeypatch.setattr(update, "write", Mock(side_effect=ValueError("full")))
     update.activate("1")
   assert before == {p: update.digest(p) for p in update.BIN.iterdir()}
+
+
+def test_interrupted_replacement_requires_repreparing_old_target(checkout, monkeypatch):
+  head, _, outputs = checkout
+  update.prepare(head, "1")
+  git("switch", "-qc", "other")
+  git("commit", "--allow-empty", "-qm", "other target")
+  with monkeypatch.context() as m:
+    m.setattr(update, "build", Mock(side_effect=InterruptedError))
+    with pytest.raises(InterruptedError):
+      update.prepare(git("rev-parse", "HEAD"), "1")
+  git("switch", "-q", "local")
+  assert not (update.CACHE / "pending").exists()
+  assert all(p.read_bytes().endswith(b"old") for p in outputs)
+  update.prepare(head, "1")
+  update.activate("1")
+  assert outputs[0].read_bytes().endswith(b"new")
+  assert set(update.rt.runtime_binaries()) == set(update.rt.SERVICES)
 
 
 def test_documentation_pull_skips_compile(checkout, monkeypatch):

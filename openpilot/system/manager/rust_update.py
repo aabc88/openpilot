@@ -24,7 +24,7 @@ class RustUpdate:
     self.job = None
 
   def update(self, sm, head: str | None, now: float):
-    if not os.getenv("SSIKSSIK_RUST") or (self.job is None and self.done == head and head is not None):
+    if not os.getenv("SSIKSSIK_RUST") or (self.job is None and self.done == head == self.target and head is not None):
       return
     now_ns = int(now * 1_000_000_000)
     parked = (head and all(sm.valid[k] and 0 <= now_ns - sm.logMonoTime[k] < 2_000_000_000 for k in ("deviceState", "pandaStates"))
@@ -49,6 +49,9 @@ class RustUpdate:
     try:
       self.job = subprocess.Popen([sys.executable, "-B", "-m", "rust.tools.ssikssik_update", "prepare", head],
                                   cwd=self.repo, stdin=subprocess.DEVNULL, start_new_session=True)
+      # A new prepare may discard the previous pending tree before it is
+      # interrupted. Recheck that checkout if it is selected again.
+      self.done = None
     except OSError as e:
       print(f"Rust update deferred: {e}", flush=True)
       self.retry = now + 60
