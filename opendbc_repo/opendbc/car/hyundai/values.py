@@ -17,6 +17,8 @@ Ecu = CarParams.Ecu
 
 
 class CarControllerParams:
+  CLASSIC_ACCEL_MIN = -3.5
+  CLASSIC_ACCEL_MAX = 2.0
   ACCEL_MIN = -4.0 # m/s
   ACCEL_MAX = 2.5 # m/s
   ANGLE_LIMITS: AngleSteeringLimits = AngleSteeringLimits(
@@ -64,17 +66,23 @@ class CarControllerParams:
                                CAR.KIA_OPTIMA_H, CAR.KIA_OPTIMA_H_G4_FL, CAR.KIA_SORENTO):
       self.STEER_MAX = 255
 
-    elif CP.carFingerprint in (CAR.HYUNDAI_SANTA_FE_PHEV_2022):
-      self.STEER_MAX = 409
-    # these cars have significantly more torque than most HKG; limit to 70% of max
-    elif CP.flags & HyundaiFlags.ALT_LIMITS:
-      self.STEER_MAX = 384
-      self.STEER_DELTA_UP = 2
-      self.STEER_DELTA_DOWN = 3
-
-    # Default for most HKG
     else:
-      self.STEER_MAX = 409
+      self.STEER_MAX = 384
+
+    self.apply_classic_limits(CP.flags)
+    if not CP.flags & (HyundaiFlags.CANFD | HyundaiFlags.PEDAL_INTERCEPTOR):
+      self.ACCEL_MIN = self.CLASSIC_ACCEL_MIN
+      self.ACCEL_MAX = self.CLASSIC_ACCEL_MAX
+
+  def apply_classic_limits(self, flags):
+    # Reapply after reading custom and lane-change rates. Keep lower settings.
+    if flags & HyundaiFlags.CANFD:
+      return
+    alt = flags & (HyundaiFlags.ALT_LIMITS | HyundaiFlags.ALT_LIMITS_2)
+    max_torque = 170 if flags & HyundaiFlags.ALT_LIMITS_2 else 270 if alt else 384
+    self.STEER_MAX = min(self.STEER_MAX, max_torque)
+    self.STEER_DELTA_UP = min(self.STEER_DELTA_UP, 2 if alt else 3)
+    self.STEER_DELTA_DOWN = min(self.STEER_DELTA_DOWN, 3 if alt else 7)
 
 
 class HyundaiSafetyFlags(IntFlag):

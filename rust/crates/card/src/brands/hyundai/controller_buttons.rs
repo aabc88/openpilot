@@ -160,7 +160,10 @@ impl Buttons {
             }
             if self.last_frame != i64::from(frame) {
                 let button = self.spam(input, settings, frame)?;
-                if button > 0 {
+                if button == 1
+                    && cs.get_cruise_state()?.get_enabled()
+                    && !cc.get_cruise_control()?.get_cancel()
+                {
                     result.push(legacy_steering::clu_button(
                         writer,
                         clu,

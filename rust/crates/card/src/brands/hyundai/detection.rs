@@ -187,6 +187,9 @@ pub fn detect(input: DetectionInput<'_>) -> Detection {
     if flags & f::ALT_LIMITS != 0 {
         safety_param |= safety::ALT_LIMITS;
     }
+    if flags & f::CANFD == 0 && flags & f::ALT_LIMITS_2 != 0 {
+        safety_param |= safety::ALT_LIMITS_2;
+    }
     let mut radar_unavailable = !contains(fp, 1, 0x500) || !has_radar_dbc;
     let mut longitudinal = alpha_long;
     if flags & f::CAMERA_SCC != 0 || radar_tracks > 0 || radar_tracks == -2 {

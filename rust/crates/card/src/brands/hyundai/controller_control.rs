@@ -226,7 +226,10 @@ impl Steering {
             request,
             angle,
             authority,
-            accel: limits::acceleration_command(f64::from(actuators.get_accel())),
+            accel: limits::controller_acceleration(
+                f64::from(actuators.get_accel()),
+                state.config.flags,
+            ),
             stopping: actuators.get_long_control_state()?
                 == car_control::actuators::LongControlState::Stopping,
             speed: f64::from(hud.get_set_speed()) * if state.metric { 3.6 } else { 1. / 0.44704 },

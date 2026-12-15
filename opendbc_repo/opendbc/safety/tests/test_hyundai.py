@@ -46,7 +46,8 @@ def checksum(msg):
 
 
 class TestHyundaiSafety(HyundaiButtonBase, common.PandaCarSafetyTest, common.DriverTorqueSteeringSafetyTest, common.SteerRequestCutSafetyTest):
-  TX_MSGS = [[0x340, 0], [0x4F1, 0], [0x485, 0]]
+  TX_MSGS = [[0x251, 2], [0x340, 0], [0x4F1, 0], [0x485, 0]]
+  SHARED_HUD_MSGS = frozenset({(0x485, 0)})  # LFAHDA_MFC
   STANDSTILL_THRESHOLD = 12  # 0.375 kph
   RELAY_MALFUNCTION_ADDRS = {0: (0x340,)}  # LKAS11
   FWD_BLACKLISTED_ADDRS = {2: [0x340, 0x485]}
@@ -117,6 +118,64 @@ class TestHyundaiSafety(HyundaiButtonBase, common.PandaCarSafetyTest, common.Dri
     self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
     self.assertTrue(self._tx(common.make_msg(0, 0x485)))
 
+  def test_mdps_camera_feedback_only(self):
+    def send(data, bus=2):
+      msg = bytearray(data)
+      msg[3] = 0
+      msg[3] = sum(msg) % 256
+      return self._tx(common.make_msg(bus, 0x251, dat=bytes(msg)))
+
+    self.safety.set_timer(1_000_000)
+    stock = bytes.fromhex("472436c100386880")
+    feedback = bytes.fromhex("4714370000386880")
+    self.assertFalse(send(feedback))
+    self.assertTrue(self._rx(common.make_msg(0, 0x251, dat=stock)))
+    self.assertFalse(send(stock))
+    self.assertFalse(send(feedback, 0))
+    self.assertFalse(self._tx(common.make_msg(2, 0x251, dat=feedback)))
+    for i in (0, 1, 4, 5, 6, 7):
+      changed = bytearray(feedback)
+      changed[i] ^= 1
+      self.assertFalse(send(changed))
+    self.safety.set_timer(1_039_999)
+    self.assertTrue(send(feedback))
+    self.safety.set_timer(1_040_000)
+    self.assertFalse(send(feedback))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x251))
+    self.safety.set_timer(1_239_999)
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x251))
+
+  def test_classic_hud_bus_and_length(self):
+    for bus in range(4):
+      for length in (0, 4, 7, 8, 12):
+        self.assertEqual(bus == 0 and length == 8, self._tx(common.make_msg(bus, 0x485, length)), (bus, length))
+
+  def test_non_classic_frames_rejected(self):
+    for flag in ("fd", "extended"):
+      msg = common.make_msg(0, 0x485)
+      setattr(msg[0], flag, 1)
+      self.assertFalse(self._tx(msg))
+
+  def test_rejected_steering_cannot_change_forwarding(self):
+    start = 1_000_000
+    self.safety.set_timer(start)
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
+    self.safety.set_timer(start + 100_000)
+    self.assertFalse(self._tx(self._torque_cmd_msg(1)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x340))
+    for bus, length in ((1, 8), (2, 8), (0, 7)):
+      self.assertFalse(self._tx(common.make_msg(bus, 0x340, length)))
+    self.safety.set_timer(start + 200_000)
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x340))
+
+  def test_classic_radar_option(self):
+    # FRT_RADAR11 has two bytes and is only sent with radar-based longitudinal.
+    for bus in range(3):
+      for length in (2, 8):
+        expected = length == 2 and bus == 0 and [0x4A2, 0] in self.TX_MSGS
+        self.assertEqual(expected, self._tx(common.make_msg(bus, 0x4A2, length)), (bus, length))
+
   def test_fwd_hook(self):
     # Classic CAN suppresses stock messages while replacement messages are fresh.
     # At time zero even unused timers look fresh. Start beyond the longest window.
@@ -160,6 +219,7 @@ class TestHyundaiSafetyAltLimits2(TestHyundaiSafety):
 
 
 class TestHyundaiSafetyCameraSCC(TestHyundaiSafety):
+  TX_MSGS = [[0x251, 2], [0x340, 0], [0x4F1, 2], [0x485, 0]]
   BUTTONS_TX_BUS = 2  # tx on 2, rx on 0
   SCC_BUS = 2  # rx on 2
 
@@ -213,8 +273,31 @@ class TestHyundaiLegacySafetyHEV(TestHyundaiSafety):
     values = {"CR_Vcu_AccPedDep_Pos": gas}
     return self.packer.make_can_msg_panda("E_EMS11", 0, values, fix_checksum=checksum)
 
-class TestHyundaiLongitudinalSafety(HyundaiLongitudinalBase, TestHyundaiSafety):
-  TX_MSGS = [[0x340, 0], [0x4F1, 0], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0], [0x4A2, 0], [0x38D, 0], [0x483, 0], [0x7D0, 0]]
+class ClassicSccChecks:
+  def test_stop_and_emergency_bits(self):
+    for field in ("StopReq", "AEB_StopReq", "CF_VSM_DecCmdAct", "AEB_CmdAct"):
+      for allowed in (False, True):
+        self.safety.set_controls_allowed(allowed)
+        values = {"aReqRaw": 0, "aReqValue": 0, field: 1}
+        self.assertEqual(allowed and field == "StopReq", self._tx(self.packer.make_can_msg_panda("SCC12", 0, values)))
+        self.assertEqual(allowed, self.safety.get_controls_allowed())
+
+  def test_acc_mode_cannot_authorize_acceleration(self):
+    for mode in range(4):
+      for field in ("aReqRaw", "aReqValue"):
+        for accel in (-3.51, -3.5, -0.01, 0, 0.01, 2, 2.01):
+          values = {"ACCMode": mode, "aReqRaw": 0, "aReqValue": 0}
+          values[field] = accel
+          for allowed in (False, True):
+            self.safety.set_controls_allowed(allowed)
+            msg = self.packer.make_can_msg_panda("SCC12", 0, values)
+            expected = (mode == 0 and accel == 0) or (allowed and -3.5 <= accel <= 2)
+            self.assertEqual(expected, self._tx(msg), (values, allowed))
+            self.assertEqual(allowed, self.safety.get_controls_allowed(), values)
+
+
+class TestHyundaiLongitudinalSafety(ClassicSccChecks, HyundaiLongitudinalBase, TestHyundaiSafety):
+  TX_MSGS = [[0x251, 2], [0x340, 0], [0x4F1, 0], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0], [0x4A2, 0], [0x38D, 0], [0x483, 0], [0x7D0, 0]]
 
   RELAY_MALFUNCTION_ADDRS = {0: (0x340, 0x421)}  # LKAS11, SCC12
 
@@ -260,6 +343,7 @@ class TestHyundaiLongitudinalSafety(HyundaiLongitudinalBase, TestHyundaiSafety):
     self.assertFalse(self._tx(self._fca11_msg(vsm_aeb_req=True)))
     self.assertFalse(self._tx(self._fca11_msg(fca_aeb_req=True)))
     self.assertFalse(self._tx(self._fca11_msg(aeb_decel=1.0)))
+    self.assertFalse(self._tx(self.packer.make_can_msg_panda("FCA11", 0, {"FCA_StopReq": 1})))
 
   def test_no_aeb_scc12(self):
     self.assertTrue(self._tx(self._accel_msg(0)))
@@ -267,8 +351,8 @@ class TestHyundaiLongitudinalSafety(HyundaiLongitudinalBase, TestHyundaiSafety):
     self.assertFalse(self._tx(self._accel_msg(0, aeb_decel=1.0)))
 
 
-class TestHyundaiLongitudinalSafetyCameraSCC(HyundaiLongitudinalBase, TestHyundaiSafety):
-  TX_MSGS = [[0x340, 0], [0x4F1, 2], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0], [0x4A2, 0]]
+class TestHyundaiLongitudinalSafetyCameraSCC(ClassicSccChecks, HyundaiLongitudinalBase, TestHyundaiSafety):
+  TX_MSGS = [[0x251, 2], [0x340, 0], [0x4F1, 2], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0]]
 
   FWD_BLACKLISTED_ADDRS = {2: [0x340, 0x485, 0x420, 0x421, 0x50A, 0x389]}
   # Camera SCC originates on bus 2. SCC12 on bus 0 is a relay fault in LONG mode.

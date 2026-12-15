@@ -1,6 +1,7 @@
 import copy
 from opendbc.car.crc import CRC8J1850, mk_crc8_fun
-from opendbc.car.hyundai.values import CAR, HyundaiFlags
+from opendbc.car.hyundai.scalar import clip_float
+from opendbc.car.hyundai.values import CAR, CarControllerParams, HyundaiFlags
 
 hyundai_checksum = mk_crc8_fun(CRC8J1850, init_crc=0xFD, xor_out=0xDF)
 
@@ -189,7 +190,8 @@ def create_acc_commands_scc(packer, enabled, accel, jerk, idx, hud_control, set_
       long_enabled = False
       accel = -0.5
     elif jerk.ssikssik_cruise == 2:
-      accel = jerk.ssikssik_cruise_accel
+      # This substitute is selected after the controller's normal acceleration clamp.
+      accel = clip_float(jerk.ssikssik_cruise_accel, CarControllerParams.CLASSIC_ACCEL_MIN, CarControllerParams.CLASSIC_ACCEL_MAX)
 
   if long_enabled:
     scc12_acc_mode = 2 if long_override else 1

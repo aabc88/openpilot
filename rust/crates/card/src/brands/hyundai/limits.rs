@@ -38,21 +38,34 @@ impl TorqueLimits {
                 | "KIA_OPTIMA_H_G4_FL"
                 | "KIA_SORENTO"
         );
-        let alt = !small && flags & f::ALT_LIMITS != 0;
-        Self {
-            max: if small {
-                255.
-            } else if alt {
-                384.
-            } else {
-                409.
-            },
-            delta_up: if alt { 2. } else { 3. },
-            delta_down: if alt { 3. } else { 7. },
+        let mut limits = Self {
+            max: if small { 255. } else { 384. },
+            delta_up: 3.,
+            delta_down: 7.,
             allowance: 50.,
             multiplier: 2.,
             threshold: 150.,
+        };
+        limits.apply_classic_limits(flags);
+        limits
+    }
+
+    // Custom values and lane-change rates may reduce, but never raise, the
+    // classic Panda limits. CAN-FD has a separate control and safety policy.
+    pub fn apply_classic_limits(&mut self, flags: u32) {
+        if flags & f::CANFD != 0 {
+            return;
         }
+        let (max, up, down) = if flags & f::ALT_LIMITS_2 != 0 {
+            (170., 2., 3.)
+        } else if flags & f::ALT_LIMITS != 0 {
+            (270., 2., 3.)
+        } else {
+            (384., 3., 7.)
+        };
+        self.max = self.max.min(max);
+        self.delta_up = self.delta_up.min(up);
+        self.delta_down = self.delta_down.min(down);
     }
 
     pub fn driver_limit(&self, command: f64, previous: f64, driver: f64) -> f64 {
@@ -91,6 +104,14 @@ pub fn fault_avoidance(condition: bool, request: bool, count: &mut i32, max_fram
 
 pub fn acceleration_command(request: f64) -> f64 {
     request.clamp(-4., 2.5)
+}
+
+pub fn controller_acceleration(request: f64, flags: u32) -> f64 {
+    if flags & (f::CANFD | f::PEDAL_INTERCEPTOR) == 0 {
+        request.clamp(-3.5, 2.)
+    } else {
+        acceleration_command(request)
+    }
 }
 
 /// The actual values published by the controller in CarOutput, before any
@@ -248,5 +269,40 @@ mod ev4_tests {
         assert!(!clock.update(None, Some(0.1), 160_000_000));
         assert!(!clock.update(Some(8), Some(f64::NAN), 170_000_000));
         assert!(clock.update(Some(9), Some(0.1), 200_000_000));
+    }
+}
+
+#[cfg(test)]
+mod classic_tests {
+    use super::*;
+
+    #[test]
+    fn profiles_and_custom_limits() {
+        for (flags, expected) in [
+            (0, [384., 3., 7.]),
+            (f::ALT_LIMITS, [270., 2., 3.]),
+            (f::ALT_LIMITS_2, [170., 2., 3.]),
+            (f::ALT_LIMITS | f::ALT_LIMITS_2, [170., 2., 3.]),
+        ] {
+            let mut t = TorqueLimits::new("HYUNDAI_SONATA", flags);
+            for values in [expected, [512., 10., 10.], [160., 1., 2.]] {
+                [t.max, t.delta_up, t.delta_down] = values;
+                t.apply_classic_limits(flags);
+                assert_eq!(
+                    [t.max, t.delta_up, t.delta_down],
+                    if values[0] == 160. { values } else { expected }
+                );
+            }
+            assert_eq!(controller_acceleration(-5., flags), -3.5);
+            assert_eq!(controller_acceleration(3., flags), 2.);
+        }
+        assert_eq!(TorqueLimits::new("KIA_FORTE", f::ALT_LIMITS).max, 255.);
+        for flags in [f::CANFD, f::PEDAL_INTERCEPTOR] {
+            assert_eq!(controller_acceleration(-5., flags), -4.);
+            assert_eq!(controller_acceleration(3., flags), 2.5);
+        }
+        let mut fd = TorqueLimits::new("KIA_EV4", f::CANFD);
+        fd.apply_classic_limits(f::CANFD | f::ALT_LIMITS_2);
+        assert_eq!([fd.max, fd.delta_up, fd.delta_down], [270., 2., 3.]);
     }
 }

@@ -181,6 +181,9 @@ impl Controller {
         }
         self.settings
             .lane_change(cc.get_hud_control()?.get_model_desire());
+        self.settings
+            .limits
+            .apply_classic_limits(state.config.flags);
         let mut model = Model::read(input.model, input.radar)?;
         if self.frame.is_multiple_of(100) {
             self.lane_enabled =

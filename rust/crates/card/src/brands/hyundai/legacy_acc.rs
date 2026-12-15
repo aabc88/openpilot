@@ -81,7 +81,7 @@ pub fn commands(
                 long_enabled = false;
                 accel = -0.5;
             }
-            2 => accel = i.carrot_accel,
+            2 => accel = super::limits::controller_acceleration(i.carrot_accel, 0),
             _ => {}
         }
     }
