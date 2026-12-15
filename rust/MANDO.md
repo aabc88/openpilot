@@ -4,6 +4,8 @@
 
 ## 처음 시작할 때
 
+먼저 [공통 분담표](TEAM.md)와 [공동작업 현황 #10](https://github.com/ssikssik/ssikssik-pilot/issues/10)을 확인합니다. 아래 순서는 작업 후보입니다. 실제 착수 여부는 개별 이슈에서 확인하고, 다른 세션이 진행 중인 항목은 건너뜁니다.
+
 저장소 읽기 권한이 있는 계정에서 새 폴더로 받습니다. 이미 작업 폴더가 있으면 해당 브랜치와 변경 사항부터 확인하세요.
 
 ```sh
@@ -15,9 +17,11 @@ python3 rust/tools/ssikssik_web_audit.py
 
 이 폴더를 Codex에서 열고 아래 문장을 보내세요.
 
-> AGENTS.md와 rust/MANDO.md를 읽고 만도 담당 첫 미완료 항목을 진행해 줘. Python 동작과 Rust 구현을 비교하고 실패를 재현한 뒤 수정해 줘. 관련 테스트와 git diff --check가 통과하면 해당 파일만 커밋해서 origin의 ssikssik-rust-sub에 푸시해 줘. 차량이나 젯슨에는 접속하지 마.
+> AGENTS.md, rust/TEAM.md, rust/MANDO.md를 읽고 양쪽 원격 브랜치와 GitHub 이슈를 확인해 줘. 만도 담당 대기 항목 하나를 골라 이슈에 착수를 기록하고 Python과 Rust의 동작을 비교해 줘. 차이를 재현하면 수정하고 관련 테스트와 git diff --check를 실행해 줘. 통과한 파일만 커밋해서 origin의 ssikssik-rust-sub에 푸시하고 작업 이슈에 검증 결과와 커밋을 기록해 줘. 차량이나 젯슨에는 접속하지 마.
 
 ## 첫 PR · 모델 팝업에 마지막으로 확인한 서버 버전 표시
+
+[작업 이슈 #9](https://github.com/ssikssik/ssikssik-pilot/issues/9)에서 착수와 완료를 기록합니다.
 
 - [ ] `GET /api/egpu/model`의 `library.orin_server`가 현재 어떻게 생성되는지 실제 응답으로 확인합니다. 이미 일치하면 중복 구현 없이 회귀 테스트만 보완합니다.
 - [ ] Python 기준은 `openpilot/selfdrive/ssikssik/server/features/egpu_model.py`의 `jetson_library`와 `openpilot/jetlink_update.py`의 `server_status`입니다. 같은 서버의 `tests/test_egpu_model.py`에서 `test_model_popup_returns_last_usb_version_without_a_live_probe`를 참고합니다.
