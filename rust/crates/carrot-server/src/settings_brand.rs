@@ -242,6 +242,15 @@ mod tests {
 
     #[test]
     fn legacy_five_percent_minimum_is_corrected_for_display_and_validation() {
+        let fractional = Catalog::from_data(
+            Value::parse(r#"{"params":[{"name":"SoundVolumeAdjustEngage","min":5.0}]}"#).unwrap(),
+        )
+        .unwrap();
+        assert!(fractional
+            .by_name
+            .get("SoundVolumeAdjustEngage")
+            .get("min")
+            .number_eq(0));
         let source = catalog();
         assert_eq!(
             source.by_name.get("SoundVolumeAdjust").get("min"),

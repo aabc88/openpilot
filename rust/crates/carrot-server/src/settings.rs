@@ -34,7 +34,7 @@ impl Catalog {
                     )?;
                 } else if (name.text_eq("SoundVolumeAdjust")
                     || name.text_eq("SoundVolumeAdjustEngage"))
-                    && item.get("min") == &Value::integer(5)
+                    && item.get("min").number_eq(5)
                 {
                     set(item, "min", Value::integer(0))?;
                 }

@@ -185,12 +185,15 @@ def exercise(root, command, port, extension_dir):
                               for d in definitions if "min" in d} |
                              dict.fromkeys(controls, 0) | {"LanguageSetting": "en", "SoundLanguageSetting": "en"})
     results["reset_values"] = read(port, names)
+    usb = "SsikssikJetlinkUSB"
+    require(not read(port, [usb])[usb], "test namespace already has USB enabled")
     body = {"values": backup}
     preview = call(port, "/api/params_restore_preview", body)["preview"]
     results["preview"] = {entry["key"]: entry for entry in preview["entries"]}
     require(read(port, names) == results["reset_values"], "preview wrote settings")
     outcome = call(port, "/api/params_restore_json", body)
     results["restored"] = read(port, names)
+    require(read(port, [usb])[usb] is True, "legacy USB key was not applied")
     for phase in ("write", "reset"):
       require(all(status == (200, True) for status in results[phase].values()), f"failed {phase}")
     for name in names:
