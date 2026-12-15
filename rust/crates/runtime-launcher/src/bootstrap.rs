@@ -45,12 +45,12 @@ fn verify_package(repository: &std::path::Path) -> Result<(), Error> {
     verified_package_identity(repository).map(|_| ())
 }
 
-fn verified_package_identity(repository: &std::path::Path) -> Result<String, Error> {
+fn verified_package_identity(repository: &std::path::Path) -> Result<(String, Option<i64>), Error> {
     // Compiled on this device by rust/tools/device_build.sh, like the original
     // SCons build: the source commit is the identity and there is no package.
     if let Ok(commit) = fs::read(repository.join("rust/.device-built")) {
         use sha2::Digest;
-        return Ok(format!("{:x}", sha2::Sha256::digest(commit)));
+        return Ok((format!("{:x}", sha2::Sha256::digest(commit)), None));
     }
     let (manifest, digest) = Manifest::read_with_digest(repository)?;
     manifest.verify_identity(repository)?;
@@ -72,7 +72,12 @@ fn verified_package_identity(repository: &std::path::Path) -> Result<String, Err
             "rust/bin/openpilot-usbgpu-model",
         ],
     )?;
-    Ok(digest)
+    let stamp = if repository.join(".git").try_exists()? {
+        None
+    } else {
+        Some(clock::package_stamp(repository, &manifest)?)
+    };
+    Ok((digest, stamp))
 }
 
 fn check_services(paths: &Paths) -> Result<(), Error> {
@@ -98,7 +103,8 @@ fn ready(
     if stopped.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let package_digest = verified_package_identity(&paths.repository)?;
+    let (package_digest, stamp) = verified_package_identity(&paths.repository)?;
+    clock::prepare(paths, stamp)?;
     if paths
         .repository
         .join("rust/runtime-manifest.json")
@@ -253,7 +259,7 @@ pub fn main() -> Result<(), Error> {
     let result = if stopped.load(Ordering::Relaxed) {
         Ok(())
     } else {
-        clock::prepare(&paths).and_then(|()| ready(&paths, &lock, &stopped, &mut signals))
+        ready(&paths, &lock, &stopped, &mut signals)
     };
     lock.unlock()?;
     if let Err(error) = result {

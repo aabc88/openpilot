@@ -29,6 +29,30 @@ fn utc(epoch: f64) -> Result<String, Error> {
         time.format("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string()
     })
 }
+/// Packaged roots do not contain .git. Use only the build metadata covered by
+/// the verified manifest, never a parent checkout or an unlisted build.json.
+pub(super) fn package_stamp(repo: &Path, manifest: &super::Manifest) -> Result<i64, Error> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(repo.join("build.json"))?;
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    if !manifest
+        .files
+        .iter()
+        .any(|item| item.path == Path::new("build.json") && item.sha256 == hash)
+    {
+        return Err(Error::Configuration(
+            "build.json not covered by package manifest".into(),
+        ));
+    }
+    let build: serde_json::Value = serde_json::from_slice(&bytes)?;
+    build["openpilot"]["git_commit_date"]
+        .as_str()
+        .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+        .map(|date| date.timestamp())
+        .filter(|stamp| *stamp > 0)
+        .ok_or_else(|| Error::Configuration("invalid packaged commit timestamp".into()))
+}
+
 pub fn ensure(repo: &Path, platform: &mut impl Platform) -> Result<(), Error> {
     let output = platform.run(vec![
         "git".into(),
@@ -44,6 +68,10 @@ pub fn ensure(repo: &Path, platform: &mut impl Platform) -> Result<(), Error> {
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::Configuration("Invalid HEAD commit timestamp".into()))?;
+    apply_floor(stamp, platform)
+}
+
+fn apply_floor(stamp: i64, platform: &mut impl Platform) -> Result<(), Error> {
     let commit = stamp as f64;
     let commit_utc = utc(commit)?;
     let now = platform.now()?;
@@ -111,9 +139,12 @@ impl Platform for Native<'_> {
         println!("{text}");
     }
 }
-pub(super) fn prepare(paths: &Paths) -> Result<(), Error> {
+pub(super) fn prepare(paths: &Paths, packaged: Option<i64>) -> Result<(), Error> {
     if paths.system.join("AGNOS").is_file() {
-        ensure(&paths.repository, &mut Native(paths))?;
+        match packaged {
+            Some(stamp) => apply_floor(stamp, &mut Native(paths))?,
+            None => ensure(&paths.repository, &mut Native(paths))?,
+        }
     }
     Ok(())
 }
@@ -153,6 +184,41 @@ mod tests {
             fail_at: None,
         }
     }
+    #[test]
+    fn gitless_package_uses_verified_offset_and_never_invokes_git() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("build.json");
+        let metadata = br#"{"openpilot":{"git_commit_date":"2026-12-15T10:59:04+09:00"}}"#;
+        std::fs::write(&path, metadata).unwrap();
+        let mut manifest = super::super::Manifest {
+            schema: 1,
+            source_commit: "a".repeat(40),
+            agnos_version: "20.8".into(),
+            files: vec![],
+        };
+        assert!(package_stamp(dir.path(), &manifest).is_err());
+        manifest.files.push(crate::package::Artifact {
+            path: "build.json".into(),
+            sha256: format!("{:x}", Sha256::digest(metadata)),
+            executable: false,
+        });
+        let ts = package_stamp(dir.path(), &manifest).unwrap();
+        assert_eq!(utc(ts as f64).unwrap(), "2026-12-15T01:59:04+00:00");
+        let mut platform = mock("", &[ts as f64 + 10.]);
+        apply_floor(ts, &mut platform).unwrap();
+        assert!(platform.calls.is_empty());
+        for bad in ["invalid", "1970-01-01T00:00:00Z"] {
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({"openpilot":{"git_commit_date":bad}}))
+                    .unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(package_stamp(dir.path(), &manifest).is_err());
+            manifest.files[0].sha256 = format!("{:x}", Sha256::digest(&bytes));
+            assert!(package_stamp(dir.path(), &manifest).is_err());
+        }
+    }
+
     #[test]
     fn original_floor_catchup_and_failure_scenarios() {
         const COMMIT: f64 = 1791158400.0;

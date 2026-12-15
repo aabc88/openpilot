@@ -140,6 +140,8 @@ SSIKSSIK_SPRINGBOCK_DIR=/path/to/springbock rust/tools/ssikssik_build.sh runtime
 
 [기동 스크립트](tools/ssikssik_launch.sh)는 독립 패키지의 `launch_openpilot.sh`와 `launch_chffrplus.sh` 두 이름으로 제공됩니다. 두 파일 모두 `--check-services`를 지정하면 파일과 기동 조건만 검사하고 종료합니다. 인자 없이 기동하려면 독립 패키지에서 `SSIKSSIK_RUST=full`을 명시해야 합니다. 기존 저장소의 Python 매니저에는 이 모드가 없습니다. 두 구성을 섞거나 동시에 실행하지 마세요.
 
+Git 이력이 없는 독립 패키지에서는 `build.json`에 기록된 커밋 시각을 사용합니다. 실행기는 파일 목록과 SHA-256, 커밋과 시각 형식을 먼저 확인합니다. 기동 전 검사로는 시스템 시각을 변경하지 않습니다. 실제 AGNOS 기동 시에는 기존처럼 시계가 커밋보다 뒤처졌을 때만 시간을 앞으로 맞춥니다.
+
 다시 검사할 때는 `package`에 위의 결과 디렉터리를 지정합니다. 첫 명령은 매니저의 서비스 검사만 실행합니다. 마지막 명령은 차량과 분리한 빌드 호스트에서 사용합니다. `--check-web`은 로컬 주소에 웹 서버를 잠시 띄워 화면·주행 스크립트·설정·OBD 대기 상태를 조회한 뒤 종료합니다. 이 옵션을 빼면 웹 서버도 시작하지 않습니다.
 
 ```bash
