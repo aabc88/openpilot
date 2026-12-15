@@ -26,6 +26,7 @@ from openpilot.system.manager.helpers import unblock_stdout, write_onroad_params
 from openpilot.system.manager.process import ensure_running
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.manager.update_status import UpdateStatus
+from openpilot.system.manager.rust_update import RustUpdate
 from openpilot.system.manager.xiaoge_startup import XiaogeStartupGate
 from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
 from openpilot.common.swaglog import cloudlog, add_file_handler
@@ -183,6 +184,14 @@ def read_rss_kb(pid: int) -> int:
   return 0
 
 def manager_thread(update_status: UpdateStatus) -> None:
+  rust_update = RustUpdate(update_status.repo)
+  try:
+    _manager_thread(update_status, rust_update)
+  finally:
+    rust_update.stop()
+
+
+def _manager_thread(update_status: UpdateStatus, rust_update: RustUpdate) -> None:
   cloudlog.bind(daemon="manager")
   cloudlog.info("manager start")
   cloudlog.info({"environ": os.environ})
@@ -259,6 +268,7 @@ def manager_thread(update_status: UpdateStatus) -> None:
     # Check in the normal-priority manager, never in the 100 Hz control loop.
     msg.managerState.rebootRequired = update_status.update(now)
     pm.send('managerState', msg)
+    rust_update.update(sm, update_status.checkout_commit, now)
 
     # kick AGNOS power monitoring watchdog
     try:

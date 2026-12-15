@@ -61,7 +61,17 @@ PERIPHERALS = {
 PROFILES = {"1": {}, "pose": POSE, "estimators": ESTIMATORS, "sensors": SENSORS}
 # The decoder alone does not take ownership of the GPS receiver.
 UBLOX_DECODER_SHA256 = "5a01f62607b3b86db1805045f9cfbbc82e0301ea3057c06bb77bf9091898f24c"
+# Release pins for the path-normalized Git builds. Do not accept a newly
+# compiled decoder against another version of the vehicle messages.
+PULL_RELEASES = {
+  "03d56a8a2c20b3366da1421d17ed34082fd2339a0112fdac4a1fd7ebc339571d": (
+    "139ba8447c73943ac6b3d625b04c6ac033a86b34a9093461b421ed75da35c9c3",
+    "3c71f38f598c80e02e438ed764e1a179f549b48278642a2429602b8499e63e73",
+    "7a1b8c2051f6870cf9d80e949e6bead0982951654e4b3baa2059e9bca2ff900c",
+  ),
+}
 UBLOX_SCHEMA_HASHES = frozenset({
+  *PULL_RELEASES,
   "b2e4114dd81aeab76db5c136b0944730abca831b0cd2828498dac6a5874875f3",
   "f2233758a19f9da171a9a288d678a1c4fada113f66d23bdfb6d4c2b0ae94cf22",
 })
@@ -70,12 +80,12 @@ SCHEMAS = ("openpilot/cereal/log.capnp", "openpilot/cereal/custom.capnp", "openp
            "opendbc_repo/opendbc/car/car.capnp", "openpilot/cereal/services.py")
 
 
-def _verified_decoder(path: Path) -> bool:
+def _verified_decoder(path: Path, expected: str) -> bool:
   try:
     if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
       return False
     with path.open("rb") as stream:
-      return hashlib.file_digest(stream, "sha256").hexdigest() == UBLOX_DECODER_SHA256
+      return hashlib.file_digest(stream, "sha256").hexdigest() == expected
   except OSError:
     return False
 
@@ -147,12 +157,14 @@ def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
   if mode != "estimators" or variant != "20.8-ssikssik-bt2" or schema not in UBLOX_SCHEMA_HASHES:
     return commands
   decoder = f"{relative_dir}/openpilot-ubloxd"
-  if not _verified_decoder(root / decoder):
+  decoder_pin, support_pin, guidance_pin = PULL_RELEASES.get(
+    schema, (UBLOX_DECODER_SHA256, SUPPORT_MANIFEST_SHA256, GUIDANCE_MANIFEST_SHA256))
+  if not _verified_decoder(root / decoder, decoder_pin):
     return commands
   commands["ubloxd"] = decoder
 
   # Each stage requires its predecessor. The optional services below are independent.
-  for folder, group, pin in (("support", SUPPORT, SUPPORT_MANIFEST_SHA256), ("guidance", GUIDANCE, GUIDANCE_MANIFEST_SHA256)):
+  for folder, group, pin in (("support", SUPPORT, support_pin), ("guidance", GUIDANCE, guidance_pin)):
     stage = _verified_bundle(root, f"rust/bin/{folder}", group, pin)
     if stage is None or stage[1] != schema:
       return commands

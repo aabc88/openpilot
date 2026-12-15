@@ -28,6 +28,7 @@ class UpdateStatus:
     # Captured under the boot checkout lock, before managed processes start.
     # Never recapture this on ignition changes or after a failed read.
     self.running_commit = read_checkout_commit(self.repo)
+    self.checkout_commit = self.running_commit
     self.reboot_required = False
     self._candidate_commit: str | None = None
     self._next_check = 0.0
@@ -37,6 +38,7 @@ class UpdateStatus:
       return self.reboot_required
     self._next_check = now + UPDATE_CHECK_INTERVAL
     installed_commit = read_checkout_commit(self.repo)
+    self.checkout_commit = installed_commit
     changed = bool(self.running_commit and installed_commit and installed_commit != self.running_commit)
     # Require two successful, matching reads to avoid a transient checkout change.
     self.reboot_required = changed and installed_commit == self._candidate_commit

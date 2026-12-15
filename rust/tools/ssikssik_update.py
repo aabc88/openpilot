@@ -1,0 +1,357 @@
+"""Prepare installed C4 Rust services offroad. Publish only at the next manager startup."""
+from collections import defaultdict
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tomllib
+
+from openpilot.common.repo_update import LOCK_PATH, RepoBusyError, repo_lock
+from openpilot.system.manager import rust_runtime as rt
+
+MANIFEST = "ssikssik-services.sha256"
+BIN = Path("rust/bin")
+CACHE = Path("rust/.pull")
+# Existing, pre-updater 8-service receipt. Other groups have pins in rust_runtime.
+IMPORTED_ESTIMATORS = "eda546cb3e27575a50b343689aed8f5c716677e4da5c8bba09f3795481a6bcbc"
+GLOBAL = ("rust/Cargo.", "rust/rust-toolchain.", "rust/vendor/", "rust/native/", "rust/tools/device_cxx.sh",
+          "rust/tools/ssikssik_build.sh", "rust/tools/ssikssik_toolchain.sh", "rust/ci/runtime/ssikssik-gcc.sha256",
+          "rust/ci/runtime/build-args.json")
+INPUTS = {"cereal": ("openpilot/cereal/include/", *rt.SCHEMAS), "msgq": ("msgq_repo/", "third_party/linux/"),
+          "locationd": ("rednose_repo/",), "paramsd": ("rednose_repo/",),
+          "params": ("openpilot/common/params.h", "openpilot/common/params_keys.h")}
+
+
+def require(value, message):
+  if not value:
+    raise ValueError(message)
+
+
+def git(*args):
+  return subprocess.check_output(["git", "--no-optional-locks", *args], text=True).rstrip("\n")
+
+
+def clean(head):
+  require(git("rev-parse", "HEAD") == head, "checkout moved")
+  require(not git("status", "--porcelain", "--untracked-files=normal", "--", "rust", *rt.SCHEMAS, "openpilot/common/params*.h",
+                  "openpilot/system/manager", "msgq_repo", "rednose_repo", "third_party/linux", "openpilot/cereal/include",
+                  "openpilot/selfdrive/ssikssik/lane_type/assets", "openpilot/selfdrive/ssikssik/xiaoge"), "dirty build inputs")
+
+
+def digest(path):
+  require(not path.is_symlink() and path.is_file(), f"unsafe file {path}")
+  with path.open("rb") as f:
+    return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def write(path, value):
+  tmp = path.with_suffix(".tmp")
+  tmp.unlink(missing_ok=True)
+  with tmp.open("x") as f:
+    json.dump(value, f, sort_keys=True)
+    f.flush()
+    os.fsync(f.fileno())
+  tmp.replace(path)
+
+
+def inputs(groups):
+  yield from rt.SCHEMAS
+  for key, (_, _, assets) in rt.PERIPHERALS.items():
+    if BIN / key in groups:
+      yield from assets
+
+
+def installed(mode):
+  # Only update bundles already installed. Never opt a device into more processes.
+  base = BIN if mode == "1" else BIN / mode
+  groups = {base: dict(rt.SERVICES, **rt.PROFILES[mode])}
+  if mode == "estimators" and (base / "openpilot-ubloxd").is_file():
+    groups[base]["ubloxd"] = "openpilot-ubloxd"
+    for folder, services in [("support", rt.SUPPORT), ("guidance", rt.GUIDANCE),
+                             *((k, v[0]) for k, v in rt.PERIPHERALS.items()), *((k, v.services) for k, v in rt.OFFLINE.items())]:
+      if (BIN / folder / MANIFEST).is_file():
+        groups[BIN / folder] = services
+  return groups
+
+
+def binaries(groups):
+  result = {}
+  for folder, services in groups.items():
+    for name, binary in services.items():
+      recipe = "services" if folder == BIN else folder.name
+      if name == "ubloxd":
+        recipe = "sensors"
+      if recipe in rt.OFFLINE:
+        recipe = "offline"
+      result[folder / binary] = recipe
+    if {"sensord", "pigeond"} & services.keys():
+      result[folder / rt.CHILD] = folder.name
+  return result
+
+
+def changed_lock_packages(old, new):
+  """Track library upgrades through both versions of the Cargo.lock graph."""
+  def packages(lock):
+    return {(p["name"], p["version"], p.get("source")): p for p in tomllib.loads(lock)["package"]}
+
+  a, b = packages(old), packages(new)
+  dirty = {k[0] for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
+  dependents = defaultdict(set)
+  for package in [*a.values(), *b.values()]:
+    for dep in package.get("dependencies", []):
+      dependents[dep.split()[0]].add(package["name"])
+  return closure(dirty, dependents)
+
+
+def closure(dirty, dependents):
+  pending = list(dirty)
+  while pending:
+    for dependent in dependents[pending.pop()] - dirty:
+      dirty.add(dependent)
+      pending.append(dependent)
+  return dirty
+
+
+def affected(changed, targets, lock_packages=()):
+  """Find owners and transitive local dependents without downloading an SDK."""
+  if any(path.startswith(GLOBAL) for path in changed):
+    return set(targets)
+  crates = Path("rust/crates")
+  owners, deps, dirty = {}, defaultdict(set), set()
+  for manifest in crates.glob("*/Cargo.toml"):
+    data = tomllib.loads(manifest.read_text())
+    folder = manifest.parent.name
+    if data["package"]["name"] in lock_packages:
+      dirty.add(folder)
+    for binary in data.get("bin", []) + [{"name": data["package"]["name"]}]:
+      owners[binary["name"]] = folder
+    for section in (data, *data.get("target", {}).values()):
+      for key in ("dependencies", "build-dependencies"):
+        for spec in section.get(key, {}).values():
+          if isinstance(spec, dict) and "path" in spec:
+            deps[Path(spec["path"]).name].add(folder)
+  # One package contains three distinct programs. Changes below a single
+  # program directory need not rebuild the other two.
+  private = {"obd": "ssikssik-obdd", "lane": "ssikssik-ccnc-lane-type", "bt2": "ssikssik-bt2"}
+  direct = set()
+  for path in changed:
+    if path.startswith("rust/crates/ssikssik-services/src/") and path.split("/")[4] in private:
+      direct.add(private[path.split("/")[4]])
+    elif path.startswith("rust/crates/") and not path.endswith(".md"):
+      dirty.add(path.split("/")[2])
+  dirty.update(name for name, prefixes in INPUTS.items() if any(p.startswith(prefixes) for p in changed))
+  closure(dirty, deps)
+  return {p for p in targets if p.name in direct or owners[p.name] in dirty}
+
+
+def receipts(groups):
+  checks = {str(folder): digest(folder / MANIFEST) for folder in groups}
+  decoder = BIN / "estimators/openpilot-ubloxd"
+  if BIN / "estimators" in groups and decoder.is_file():
+    checks[str(decoder)] = digest(decoder)
+  return checks
+
+
+def changes(head, groups, before):
+  last = CACHE / "last.json"
+  base = None
+  if last.is_file():
+    state = json.loads(last.read_text())
+    if state["receipts"] == before:
+      base = state["head"]
+  elif (before.get("rust/bin/estimators") == IMPORTED_ESTIMATORS and
+        set(rt.runtime_binaries()) == {k for services in groups.values() for k in services}):
+    # First upgrade of the verified pre-existing installation. Later pulls can
+    # arrive before the first parked window; don't silently skip those commits.
+    base = git("log", "-1", "--diff-filter=A", "--format=%H", "--", "rust/tools/ssikssik_update.py")
+  targets = binaries(groups)
+  if base == head:
+    return set()
+  if not base or subprocess.run(["git", "merge-base", "--is-ancestor", base, head]).returncode:
+    return set(targets)
+  changed = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+  lock_packages = set()
+  if "rust/Cargo.lock" in changed and subprocess.run(["git", "cat-file", "-e", f"{base}:rust/Cargo.lock"]).returncode == 0:
+    lock_packages = changed_lock_packages(git("show", f"{base}:rust/Cargo.lock"), Path("rust/Cargo.lock").read_text())
+    changed.remove("rust/Cargo.lock")
+  selected = affected(changed, targets, lock_packages)
+  for key, (_, _, assets) in rt.PERIPHERALS.items():
+    if set(assets).intersection(changed):
+      selected.update(p for p in targets if p.parent == BIN / key)
+  return selected
+
+
+def build(targets, stage):
+  recipes = defaultdict(list)
+  for path, recipe in targets.items():
+    recipes[recipe].append(path)
+  for recipe, paths in sorted(recipes.items()):
+    output = stage / recipe
+    output.mkdir()
+    names = sorted({p.name for p in paths})
+    print(f"Rust {recipe}: {' '.join(names)}", flush=True)
+    env = dict(os.environ, SSIKSSIK_BUILD_PYTHON=sys.executable,
+               SSIKSSIK_UPDATE_BINS=" ".join(names), SSIKSSIK_UPDATE_OUT=str(output.absolute()),
+               CARGO_BUILD_JOBS="2", OPENPILOT_BUILD_STORE=str((CACHE / "store").absolute()),
+               CARGO_TARGET_DIR=str((CACHE / "target").absolute()))
+    subprocess.run(["bash", "rust/tools/ssikssik_build.sh", recipe], env=env, check=True)
+    for path in paths:
+      (output / path.name).replace(stage / path)
+    output.rmdir()
+
+
+def refresh(stage, groups, selected):
+  # Only rewrite digests for outputs built in this transaction. Never bless a
+  # corrupted unchanged binary, changed native library or an unknown file.
+  for folder in groups:
+    path = stage / folder / MANIFEST
+    lines = []
+    for line in path.read_text("ascii").splitlines():
+      old, name = line.split("  ", 1)
+      if Path(name) in selected:
+        old = digest(stage / name)
+      elif name in rt.SCHEMAS:
+        old = digest(Path(name))
+      lines.append(f"{old}  {name}\n")
+    path.unlink()  # staging initially shares inodes with the running version
+    path.write_text("".join(lines), encoding="ascii")
+
+
+def verify(stage, groups, selected):
+  # Reuse the real startup verifier, including all independent manifest pins.
+  for name in inputs(groups):
+    require(digest(stage / name) == digest(Path(name)), f"input changed: {name}")
+  expected = {name for services in groups.values() for name in services}
+  available = set(rt.runtime_binaries(stage.absolute()))
+  require(available == expected, f"service, ABI, schema or release pin mismatch: {sorted(expected ^ available)}")
+  for name in sorted(selected):
+    lib = stage / name.parent / "lib"
+    env = dict(os.environ)
+    if lib.is_dir():
+      env["LD_LIBRARY_PATH"] = str(lib.absolute())
+    result = subprocess.run(["ldd", "-r", str(stage / name)], text=True, capture_output=True, timeout=10, env=env)
+    output = result.stdout + result.stderr
+    require("not found" not in output and "undefined symbol" not in output and
+            (result.returncode == 0 or "statically linked" in output), f"dependencies: {name}")
+
+
+def check_pending(pending, groups, ready):
+  targets = binaries(groups)
+  for name, expected in ready["files"].items():
+    require(Path(name) in targets and digest(pending / name) == expected, "staged artifact changed")
+  verify(pending, groups, {Path(name) for name in ready["files"]})
+
+
+def prepare(head, mode):
+  clean(head)
+  groups = installed(mode)
+  before = receipts(groups)
+  pending = CACHE / "pending"
+  if (pending / "ready.json").is_file():
+    ready = json.loads((pending / "ready.json").read_text())
+    if (ready["head"], ready["before"], ready["mode"]) == (head, before, mode):
+      try:
+        check_pending(pending, groups, ready)
+        return
+      except (ValueError, OSError, subprocess.SubprocessError):
+        print("Rust: discarding invalid staging area")
+    shutil.rmtree(pending)
+  selected = changes(head, groups, before)
+  if not selected:
+    require(set(rt.runtime_binaries()) == {name for services in groups.values() for name in services}, "invalid existing installation")
+    clean(head)
+    write(CACHE / "last.json", {"head": head, "receipts": before})
+    print("Rust: no affected installed binaries")
+    return
+  stage = CACHE / "building"
+  if stage.exists():
+    shutil.rmtree(stage)
+  # SIGKILL on ignition can interrupt the SDK extraction trap. Only this
+  # updater uses this cache and the checkout lock excludes another builder.
+  for pattern in ("store/.sdk.*", "store/gcc-*/.unpack.*"):
+    for orphan in CACHE.glob(pattern):
+      if orphan.is_dir() and not orphan.is_symlink():
+        shutil.rmtree(orphan)
+  require(shutil.disk_usage(CACHE).free >= 6 * 1024**3, "less than 6 GiB free for build cache")
+  require(not any(p.is_symlink() for p in BIN.rglob("*")), "symlink in installed packages")
+  shutil.copytree(BIN, stage / BIN, copy_function=os.link, symlinks=True)
+  write(stage / "build.json", {"openpilot": {"git_commit": head}})
+  for name in inputs(groups):
+    dest = stage / name
+    dest.parent.mkdir(exist_ok=True, parents=True)
+    shutil.copyfile(name, dest)
+  targets = binaries(groups)
+  build({path: targets[path] for path in selected}, stage)
+  refresh(stage, groups, selected)
+  verify(stage, groups, selected)
+  clean(head)
+  require(before == receipts(groups), "installed bundles changed")
+  write(stage / "ready.json", {"head": head, "mode": mode, "before": before,
+                              "files": {str(p): digest(stage / p) for p in selected}})
+  if pending.exists():
+    shutil.rmtree(pending)
+  stage.rename(pending)
+  print(f"Rust: {len(selected)} binaries verified for next startup")
+
+
+def exchange(a, b):
+  # Linux renameat2(RENAME_EXCHANGE) avoids a window without rust/bin.
+  libc = ctypes.CDLL(None, use_errno=True)
+  if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2):
+    raise OSError(ctypes.get_errno(), "atomic Rust directory swap failed")
+
+
+def activate(mode):
+  pending = CACHE / "pending"
+  ready = json.loads((pending / "ready.json").read_text())
+  head = ready["head"]
+  groups = installed(mode)
+  require(mode == ready["mode"] and receipts(groups) == ready["before"], "installation changed")
+  clean(head)
+  check_pending(pending, groups, ready)
+  clean(head)
+  exchange(BIN, pending / BIN)
+  try:
+    require(set(rt.runtime_binaries()) == {name for group in groups.values() for name in group}, "activation failed")
+    write(CACHE / "last.json", {"head": head, "receipts": receipts(groups)})
+  except Exception:
+    exchange(BIN, pending / BIN)
+    raise
+  previous = CACHE / "previous"
+  if previous.exists():
+    shutil.rmtree(previous)
+  pending.rename(previous)
+  print(f"Rust: activated {head[:10]}")
+
+
+def main():
+  mode = os.getenv("SSIKSSIK_RUST", "")
+  if mode not in rt.PROFILES or not rt.c4_variant() or not Path(".git").exists() or not BIN.is_dir():
+    return
+  require(all(p.resolve() == p.absolute() for p in (BIN, CACHE, CACHE / "pending")), "unexpected package path")
+  CACHE.mkdir(exist_ok=True)
+  if sys.argv[1:] == ["activate"]:
+    fd = int(os.environ["CARROT_BOOT_LOCK_FD"])
+    require(os.path.samestat(os.fstat(fd), os.stat(LOCK_PATH)), "wrong boot lock")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    activate(mode)
+  elif len(sys.argv) == 3 and sys.argv[1] == "prepare":
+    os.nice(15)
+    with repo_lock():
+      prepare(sys.argv[2], mode)
+  else:
+    raise ValueError("expected prepare HEAD or activate")
+
+
+if __name__ == "__main__":
+  try:
+    main()
+  except RepoBusyError:
+    sys.exit(75)
+  except Exception as e:
+    sys.exit(f"Rust update deferred: {e}")

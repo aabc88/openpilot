@@ -1,0 +1,234 @@
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from openpilot.system.manager.rust_update import RustUpdate
+from rust.tools import ssikssik_update as update
+
+
+def test_dependencies(monkeypatch):
+  monkeypatch.chdir(Path(__file__).resolve().parents[2])
+  with patch.object(Path, "is_file", return_value=True):
+    groups = update.installed("estimators")
+  targets = update.binaries(groups)
+  assert sum(map(len, groups.values())) == 29
+  assert not update.affected(["rust/README.md", "rust/crates/ui-application/src/main.rs"], targets)
+  assert update.affected(["rust/crates/soundd/src/policy.rs"], targets) == {Path("rust/bin/guidance/openpilot-soundd")}
+  assert {p.name for p in update.affected(["rust/crates/ublox/src/lib.rs"], targets)} == {"openpilot-ubloxd", "openpilot-pigeond"}
+  assert {p.name for p in update.affected(["rust/crates/ssikssik-services/src/obd/elm.rs"], targets)} == {"ssikssik-obdd"}
+  old = '[[package]]\nname="dep"\nversion="1"\n[[package]]\nname="openpilot-navd"\nversion="1"\ndependencies=["dep"]'
+  packages = update.changed_lock_packages(old, old.replace('version="1"', 'version="2"', 1))
+  assert {p.name for p in update.affected([], targets, packages)} == {"openpilot-navd"}
+  for name in ["rust/Cargo.lock", "opendbc_repo/opendbc/car/car.capnp", "rust/crates/cereal/build.rs"]:
+    assert update.affected([name], targets) == set(targets)
+  assert "openpilot-locationd" in {p.name for p in update.affected(["rednose_repo/rednose/helpers/ekf_sym.cc"], targets)}
+
+
+def test_parked_window_and_cancellation(monkeypatch, tmp_path):
+  monkeypatch.setenv("SSIKSSIK_RUST", "estimators")
+  state = SimpleNamespace(started=False, thermalStatus="green")
+  panda = SimpleNamespace(ignitionLine=False, ignitionCan=False, controlsAllowed=False, pandaType="tres")
+  class Messages(dict):
+    valid = {"deviceState": True, "pandaStates": True}
+    logMonoTime = {}
+
+  sm = Messages(deviceState=state, pandaStates=[panda])
+  scheduler = RustUpdate(tmp_path)
+
+  def tick(t, head="a"):
+    sm.logMonoTime = dict.fromkeys(sm.valid, t * 10**9)
+    scheduler.update(sm, head, t)
+
+  with patch("subprocess.Popen") as spawn, patch("os.killpg") as kill:
+    spawn.return_value.poll.return_value = None
+    tick(0)
+    tick(9)
+    panda.controlsAllowed = True
+    tick(10)
+    panda.controlsAllowed = False
+    tick(12)
+    tick(21)
+    spawn.assert_not_called()
+    tick(22)
+    assert spawn.call_count == 1
+    assert spawn.call_args.args[0][-2:] == ["prepare", "a"]
+    panda.ignitionCan = True
+    tick(23)
+    kill.assert_called_once()
+    panda.ignitionCan = False
+    tick(30)
+    tick(40)
+    scheduler.update(sm, "a", 45)
+    assert kill.call_count == 2
+    tick(50)
+    tick(60)
+    tick(61, "b")
+    assert kill.call_count == 3
+    tick(71, "b")
+    spawn.return_value.poll.return_value = 0
+    tick(72, "b")
+    tick(200, "b")
+    assert spawn.call_count == 4
+
+
+def git(*args):
+  return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                                 text=True).strip()
+
+
+def commit():
+  git("commit", "-qm", "fixture")
+  return git("rev-parse", "HEAD")
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+  monkeypatch.chdir(tmp_path)
+  monkeypatch.setenv("SSIKSSIK_RUST", "1")
+  monkeypatch.setattr(update.rt, "c4_variant", lambda: "20.8-ssikssik-bt2")
+  monkeypatch.setattr(update.rt.platform, "system", lambda: "Linux")
+  monkeypatch.setattr(update.rt.platform, "machine", lambda: "aarch64")
+  original = update.rt.runtime_binaries
+  monkeypatch.setattr(update.rt, "runtime_binaries", lambda root=tmp_path: original(root))
+  monkeypatch.setattr(update.shutil, "disk_usage", lambda _: SimpleNamespace(free=20 * 1024**3))
+  git("init", "-q", "-b", "local")
+  update.BIN.mkdir(parents=True)
+  update.CACHE.mkdir()
+  Path("rust/.gitignore").write_text("/bin/\n/.pull/\n")
+  sources = []
+  outputs = []
+  elf = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00"
+  for binary in update.rt.SERVICES.values():
+    path = update.BIN / binary
+    path.write_bytes(elf + b"old")
+    path.chmod(0o755)
+    outputs.append(path)
+    folder = Path("rust/crates") / binary
+    folder.mkdir(parents=True)
+    (folder / "Cargo.toml").write_text(f'[package]\nname="{binary}"\n')
+    sources.append(folder / "main.rs")
+    sources[-1].write_text("first")
+  for name in update.rt.SCHEMAS:
+    path = Path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("schema")
+  git("add", "--", "rust/.gitignore", "rust/crates", *update.rt.SCHEMAS)
+  manifest = update.BIN / update.MANIFEST
+  manifest.write_text("".join(f"{update.digest(p)}  {p}\n" for p in [*outputs, *map(Path, update.rt.SCHEMAS)]))
+  update.write(update.CACHE / "last.json", {"head": commit(), "receipts": update.receipts(update.installed("1"))})
+  git("switch", "-qc", "incoming")
+  sources[0].write_text("second")
+  git("add", "--", str(sources[0]))
+  head = commit()
+  git("switch", "-q", "local")
+  git("pull", "--ff-only", "-q", ".", "incoming")
+  assert git("rev-parse", "HEAD") == head
+
+  def build(targets, stage):
+    assert targets == {outputs[0]: "services"}
+    new = stage / outputs[0]
+    new.unlink()
+    new.write_bytes(elf + b"new")
+    new.chmod(0o755)
+
+  monkeypatch.setattr(update, "build", build)
+  run = subprocess.run
+  monkeypatch.setattr(subprocess, "run", lambda args, **kw: SimpleNamespace(returncode=0, stdout="", stderr="")
+                      if args[0] == "ldd" else run(args, **kw))
+
+  def swap(a, b):
+    tmp = tmp_path / "exchange"
+    a.rename(tmp)
+    b.rename(a)
+    tmp.rename(b)
+  monkeypatch.setattr(update, "exchange", swap)
+  return head, sources, outputs
+
+
+def test_prepare_then_activate(checkout):
+  head, _, outputs = checkout
+  inode = outputs[1].stat().st_ino
+  update.prepare(head, "1")
+  assert outputs[0].read_bytes().endswith(b"old")
+  update.activate("1")
+  assert outputs[0].read_bytes().endswith(b"new")
+  assert outputs[1].stat().st_ino == inode
+  assert (update.CACHE / "previous" / outputs[0]).read_bytes().endswith(b"old")
+  update.prepare(head, "1")
+  assert not (update.CACHE / "pending").exists()
+
+
+@pytest.mark.parametrize("fault", ["compile", "hash", "ldd", "dirty", "moved", "refresh", "rollback"])
+def test_failures_leave_live_files(checkout, monkeypatch, fault):
+  head, sources, outputs = checkout
+  before = {p: update.digest(p) for p in update.BIN.iterdir()}
+  if fault == "compile":
+    monkeypatch.setattr(update, "build", Mock(side_effect=ValueError("build")))
+  if fault == "dirty":
+    sources[0].write_text("uncommitted")
+  if fault == "ldd":
+    run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: SimpleNamespace(returncode=0, stdout="undefined symbol", stderr="")
+                        if args[0] == "ldd" else run(args, **kw))
+  if fault == "refresh":
+    monkeypatch.setattr(update, "refresh", lambda *a: None)
+  with pytest.raises(ValueError):
+    update.prepare(head, "1")
+    if fault == "hash":
+      (update.CACHE / "pending" / outputs[0]).write_bytes(b"bad")
+    if fault == "moved":
+      git("commit", "--allow-empty", "-qm", "new target")
+    if fault == "rollback":
+      monkeypatch.setattr(update, "write", Mock(side_effect=ValueError("full")))
+    update.activate("1")
+  assert before == {p: update.digest(p) for p in update.BIN.iterdir()}
+
+
+def test_documentation_pull_skips_compile(checkout, monkeypatch):
+  head, _, _ = checkout
+  update.prepare(head, "1")
+  update.activate("1")
+  Path("README.md").write_text("doc only")
+  git("add", "--", "README.md")
+  build = Mock()
+  monkeypatch.setattr(update, "build", build)
+  update.prepare(commit(), "1")
+  build.assert_not_called()
+  assert not (update.CACHE / "pending").exists()
+
+
+def test_modified_candidate_is_rebuilt(checkout):
+  head, _, outputs = checkout
+  update.prepare(head, "1")
+  (update.CACHE / "pending" / outputs[0]).write_bytes(b"bad")
+  update.prepare(head, "1")
+  update.activate("1")
+  assert outputs[0].read_bytes().endswith(b"new")
+
+
+def test_disallowed_or_missing_rust_profile(tmp_path):
+  with patch.dict("os.environ", SSIKSSIK_RUST=""):
+    RustUpdate(tmp_path).update(None, "a", 1)
+
+
+def test_activation_is_under_boot_lock_before_manager():
+  root = Path(__file__).resolve().parents[2]
+  script = (root / "launch_chffrplus.sh").read_text()
+  launch = script[script.index("function launch {"):]
+  activate = launch.index("-m rust.tools.ssikssik_update activate")
+  assert launch.index("export CARROT_BOOT_LOCK_FD=9") < launch.index('run_startup_command ./build.py') < activate
+  assert activate < launch.index("run_startup_command start_manager")
+
+
+def test_activation_rejects_wrong_lock(checkout, monkeypatch, tmp_path):
+  monkeypatch.setattr(update.sys, "argv", ["test", "activate"])
+  lock = tmp_path / "real_lock"
+  lock.touch()
+  monkeypatch.setattr(update, "LOCK_PATH", str(lock))
+  with (tmp_path / "other_lock").open("wb") as wrong:
+    monkeypatch.setenv("CARROT_BOOT_LOCK_FD", str(wrong.fileno()))
+    with pytest.raises(ValueError, match="wrong boot lock"):
+      update.main()

@@ -837,6 +837,10 @@ function launch {
     echo "Native Params still do not match this checkout; not starting manager."
     show_startup_failure "Native Params do not match this checkout"
   fi
+  # Consume an offroad build under the boot lock before any Rust services start.
+  if [[ -n "${SSIKSSIK_RUST:-}" && -f "$DIR/rust/.pull/pending/ready.json" ]]; then
+    (cd "$DIR" && python3 -B -m rust.tools.ssikssik_update activate) || echo "Rust update deferred"
+  fi
   start_big_model_update
   if ! run_startup_command start_manager; then
     show_startup_failure "Manager failed to start"

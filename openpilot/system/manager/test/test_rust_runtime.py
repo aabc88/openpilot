@@ -146,6 +146,10 @@ class TestRustDiagnostics(unittest.TestCase):
          patch.object(runtime, "UBLOX_SCHEMA_HASHES", {hashlib.sha256(schema.encode()).hexdigest()}):
       with patch.object(runtime, "UBLOX_SCHEMA_HASHES", {"0" * 64}):
         self.assertEqual(runtime.runtime_binaries(self.root), paths)
+      # A legacy decoder must not pass for a schema with its own release pin.
+      key = hashlib.sha256(schema.encode()).hexdigest()
+      with patch.object(runtime, "PULL_RELEASES", {key: ("0" * 64,) * 3}):
+        self.assertEqual(runtime.runtime_binaries(self.root), paths)
       self.assertEqual(runtime.runtime_binaries(self.root), paths | {"ubloxd": name})
       self.assertEqual(runtime.runtime_command("ubloxd", name), [name])
       for variant in ("20.8", "20.8-ssikssik-bt1"):

@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
+source rust/tools/ssikssik_toolchain.sh
 mode=${1:-services}
 case "$mode" in
   runtime)
@@ -27,7 +28,7 @@ if [[ ! -x $sdk/rust/bin/cargo ]]; then
     if [[ -f device-inputs/$part ]]; then
       cp "device-inputs/$part" "$tmp/"
     else
-      curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 "$base/$part" -o "$tmp/$part"
+      curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 --max-time 600 "$base/$part" -o "$tmp/$part"
     fi
   done
   (cd "$tmp" && sha256sum -c - <<'SUM'
@@ -36,7 +37,7 @@ f6429c71cceef68e90a35316e5a82e4e08d15a927e7d8ea630fd4acd3c6c0149  sdk.tar.zst.00
 SUM
   )
   mkdir "$tmp/sdk"
-  cat "$tmp"/sdk.tar.zst.* | zstd -dc | tar --no-same-owner -x -C "$tmp/sdk"
+  cat "$tmp"/sdk.tar.zst.* | ssikssik_unpack_sdk | tar --no-same-owner -x -C "$tmp/sdk"
   mv -T "$tmp/sdk" "$sdk"
   rm -f -- "$tmp"/sdk.tar.zst.{000,001}
   rmdir "$tmp"
@@ -47,10 +48,11 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$store/target"}
 export PATH="$sdk/rust/bin:$sdk/capnp/usr/bin:$PATH"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
 export CC=/usr/bin/gcc CXX="$root/rust/tools/device_cxx.sh" AR=/usr/bin/ar RANLIB=/usr/bin/ranlib
-export HOST_CC=$CC HOST_CXX=$CXX HOST_AR=$AR HOST_RANLIB=$RANLIB
 export CXXFLAGS='--param ggc-min-expand=20 --param ggc-min-heapsize=32768'
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/usr/bin/aarch64-linux-gnu-gcc-13
 export LIBCLANG_PATH=/usr/lib/llvm-18/lib OPENPILOT_CAPNP="$sdk/capnp/usr/bin/capnp"
+ssikssik_compiler "$mode"
+export HOST_CC=$CC HOST_CXX=$CXX HOST_AR=$AR HOST_RANLIB=$RANLIB
 export FFMPEG_DIR="$sdk/ffmpeg" STARTUP_UI_RAYLIB_ROOT="$sdk/raylib" OPENPILOT_ORT_ROOT="$sdk/ort"
 export ENCODER_LIBYUV_LIB="$sdk/libyuv/lib" LOCATIOND_EIGEN_INCLUDE="$sdk/eigen" PARAMSD_EIGEN_INCLUDE="$sdk/eigen"
 export OPENPILOT_OPENCV_ROOT="$sdk/opencv" OPENPILOT_WEBCAM_OPENCV_ROOT="$sdk/opencv"
@@ -142,7 +144,7 @@ case $mode in
           -p openpilot-webcam -p openpilot-webrtc
           --features openpilot-carrot-navi/native,openpilot-webcam/native,openpilot-webrtc/native) ;;
   offline)
-    [[ ! -e /TICI ]] || { echo "Isolated ARM64 host required" >&2; exit 1; }
+    [[ ! -e /TICI || -n ${SSIKSSIK_UPDATE_OUT:-} ]] || { echo "Isolated ARM64 host required" >&2; exit 1; }
     # Keep the same native features and SDK as the standalone runtime.
     mapfile -t args < <(python3 -c 'import json; a=json.load(open("rust/ci/runtime/build-args.json")); print(*(a[a.index("-p"):a.index("--bin")] + a[-2:]),sep="\n")')
     mapfile -t bins < <(PYTHONPATH="$root" python3 -B -c 'from openpilot.system.manager.rust_offline import OFFLINE; print(*(b for group in OFFLINE.values() for b in group.services.values()),sep="\n")')
@@ -184,7 +186,7 @@ if [[ $mode == verify || $mode == runtime ]]; then
         mkdir -p "$(dirname "$fixtures/$file")"
         tmpfile=$(mktemp "$fixtures/$file.XXXXXXXX")
         trap 'rm -f -- "$tmpfile"' EXIT
-        curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 "$base/usbgpu-models/$file" -o "$tmpfile"
+        curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 --max-time 600 "$base/usbgpu-models/$file" -o "$tmpfile"
         echo "$digest  $tmpfile" | sha256sum -c -
         mv "$tmpfile" "$fixtures/$file"
         trap - EXIT
@@ -227,6 +229,41 @@ if [[ $mode == offline-test ]]; then
   export OPENPILOT_PREFIX="${ipc##*/msgq_}" PARAMS_ROOT="$scratch/params" SSIKSSIK_TEST_CLIP="$scratch/camera.mp4"
   "$sdk/ffmpeg/bin/ffmpeg" -loglevel error -f lavfi -i color=c=blue:s=320x240:r=20 -frames:v 5 -c:v libx264 -threads 1 "$SSIKSSIK_TEST_CLIP"
   ssikssik_cargo test "${args[@]}" --test ssikssik_capture -- --ignored
+  exit 0
+fi
+# The pull worker runs a subset of an existing recipe, never its install step.
+# Retain the recipe's feature set, including feature unification across packages.
+if [[ -n ${SSIKSSIK_UPDATE_OUT:-} ]]; then
+  case "$mode" in
+    services|support|guidance|pose|estimators|sensors|obd|ccnc|xiaoge|offline) ;;
+    *) exit 2 ;;
+  esac
+  # Stable path strings in Rust panics and native __FILE__ across build hosts.
+  export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$root=/ssikssik/src --remap-path-prefix=$sdk=/ssikssik/sdk --remap-path-prefix=$CARGO_TARGET_DIR=/ssikssik/target"
+  maps="-ffile-prefix-map=$root=/ssikssik/src -ffile-prefix-map=$sdk=/ssikssik/sdk -ffile-prefix-map=$CARGO_TARGET_DIR=/ssikssik/target"
+  export CFLAGS="${CFLAGS:-} $maps" CXXFLAGS="$CXXFLAGS $maps"
+  out=$SSIKSSIK_UPDATE_OUT
+  [[ -d $out && -n ${SSIKSSIK_UPDATE_BINS:-} ]]
+  read -r -a selected <<< "$SSIKSSIK_UPDATE_BINS"
+  [[ ${#selected[@]} -gt 0 ]]
+  filtered=()
+  for ((i=0; i<${#args[@]}; i++)); do
+    case ${args[i]} in
+      --bin|--example) ((i+=1)) ;;
+      --) break ;;
+      *) filtered+=("${args[i]}") ;;
+    esac
+  done
+  for bin in "${selected[@]}"; do
+    [[ $bin =~ ^[a-z0-9_-]+$ && " ${bins[*]} " == *" $bin "* ]] || exit 2
+    filtered+=(--bin "$bin")
+  done
+  if ((i < ${#args[@]})); then filtered+=("${args[@]:i}"); fi
+  ssikssik_cargo "$command" "${filtered[@]}"
+  for bin in "${selected[@]}"; do
+    [[ ! -e "$out/$bin" && ! -L "$out/$bin" ]]
+    install -m755 "$dest/$bin" "$out/$bin"
+  done
   exit 0
 fi
 ssikssik_cargo "$command" "${args[@]}"

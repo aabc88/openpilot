@@ -9,3 +9,5 @@
 /.runtime-install-journal.json
 /.runtime-install-rollback/
 __pycache__/
+
+/.pull/
