@@ -79,6 +79,17 @@ pub(crate) fn language(value: &Value) -> Result<Value, Error> {
     Ok(Value::text(""))
 }
 
+pub(crate) fn volume(value: &Value) -> Result<Value, Error> {
+    let number = match value.float() {
+        Ok(number) => number,
+        Err(error) if error.kind == "TypeError" || error.kind == "ValueError" => 1.0,
+        Err(error) => return Err(error.into()),
+    };
+    // Python max(0.0, value) also maps NaN and negative zero to positive zero.
+    let volume = if number > 0.0 { number.min(1.0) } else { 0.0 };
+    Ok(Value::text(&format!("{volume:.2}")))
+}
+
 pub(crate) fn ratio(value: &Value, fallback: f64) -> Result<Value, Error> {
     let ratio = match value.float() {
         Ok(number) => number,

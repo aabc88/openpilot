@@ -8,6 +8,7 @@ pub(crate) enum Kind {
     Language,
     Content,
     Ratio(f64),
+    Volume,
     KmapUrl,
     UploadUrl,
 }
@@ -20,6 +21,7 @@ pub(crate) struct Field {
     kind: Kind,
     default: DefaultValue,
     gated: bool,
+    hidden: bool,
 }
 impl Field {
     const fn boolean(key: &'static str, gated: bool) -> Self {
@@ -28,6 +30,7 @@ impl Field {
             kind: Kind::Bool,
             default: DefaultValue::Bool(false),
             gated,
+            hidden: false,
         }
     }
     const fn text(key: &'static str, kind: Kind, default: &'static str) -> Self {
@@ -36,7 +39,12 @@ impl Field {
             kind,
             default: DefaultValue::Text(default),
             gated: false,
+            hidden: false,
         }
+    }
+    const fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
     }
     pub fn default(&self) -> Value {
         match self.default {
@@ -56,6 +64,7 @@ impl Field {
             }
             Kind::Language => coercion::language(value),
             Kind::Content => coercion::lowered(value, false),
+            Kind::Volume => coercion::volume(value),
             Kind::Ratio(fallback) => coercion::ratio(value, fallback),
             Kind::KmapUrl => coercion::kmap_url(value),
             Kind::UploadUrl => coercion::upload_url(value),
@@ -77,6 +86,9 @@ pub(crate) const FIELDS: &[Field] = &[
         "last",
     ),
     Field::boolean("mini_hud_enabled", false),
+    // Persisted by the drive sound dialog, not part of the settings list.
+    Field::boolean("web_sound_enabled", false).hidden(),
+    Field::text("web_sound_volume", Kind::Volume, "1.00").hidden(),
     Field::text("web_language", Kind::Language, ""),
     Field::boolean("web_lab_enabled", false),
     Field::boolean("vision_fullscreen_default", false),
@@ -156,11 +168,16 @@ pub fn client_spec(catalog: &Catalog) -> Value {
     Value::Array(
         FIELDS
             .iter()
+            .filter(|field| !field.hidden)
             .map(|field| {
                 let kind = match field.kind {
                     Kind::Bool => "bool",
                     Kind::Enum(_) | Kind::Content => "enum",
-                    Kind::Language | Kind::Ratio(_) | Kind::KmapUrl | Kind::UploadUrl => "str",
+                    Kind::Language
+                    | Kind::Volume
+                    | Kind::Ratio(_)
+                    | Kind::KmapUrl
+                    | Kind::UploadUrl => "str",
                 };
                 let mut entries = vec![
                     (
@@ -189,6 +206,7 @@ pub fn client_spec(catalog: &Catalog) -> Value {
                     }
                     Kind::Bool
                     | Kind::Language
+                    | Kind::Volume
                     | Kind::Ratio(_)
                     | Kind::KmapUrl
                     | Kind::UploadUrl => None,

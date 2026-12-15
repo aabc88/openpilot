@@ -228,8 +228,10 @@ pub fn run(paths: Paths, frames: Option<u64>) -> Result<bool, RuntimeError> {
         Ok::<(), RuntimeError>(())
     })();
     reader.inputs.clear();
-    drop(lock);
+    // Keep the exclusive lock through the final write so a retiring reader
+    // cannot overwrite the next owner's fresh heartbeat with "stopped".
     reader.engine.stopped(clock()?)?;
+    drop(lock);
     signal_hook::low_level::unregister(signal);
     result?;
     Ok(stop.load(Ordering::Relaxed))

@@ -37,27 +37,32 @@ def check_host():
   require(not any(Path(p).exists() for p in ("/TICI", "/AGNOS", "/data/openpilot")), "build hosts only")
 
 
-def prepare(root, binary):
-  for mount in ("proc", "dev", "tmp", "data"):
-    (root / mount).mkdir()
-  (root / "trace").touch()
+def copy_assets(root):
   paths = [WEB, "openpilot/selfdrive/assets", "openpilot/selfdrive/ssikssik_settings.json"]
   tracked = subprocess.check_output(["git", "-C", ROOT, "ls-files", "-z", "--", *paths])
   count = 0
   for name in tracked.decode().split("\0"):
-    if not name or "/tests/" in name or "/src/" in name or name.endswith((".py", ".mjs", ".pyc")):
+    if not name or "/tests/" in name or ("/src/" in name and not name.endswith(".json")) or name.endswith((".py", ".mjs", ".pyc")):
       continue
     source = ROOT / name
     require(source.resolve().is_relative_to(ROOT), "asset outside source tree")
     (root / name).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, root / name)
     count += 1
+  (root / "rust").mkdir()
+  # Only the presence of the manifest selects the immutable StaticWeb mode.
+  (root / "rust/runtime-manifest.json").write_text("{}")
+  return count
+
+
+def prepare(root, binary):
+  for mount in ("proc", "dev", "tmp", "data"):
+    (root / mount).mkdir()
+  (root / "trace").touch()
+  count = copy_assets(root)
   (root / SERVER.parent).mkdir(parents=True)
   shutil.copyfile(binary, root / SERVER)
   (root / SERVER).chmod(0o555)
-  # Presence of this file selects StaticWeb's immutable package path. The full
-  # runtime manifest, installer and other services are tested separately.
-  (root / "rust/runtime-manifest.json").write_text("{}")
   zone = root / "usr/share/zoneinfo/UTC"
   zone.parent.mkdir(parents=True)
   shutil.copyfile("/usr/share/zoneinfo/UTC", zone)

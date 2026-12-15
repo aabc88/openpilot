@@ -231,3 +231,46 @@ mod upload_default_tests {
             .contains("https://example.com"));
     }
 }
+
+#[cfg(test)]
+mod sound_storage_tests {
+    use super::*;
+
+    #[test]
+    fn drive_sound_survives_unrelated_updates_without_becoming_a_settings_row() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("web_settings.json");
+        let open = || WebSettings::new(&file, &root.path().join("catalog.json"));
+        let original = open().read().unwrap();
+        assert!(original.get("web_sound_volume").text_eq("1.00"));
+        assert!(!original.get("web_sound_enabled").truth());
+        for (raw, normalized) in [
+            ("0.673", "0.67"),
+            ("-0.5", "0.00"),
+            ("2", "1.00"),
+            ("bad", "1.00"),
+            ("NaN", "0.00"),
+            ("0.25", "0.25"),
+        ] {
+            let update = Value::object([
+                ("web_sound_enabled", Value::Bool(true)),
+                ("web_sound_volume", Value::text(raw)),
+            ]);
+            let saved = open().update(&update).unwrap();
+            assert!(saved.get("web_sound_volume").text_eq(normalized));
+        }
+        open()
+            .update(&Value::object([("web_language", Value::text("ko"))]))
+            .unwrap();
+        let saved = open().read().unwrap();
+        assert!(saved.get("web_sound_enabled").truth());
+        assert!(saved.get("web_sound_volume").text_eq("0.25"));
+        let Value::Array(spec) = open().client_spec() else {
+            panic!("expected a schema")
+        };
+        assert!(spec
+            .iter()
+            .all(|item| !item.get("key").text_eq("web_sound_enabled")
+                && !item.get("key").text_eq("web_sound_volume")));
+    }
+}
