@@ -191,7 +191,8 @@ mod tests {
             (400, json!({"share":"yes"})),
             (400, json!({"note":123})),
             (400, json!({"reason":{"text":false}})),
-            (501, json!({"share":true})),
+            (400, json!({"share":true,"target":"drive"})),
+            (400, json!({"share":true,"includeAllFiles":"true"})),
         ] {
             let mut body = option;
             body["segment"] = json!("fixture--0");

@@ -54,7 +54,7 @@ pub(crate) fn refresh_asset(
     path: &str,
     codec: Option<&crate::static_web::brotli::Brotli>,
 ) -> Result<(), Error> {
-    if (!path.ends_with(".js") && !path.ends_with(".css"))
+    if (!path.ends_with(".js") && !path.ends_with(".css") && !path.ends_with(".json"))
         || path.starts_with("//")
         || path.starts_with("\\\\")
     {
@@ -150,6 +150,21 @@ mod tests {
     use super::{gzip_matches, refresh_asset};
     use crate::static_assets::Assets;
     use std::{fs, sync::Barrier};
+
+    #[test]
+    fn precompresses_nested_json_without_fingerprinting_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let asset = "assets/traverse_live/models_kenney.json";
+        let path = root.join(asset);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let source = br#"{"v":1}"#;
+        fs::write(&path, source).unwrap();
+        let assets = Assets::default();
+        assets.precompress(root).unwrap();
+        assert!(gzip_matches(&path.with_extension("json.gz"), source));
+        assert_eq!(assets.fingerprint(root, asset), None);
+    }
 
     #[test]
     fn stale_brotli_removed_when_optional_codec_is_absent() {

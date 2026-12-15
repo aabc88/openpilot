@@ -55,6 +55,19 @@ test("fixed-unit settings convert, existing selected-unit cruise steps do not co
   assert.equal(settingUnits(item("AutoRoadSpeedLimitOffset"), false).format(-1), "-1");
 });
 
+test("camelCase catalog units display seconds without changing raw values or overriding display_unit", () => {
+  const p = item("AtcLaneChangeTime");
+  for (const metric of [true, false]) {
+    const units = settingUnits(p, metric, "ko");
+    assert.equal(units.format(p.default), "8s");
+    assert.equal(units.step, 1);
+    for (let raw = p.min; raw <= p.max; raw++) {
+      assert.equal(units.toRaw(units.number(raw)), raw);
+    }
+    assert.equal(settingUnits({ displayUnit: "timeSec", display_unit: "timeMs" }, metric).format(8), "8ms");
+  }
+});
+
 test("all convertible integer values round-trip without changing saved settings", () => {
   for (const p of catalog.params.filter((p) => ["speedKph", "distanceCm", "distanceM", "speedSelected"].includes(p.display_unit))) {
     for (const metric of [true, false]) {

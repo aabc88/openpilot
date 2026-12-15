@@ -87,6 +87,9 @@ async fn run() -> Result<(), Error> {
             config.settings.display()
         );
     }
+    // Do not migrate or initialize persistent state if another service still
+    // owns the port during a handover.
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     println!(
         "[carrot_server] serving {} on {host}:{port}",
         config.web.display()
@@ -96,7 +99,6 @@ async fn run() -> Result<(), Error> {
         openpilot_params::Params::for_runtime()?,
         config.state.clone(),
     );
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     let launcher = env::current_exe()?.with_file_name("openpilot-process-child");
     let git_status = openpilot_carrot_server::git_status::Service::original(launcher);
     serve(

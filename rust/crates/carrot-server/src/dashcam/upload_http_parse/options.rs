@@ -3,6 +3,8 @@ use regex::Regex;
 use serde_json::{Map, Value as Json};
 use std::sync::OnceLock;
 
+pub(super) const SHARE: &str = "_dashcamShare";
+
 fn bad(message: &str) -> Failure {
     Failure::http(400, message)
 }
@@ -138,10 +140,9 @@ pub(super) fn parse(body: &Value, segments: &[String]) -> Result<Map<String, Jso
         _ => return Err(invalid()),
     };
     let mut fields = reason_meta(body.get("reason"), segments)?;
-    // The shared upload transport discards the NAS share receipt. Never
-    // start a transfer or claim a link was created without that receipt.
+    // This flag is local to one worker request, never a saved preference.
     if share {
-        return Err(Failure::http(501, "Log sharing is not available"));
+        fields.insert(SHARE.into(), true.into());
     }
     let note = fields
         .get("reason")
@@ -170,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_destinations_and_unsupported_sharing_never_start_a_job() {
+    fn only_web_and_an_explicit_boolean_can_request_a_public_link() {
         for target in [
             json!("drive"),
             json!("webdav"),
@@ -189,11 +190,20 @@ mod tests {
             options(json!({"target":"web","share":false})).unwrap(),
             json!({})
         );
-        assert!(matches!(
-            options(json!({"share":true})),
-            Err(Failure::Http { status: 501, .. })
-        ));
-        for value in [json!(null), json!("false"), json!(1), json!([]), json!({})] {
+        assert_eq!(options(json!({})).unwrap(), json!({}));
+        assert_eq!(
+            options(json!({"share":true})).unwrap(),
+            json!({"_dashcamShare":true})
+        );
+        for value in [
+            json!(null),
+            json!("false"),
+            json!("true"),
+            json!(0),
+            json!(1),
+            json!([]),
+            json!({}),
+        ] {
             assert!(matches!(
                 options(json!({"share":value})),
                 Err(Failure::Http { status: 400, .. })

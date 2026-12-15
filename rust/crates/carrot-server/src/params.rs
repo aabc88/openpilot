@@ -3,7 +3,8 @@ pub use crate::param_coercion::{coerce_inferred, infer_type};
 use crate::{native, Error, Value};
 use num_traits::ToPrimitive;
 use openpilot_params::{metadata, Params};
-use std::{collections::HashMap, fs, io::Write, path::PathBuf};
+use openpilot_ssikssik::USB;
+use std::{borrow::Cow, collections::HashMap, fs, io::Write, path::PathBuf};
 #[path = "param_read.rs"]
 mod read;
 pub use read::BackupSchema;
@@ -11,7 +12,10 @@ pub use read::BackupSchema;
 pub fn internal_session(name: &str) -> bool {
     matches!(
         name,
-        "DriverMonitoringSessionDisabled" | "JetsonLegacyUpdatePending"
+        "DriverMonitoringSessionDisabled"
+            | "JetsonLegacyUpdatePending"
+            | "SsikssikJetlinkWifi"
+            | "SsikssikJetlinkWifiStatus"
     )
 }
 
@@ -19,8 +23,31 @@ pub fn backup_excluded(name: &str) -> bool {
     internal_session(name) || name == "DriverMonitoringEnabled"
 }
 
+pub(crate) const LEGACY_USB: &str = "SsikJetlinkUSB";
+
+/// Only backups accept this previous name. Keep an explicit current value,
+/// even when it is false, and never apply both spellings.
+pub(crate) fn canonical_backup(mut values: Cow<'_, Value>) -> Cow<'_, Value> {
+    if values.has(LEGACY_USB) {
+        let has_current = values.has(USB);
+        if let Value::Object(fields) = values.to_mut() {
+            if let Some(index) = fields
+                .iter()
+                .position(|(key, _)| key.iter().copied().eq(LEGACY_USB.chars().map(u32::from)))
+            {
+                let (_, legacy) = fields.remove(index);
+                if !has_current {
+                    fields.push((USB.chars().map(u32::from).collect(), legacy));
+                }
+            }
+        }
+    }
+    values
+}
+
 pub fn filter_backup(values: &Value) -> Result<Value, Error> {
-    let Value::Object(fields) = values else {
+    let values = canonical_backup(Cow::Borrowed(values));
+    let Value::Object(fields) = values.as_ref() else {
         return Err(Error::Source("bad json format (must be object)".into()));
     };
     Ok(Value::Object(
@@ -195,68 +222,12 @@ impl Backend {
             .unwrap_or(3)
     }
 
-    /// carrot `is_ray_pedal_control` on CarParamsPersistent.
     pub fn ray_pedal_control(&self) -> bool {
-        let Some(params) = &self.native else {
-            return false;
-        };
-        let Ok(Some(bytes)) = params.get("CarParamsPersistent") else {
-            return false;
-        };
-        (|| {
-            let reader = capnp::serialize::read_message(
-                &mut std::io::Cursor::new(bytes),
-                Default::default(),
-            )
-            .ok()?;
-            let cp = reader
-                .get_root::<openpilot_cereal::car_capnp::car_params::Reader<'_>>()
-                .ok()?;
-            const REQUIRED: u32 = (1 << 31) | (1 << 29); // CC_ONLY_CAR | PEDAL_INTERCEPTOR
-            Some(
-                cp.get_brand().ok()?.to_str().ok()? == "hyundai"
-                    && cp.get_openpilot_longitudinal_control()
-                    && cp.get_car_fingerprint().ok()?.to_str().ok()? == "KIA_RAY_EV"
-                    && cp.get_flags() & REQUIRED == REQUIRED,
-            )
-        })()
-        .unwrap_or(false)
+        crate::settings_brand::Vehicle::read(self).ray_pedal_control
     }
 
     pub fn vehicle_brand(&self) -> String {
-        let Some(params) = &self.native else {
-            return String::new();
-        };
-        if let Ok(Some(bytes)) = params.get("CarParamsPersistent") {
-            let brand = (|| {
-                let reader = capnp::serialize::read_message(
-                    &mut std::io::Cursor::new(bytes),
-                    Default::default(),
-                )
-                .ok()?;
-                let car = reader
-                    .get_root::<openpilot_cereal::car_capnp::car_params::Reader<'_>>()
-                    .ok()?;
-                Some(car.get_brand().ok()?.to_str().ok()?.trim().to_lowercase())
-            })();
-            if let Some(brand) = brand.filter(|brand| !brand.is_empty()) {
-                return brand;
-            }
-        }
-        let car = self
-            .get("CarName", &Value::text(""))
-            .string()
-            .unwrap_or_default()
-            .trim()
-            .to_uppercase();
-        if ["HYUNDAI", "KIA", "GENESIS"]
-            .iter()
-            .any(|brand| car.starts_with(brand))
-        {
-            "hyundai".into()
-        } else {
-            String::new()
-        }
+        crate::settings_brand::Vehicle::read(self).brand
     }
 
     pub fn put(&mut self, name: &str, value: &Value, setting: Option<&Value>) -> Result<(), Error> {

@@ -10,6 +10,8 @@ use openpilot_messaging::{runtime::SubMaster, state::Options};
 use openpilot_params::Params;
 use openpilot_portaudio::Stream;
 use std::{
+    fs::{File, TryLockError},
+    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -84,10 +86,33 @@ fn input(subscriber: &SubMaster) -> Result<Input, Error> {
     }
     Ok(input)
 }
+
+// Keep ownership in the same volatile namespace as the sound input queues.
+// The kernel releases it on exit, including SIGKILL. Never unlink a held lock.
+fn claim_output() -> Result<File, Error> {
+    let mut dir = PathBuf::from("/dev/shm");
+    if let Ok(prefix) = std::env::var("OPENPILOT_PREFIX") {
+        dir.push(format!("msgq_{prefix}"));
+    }
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(".soundd.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(Error::Contract("soundd already running")),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 pub fn run(config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
     let factory = Factory::for_runtime()?;
     let mut logger = factory.logger();
     let params = Params::for_runtime()?;
+    // Params validates OPENPILOT_PREFIX. Hold the lock until PortAudio has closed.
+    let _owner = claim_output()?;
     let tizi = openpilot_hardware_info::for_runtime().get_device_type()? == "tizi";
     let assets = Assets {
         root: config.assets,

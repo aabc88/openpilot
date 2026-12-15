@@ -1,6 +1,6 @@
 use crate::{
     api_url,
-    compatibility::{or_empty, remote_size, truncate, truth},
+    compatibility::remote_size,
     http::{auth, Body, Client, Request},
     Error,
 };
@@ -132,20 +132,25 @@ impl FolderUpload<'_> {
                     None => response,
                 };
                 let result = response.and_then(|response| {
-                    let (text, body) = response.mapping()?;
-                    if !(200..300).contains(&response.status) || !body.get("ok").is_some_and(truth)
+                    let (_, body) = response.mapping()?;
+                    if !(200..300).contains(&response.status)
+                        || !matches!(body.get("ok"), Some(crate::Value::Bool(true)))
                     {
-                        let error = or_empty(body.get("error"))?;
                         return Err(Error::Source(format!(
-                            "HTTP {}: {}",
-                            response.status,
-                            truncate(if error.is_empty() { &text } else { &error }, 200)
+                            "HTTP {}: invalid file response",
+                            response.status
                         )));
                     }
-                    let remote = remote_size(body.get("size"))?;
-                    if remote != i128::from(sent) {
+                    let remote = match body.get("size") {
+                        Some(value @ (crate::Value::Integer(_) | crate::Value::Text(_))) => {
+                            remote_size(Some(value)).ok()
+                        }
+                        _ => None,
+                    }
+                    .ok_or_else(|| Error::Source("invalid upload size".into()))?;
+                    if sent != size || remote != i128::from(sent) {
                         return Err(Error::Source(format!(
-                            "size mismatch for {filename}: sent {sent}, remote {remote}"
+                            "size mismatch for {filename}: expected {size}, sent {sent}, remote {remote}"
                         )));
                     }
                     Ok(())

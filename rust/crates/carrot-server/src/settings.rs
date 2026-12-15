@@ -24,6 +24,20 @@ impl Catalog {
             let mut definitions = array(data.get("params"))?.clone();
             for item in &mut definitions {
                 fields(item)?;
+                // Match services.settings.read_settings_file on older catalogs too.
+                let name = item.get("name");
+                if name.text_eq("TFollowPreset") {
+                    set(
+                        item,
+                        "gap_times_cs",
+                        crate::settings_brand::gap_times(false),
+                    )?;
+                } else if (name.text_eq("SoundVolumeAdjust")
+                    || name.text_eq("SoundVolumeAdjustEngage"))
+                    && item.get("min").number_eq(5)
+                {
+                    set(item, "min", Value::integer(0))?;
+                }
                 let group = if item.has("group") {
                     item.get("group").clone()
                 } else {

@@ -38,7 +38,7 @@ impl Assets {
     }
 
     pub fn precompress(&self, root: &Path) -> Result<(), Error> {
-        for directory in ["js", "css"] {
+        for directory in ["js", "css", "assets"] {
             let directory = root.join(directory);
             if directory.is_dir() {
                 self.precompress_directory(root, &directory)?;

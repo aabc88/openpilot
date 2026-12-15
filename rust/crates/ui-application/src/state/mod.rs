@@ -67,6 +67,22 @@ impl UiState {
             started_previous: false,
         })
     }
+    // The displayed indicator must expire even if selfdriveState also
+    // stopped. Compare with this drive's first frame after applying its
+    // transition, so a still-live sample from before startup cannot light it.
+    pub(crate) fn update_from_messages(
+        &mut self,
+        input: &Input,
+        messages: &openpilot_messaging::state::State,
+        params: &impl Read,
+        models: ModelStatus,
+    ) -> Result<Vec<Transition>, Error> {
+        let source = messages.topic("carControl")?;
+        let transitions = self.update(input, params, models)?;
+        self.lat_active &=
+            source.alive && source.valid && source.receive_frame >= self.started_frame;
+        Ok(transitions)
+    }
     pub fn update(
         &mut self,
         input: &Input,
@@ -106,8 +122,8 @@ impl UiState {
                     }
                 }
             };
-            self.lat_active = input.lat_active;
         }
+        self.lat_active = self.started && input.lat_active;
         self.engaged = self.started && input.enabled;
         let mut transitions = Vec::new();
         if self.engaged != self.engaged_previous {
@@ -130,3 +146,6 @@ impl UiState {
         Ok(transitions)
     }
 }
+
+#[cfg(test)]
+mod restart;

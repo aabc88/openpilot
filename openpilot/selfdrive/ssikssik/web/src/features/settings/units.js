@@ -9,7 +9,7 @@ export function isMetricValue(value) {
 }
 
 export function settingUnits(item = {}, metric = true, language = "en") {
-  const type = item.display_unit || "raw";
+  const type = item.display_unit || item.displayUnit || "raw";
   let unit = DISPLAY_UNITS[type] || "";
   // Fixed-point settings store integers. A raw increment of 1 is one last-place digit.
   const decimals = item.display_decimals || 0;

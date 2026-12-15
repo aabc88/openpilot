@@ -182,11 +182,12 @@ impl Runtime {
                         }
                     }
                 };
-                let transitions =
-                    context
-                        .ui
-                        .borrow_mut()
-                        .update(&input, context.params.as_ref(), models)?;
+                let transitions = context.ui.borrow_mut().update_from_messages(
+                    &input,
+                    &context.messages.borrow().state,
+                    context.params.as_ref(),
+                    models,
+                )?;
                 for transition in transitions {
                     context.transition(transition);
                 }

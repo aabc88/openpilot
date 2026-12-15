@@ -70,6 +70,24 @@ fn bulk(app: &Application, names: &str) -> Result<Value, Error> {
     ]))
 }
 
+fn reject_edit(name: &str, value: &Value) -> Option<(StatusCode, &'static str)> {
+    // Like Python's str(value) check, reject fractional and boolean choices
+    // before generic numeric clamping can silently select a different preset.
+    if name == "TFollowPreset" && !matches!(value.string().as_deref(), Ok("-2" | "-1" | "0" | "1"))
+    {
+        return Some((StatusCode::BAD_REQUEST, "invalid following time preset"));
+    }
+    if crate::params::internal_session(name) {
+        let message = if name == "DriverMonitoringSessionDisabled" {
+            "driver monitoring is controlled by the vehicle CANCEL gesture"
+        } else {
+            "internal parameter"
+        };
+        return Some((StatusCode::FORBIDDEN, message));
+    }
+    None
+}
+
 fn set_value(app: &Application, body: &Value) -> Result<(StatusCode, Value), Error> {
     fields(body)?;
     let name_value = body.get("name");
@@ -83,16 +101,10 @@ fn set_value(app: &Application, body: &Value) -> Result<(StatusCode, Value), Err
         ));
     }
     let name = name_value.string()?;
-    if crate::params::internal_session(&name) {
+    if let Some((status, reason)) = reject_edit(&name, body.get("value")) {
         return Ok((
-            StatusCode::FORBIDDEN,
-            Value::object([
-                ("ok", Value::Bool(false)),
-                (
-                    "error",
-                    Value::text("driver monitoring is controlled by the vehicle CANCEL gesture"),
-                ),
-            ]),
+            status,
+            Value::object([("ok", Value::Bool(false)), ("error", Value::text(reason))]),
         ));
     }
     let mut params = app
@@ -223,5 +235,50 @@ pub(crate) async fn handle(
             eprintln!("Params task: {error}");
             failure(head)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_exact_preset_before_clamping_or_rounding() {
+        for choice in [-2, -1, 0, 1] {
+            for value in [Value::integer(choice), Value::text(&choice.to_string())] {
+                assert_eq!(reject_edit("TFollowPreset", &value), None);
+            }
+        }
+        for raw in [
+            "-3", "-1.5", "1.0", "99", "true", "null", r#"" 0""#, r#""01""#,
+        ] {
+            let value = Value::parse(raw).unwrap();
+            assert_eq!(
+                reject_edit("TFollowPreset", &value),
+                Some((StatusCode::BAD_REQUEST, "invalid following time preset")),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn internal_edits_report_the_correct_reason() {
+        for name in [
+            "JetsonLegacyUpdatePending",
+            "SsikssikJetlinkWifi",
+            "SsikssikJetlinkWifiStatus",
+        ] {
+            assert_eq!(
+                reject_edit(name, &Value::object([])),
+                Some((StatusCode::FORBIDDEN, "internal parameter"))
+            );
+        }
+        assert_eq!(
+            reject_edit("DriverMonitoringSessionDisabled", &Value::Bool(true)),
+            Some((
+                StatusCode::FORBIDDEN,
+                "driver monitoring is controlled by the vehicle CANCEL gesture"
+            ))
+        );
     }
 }

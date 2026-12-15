@@ -23,6 +23,26 @@ fn lock<T>(value: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, Error> {
         .lock()
         .map_err(|error| Error::Runtime(error.to_string()))
 }
+// Upstream error text can include an echoed token, filename or file
+// contents. Only a numeric HTTP status is safe in the job and its log.
+fn nas_failure(action: &str, error: &openpilot_web_upload::Error) -> String {
+    use openpilot_web_upload::Error as UploadError;
+    let source = match error {
+        UploadError::File { source, .. } => source.as_ref(),
+        other => other,
+    };
+    if let UploadError::Source(detail) = source {
+        if let Some(status) = detail
+            .split_once("HTTP ")
+            .and_then(|(_, rest)| rest.get(..3))
+            .and_then(|text| text.parse::<u16>().ok())
+            .filter(|code| (100..=599).contains(code))
+        {
+            return format!("{action} failed (HTTP {status})");
+        }
+    }
+    format!("{action} failed")
+}
 fn source_error(error: Error) -> String {
     match error {
         Error::Http { status: 400, .. } => "Bad Request".into(),
@@ -67,13 +87,14 @@ pub(crate) fn run(
         .transpose()
         .map_err(openpilot_web_upload::Error::from)?
         .flatten();
-    // Keep the free-form note out of session metadata. Unlike the reason
-    // fields it belongs only in the completion payload and job result.
-    let note = settings
+    // Local options belong to completion, never session metadata. Only an
+    // explicit JSON boolean from the upload dialog authorizes link creation.
+    let metadata = settings
         .metadata
         .as_object_mut()
-        .and_then(|meta| meta.remove("_dashcamNote"))
-        .unwrap_or_else(|| json!(""));
+        .ok_or_else(|| Error::Runtime("metadata must be an object".into()))?;
+    let note = metadata.remove("_dashcamNote").unwrap_or_else(|| json!(""));
+    let share = metadata.remove("_dashcamShare") == Some(Value::Bool(true)) && webdav.is_none();
     let fields = metadata::fields(&settings.metadata)?;
     let device = openpilot_web_upload::device_id(&fields)?;
     let car = settings
@@ -85,7 +106,8 @@ pub(crate) fn run(
 
     if webdav.is_none() && settings.token.is_empty() {
         settings.token =
-            openpilot_web_upload::create_session(&settings.base_url, &fields, SessionMode::Async)?;
+            openpilot_web_upload::create_session(&settings.base_url, &fields, SessionMode::Async)
+                .map_err(|error| Error::Runtime(nas_failure("upload session", &error)))?;
     }
     let remote = if webdav.is_some() {
         format!("routes/{car} {device}/")
@@ -96,6 +118,7 @@ pub(crate) fn run(
     let context = Arc::new(Context {
         settings,
         note,
+        share,
         webdav,
         segments,
         include_all_files,
@@ -202,23 +225,28 @@ fn execute(context: Arc<Context>) -> Result<Value, Error> {
     let uploaded = results.iter().filter(|item| item["ok"] == true).count();
     let mut result = json!({"ok":uploaded==results.len(),"uploaded":uploaded,"total":results.len(),"uploadedAt":report::uploaded_at(),"target":context.target(),"deviceId":context.device,"remoteBasePath":context.remote,"meta":context.settings.metadata,"results":results,"message":format!("{uploaded}/{} uploaded",results.len())});
     result["note"] = context.note.clone();
-    result["share"] = json!(false);
+    result["share"] = json!(context.share);
     context.notified("Sending notification", 98.0, 0)?;
     context.check()?;
-    if context.webdav.is_none() {
-        result["webComplete"] = openpilot_web_upload::send_complete(
+    let completion = if context.webdav.is_none() {
+        openpilot_web_upload::send_complete(
             &context.settings.base_url,
             &context.settings.token,
             &metadata::fields(&result)?,
-        );
+        )
     } else {
         result["storageOnly"] = json!(true);
-    }
+        Value::Null
+    };
     context.notified("Sending notification", 99.0, 1)?;
-    result["shareText"] = json!(report::share_text(&result));
+    // Keep raw receipts and bearer links out of legacy notifications.
     if !context.settings.webhook.is_empty() {
         result["discord"] = metadata::send_webhook(&context.settings.webhook, &result);
     }
+    if context.webdav.is_none() {
+        report::apply_completion(&mut result, completion);
+    }
+    result["shareText"] = json!(report::share_text(&result));
     context.notified("Finalizing upload", 99.0, 2)?;
     Ok(result)
 }

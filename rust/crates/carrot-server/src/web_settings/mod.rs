@@ -5,6 +5,8 @@ mod catalog_cache;
 mod coercion;
 mod layout;
 mod schema;
+#[cfg(test)]
+mod tests;
 
 use crate::{json_fields::set, Error, Value};
 pub use capabilities::{capability_client_spec, is_known_capability, resolve_capabilities};
@@ -27,8 +29,6 @@ pub fn sanitize(raw: &Value, catalog: &Catalog) -> Result<Value, Error> {
     for field in schema::FIELDS {
         let value = if raw.has(field.key) {
             raw.get(field.key).clone()
-        } else if field.key == "web_upload_url" && raw.has("toss_upload_url") {
-            raw.get("toss_upload_url").clone()
         } else {
             field.default()
         };
@@ -131,18 +131,15 @@ impl WebSettings {
         let mut temporary = self.settings_path.as_os_str().to_os_string();
         temporary.push(".tmp");
         let temporary = PathBuf::from(temporary);
-        // carrot-wip reads this file too and takes a stored web_upload_url
-        // over its own default. Writing this port's default made a device
-        // switched back to carrot-wip keep uploading to this port's server;
-        // left out, each branch falls back to its own default.
+        // This file is shared with branches that accept configurable endpoints.
+        // Expose the fixed NAS in the API only, so each branch uses its own default.
         let mut stored = clean.clone();
         if let Value::Object(fields) = &mut stored {
-            fields.retain(|(name, value)| {
-                !(name
+            fields.retain(|(name, _)| {
+                !name
                     .iter()
                     .copied()
                     .eq("web_upload_url".chars().map(u32::from))
-                    && value.text_eq(openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL))
             });
         }
         crate::state_json::write_json(&temporary, &stored)?;
@@ -177,36 +174,43 @@ mod upload_default_tests {
     use super::*;
 
     #[test]
-    fn this_ports_upload_default_is_not_stored_for_carrot_wip_to_inherit() {
+    fn upload_url_is_read_only_in_schema_and_api_and_omitted_from_shared_state() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("web_settings.json");
         let settings = WebSettings::new(&path, &root.path().join("catalog.json"));
-        let written = settings
-            .update(&Value::parse(r#"{"start_page":"tools"}"#).unwrap())
+        let Value::Array(spec) = settings.client_spec() else {
+            panic!("expected a schema")
+        };
+        let field = spec
+            .iter()
+            .find(|f| f.get("key").text_eq("web_upload_url"))
             .unwrap();
-        // The caller and later reads still see this port's default.
-        assert!(written
-            .get("web_upload_url")
-            .text_eq(openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL));
-        let stored = fs::read_to_string(&path).unwrap();
-        assert!(!stored.contains("web_upload_url"), "{stored}");
-        assert!(settings
-            .read()
-            .unwrap()
-            .get("web_upload_url")
-            .text_eq(openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL));
-        // A saved original-project address reads as this port's default and is dropped.
-        fs::write(
-            &path,
-            r#"{"web_upload_url":"https://upload.shind0.synology.me"}"#,
-        )
-        .unwrap();
-        settings
-            .update(&Value::parse(r#"{"start_page":"tools"}"#).unwrap())
-            .unwrap();
-        assert!(!fs::read_to_string(&path)
-            .unwrap()
-            .contains("web_upload_url"));
+        assert!(field.get("default").text_eq(crate::nas::BASE));
+        let check = |value: Value| assert!(value.get("web_upload_url").text_eq(crate::nas::BASE));
+        check(settings.read().unwrap());
+        for key in ["web_upload_url", "toss_upload_url"] {
+            let legacy = Value::object([
+                (key, Value::text("https://old.invalid")),
+                ("start_page", Value::text("tools")),
+            ]);
+            crate::state_json::write_json(&path, &legacy).unwrap();
+            check(settings.read().unwrap());
+            check(
+                settings
+                    .update(&Value::object([(key, Value::text("https://new.invalid"))]))
+                    .unwrap(),
+            );
+            check(settings.read().unwrap());
+            let stored = Value::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(stored.get("start_page").text_eq("tools"));
+            assert!(!stored.has("web_upload_url") && !stored.has("toss_upload_url"));
+        }
+    }
+
+    #[test]
+    fn cleanup_of_an_earlier_upload_default_preserves_other_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("web_settings.json");
         // A file an earlier build wrote keeps its other keys.
         fs::write(
             &path,
@@ -222,12 +226,53 @@ mod upload_default_tests {
             left.contains("carrot_only") && !left.contains("web_upload_url"),
             "{left}"
         );
-        // A server the user chose is kept.
-        settings
-            .update(&Value::parse(r#"{"web_upload_url":"https://example.com"}"#).unwrap())
+        // Startup alone must not rewrite an unknown address in a shared file.
+        let custom = r#"{"web_upload_url":"https://old.invalid"}"#;
+        fs::write(&path, custom).unwrap();
+        forget_stored_upload_default(&path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+    }
+}
+
+#[cfg(test)]
+mod sound_storage_tests {
+    use super::*;
+
+    #[test]
+    fn drive_sound_survives_unrelated_updates_without_becoming_a_settings_row() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("web_settings.json");
+        let open = || WebSettings::new(&file, &root.path().join("catalog.json"));
+        let original = open().read().unwrap();
+        assert!(original.get("web_sound_volume").text_eq("1.00"));
+        assert!(!original.get("web_sound_enabled").truth());
+        for (raw, normalized) in [
+            ("0.673", "0.67"),
+            ("-0.5", "0.00"),
+            ("2", "1.00"),
+            ("bad", "1.00"),
+            ("NaN", "0.00"),
+            ("0.25", "0.25"),
+        ] {
+            let update = Value::object([
+                ("web_sound_enabled", Value::Bool(true)),
+                ("web_sound_volume", Value::text(raw)),
+            ]);
+            let saved = open().update(&update).unwrap();
+            assert!(saved.get("web_sound_volume").text_eq(normalized));
+        }
+        open()
+            .update(&Value::object([("web_language", Value::text("ko"))]))
             .unwrap();
-        assert!(fs::read_to_string(&path)
-            .unwrap()
-            .contains("https://example.com"));
+        let saved = open().read().unwrap();
+        assert!(saved.get("web_sound_enabled").truth());
+        assert!(saved.get("web_sound_volume").text_eq("0.25"));
+        let Value::Array(spec) = open().client_spec() else {
+            panic!("expected a schema")
+        };
+        assert!(spec
+            .iter()
+            .all(|item| !item.get("key").text_eq("web_sound_enabled")
+                && !item.get("key").text_eq("web_sound_volume")));
     }
 }

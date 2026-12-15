@@ -198,6 +198,9 @@ impl Job {
         let mut value = serde_json::to_value(self)?;
         value["ok"] = json!(true);
         value["done"] = json!(self.done());
+        if let Some(result) = value.get_mut("result") {
+            crate::report::hide_expired_links(result);
+        }
         Ok(value)
     }
     pub fn cancel(&mut self, clock: Clock) -> Result<Value, serde_json::Error> {

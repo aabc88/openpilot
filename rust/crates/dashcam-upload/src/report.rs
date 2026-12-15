@@ -71,16 +71,86 @@ pub(crate) fn storage_path(car: &str, device: &str) -> String {
     };
     format!("logs/routes/{name} {device}/")
 }
+fn valid_key(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
 fn share_url(url: &str) -> bool {
     url.strip_prefix(NAS)
         .and_then(|s| s.strip_prefix("/s/"))
-        .is_some_and(|token| {
-            token.len() == 43
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
+        .is_some_and(valid_key)
 }
+
+// A receipt can contain keys for other segments. Discard the raw map even
+// if the reply is incomplete, the user did not opt in or a file failed.
+pub(crate) fn apply_completion(result: &mut Value, mut completion: Value) {
+    let shares = completion
+        .as_object_mut()
+        .and_then(|body| body.remove("shares"));
+    let expires = completion
+        .as_object_mut()
+        .and_then(|body| body.remove("expiresAt"));
+    result["webComplete"] = completion;
+    if result["share"] != true || result["webComplete"]["ok"] != true {
+        return;
+    }
+    let Some(Value::Object(shares)) = shares else {
+        return;
+    };
+    let Some(expiry) = expires
+        .as_ref()
+        .and_then(Value::as_i64)
+        // Stay within Python datetime's four-digit years in KST.
+        .filter(|&epoch| epoch > Utc::now().timestamp() && epoch < 253_402_268_400)
+        .and_then(|epoch| DateTime::from_timestamp(epoch, 0))
+    else {
+        return;
+    };
+    let mut linked = false;
+    if let Some(items) = result["results"].as_array_mut() {
+        for item in items.iter_mut().filter(|item| success(item)) {
+            let Some(key) = item["segment"]
+                .as_str()
+                .and_then(|name| shares.get(name))
+                .and_then(Value::as_str)
+                .filter(|key| valid_key(key))
+            else {
+                continue;
+            };
+            item["shareUrl"] = format!("{NAS}/s/{key}").into();
+            linked = true;
+        }
+    }
+    if linked {
+        result["shareExpiresAt"] = kst(expiry).into();
+    }
+}
+// Finished jobs can outlive their NAS links. Regenerate the copyable
+// report for the returned snapshot without altering the stored job.
+pub(crate) fn hide_expired_links(result: &mut Value) {
+    let Some(expires) = result.get("shareExpiresAt") else {
+        return;
+    };
+    let current = expires
+        .as_str()
+        .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S KST").ok())
+        .is_some_and(|date| date.and_utc().timestamp() - 9 * 3600 > Utc::now().timestamp());
+    if current && result["share"] == true {
+        return;
+    }
+    if let Some(fields) = result.as_object_mut() {
+        fields.remove("shareExpiresAt");
+    }
+    if let Some(items) = result["results"].as_array_mut() {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.remove("shareUrl");
+        }
+    }
+    result["shareText"] = share_text(result).into();
+}
+
 fn reason_lines(payload: &Value) -> Vec<String> {
     let meta = &payload["meta"];
     let labels = text(meta, "reasonTags", "")

@@ -1,53 +1,146 @@
+mod vehicle;
 use crate::{
     json_fields::{array, field, fields, key, set},
     settings::Catalog,
     settings_menu::count_items,
     Error, Value,
 };
+use std::collections::HashSet;
+pub(crate) use vehicle::Vehicle;
+
+// Preview values only. ssikssik_settings_check.py compares them with
+// t_follow.py. No saved preference or control value is modified here.
+pub(crate) fn gap_times(ev4: bool) -> Value {
+    Value::object(
+        [("-2", 50), ("-1", 70), ("0", 100), ("1", 120)].map(|(key, percent)| {
+            let values = [110_i64, 120, 140, 160]
+                .into_iter()
+                .zip([70, 100, 120, 160])
+                .map(|(base, minimum)| {
+                    let gap = base * percent / 100;
+                    Value::integer(if ev4 { gap.max(minimum) } else { gap })
+                })
+                .collect();
+            (key, Value::Array(values))
+        }),
+    )
+}
+
+fn ev4_preview(item: &mut Value) -> Result<(), Error> {
+    let descriptions = match item.get("name").string()?.as_str() {
+        "TFollowPreset" => {
+            set(item, "gap_times_cs", gap_times(true))?;
+            [
+                "다음 주행부터 적용합니다. EV4는 배율 적용 후 단계별 최소 간격을 지킵니다. 아래 시간은 속도·주행 모드·감속 보정 전 기준입니다.",
+                "EV4 applies minimum gaps after scaling on the next drive. Times exclude speed, mode and braking adjustments.",
+                "下次行驶生效。EV4 在应用倍率后保留各档最小时距。下方时间为车速、驾驶模式和减速修正前的值。"
+            ]
+        },
+        "TFollowDecelBoost" => {
+            [
+                "EV4는 최소 20%를 적용합니다. 더 큰 값은 유지합니다. 감속 강도에 따른 여유를 한 번만 더하고 감속이 약해지면 서서히 줄입니다.",
+                "EV4 uses at least 20%, retaining higher settings. Braking margin is added once and released gradually.",
+                "EV4 至少应用 20%，包括设置为 0% 时。更高的设置保持不变。减速余量只增加一次，随后逐渐释放。"
+            ]
+        },
+        "AutoOvertakeMaxDropPct" => {
+            [
+                "설정 속도보다 이 비율 이상 느리면 자동 추월을 보류합니다. EV4는 0%나 40% 초과 시 40%를 적용합니다. 복귀는 그대로입니다.",
+                "Block new passes at this speed drop below cruise. EV4 uses 40% for 0% or values above 40%. Returns are unaffected.",
+                "当前车速比设定速度降低达到此比例时不开始自动超车。EV4 在设为 0% 或超过 40% 时使用 40%。不影响返回原车道。"
+            ]
+        },
+        _ => return Ok(()),
+    };
+    for (key, value) in ["descr", "edescr", "cdescr"].into_iter().zip(descriptions) {
+        set(item, key, Value::text(value))?;
+    }
+    Ok(())
+}
+
+fn hidden(item: &Value, vehicle: &Vehicle, device: &str) -> Result<bool, Error> {
+    if !item.get("name").truth() {
+        return Ok(false);
+    }
+    let name = item.get("name").string()?;
+    let gain = vehicle.brand == "hyundai"
+        && vehicle.ray_pedal_control
+        && matches!(
+            name.as_str(),
+            "LongTuningKpV" | "LongTuningKiV" | "LongTuningKf"
+        );
+    if !gain && !vehicle.brand.is_empty() && item.has("hidden_brands") {
+        for candidate in array(item.get("hidden_brands"))? {
+            if candidate.string()?.trim().to_lowercase() == vehicle.brand {
+                return Ok(true);
+            }
+        }
+    }
+    if vehicle.hidden.contains(&name.as_str())
+        || (!vehicle.hda1_ccnc && item.get("visible_hda1").truth())
+    {
+        return Ok(true);
+    }
+    if !device.is_empty()
+        && item.has("hidden_devices")
+        && array(item.get("hidden_devices"))?
+            .iter()
+            .any(|d| d.text_eq(device))
+    {
+        return Ok(true);
+    }
+    if vehicle.fingerprint.is_empty() || vehicle.brand.is_empty() {
+        return Ok(false);
+    }
+    Ok((vehicle.brand != "tesla" && name.starts_with("Tesla"))
+        || (name == "EV4ShudderDamping"
+            && !(vehicle.brand == "hyundai" && vehicle.fingerprint == "KIA_EV4"))
+        || (vehicle.angle && item.get("group").text_eq("조향토크"))
+        || (!vehicle.angle && !vehicle.torque && name.starts_with("LateralTorque")))
+}
 
 impl Catalog {
     pub fn for_brand(&self, brand: &str, ray_pedal_control: bool) -> Result<Self, Error> {
-        let brand = brand.trim().to_lowercase();
-        let mut hidden = Vec::new();
-        if !brand.is_empty() {
-            for (_, items) in fields(&self.groups)? {
-                for item in array(items)? {
-                    if !item.has("hidden_brands") {
-                        continue;
-                    }
-                    for candidate in array(item.get("hidden_brands"))? {
-                        if candidate.string()?.trim().to_lowercase() == brand {
-                            hidden.push(item.get("name").py_string()?);
-                            break;
+        self.for_device(
+            &Vehicle {
+                brand: brand.trim().to_lowercase(),
+                ray_pedal_control,
+                ..Vehicle::default()
+            },
+            "",
+        )
+    }
+
+    pub(crate) fn for_device(&self, vehicle: &Vehicle, device: &str) -> Result<Self, Error> {
+        let ev4 = vehicle.brand == "hyundai" && vehicle.fingerprint == "KIA_EV4";
+        let mut result = self.clone();
+        let mut removed = HashSet::new();
+        if let Value::Object(groups) = &mut result.groups {
+            for (_, items) in groups.iter_mut() {
+                if let Value::Array(items) = items {
+                    for item in items.iter_mut() {
+                        if hidden(item, vehicle, device)? {
+                            removed.insert(key(item.get("name"))?);
+                        } else if ev4 && item.get("name").truth() {
+                            ev4_preview(item)?;
                         }
                     }
+                    items.retain(|item| !matches!(item.get("name"), Value::Text(name) if removed.contains(name)));
                 }
             }
-        }
-        // The Ray EV Comma Pedal keeps adjustable speed PID gains.
-        if brand == "hyundai" && ray_pedal_control {
-            hidden.retain(|name| {
-                !["LongTuningKpV", "LongTuningKiV", "LongTuningKf"]
-                    .iter()
-                    .any(|gain| *name == Value::text(gain))
+            if removed.is_empty() {
+                return Ok(result);
+            }
+            groups.retain(|(name, items)| {
+                items.truth() || !name.iter().copied().eq("조향토크".chars().map(u32::from))
             });
         }
-        if hidden.is_empty() {
-            return Ok(self.clone());
-        }
-        let mut result = self.clone();
-        if let Value::Object(groups) = &mut result.groups {
-            for (_, items) in groups {
-                *items = Value::Array(
-                    array(items)?
-                        .iter()
-                        .filter(|item| !hidden.contains(item.get("name")))
-                        .cloned()
-                        .collect(),
-                );
-            }
-        }
         let mut group_list = array(&result.groups_list)?.clone();
+        group_list.retain(|group| {
+            result
+                .groups
+                .has(&group.get("group").string().unwrap_or_default())
+        });
         for group in &mut group_list {
             let group_key = key(group.get("group"))?;
             let count = match field(fields(&result.groups)?, &group_key) {
@@ -71,7 +164,9 @@ impl Catalog {
                     for section in &mut section_list {
                         let items = array(section.get("items"))?
                             .iter()
-                            .filter(|name| !hidden.contains(name))
+                            .filter(
+                                |name| !matches!(name, Value::Text(name) if removed.contains(name)),
+                            )
                             .cloned()
                             .collect();
                         set(section, "items", Value::Array(items))?;
@@ -87,5 +182,87 @@ impl Catalog {
             result.categories = Value::Array(categories);
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog() -> Catalog {
+        Catalog::from_data(
+            Value::parse(
+                r#"{"params":[
+            {"name":"TFollowPreset"},
+            {"name":"CcncLaneTypeDetection","visible_hda1":true},
+            {"name":"SoundVolumeAdjust","min":5},
+            {"name":"SoundVolumeAdjustEngage","min":1},
+            {"name":"Simple","hidden_devices":["mici"]},
+            {"name":"LateralTorqueKp","group":"조향토크"}
+        ]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn preview_is_per_vehicle_and_does_not_change_the_source_catalog() {
+        let source = catalog();
+        let ev4 = Vehicle {
+            brand: "hyundai".into(),
+            fingerprint: "KIA_EV4".into(),
+            angle: true,
+            hda1_ccnc: true,
+            ..Vehicle::default()
+        };
+        let menus = source.for_device(&ev4, "mici").unwrap();
+        assert!(!menus.groups.has("조향토크"));
+        let items = array(menus.groups.get("기타")).unwrap();
+        assert!(items
+            .iter()
+            .any(|item| item.get("name").text_eq("CcncLaneTypeDetection")));
+        assert!(!items.iter().any(|item| item.get("name").text_eq("Simple")));
+        assert_eq!(
+            items[0].get("gap_times_cs").get("-2"),
+            &Value::parse("[70,100,120,160]").unwrap()
+        );
+        let plain = source.for_brand("", false).unwrap();
+        let items = array(plain.groups.get("기타")).unwrap();
+        assert!(items.iter().any(|item| item.get("name").text_eq("Simple")));
+        assert!(!items
+            .iter()
+            .any(|item| item.get("name").text_eq("CcncLaneTypeDetection")));
+        assert_eq!(
+            items[0].get("gap_times_cs").get("-2"),
+            &Value::parse("[55,60,70,80]").unwrap()
+        );
+        assert!(plain.groups.has("조향토크"));
+    }
+
+    #[test]
+    fn legacy_five_percent_minimum_is_corrected_for_display_and_validation() {
+        let fractional = Catalog::from_data(
+            Value::parse(r#"{"params":[{"name":"SoundVolumeAdjustEngage","min":5.0}]}"#).unwrap(),
+        )
+        .unwrap();
+        assert!(fractional
+            .by_name
+            .get("SoundVolumeAdjustEngage")
+            .get("min")
+            .number_eq(0));
+        let source = catalog();
+        assert_eq!(
+            source.by_name.get("SoundVolumeAdjust").get("min"),
+            &Value::integer(0)
+        );
+        assert_eq!(
+            source.by_name.get("SoundVolumeAdjustEngage").get("min"),
+            &Value::integer(1)
+        );
+        assert_eq!(
+            array(source.groups.get("기타")).unwrap()[2].get("min"),
+            &Value::integer(0)
+        );
     }
 }

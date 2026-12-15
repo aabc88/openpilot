@@ -11,25 +11,38 @@ pub(super) struct Upload {
     pub settings: Option<Settings>,
 }
 
+// A public link grants access to raw logs. Apply the same browser-origin
+// and JSON checks as clip sharing before admitting either kind of upload.
+pub(super) fn check_share_origin(
+    body: &Value,
+    origin: Result<(), &'static str>,
+) -> Result<(), Failure> {
+    if matches!(body.get("share"), Value::Bool(true)) {
+        origin.map_err(|reason| Failure::http(403, reason))?;
+    }
+    Ok(())
+}
+
 pub(super) async fn upload(body: &Value, configured: Option<&Settings>) -> Result<Upload, Failure> {
     let segments = segments(body)?;
     let fields = options::parse(body, &segments)?;
     let mut settings = configured.cloned();
-    if !fields.is_empty() {
-        if settings.is_none() {
-            let runtime = tokio::task::spawn_blocking(|| {
-                let mut logger = openpilot_logging::producer::Factory::for_runtime()?.logger();
-                Settings::for_runtime(&mut logger)
-            })
-            .await
-            .map_err(|e| Error::Source(e.to_string()))?
-            .map_err(|e| Error::Source(e.to_string()))?;
-            settings = Some(runtime);
-        }
+    if !fields.is_empty() && settings.is_none() {
+        let runtime = tokio::task::spawn_blocking(|| {
+            let mut logger = openpilot_logging::producer::Factory::for_runtime()?.logger();
+            Settings::for_runtime(&mut logger)
+        })
+        .await
+        .map_err(|e| Error::Source(e.to_string()))?
+        .map_err(|e| Error::Source(e.to_string()))?;
+        settings = Some(runtime);
+    }
+    if let Some(settings) = &mut settings {
         let metadata = settings
-            .as_mut()
-            .and_then(|s| s.metadata.as_object_mut())
+            .metadata
+            .as_object_mut()
             .ok_or_else(|| Error::Source("metadata must be an object".into()))?;
+        metadata.remove(options::SHARE);
         metadata.extend(fields);
     }
     Ok(Upload {

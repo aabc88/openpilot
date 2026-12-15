@@ -7,6 +7,9 @@ use crate::{
 use hyper::{header, Method, Request, Response, StatusCode};
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
+
 enum Route {
     Summary,
     Start,
@@ -111,6 +114,7 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
             uploads.snapshot(id).await
         }
         Route::Summary | Route::Start | Route::Cancel => {
+            let origin = crate::nas::check_origin(request.headers());
             let body = match crate::http_request::read_json_detailed(request).await {
                 Ok(body) => body,
                 Err(error) => {
@@ -145,7 +149,10 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
                     }
                     Err(error) => Err(error),
                 },
-                Route::Start => uploads.start(&body).await,
+                Route::Start => match parse::check_share_origin(&body, origin) {
+                    Ok(()) => uploads.start(&body).await,
+                    Err(error) => Err(error),
+                },
                 Route::Cancel => {
                     let id = match parse::cancel_id(&body) {
                         Ok(id) if !id.is_empty() => id,
@@ -168,7 +175,8 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
                 404
             };
             let mut response = reply(status, payload, head);
-            if matches!(route, Route::Job) && status == 200 {
+            // Canceling a completed job can also return its result and link.
+            if matches!(route, Route::Job | Route::Cancel) && status == 200 {
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
                     header::HeaderValue::from_static("no-store"),
