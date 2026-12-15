@@ -309,3 +309,55 @@ mod tests {
         assert_eq!(new.value("JetlinkJoinDriving").as_deref(), Some(&b"1"[..]));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn ev4_isolated_profile_preserves_opaque_learning_and_operating_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let old = Params::open(root.path(), "original").unwrap();
+    let keys: &[(&str, &[u8])] = &[
+        ("LanguageSetting", b"main_ko"),
+        ("IsMetric", b"1"),
+        ("EV4ShudderDamping", b"0"),
+        ("HyundaiCameraSCC", b"1"),
+        ("CalibrationParams", b"\x01\x00\xffcalibration"),
+        ("LiveParametersV2", b"\x00parameters"),
+        ("LiveTorqueParameters", b"\xfftorque"),
+        ("LiveDelay", b"\x01python"),
+        ("LiveDelayRust", b"\x02rust"),
+    ];
+    let copy = Params::open(root.path(), "trial").unwrap();
+    for &(name, bytes) in keys {
+        old.put(name, bytes).unwrap();
+        copy.put(name, &old.get(name).unwrap().unwrap()).unwrap();
+    }
+    copy.put("AutoTurnControl", b"4").unwrap();
+    drop(copy);
+    for _ in 0..2 {
+        let trial = Params::open(root.path(), "trial").unwrap();
+        for flags in [
+            openpilot_params::CLEAR_ON_MANAGER_START,
+            openpilot_params::CLEAR_ON_ONROAD_TRANSITION,
+            openpilot_params::CLEAR_ON_OFFROAD_TRANSITION,
+            openpilot_params::CLEAR_ON_IGNITION_ON,
+        ] {
+            trial.clear(flags).unwrap();
+        }
+        configure_monitoring(&trial).unwrap();
+        migrate_atc(&trial).unwrap();
+        migrate_lateral_geometry(&trial).unwrap();
+        migrate_jetlink_join(&trial).unwrap();
+        set_defaults(&trial, false).unwrap();
+        assert_eq!(trial.get("AutoTurnControl").unwrap().unwrap(), b"1");
+        for &(name, bytes) in keys {
+            assert_eq!(trial.get(name).unwrap().unwrap(), bytes, "{name}");
+        }
+    }
+    Params::open(root.path(), "trial")
+        .unwrap()
+        .put("LiveDelayRust", b"new")
+        .unwrap();
+    for &(name, bytes) in keys {
+        assert_eq!(old.get(name).unwrap().unwrap(), bytes, "{name}");
+    }
+}

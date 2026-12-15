@@ -2345,6 +2345,7 @@ dependencies = [
  "openpilot-can",
  "openpilot-cereal",
  "openpilot-control-policy",
+ "openpilot-controlsd",
  "openpilot-desire",
  "openpilot-logging",
  "openpilot-managed-entry",

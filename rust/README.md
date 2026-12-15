@@ -151,6 +151,8 @@ SSIKSSIK_FONT_ATLAS_DIR=/tmp/ssikssik-font-atlas rust/tools/ssikssik_build.sh ru
 
 [단독전원 시험 결과와 실차 확인 범위](c4-bench-20261215.md)
 
+[EV4 실차 전 16항목 점검과 최종 출력 차이](c4-preflight-20261215.md)
+
 [독립 실행기의 젯링크 비교 절차](crates/drivingd/README.md)는 모델 전환과 N16 전송 데이터를 Python과 대조합니다. 기존 Python 매니저에 연결된 전용 실행기와 독립 실행기는 각각 별도로 검증해야 합니다.
 
 [기동 스크립트](tools/ssikssik_launch.sh)는 독립 패키지의 `launch_openpilot.sh`와 `launch_chffrplus.sh` 두 이름으로 제공됩니다. 두 파일 모두 `--check-services`를 지정하면 파일과 기동 조건만 검사하고 종료합니다. 인자 없이 기동하려면 독립 패키지에서 `SSIKSSIK_RUST=full`을 명시해야 합니다. 기존 저장소의 Python 매니저에는 이 모드가 없습니다. 두 구성을 섞거나 동시에 실행하지 마세요.

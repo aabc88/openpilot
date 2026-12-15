@@ -390,3 +390,63 @@ fn impact_imu_runtime_gate_rejects_invalid_pose_replay_and_stale_sensors() {
         );
     }
 }
+
+#[test]
+fn road_camera_imu_and_radar_loss_and_recovery_are_observable() {
+    let (mut c, mut effects, _) = fixture();
+    c.camera_packets = vec!["roadCameraState".into()];
+    let (names, mut options) = c.subscription();
+    options.ignore_frequency = names.iter().map(|name| name.to_string()).collect();
+    let mut state = State::new(&names, options).unwrap();
+    let car = crate::controller::car_frame::CarFrame::initial().unwrap();
+    let mut events = |now: f64, failure: bool| {
+        let mut batch = vec![];
+        for name in [
+            "roadCameraState",
+            "accelerometer",
+            "gyroscope",
+            "radarState",
+        ] {
+            if failure && name != "radarState" {
+                continue;
+            }
+            let mut msg = capnp::message::Builder::new_default();
+            let mut root = msg.init_root::<log_capnp::event::Builder>();
+            root.set_log_mono_time((now * 1e9) as u64);
+            root.set_valid(!failure);
+            match name {
+                "roadCameraState" => {
+                    root.init_road_camera_state();
+                }
+                "accelerometer" => {
+                    root.init_accelerometer();
+                }
+                "gyroscope" => {
+                    root.init_gyroscope();
+                }
+                _ => root
+                    .init_radar_state()
+                    .init_radar_errors()
+                    .set_radar_fault(failure),
+            }
+            batch.push(capnp::serialize::write_message_to_words(&msg));
+        }
+        effects.now = now;
+        state.update(now, &batch).unwrap();
+        c.events.clear();
+        c.health_events(car.state().unwrap(), &state, false, &mut effects)
+            .unwrap();
+        c.motion_events(car.state().unwrap(), &state, &mut effects)
+            .unwrap();
+        [E::CameraMalfunction, E::SensorDataInvalid, E::RadarFault]
+            .map(|e| c.events.names().contains(&e))
+    };
+    events(1., false);
+    assert_eq!(events(1.01, false), [false; 3]);
+    assert_eq!(events(1.02, true), [false, false, true]);
+    for i in 3..=1001 {
+        events(1. + i as f64 * 0.01, true);
+    }
+    assert_eq!(events(11.02, true), [true; 3]);
+    assert_eq!(events(11.03, false), [false; 3]);
+}

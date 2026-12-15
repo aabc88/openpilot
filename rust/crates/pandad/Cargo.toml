@@ -44,3 +44,7 @@ required-features = ["native-skip-miri"]
 name = "openpilot-pandad-supervisor"
 path = "src/bin/supervisor.rs"
 required-features = ["native-skip-miri"]
+
+[[example]]
+name = "ssikssik_observe"
+required-features = ["native-skip-miri"]

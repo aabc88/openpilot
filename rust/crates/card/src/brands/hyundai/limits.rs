@@ -174,3 +174,79 @@ pub fn angle_limit(i: AngleInput) -> Result<f64, Error> {
         limit,
     ))
 }
+
+#[cfg(test)]
+mod ev4_tests {
+    use super::*;
+    use crate::brands::hyundai::{
+        authority::{AngleAuthority, AuthorityInput},
+        steering_handover::ModelFreshness,
+    };
+
+    #[test]
+    fn ev4_bound_includes_disable_and_extreme_driver_angles() {
+        for speed in [0., 5., 15., 33.] {
+            for sign in [-1., 1.] {
+                let mut i = AngleInput {
+                    ev4: true,
+                    desired: sign * 360.,
+                    previous: 0.,
+                    speed,
+                    measured: -sign * 190.,
+                    active: true,
+                    wheelbase: 2.82,
+                    ratio: 14.,
+                    max_angle: 360.,
+                    y_std: Some(0.1),
+                };
+                for _ in 0..500 {
+                    i.previous = angle_limit(i).unwrap();
+                    assert!(i.previous.abs() <= 175.);
+                }
+                if speed == 0. {
+                    assert_eq!(i.previous, sign * 175.);
+                }
+                i.active = false;
+                assert_eq!(angle_limit(i).unwrap(), -sign * 175.);
+            }
+        }
+    }
+
+    #[test]
+    fn driver_intervention_reduces_authority_and_disengaging_clears_it() {
+        for sign in [-1., 1.] {
+            let mut a = AngleAuthority::default();
+            let mut input = AuthorityInput {
+                active: true,
+                pressed: false,
+                torque: 0.,
+                threshold: 250.,
+                y_std: Some(0.1),
+            };
+            for _ in 0..100 {
+                a.update(input).unwrap();
+            }
+            assert_eq!(a.max_torque, 250.);
+            input.pressed = true;
+            input.torque = sign * 500.;
+            for _ in 0..40 {
+                let before = a.max_torque;
+                assert!(a.update(input).unwrap() <= before);
+            }
+            assert_eq!(a.max_torque, 25.);
+            input.active = false;
+            assert_eq!(a.update(input).unwrap(), 0.);
+            assert!(!a.override_latched);
+        }
+    }
+
+    #[test]
+    fn repeated_camera_frame_cannot_renew_handover_readiness() {
+        let mut clock = ModelFreshness::default();
+        assert!(clock.update(Some(7), Some(0.1), 100));
+        assert!(!clock.update(Some(7), Some(0.1), 150_000_101));
+        assert!(!clock.update(None, Some(0.1), 160_000_000));
+        assert!(!clock.update(Some(8), Some(f64::NAN), 170_000_000));
+        assert!(clock.update(Some(9), Some(0.1), 200_000_000));
+    }
+}
