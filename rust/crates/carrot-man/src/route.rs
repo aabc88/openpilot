@@ -361,7 +361,16 @@ impl RouteState {
         };
         let relative = relative_xy(&path.points, reference, input.heading_deg);
         let (mut points, mut distances) = geos.sample(&relative)?;
-        let speed = curve_speed(&relative, &approach, input.road_limit);
+        // At the vertex the projection coincides with the next point.
+        // Only that exact match may use the incoming leg from the source.
+        let entry = if path.points.get(1) == Some(&reference) {
+            let previous = self.points[path.start_index as usize];
+            let p = relative_xy(&[previous], reference, input.heading_deg)[0];
+            (p.0.hypot(p.1) > 1e-6).then(|| (-p.1).atan2(-p.0))
+        } else {
+            None
+        };
+        let speed = curve_speed(&relative, &approach, input.road_limit, entry);
         let visible = distances.partition_point(|&d| d <= DISPLAY_M);
         points.truncate(visible);
         distances.truncate(visible);
@@ -383,7 +392,7 @@ impl RouteState {
 /// smoothed with a SIGMA m Gaussian (a polyline corner becomes the arc a car
 /// takes), and each point allows sqrt(LATERAL / curvature), approached using
 /// the configured deceleration and a speed-dependent response reserve.
-fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64) -> f64 {
+fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64, entry: Option<f64>) -> f64 {
     const STEP: f64 = 2.;
     const SIGMA: f64 = 6.;
     const SIGMA_MAX: f64 = 60.;
@@ -430,9 +439,30 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64) -> f64 {
         let (a, b) = (path[segment], path[segment + 1]);
         samples.push((a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1)));
     }
+    // A chord straddling a junction loses its incoming heading as the
+    // remaining leg shrinks below one step. Use the original heading for
+    // this first interval only. Keep distances and displayed points intact.
+    let mut first_heading = None;
+    if path.len() >= 3 && along[1] < STEP {
+        let incoming = if along[1] > 1e-6 {
+            Some((path[1].1 - path[0].1).atan2(path[1].0 - path[0].0))
+        } else {
+            entry
+        };
+        if let Some(h) = incoming {
+            let exit = (samples[2].1 - samples[1].1).atan2(samples[2].0 - samples[1].0);
+            let delta = exit - h;
+            if delta.sin().atan2(delta.cos()).abs() > approach::JUNCTION_DEG.to_radians() {
+                first_heading = Some(h);
+            }
+        }
+    }
     let mut heading = Vec::with_capacity(samples.len() - 1);
-    for pair in samples.windows(2) {
+    for (i, pair) in samples.windows(2).enumerate() {
         let mut angle = (pair[1].1 - pair[0].1).atan2(pair[1].0 - pair[0].0);
+        if i == 0 {
+            angle = first_heading.unwrap_or(angle);
+        }
         if let Some(previous) = heading.last() {
             while angle - previous > std::f64::consts::PI {
                 angle -= 2. * std::f64::consts::PI;
@@ -462,6 +492,11 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64) -> f64 {
             let next = along[v + 1] - along[v];
             // A junction turn stays a corner however long its segments are.
             let heading_in = (path[v].1 - path[v - 1].1).atan2(path[v].0 - path[v - 1].0);
+            let heading_in = if along[v] <= 1e-6 {
+                entry.unwrap_or(heading_in)
+            } else {
+                heading_in
+            };
             let heading_out = (path[v + 1].1 - path[v].1).atan2(path[v + 1].0 - path[v].0);
             let turn = (heading_out - heading_in)
                 .sin()
@@ -563,7 +598,7 @@ mod curve_speed_tests {
     use super::{Approach, Point};
 
     fn curve_speed(path: &[Point], v: f64, a: f64) -> f64 {
-        super::curve_speed(path, &Approach::new(v, a, 1., 0.), 50.)
+        super::curve_speed(path, &Approach::new(v, a, 1., 0.), 50., None)
     }
 
     fn straight_then(turn_at: f64, radius: f64, angle_deg: f64) -> Vec<(f64, f64)> {
@@ -651,7 +686,7 @@ mod curve_speed_tests {
             ((kph / 3.6).powi(2) + 2. * 1.2 * 110. + 4.8_f64.powi(2)).sqrt() * 3.6 - 4.8 * 3.6
         };
         assert!((expected(15.)..expected(20.)).contains(&far), "{far}");
-        let floored = super::curve_speed(&path, &Approach::new(40. / 3.6, 1.2, 1., 25.), 50.);
+        let floored = super::curve_speed(&path, &Approach::new(40. / 3.6, 1.2, 1., 25.), 50., None);
         assert!((floored - 50.356254).abs() < 1e-5, "{floored}");
     }
 
@@ -669,7 +704,7 @@ mod curve_speed_tests {
             ] {
                 let path = [(0., 0.), (d, 0.), (d, side * 300.)];
                 let plan = Approach::new(110. / 3.6, 1.5, 1., 25.);
-                let speed = super::curve_speed(&path, &plan, 50.);
+                let speed = super::curve_speed(&path, &plan, 50., None);
                 assert!((speed - expected).abs() < 1e-4, "{d} {side} {speed}");
             }
         }
@@ -679,15 +714,15 @@ mod curve_speed_tests {
     fn horizon_tracks_speed_and_deceleration_and_releases_passed_turns() {
         let path = [(0., 0.), (425., 0.), (425., 300.)];
         let low = Approach::new(50. / 3.6, 1.5, 1., 25.);
-        assert_eq!(super::curve_speed(&path, &low, 50.), 300.);
+        assert_eq!(super::curve_speed(&path, &low, 50., None), 300.);
         let early = Approach::new(90. / 3.6, 0.7, 1., 25.);
-        assert!(super::curve_speed(&path, &early, 50.) < 90.);
+        assert!(super::curve_speed(&path, &early, 50., None) < 90.);
         assert_eq!(
-            super::curve_speed(&[(-425., 0.), (0., 0.), (0., 300.)], &early, 50.),
+            super::curve_speed(&[(-425., 0.), (0., 0.), (0., 300.)], &early, 50., None),
             300.
         );
         let distant = [(0., 0.), (850., 0.), (850., 300.)];
-        assert_eq!(super::curve_speed(&distant, &early, 50.), 300.);
+        assert_eq!(super::curve_speed(&distant, &early, 50., None), 300.);
     }
 
     #[test]
@@ -697,13 +732,28 @@ mod curve_speed_tests {
             let mut previous = 300.;
             for d in (1..=130).rev().map(f64::from) {
                 let path = [(0., 0.), (d, 0.), (d, side * 300.)];
-                let speed = super::curve_speed(&path, &plan, 50.);
+                let speed = super::curve_speed(&path, &plan, 50., None);
                 assert!(speed <= previous + 1e-6, "{d}: {previous} -> {speed}");
                 if d <= 50. {
                     assert!((speed - 25.).abs() < 1e-6, "{d}: {speed}");
                 }
                 previous = speed;
             }
+        }
+    }
+
+    #[test]
+    fn junction_heading_survives_the_last_sample_but_not_passage() {
+        let plan = Approach::new(110. / 3.6, 1.5, 1., 25.);
+        for side in [-1., 1.] {
+            for d in [1.99, 1., 0.75, 0.25, 0.01, 0.] {
+                let path = [(0., 0.), (d, 0.), (d, side * 300.)];
+                let entry = (d == 0.).then_some(0.);
+                let cap = super::curve_speed(&path, &plan, 50., entry);
+                assert!((cap - 25.).abs() < 1e-6, "{side} {d}: {cap}");
+            }
+            let exit = [(0., 0.), (0., 0.), (0., side * 300.)];
+            assert_eq!(super::curve_speed(&exit, &plan, 50., None), 300.);
         }
     }
 

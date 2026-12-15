@@ -160,6 +160,19 @@ class RouteGeometry:
     curvature += weight * np.maximum(0., tight - curvature)
     begin = np.searchsorted(self.turn_at, positions - 1e-4)
     end = np.searchsorted(self.turn_at, positions + 80., side='right')
+    # The last incoming metres disappear inside a resampled chord. Anchor
+    # only the current target to a real junction in the near half of the
+    # 40 m window (allow half a sample for alignment). No past vertices,
+    # smooth arcs or cancelling changes may create a new junction.
+    if len(curvature):
+      first = begin[0]
+      near, far = np.searchsorted(self.turn_at, [at + 20. + ROUTE_STEP_M / 2., at + 40.])
+      if near > first:
+        changes = np.diff(self.signed_turn_sum[first:near + 1])
+        net = self.signed_turn_sum[far] - self.signed_turn_sum[first]
+        turn = min(abs(net), float(np.max(changes * np.sign(net))))
+        if turn > math.radians(40.):
+          curvature[0] = max(curvature[0], turn / 40.)
     curvature = np.where(self.turn_sum[end] - self.turn_sum[begin] > 1e-5, curvature, 0.)
     speeds = np.interp(curvature, V_CURVE_LOOKUP_BP, V_CRUVE_LOOKUP_VALS)
     speeds = np.where(curvature < .02, np.maximum(speeds, road_limit), speeds)

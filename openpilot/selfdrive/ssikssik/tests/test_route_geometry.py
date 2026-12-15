@@ -189,3 +189,25 @@ def test_short_window_does_not_amplify_small_map_kinks(angle):
   from openpilot.selfdrive.ssikssik.route_speed import V_CURVE_LOOKUP_BP, V_CRUVE_LOOKUP_VALS
   expected = np.interp(max(route_curvatures(context)), V_CURVE_LOOKUP_BP, V_CRUVE_LOOKUP_VALS)
   assert min(speeds) == pytest.approx(expected, abs=.01)
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+@pytest.mark.parametrize('history', [0., 5., 20., 39., 40., 200.])
+def test_right_angle_keeps_configured_floor_until_passage(history, side):
+  for remaining in [22., 21., 20., 19., 15., 10., 5., 1., .25, .01]:
+    corner = history + remaining
+    g = RouteGeometry(lonlat([(0, 0), (corner, 0), (corner, 0), (corner, side * 300)]))
+    at = g.distance[1] - remaining
+    _, offsets, speeds = g.speeds(at, 300., 50.)
+    mask = g.extra_lead_mask(at + offsets[:len(speeds)])
+    for v in [0., 20. / 3.6, 30. / 3.6, 40. / 3.6, 110. / 3.6]:
+      cap = route_turn_speed_preview(np.maximum(speeds, 25.), 10., v, 1.5, extra_lead_mask=mask)
+      assert cap == pytest.approx(25.), (remaining, v)
+    _, _, passed = g.speeds(g.distance[1] + .01, 300., 50.)
+    assert min(passed) > 299.
+
+
+def test_short_incoming_leg_does_not_turn_a_small_kink_into_a_junction():
+  angle = math.radians(6.)
+  g = RouteGeometry(lonlat([(0., 0.), (5., 0.), (305., 300. * math.tan(angle))]))
+  assert min(g.speeds(0., 300., 50.)[2]) > 100.
