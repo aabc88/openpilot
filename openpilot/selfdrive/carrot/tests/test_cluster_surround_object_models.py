@@ -53,6 +53,41 @@ def test_failed_mesh_load_uses_existing_display_without_repeated_disk_access(mon
   assert fallback == [True, True]
 
 
+@pytest.mark.parametrize("kind", ["car", "motorcycle", "truck"])
+@pytest.mark.parametrize("cut_in,primary,color", [
+  (True, False, render.AMBER), (False, False, render.RED), (False, True, render.BLUE),
+])
+def test_surround_default_paint_is_neutral_without_changing_the_track(monkeypatch, kind, cut_in, primary, color):
+  renderer = ClusterUiRenderer()
+  car = scene.vehicle_box(0., 8., 0., 3.6, color, False, source="radarState", object_kind=kind,
+                          primary=primary, cut_in=cut_in, model_key=7, label="L2", confidence=.87)
+  seen = []
+  monkeypatch.setattr(renderer, "_draw_surround_object", lambda v: seen.append(v) or True)
+  monkeypatch.setattr(renderer, "_draw_vehicle_sedan", lambda v, **kw: seen.append(v))
+  renderer._draw_vehicle(car, surround=True, radar_source_color_mode=0)
+  neutral, = seen
+  assert neutral.body_color[:3] == render.GLASS_DOME_BODY
+  assert not neutral.cut_in and not neutral.primary
+  assert (neutral.object_kind, neutral.model_key, neutral.center, neutral.confidence) == (kind, 7, car.center, .87)
+  assert (car.primary, car.cut_in, car.body_color[:3]) == (primary, cut_in, color)
+  for surround, mode in ((True, 1), (False, 0)):
+    renderer._draw_vehicle(car, surround=surround, radar_source_color_mode=mode)
+    assert (seen[-1].primary, seen[-1].cut_in, seen[-1].body_color[:3]) == (primary, cut_in, color)
+
+
+def test_surround_cut_in_box_follows_source_color_setting(monkeypatch):
+  renderer = ClusterUiRenderer()
+  car = scene.vehicle_box(0., 8., 0., 3.6, render.AMBER, False, source="radarState", cut_in=True)
+  boxes = []
+  monkeypatch.setattr(renderer, "_draw_vehicle_shadow", lambda *a, **kw: None)
+  monkeypatch.setattr(renderer, "_draw_selected_vehicle_outline", lambda *a: boxes.append(True))
+  monkeypatch.setattr(render, "draw_sedan_batch", lambda *a: ((), ()))
+  for mode in (0, 1, 0):
+    boxes.clear()
+    renderer._draw_vehicle(car, surround=True, radar_source_color_mode=mode)
+    assert len(boxes) == mode
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_sedan_reuses_shape_but_updates_pose_and_colors(monkeypatch, native):
   renderer = ClusterUiRenderer()

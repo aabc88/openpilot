@@ -51,6 +51,7 @@ from cluster_config import (
     CLUSTER_RADAR_INFO_VEHICLE_SPEED,
     CLUSTER_RADAR_INFO_VEHICLE_SPEED_DISTANCE,
     CLUSTER_RADAR_SOURCE_COLOR_BY_SOURCE,
+    CLUSTER_RADAR_SOURCE_COLOR_DEFAULT,
     CLUSTER_SCREEN_MODE_DEBUG,
     CLUSTER_SCREEN_MODE_DEBUG_GRAPH,
     CLUSTER_SCREEN_MODE_DEBUG_GRAPH_RIGHT,
@@ -66,6 +67,7 @@ from cluster_config import (
     DESIGN_HEIGHT,
     DESIGN_WIDTH,
     EGO_FORWARD_M,
+    GLASS_DOME_BODY,
     GREEN,
     LIGHT_CLUSTER_THEME,
     MAX_ACCEL_MPS2,
@@ -4145,7 +4147,7 @@ class ClusterUiRenderer:
         from openpilot.common.indicator_display import ORIGINS, REASONS, STATES
         fixed = ("좌회전 우회전 앞차 출발 차선 변경 경로 안내 주차 후진 후측방 핸들 가운데 왼쪽 오른쪽 "
                  "후방 카메라와 주변을 함께 확인하세요 이번 주행 거리 시간 평균 자동주행 급가속 급감속 급코너 "
-                 "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 미확인 현재 차로 추정 총 "
+                 "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 미확인 현재 차로 총 "
                  "조향 가감속 보조 대기 앞차 거리 차간 단계 설정 좌측 우측 사각지대 "
                  "순정 내비 분기 직진 유턴 톨게이트 목적지 회전교차로 진입 출구 방향 고속도로 연결로 통과")
         labels = " ".join((fixed, *KOREAN_HUD_LABELS, *ORIGINS.values(), *REASONS.values(), *STATES.values()))
@@ -4677,7 +4679,7 @@ class ClusterUiRenderer:
                 if lead is not None:
                     draw_lead_start_glow(lead, GROUND_Z_M, self._lead_start_age)
             for vehicle in vehicles:
-                self._draw_vehicle(vehicle, surround=surround_theme is not None)
+                self._draw_vehicle(vehicle, surround=surround_theme is not None, radar_source_color_mode=state.radar_source_color_mode)
             self._profile_add("draw_scene.vehicles", profile_stage)
         finally:
             rl.rl_pop_matrix()
@@ -5002,7 +5004,13 @@ class ClusterUiRenderer:
             points[index * 2 + 1].y = right.y
             points[index * 2 + 1].z = right.z
 
-    def _draw_vehicle(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
+    def _draw_vehicle(self, vehicle: VehicleBox, *, surround: bool = False,
+                      radar_source_color_mode: int = CLUSTER_RADAR_SOURCE_COLOR_DEFAULT) -> None:
+        # Neutralize only the draw copy. Keep the actual lead/cut-in for distance
+        # labels, blind-spot indicators and the lead start animation.
+        if (surround and radar_source_color_mode == CLUSTER_RADAR_SOURCE_COLOR_DEFAULT and vehicle.source
+                and (vehicle.cut_in or vehicle.primary or vehicle.body_color[:3] != GLASS_DOME_BODY)):
+            vehicle = replace(vehicle, body_color=GLASS_DOME_BODY, cut_in=False, primary=False)
         if surround and vehicle.source and vehicle.object_kind in SURROUND_OBJECT_SIZES:
             if self._draw_surround_object(vehicle):
                 return

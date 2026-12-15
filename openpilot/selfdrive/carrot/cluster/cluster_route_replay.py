@@ -2042,6 +2042,8 @@ class RouteLogParser:
         if road_edge_stds is not None and len(road_edge_stds) >= 2:
             self.left_road_edge_confidence = road_edge_confidence_from_std(finite_float(road_edge_stds[0]))
             self.right_road_edge_confidence = road_edge_confidence_from_std(finite_float(road_edge_stds[1]))
+        self._stock_lanes.update_model(event_t, self.model_lane_lines if valid and lane_lines is not None else (),
+                                       lane_probs, self.model_road_edges if road_edges is not None else (), road_edge_stds)
 
         model_path = model_path_points_from_model_v2(model)
         self._stock_path_t = event_t if valid and model_path else -math.inf

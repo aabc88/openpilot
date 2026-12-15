@@ -298,8 +298,6 @@ class LaneStrip:
         current = lanes.current
         if not 1 <= current <= lanes.total:
             self.position = "현재 미확인" if korean else "Lane -"
-        elif lanes.estimated:
-            self.position = f"{current}차로 추정" if korean else f"Est. {current}"
         else:
             self.position = f"{current}차로" if korean else f"Lane {current}"
         self.total = f"총 {lanes.total}차로" if korean else f"of {lanes.total}"

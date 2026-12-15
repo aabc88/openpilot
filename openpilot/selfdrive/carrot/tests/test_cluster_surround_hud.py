@@ -192,9 +192,77 @@ def test_display_only_boundary_position(left, right, expected):
     cs = _map_state(t, left=left, right=right, vehicleNaviJunctionLane=2)
     result = parser._frame_from_car_state(cs, t).stock_lanes
     assert not hasattr(cs, "vehicleNaviCurrentLane")
-    if i < 7:
+    if i < 4:
       assert result == StockLanes(3)
   assert result == StockLanes(3, expected, bool(expected))
+
+
+def _lane_model(outer=(.02, .7), road=(-2.6, 7.), markings=(-4.9, -1.6, 1.7, 5.)):
+  def line(y):
+    return SimpleNamespace(x=[0., 10.], y=[y, y])
+  return SimpleNamespace(laneLines=[line(y) for y in markings], laneLineProbs=[outer[0], .95, .96, outer[1]],
+                         roadEdges=[line(y) for y in road], roadEdgeStds=[.35, .4])
+
+
+@pytest.mark.parametrize("count,left,right,model,expected", [
+  (3, 11, 10, _lane_model(), 1),
+  (3, 11, 11, _lane_model(), 1),
+  (3, 10, 11, _lane_model((.8, .02), (-7., 2.6)), 3),
+  (3, 10, 10, _lane_model((.8, .7), (-7., 7.)), 2),
+  (4, 10, 10, _lane_model((.8, .7), (-7., 7.)), 0),
+  (3, 11, 11, _lane_model((.02, .05)), 0),
+  (3, 11, 10, _lane_model(road=(-7., 7.)), 0),
+  (3, 11, 10, _lane_model(markings=(-4., -.85, 1.7, 5.)), 0),
+  (1, 11, 11, _lane_model((.02, .02), (-2.6, 2.6)), 1),
+])
+def test_lane_strip_checks_edges_neighbors_and_stock_positions(count, left, right, model, expected):
+  parser = RouteLogParser(recompute_cutins=False)
+  for i in range(6):
+    t = 1. + i / 10
+    parser._update_model_v2(model, t)
+    lanes = parser._frame_from_car_state(_map_state(t, count, left, right), t).stock_lanes
+    if i < 4:
+      assert lanes == StockLanes(count)
+  assert lanes == StockLanes(count, expected, bool(expected))
+
+
+def test_lane_strip_never_reuses_stale_invalid_or_overridden_vision():
+  parser = RouteLogParser(recompute_cutins=False)
+  def sample(t, **kwargs):
+    return parser._frame_from_car_state(_map_state(t, left=11, **kwargs), t).stock_lanes
+  for i in range(6):
+    t = 1. + i / 10
+    parser._update_model_v2(_lane_model(), t)
+    lanes = sample(t)
+  assert lanes == StockLanes(3, 1, True)
+  assert sample(1.7) == lanes
+  assert sample(1.8) == StockLanes(3)
+  for i in range(6):
+    t = 2. + i / 10
+    parser._update_model_v2(_lane_model(), t)
+    lanes = sample(t)
+  assert lanes == StockLanes(3, 1, True)
+  parser._update_model_v2(_lane_model(), 2.6, valid=False)
+  assert sample(2.6) == StockLanes(3)
+  parser._update_model_v2(_lane_model(), 2.7)
+  assert sample(2.7, vehicleNaviCurrentLane=2, vehicleNaviLaneCount=3) == StockLanes(3, 2)
+  assert sample(2.8, vehicleNaviCurrentLane=2, vehicleNaviLaneCount=4) == StockLanes(3)
+
+
+def test_centerline_reclassification_alone_does_not_move_lane_strip():
+  parser = RouteLogParser(recompute_cutins=False)
+  def sample(t, left=10, **kwargs):
+    parser._update_model_v2(_lane_model((.8, .7), (-7., 7.)), t)
+    return parser._frame_from_car_state(_map_state(t, left=left, **kwargs), t).stock_lanes
+  for i in range(6):
+    lanes = sample(1. + i / 10, 24)
+  assert lanes == StockLanes(3, 1, True)
+  for i in range(9):
+    assert sample(1.6 + i / 10) == StockLanes(3)
+  assert sample(2.5, rightBlinker=True) == StockLanes(3)
+  for i in range(6):
+    lanes = sample(2.6 + i / 10)
+  assert lanes == StockLanes(3, 2, True)
 
 
 def test_map_lane_display_releases_on_signal_loss_and_restart():
@@ -331,7 +399,7 @@ def test_lane_strip_labels_and_turn_coexist(readouts, monkeypatch):
   for theme in (DARK_CLUSTER_THEME, LIGHT_CLUSTER_THEME):
     labels, _ = readouts(state, theme)
     assert {"우회전", "2차로", "총 4차로"} <= labels.keys()
-    assert "1차로 추정" in readouts(replace(state, stock_lanes=StockLanes(4, 1, True)), theme)[0]
+    assert "1차로" in readouts(replace(state, stock_lanes=StockLanes(4, 1, True)), theme)[0]
     assert "현재 미확인" in readouts(replace(state, stock_lanes=StockLanes(4)), theme)[0]
     assert "총 4차로" not in readouts(replace(state, external_nav_active=True), theme)[0]
 
@@ -342,10 +410,12 @@ def test_lane_snapshot_shared_only_until_display_changes():
     return tracker.read(_map_state(t, **kwargs), valid=True, event_t=t, hud_t=t)
 
   first = sample(1.)
-  for i in range(1, 7):
+  for i in range(1, 4):
     assert sample(1. + i / 10) is first
-  estimated = sample(1.8)
+  estimated = sample(1.4)
   assert estimated == StockLanes(3, 1, True)
+  assert sample(1.5) is estimated
+  assert sample(1.7) is estimated
   assert sample(1.9) is estimated
   assert sample(2., count=4) == StockLanes(4)
   assert sample(2.1, vehicleNaviCurrentLane=1, vehicleNaviLaneCount=3) == StockLanes(3, 1)
@@ -372,9 +442,9 @@ def test_lane_geometry_scratch_is_constant_and_labels_refresh(monkeypatch):
   assert draw(lanes, turn=True).position is label
   assert draw(StockLanes(14, 14)).position == "14차로"
   renderer.language = "en"
-  assert draw(lanes).position == "Est. 1"
+  assert draw(lanes).position == "Lane 1"
   renderer.language = "ko"
-  assert draw(lanes).position == "1차로 추정"
+  assert draw(lanes).position == "1차로"
   assert draws.Vector2.call_count == 4
   assert draws.Color.call_count == 5
   assert draw(lanes, dark=False) is not strip

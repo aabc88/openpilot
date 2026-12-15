@@ -31,15 +31,62 @@ class StockLanes:
     estimated: bool = False  # boundary inference in the display, never an ATC input
 
 
+@dataclass(frozen=True, slots=True)
+class _LaneView:
+    stamp: float
+    left: float
+    right: float
+    left_edge: bool
+    right_edge: bool
+    left_room: bool
+    right_room: bool
+    left_neighbor: bool
+    right_neighbor: bool
+
+
 class StockLaneDisplay:
     """Read-only lane strip. The navigation count alone says nothing about the car's lane."""
-    __slots__ = ("_last_t", "_candidate", "_since", "_last")
+    __slots__ = ("_last_t", "_candidate", "_since", "_last", "_view", "_outer_lock")
+    CONFIRM_S = .35
 
     def __init__(self):
         self._last_t = -math.inf
         self._candidate = 0
         self._since = 0.
         self._last: StockLanes | None = None
+        self._view: _LaneView | None = None
+        self._outer_lock = False
+
+    def update_model(self, stamp, lines, probs, edges, stds) -> None:
+        """Cache only near-field geometry from a single valid modelV2 sample."""
+        self._view = None
+        if (len(lines) != 4 or len(edges) != 2 or probs is None or len(probs) != 4
+                or stds is None or len(stds) != 2):
+            return
+        if any(not line or line[0].forward_m > 2. for line in (*lines, *edges)):
+            return
+        outer_l, left, right, outer_r = (line[0].lateral_m for line in lines)
+        p0, p1, p2, p3 = probs
+        if not all(math.isfinite(value) and value >= 0 for value in stds):
+            return
+        if not (left < 0 < right and 2.4 <= right - left <= 4.6 and .55 <= p1 <= 1. and .55 <= p2 <= 1.):
+            return
+        # A shoulder alone is not a lane. Look for a second lane marking
+        # at a plausible spacing and enough pavement on the same side.
+        lm, rm = left - edges[0][0].lateral_m, edges[1][0].lateral_m - right
+        # The far edge of a wide road can be poorly localized even when
+        # the next lane marking is clear. Keep the near-edge check strict.
+        next_left = .35 <= p0 <= 1. and 2.4 <= left - outer_l <= 4.6
+        next_right = .35 <= p3 <= 1. and 2.4 <= outer_r - right <= 4.6
+        left_room = 2.5 <= lm <= 24. and (0 <= stds[0] <= 2.5 or (next_left and p0 >= .55))
+        right_room = 2.5 <= rm <= 24. and (0 <= stds[1] <= 2.5 or (next_right and p3 >= .55))
+        self._view = _LaneView(
+            stamp, left, right,
+            -.3 <= lm <= 1.8 and 0 <= stds[0] <= .8 and 0 <= p0 <= .20,
+            -.3 <= rm <= 1.8 and 0 <= stds[1] <= .8 and 0 <= p3 <= .20,
+            left_room, right_room,
+            left_room and next_left, right_room and next_right,
+        )
 
     def _snapshot(self, total: int, current: int = 0, estimated: bool = False) -> StockLanes:
         # Replay frames can share the same frozen value until the displayed lane changes.
@@ -49,58 +96,86 @@ class StockLaneDisplay:
         return last
 
     @staticmethod
-    def _boundary_lane(cs, total: int, now: float) -> int:
-        # An edge can identify only the first/last lane. A white solid line can be interior.
+    def _boundary_lane(cs, total: int, now: float, view: _LaneView | None = None) -> int | None:
+        # None breaks continuity. Zero means geometry is still reliable
+        # but the markings are insufficient to assign a lane number.
         speed, steer = getattr(cs, "vEgo", 0.), getattr(cs, "steeringAngleDeg", 0.)
         if (getattr(cs, "leftBlinker", False) or getattr(cs, "rightBlinker", False)
                 or not (2.8 <= speed < math.inf and abs(steer) < 30)):
-            return 0
+            return None
         stamp = getattr(cs, "laneLineInfoMonoTime", 0)
         if not stamp or not 0 <= now - stamp / 1_000_000_000. <= .25:
-            return 0
+            return None
         geom = getattr(cs, "stockLaneGeometry", None)
         stamp = getattr(geom, "receivedMonoTime", 0)
         if not stamp or not 0 <= now - stamp / 1_000_000_000. <= .25:
-            return 0
+            return None
         if not (geom.leftValid and geom.rightValid):
-            return 0
+            return None
         left, right = geom.leftPositionM, geom.rightPositionM
         if not (left < 0 < right and 2.4 <= right - left <= 4.6 and abs(left + right) <= 1.2):
-            return 0
+            return None
         ll, rr = getattr(cs, "leftLaneLine", 0), getattr(cs, "rightLaneLine", 0)
         left_edge = ll in (21, 24) or ll % 10 in (3, 8)
         right_edge = rr % 10 in (3, 8)
-        # A split with solid lines on both sides can look like the inner lane of the through road.
-        # For an estimate require an adjacent dashed white divider on the other side.
-        if left_edge and rr == 10:
+        if total > 1 and left_edge and rr == 10:
             return 1
-        if right_edge and ll == 10:
+        if total > 1 and right_edge and ll == 10:
             return total
+        # White solid lines can also be interior. Require independent vision
+        # evidence for the edge and the lane on the other side of the car.
+        if view is None or abs(view.left - left) > .55 or abs(view.right - right) > .55:
+            return 0
+        if total == 1:
+            return int(view.left_edge and view.right_edge and (left_edge or ll == 11) and (right_edge or rr == 11))
+        if ((left_edge or ll in (11, 14)) and view.left_edge
+                and ((rr == 10 and view.right_room) or (rr in (11, 14) and view.right_neighbor))):
+            return 1
+        if ((right_edge or rr in (11, 14, 21, 24)) and view.right_edge
+                and ((ll == 10 and view.left_room) or (ll in (11, 14) and view.left_neighbor))):
+            return total
+        if total == 3 and ll == rr == 10 and view.left_neighbor and view.right_neighbor:
+            return 2
         return 0
 
     def read(self, cs, *, valid: bool, event_t: float, hud_t: float, can_clock_offset: float = 0.) -> StockLanes | None:
         if not 0 <= event_t - self._last_t <= .30:
             self._candidate = 0
+            self._outer_lock = False
         self._last_t = event_t
         if (not valid or not 0 <= hud_t - event_t <= .30 or not getattr(cs, "canValid", False)
                 or getattr(cs, "canTimeout", False)):
             self._candidate = 0
+            self._outer_lock = False
             return None
         lane = getattr(cs, "vehicleNaviCurrentLane", 0)
         count = getattr(cs, "vehicleNaviLaneCount", 0)
         total = getattr(cs, "stockMapLaneCount", 0)
         if 1 <= lane <= count < 15 and (not total or count == total):
             self._candidate = 0
+            self._outer_lock = count == 3 and lane != 2
             return self._snapshot(count, lane)
         if not 1 <= total < 15:
             self._candidate = 0
+            self._outer_lock = False
             return None
         # Never reinterpret a conflicting or malformed estimate as a valid lane.
-        edge = 0 if lane or count or total == 1 else self._boundary_lane(cs, total, hud_t + can_clock_offset)
+        view = self._view
+        # Vision is on the HUD's monotonic clock. Only the CAN stamps use the offset.
+        if view is not None and not 0 <= hud_t - view.stamp <= .25:
+            view = None
+        edge = None if lane or count else self._boundary_lane(cs, total, hud_t + can_clock_offset, view)
+        if edge is None or total != 3:
+            self._outer_lock = False
+        # A centerline changing colour without any lateral movement need
+        # not mean a lane change. Avoid counting opposing traffic as lane 1.
+        if edge is None or (self._outer_lock and edge == 2):
+            edge = 0
         if edge != self._candidate or self._last is None or self._last.total != total:
             self._candidate = edge
             self._since = event_t
-        if edge and event_t - self._since >= .7:
+        if edge and event_t - self._since >= self.CONFIRM_S:
+            self._outer_lock = total == 3 and edge != 2
             return self._snapshot(total, edge, estimated=True)
         return self._snapshot(total)
 
