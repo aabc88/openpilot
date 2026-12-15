@@ -707,6 +707,9 @@ struct CarOutput {
   carControlMonoTime @1 :UInt64;
   modelMonoTime @2 :UInt64;
   radarStateMonoTime @3 :UInt64;
+  # Clock passed to the PREVIOUS successful apply, like actuatorsOutput.
+  # Zero means no apply since the previous carOutput.
+  previousApplyMonoTime @4 :UInt64;
 }
 
 # ****** car param ******

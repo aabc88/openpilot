@@ -85,6 +85,15 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
             value.outer_y = floats(lines.get(3).get_y()?);
             value.outer_prob = f64::from(probs.get(3));
         }
+        let lane_std = model.get_lane_line_stds()?;
+        value.confident_lanes = lines.len() == 4
+            && probs.len() == 4
+            && lane_std.len() == 4
+            && [1, 2].into_iter().all(|i| {
+                (0.9..=1.).contains(&f64::from(probs.get(i)))
+                    && lane_std.get(i) > 0.
+                    && f64::from(lane_std.get(i)) < 0.15
+            });
         let edges = model.get_road_edges()?;
         let stds = model.get_road_edge_stds()?;
         if edges.len() >= 2 && stds.len() >= 2 {
@@ -139,6 +148,8 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         && !(car.get_turn_signal_driver_valid() && car.get_turn_signal_driver_direction() != 0)
         && !car.get_left_blindspot()
         && !car.get_right_blindspot();
+    let driver_signal =
+        car.get_turn_signal_driver_valid() && car.get_turn_signal_driver_direction() != 0;
     let car = CarState {
         speed: f64::from(car.get_v_ego()),
         accel: f64::from(car.get_a_ego()),
@@ -228,6 +239,21 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         desired_distance: f64::from(plan.get_desired_distance()),
     };
     let lateral = service!(state, "lateralPlan", LateralPlan);
+    let curve_clear = !driver_signal
+        && !lateral.get_lane_avoidance()?.get_apply_enabled()
+        && [
+            "carState",
+            "modelV2",
+            "carrotMan",
+            "radarState",
+            "lateralPlan",
+        ]
+        .iter()
+        .all(|k| {
+            state
+                .topic(k)
+                .is_ok_and(|t| t.fresh(now, 0.25) && now - t.receive_time < 0.25)
+        });
     let narrow_road = narrow_road && !lateral.get_lane_avoidance()?.get_apply_enabled();
     let lateral = LateralPlan {
         lane_lines: lateral.get_use_lane_lines(),
@@ -324,6 +350,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
     let assistance = state.topic("driverAssistance")?;
     let startup = crate::readiness::decode(state)?;
     let mut input = Inputs {
+        curve_clear,
         narrow_clear: narrow_clear && (carrot.turn_info <= 0 || carrot.turn_distance > 60.),
         now,
         startup,
@@ -384,6 +411,15 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
             && state.all_checks(&["longitudinalPlan", "radarState"])?,
         frame: state.frame(),
         plan_age: (state.frame() - plan_topic.receive_frame) as f64 * 0.01,
+        times: InputTimes {
+            car: state.topic("carState")?.log_mono_time,
+            live: state.topic("liveParameters")?.log_mono_time,
+            nav: state.topic("carrotMan")?.log_mono_time,
+            radar: radar_topic.log_mono_time,
+            lateral: state.topic("lateralPlan")?.log_mono_time,
+            selfdrive: state.topic("selfdriveState")?.log_mono_time,
+            events: state.topic("onroadEvents")?.log_mono_time,
+        },
         long_time: plan_topic.log_mono_time,
         model_time: state.topic("modelV2")?.log_mono_time,
         ..Inputs::default()

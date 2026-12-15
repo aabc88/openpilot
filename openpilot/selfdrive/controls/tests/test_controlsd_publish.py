@@ -62,6 +62,7 @@ def publish_fixture(brand, flags, enabled):
   cp.lateralTuning.init('pid')
   sent = {}
   control = NS(CP=cp, sm=Messages(), curvature=0.0, desired_curvature=0.0, calibrated_pose=None,
+               desired_curvature_target=0.0, force_decel=lambda: False,
                physical_blinker_hold=NS(read=lambda valid: 0), is_vw_meb=False,
                params=NS(get_int=lambda key: 0), clamp_steer_corrector=NS(alert_active=False),
                lat_hud_state=lambda lat_active, lac_log: 0,  # joongyu01: Controls.lat_hud_state is outside the compiled publish()
@@ -105,3 +106,45 @@ def test_publish_reports_clamp_activity():
   control.clamp_steer_corrector.alert_active = True
   publish()
   assert sent['controlsState'].controlsState.clampSteerActive
+
+
+@pytest.mark.parametrize('active', [False, True])
+def test_ev4_input_times_preserve_selected_publications(active):
+  control, sent, publish = publish_fixture('hyundai', 0, active)
+  control.CP.carFingerprint = 'KIA_EV4'
+  names = ('carState', 'liveParameters', 'carrotMan', 'radarState', 'lateralPlan', 'selfdriveState', 'onroadEvents')
+  for index, name in enumerate(names):
+    control.sm.logMonoTime[name] = 100 + index
+  control.sm.logMonoTime['modelV2'] = 200
+  control.path_evaluation_ns = 300
+  control.clamp_steer_corrector._prev_time = 4e-7
+  publish()
+  state = sent['controlsState'].controlsState
+  assert state.lateralPlanMonoTime == 200
+  for index, name in enumerate(names):
+    assert getattr(state.ev4Inputs, name) == 100 + index
+  assert state.ev4Inputs.evaluation == 300
+  assert state.ev4Inputs.clamp == (400 if active else 0)
+
+
+def test_card_publishes_previous_apply_once_and_current_receipts_every_tick():
+  path = Path(__file__).parents[2] / 'car' / 'card.py'
+  tree = ast.parse(path.read_text(encoding='utf-8'))
+  card = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Car')
+  publish = next(n for n in card.body if isinstance(n, ast.FunctionDef) and n.name == 'state_publish')
+  namespace = {'car': car, 'DT_CTRL': DT_CTRL, 'messaging': NS(new_message=new_message),
+               'time': NS(monotonic_ns=lambda: 500), 'XIAOGE_SOURCE_HEARTBEAT_NS': 1000}
+  exec(compile(ast.Module(body=[publish], type_ignores=[]), str(path), 'exec'), namespace)
+  sent = {}
+  sm = Messages()
+  sm.valid["carControl"] = True
+  sm.logMonoTime.update(carControl=200, modelV2=300, radarState=400)
+  device = NS(sm=sm, pm=NS(send=lambda name, msg: sent.update({name: msg})), previous_apply_ns=100,
+              last_actuators_output=car.CarControl.Actuators.new_message(), can_rcv_cum_timeout_counter=0,
+              rk=NS(remaining=0.), xiaoge_blindspot_sources=None, xiaoge_blindspot_sources_published=None,
+              xiaoge_blindspot_sources_published_ns=500)
+  for expected in (100, 0):
+    namespace['state_publish'](device, sm['carState'])
+    output = sent['carOutput'].carOutput
+    assert output.previousApplyMonoTime == expected
+    assert (output.carControlMonoTime, output.modelMonoTime, output.radarStateMonoTime) == (200, 300, 400)

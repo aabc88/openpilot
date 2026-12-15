@@ -7,11 +7,12 @@ pub(crate) struct Path {
     visible: [bool; 2],
     hold_until: f64,
     correcting: bool,
-    last: Option<f64>,
+    pub(crate) last: Option<f64>,
     correction: f64,
     pub alert: bool,
     cooldown: f64,
     entry: Entry,
+    pub high: crate::high_speed_curve::HighSpeedCurve,
     pub narrow: crate::narrow_curve::Narrow,
 }
 
@@ -102,7 +103,7 @@ impl Path {
     }
 
     pub fn update(&mut self, input: &Inputs, p: &mut impl Parameters) -> Result<f64, Error> {
-        let now = input.now;
+        let now = input.clamp_time.unwrap_or(input.now);
         if !now.is_finite() || !input.car.speed.is_finite() || self.last.is_some_and(|v| now < v) {
             self.reset();
             return Ok(0.);
@@ -178,6 +179,12 @@ impl Path {
             }
         }
         let [lo, hi] = bounds;
+        // No boundary is not evidence of a return inside the 10 cm
+        // deadband. Like ClampSteerCorrector, request zero while blind
+        // and evaluate the hysteresis again only on a valid observation.
+        if !lo.is_finite() && !hi.is_finite() {
+            return 0.;
+        }
         let delta = if lo > hi {
             (lo + hi) / 2.
         } else {
@@ -238,6 +245,13 @@ mod tests {
         assert!(p.target(&s, 1.35, 1.15, 1.) > 0.);
         s.model.left_prob = 0.2;
         assert_eq!(p.target(&s, 1.35, 1.15, 1.), 0.);
+        s.model.left_prob = 0.6;
+        assert!(p.target(&s, 1.35, 1.15, 1.) > 0.);
+        s.model.left_y.fill(-1.30);
+        assert_eq!(p.target(&s, 1.35, 1.15, 1.), 0.);
+        s.model.left_y.fill(-1.20);
+        assert_eq!(p.target(&s, 1.35, 1.15, 1.), 0.);
+        s.model.left_prob = 0.2;
         s.model.edges[1] = Some((s.model.path_x.clone(), vec![0.9; 2], 0.1));
         assert!(p.target(&s, 1.35, 1.15, 1.) < 0.);
         s.model.edges[1].as_mut().unwrap().2 = 0.5;

@@ -4,6 +4,9 @@
 //! --require-match additionally rejects unstamped, incomplete or differing comparisons.
 //! --recorded-control only substitutes the input to Hyundai::apply, so we can
 //! distinguish controller differences from timing and vehicle interface effects.
+//! Legacy only: --model-delay-us=N accounts for the gap from model creation
+//! to availability at the card subscriber. --before-high-speed-curve replays
+//! the pre-feature policy. Neither option is allowed with --require-match.
 use capnp::{dynamic_value, message::ReaderOptions, serialize};
 use openpilot_can::{Frame, Packet};
 use openpilot_card::brands::hyundai::{flags, ApplyInput, Hyundai, Setup};
@@ -126,6 +129,11 @@ fn unique_receipt(
 #[derive(Default, serde::Serialize)]
 struct Stats {
     recorded_control: bool,
+    before_high_speed_curve: bool,
+    model_delay_us: u64,
+    input_stamps: usize,
+    apply_stamps: usize,
+    model_deferred_at_card: usize,
     warmup: usize,
     steps: usize,
     applied: usize,
@@ -135,6 +143,9 @@ struct Stats {
     ambiguous: usize,
     stamped_ticks: usize,
     inferred_ticks: usize,
+    deferred_car: usize,
+    deferred_live: usize,
+    unresolved_sensor: usize,
     inferred_older: usize,
     startup_can_packets: usize,
     inferred_ready_delay: Option<usize>,
@@ -197,6 +208,8 @@ impl Stats {
     fn require_match(&self) -> Result<()> {
         if self.applied == 0
             || self.stamped_ticks != self.applied
+            || self.input_stamps != self.steps
+            || self.apply_stamps != self.applied
             || self.steps + self.warmup != self.aligned
             || self.unanchored > 0
             || self.stale > 0
@@ -237,12 +250,90 @@ fn ready_delay(times: &[u64], first: u64, markers: &[(u64, usize)]) -> Option<us
         .min()
 }
 
+// Match only measured curvature (controlsState.curvature), unrelated to
+// desiredCurvature and to the request/actuator outputs being evaluated.
+// A legacy poll can race both carState and the learned vehicle parameters.
+#[derive(Default)]
+struct Sensors {
+    cars: History<Vec<u8>>,
+    live: History<Vec<u8>>,
+    used: [u64; 2],
+}
+impl Sensors {
+    fn resolve(
+        &self,
+        stamp: u64,
+        observed: f32,
+        config: &Config,
+        tuning: [f64; 3],
+    ) -> Result<Option<[u64; 2]>> {
+        use openpilot_control_policy::{drive, vehicle::VehicleModel};
+        for (ct, c) in self.cars.0.iter().rev().take(3) {
+            if *ct < self.used[0] || *ct > stamp || stamp - ct > 30_000_000 {
+                continue;
+            }
+            let msg = serialize::read_message_from_flat_slice(&mut &c[..], ReaderOptions::new())?;
+            let event::CarState(cs) = msg.get_root::<event::Reader>()?.which()? else {
+                unreachable!()
+            };
+            let cs = cs?;
+            let speed = f64::from(cs.get_v_ego());
+            for (lt, l) in self.live.0.iter().rev().take(2) {
+                if *lt < self.used[1] || *lt > stamp || stamp - lt > 250_000_000 {
+                    continue;
+                }
+                let msg =
+                    serialize::read_message_from_flat_slice(&mut &l[..], ReaderOptions::new())?;
+                let event::LiveParameters(lp) = msg.get_root::<event::Reader>()?.which()? else {
+                    unreachable!()
+                };
+                let lp = lp?;
+                let mut vm = VehicleModel::new(config.physical.clone());
+                vm.update_geometry(f64::from(lp.get_center_to_front_ratio()));
+                let base =
+                    drive::steer_ratio(f64::from(lp.get_steer_ratio()), tuning[0], tuning[1]);
+                let ratio = openpilot_controlsd::controller::speed_ratio(base, tuning[2], speed);
+                vm.update(f64::from(lp.get_stiffness_factor()).max(0.1), ratio);
+                let angle = (f64::from(cs.get_steering_angle_deg())
+                    - f64::from(lp.get_angle_offset_deg()))
+                .to_radians();
+                if (-vm.curvature(angle, speed, f64::from(lp.get_roll()))? as f32) == observed {
+                    return Ok(Some([*ct, *lt]));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+fn apply_clock(stamp: Option<u64>, state: u64, send: u64) -> Result<u64> {
+    match stamp {
+        None => Ok(state),
+        Some(t) if (state..=send).contains(&t) => Ok(t),
+        _ => Err("apply outside state/send interval".into()),
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let strict = args.first().is_some_and(|a| a == "--require-match");
     let args = &args[usize::from(strict)..];
     let recorded_control = args.first().is_some_and(|a| a == "--recorded-control");
-    let [root, first, rest @ ..] = &args[usize::from(recorded_control)..] else {
+    let args = &args[usize::from(recorded_control)..];
+    let before_high_speed_curve = args
+        .first()
+        .is_some_and(|a| a == "--before-high-speed-curve");
+    let args = &args[usize::from(before_high_speed_curve)..];
+    let delay = args
+        .first()
+        .and_then(|s| s.to_str()?.strip_prefix("--model-delay-us="));
+    let model_delay_us = delay
+        .map(str::parse::<u64>)
+        .transpose()?
+        .unwrap_or_default();
+    if model_delay_us > 20_000 || (strict && (before_high_speed_curve || delay.is_some())) {
+        return Err("invalid legacy replay options".into());
+    }
+    let [root, first, rest @ ..] = &args[usize::from(delay.is_some())..] else {
         return Err("expected standalone package root and rlog.zst".into());
     };
     let root = Path::new(root);
@@ -260,6 +351,8 @@ fn main() -> Result<()> {
 
     let mut stats = Stats {
         recorded_control,
+        model_delay_us,
+        before_high_speed_curve,
         ..Stats::default()
     };
     // SubMaster delivers at most one update per topic per poll.
@@ -269,6 +362,16 @@ fn main() -> Result<()> {
     let mut signatures = std::collections::VecDeque::new();
     let mut first_state = true;
     let mut latched = None;
+    let mut sensors = Sensors::default();
+    const OTHER: [&str; 5] = [
+        "carrotMan",
+        "radarState",
+        "lateralPlan",
+        "selfdriveState",
+        "onroadEvents",
+    ];
+    let mut queues: [Stream; 5] = std::array::from_fn(|_| Stream::default());
+    let mut trigger = 0;
     let mut model_queue = Stream::default();
     let mut plan_queue = Stream::default();
     let mut anchors = None;
@@ -429,26 +532,36 @@ fn main() -> Result<()> {
         };
         let mut receipts = std::collections::BTreeMap::new();
         let mut previous_output = None;
+        let mut apply_times = std::collections::BTreeMap::new();
         for (stamp, name, buf) in &events {
             if *name != "carOutput" {
                 continue;
-            }
-            if let Some((before, legacy)) = previous_output {
-                if legacy && stamp - before <= 100_000_000 {
-                    let msg = serialize::read_message(&buf[..], ReaderOptions::new())?;
-                    let event::CarOutput(o) = msg.get_root::<event::Reader>()?.which()? else {
-                        unreachable!()
-                    };
-                    receipts.insert(before, signature(o?.get_actuators_output()?)?);
-                }
             }
             let msg = serialize::read_message(&buf[..], ReaderOptions::new())?;
             let event::CarOutput(o) = msg.get_root::<event::Reader>()?.which()? else {
                 unreachable!()
             };
-            previous_output = Some((*stamp, o?.get_car_control_mono_time() == 0));
+            let o = o?;
+            if let Some((before, legacy)) = previous_output {
+                if stamp - before <= 100_000_000 {
+                    if legacy {
+                        receipts.insert(before, signature(o.get_actuators_output()?)?);
+                    }
+                    let t = o.get_previous_apply_mono_time();
+                    if t != 0 {
+                        apply_times.insert(before, t);
+                    }
+                }
+            }
+            previous_output = Some((*stamp, o.get_car_control_mono_time() == 0));
         }
         let current = events.drain(..split);
+        let tuning = ["SteerRatioRate", "CustomSR", "SteerRatioHighSpeedRate"].map(|k| {
+            settings
+                .get(k)
+                .and_then(|v| std::str::from_utf8(v).ok()?.parse::<f64>().ok())
+                .unwrap_or_default()
+        });
         for (key, value) in settings {
             p.put(&key, &value)?;
         }
@@ -485,6 +598,8 @@ fn main() -> Result<()> {
             // publishes carState and applies once. carControl is independent:
             // it may arrive during apply, repeat, or be superseded before the next tick.
             match name {
+                "selfdriveState" => trigger = ns,
+
                 "modelV2" => {
                     model.push(ns, packet_bytes.clone());
                     model_queue.push(ns, packet_bytes);
@@ -501,10 +616,38 @@ fn main() -> Result<()> {
                         unreachable!()
                     };
                     let cs = cs?;
+                    let times = if cs.has_ev4_inputs() {
+                        if before_high_speed_curve || model_delay_us != 0 {
+                            return Err("legacy override with stamped inputs".into());
+                        }
+                        let t = cs.get_ev4_inputs()?;
+                        let sensor = [t.get_car_state(), t.get_live_parameters()];
+                        let other = [
+                            t.get_carrot_man(),
+                            t.get_radar_state(),
+                            t.get_lateral_plan(),
+                            t.get_selfdrive_state(),
+                            t.get_onroad_events(),
+                        ];
+                        let now = t.get_evaluation();
+                        if now == 0
+                            || now > ns
+                            || t.get_clamp() > ns
+                            || sensor.iter().chain(&other).any(|&s| s > now)
+                        {
+                            return Err("invalid EV4 input clock".into());
+                        }
+                        Some((sensor, other, now, t.get_clamp()))
+                    } else {
+                        None
+                    };
                     anchors = Some((
                         ns,
                         cs.get_lateral_plan_mono_time(),
                         cs.get_longitudinal_plan_mono_time(),
+                        cs.get_curvature(),
+                        trigger,
+                        times,
                     ));
                     continue;
                 }
@@ -531,7 +674,19 @@ fn main() -> Result<()> {
                         commands.sample(inferred.unwrap_or(command), legacy && inferred.is_none());
                     snapshot = Some((
                         ns,
-                        model.sample(model_time, legacy),
+                        if legacy && model_delay_us > 0 {
+                            let cutoff = ns.saturating_sub(model_delay_us * 1000);
+                            stats.model_deferred_at_card +=
+                                usize::from(model.0.back().is_some_and(|p| p.0 > cutoff));
+                            model
+                                .0
+                                .iter()
+                                .rev()
+                                .find(|p| p.0 <= cutoff)
+                                .map(|p| p.1.clone())
+                        } else {
+                            model.sample(model_time, legacy)
+                        },
                         radar.sample(radar_time, legacy),
                         inferred.map(|stamp| signatures.back().is_some_and(|e| e.0 != stamp)),
                         legacy,
@@ -572,6 +727,18 @@ fn main() -> Result<()> {
                 }
                 _ => {}
             }
+            if name == "carState" {
+                sensors.cars.push(ns, packet_bytes);
+                continue;
+            }
+            if name == "liveParameters" {
+                sensors.live.push(ns, packet_bytes);
+                continue;
+            }
+            if let Some(i) = OTHER.iter().position(|&k| k == name) {
+                queues[i].push(ns, packet_bytes);
+                continue;
+            }
             if SERVICES.contains(&name) {
                 batch.insert(name, packet_bytes);
                 continue;
@@ -593,7 +760,7 @@ fn main() -> Result<()> {
                     });
                 }
                 event::CarControl(original) => {
-                    let Some((stamp, mt, lt)) = anchors.take() else {
+                    let Some((stamp, mt, lt, observed, poll, times)) = anchors.take() else {
                         stats.unanchored += 1;
                         continue;
                     };
@@ -610,8 +777,64 @@ fn main() -> Result<()> {
                     if let Some(b) = plan_queue.take(lt)? {
                         batch.insert("longitudinalPlan", b);
                     }
+                    let resolved = if let Some((sensor, _, now, _)) = times {
+                        if mt > now || lt > now {
+                            return Err("plan after input clock".into());
+                        }
+                        Some(sensor)
+                    } else {
+                        sensors.resolve(stamp, observed, &controls.config, tuning)?
+                    };
+                    stats.unresolved_sensor += usize::from(resolved.is_none());
+                    for (i, (name, history)) in [
+                        ("carState", &sensors.cars),
+                        ("liveParameters", &sensors.live),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if let Some((latest, _)) = history.0.back() {
+                            let t = resolved.map_or(*latest, |s| s[i]);
+                            if t < sensors.used[i] {
+                                return Err("sensor time reversed".into());
+                            }
+                            if t != *latest {
+                                if i == 0 {
+                                    stats.deferred_car += 1;
+                                } else {
+                                    stats.deferred_live += 1;
+                                }
+                            }
+                            if sensors.used[i] != t {
+                                batch.insert(
+                                    name,
+                                    history.sample(t, false).ok_or("missing sensor")?,
+                                );
+                                sensors.used[i] = t;
+                            }
+                        } else if times.is_some_and(|t| t.0[i] != 0) {
+                            return Err("missing stamped sensor".into());
+                        }
+                    }
+                    for (i, q) in queues.iter_mut().enumerate() {
+                        // controlsd polls selfdriveState. A navigation update
+                        // created during computation belongs to the next poll.
+                        let target = if let Some((_, other, _, _)) = times {
+                            other[i]
+                        } else {
+                            let cutoff = if OTHER[i] == "carrotMan" { poll } else { ns };
+                            q.pending
+                                .iter()
+                                .rev()
+                                .find(|(t, _)| *t <= cutoff)
+                                .map_or(q.consumed, |v| v.0)
+                        };
+                        if let Some(b) = q.take(target)? {
+                            batch.insert(OTHER[i], b);
+                        }
+                    }
                     stats.aligned += 1;
-                    let now = ns as f64 * 1e-9;
+                    let now = times.map_or(ns, |v| v.2) as f64 * 1e-9;
                     state.update(now, &batch.values().map(|b| b.to_vec()).collect::<Vec<_>>())?;
                     batch.clear();
 
@@ -634,7 +857,16 @@ fn main() -> Result<()> {
                     };
                     let cs = cs?;
 
-                    let input = input_decode::decode(state, now)?;
+                    let mut input = input_decode::decode(state, now)?;
+                    if let Some((sensor, other, _, clamp)) = times {
+                        if !sensor.contains(&0) && !other.contains(&0) && mt != 0 && lt != 0 {
+                            stats.input_stamps += 1;
+                        }
+                        input.clamp_time = (clamp != 0).then_some(clamp as f64 * 1e-9);
+                    }
+                    if before_high_speed_curve {
+                        input.curve_clear = false;
+                    }
                     let command = controls.control(&input, &mut p)?;
                     if !command.errors.is_empty() {
                         return Err("control error".into());
@@ -757,10 +989,13 @@ fn main() -> Result<()> {
                     let cc = recomputed;
                     let reference = original;
                     let applied = if recorded_control { reference } else { cc };
+                    let apply_time = apply_times.get(&out_ns).copied();
+                    stats.apply_stamps += usize::from(apply_time.is_some());
+                    let applied_ns = apply_clock(apply_time, cs_ns, ns)?;
                     let output = vehicle.apply(ApplyInput {
                         control: applied,
-                        now_ns: cs_ns,
-                        monotonic_ns: cs_ns,
+                        now_ns: applied_ns,
+                        monotonic_ns: applied_ns,
                         model: Some(m),
                         radar: Some(r),
                         subscribers: None,
@@ -880,11 +1115,25 @@ mod tests {
             applied: 1,
             steps: 1,
             aligned: 1,
+            input_stamps: 1,
+            apply_stamps: 1,
             ..Stats::default()
         };
         assert!(stats.require_match().is_err());
         stats.stamped_ticks = 1;
         assert!(stats.require_match().is_ok());
+        assert!(Stats {
+            input_stamps: 0,
+            ..stats
+        }
+        .require_match()
+        .is_err());
+        assert!(Stats {
+            apply_stamps: 0,
+            ..stats
+        }
+        .require_match()
+        .is_err());
         assert!(Stats {
             accel_missing: 1,
             ..stats
@@ -917,6 +1166,13 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn apply_time_belongs_to_exactly_one_tick() {
+        assert_eq!(apply_clock(Some(15), 10, 20).unwrap(), 15);
+        assert_eq!(apply_clock(None, 10, 20).unwrap(), 10);
+        assert!(apply_clock(Some(9), 10, 20).is_err());
+        assert!(apply_clock(Some(21), 10, 20).is_err());
+    }
     #[test]
     fn receipt_must_be_unique_recent_and_monotonic() {
         let key = Signature([0; 5]);

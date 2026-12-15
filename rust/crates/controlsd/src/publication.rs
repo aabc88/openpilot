@@ -108,6 +108,20 @@ pub fn publish(
         cs.set_curvature(controls.curvature as f32);
         cs.set_longitudinal_plan_mono_time(input.long_time);
         cs.set_lateral_plan_mono_time(input.model_time);
+        if controls.config.fingerprint == "KIA_EV4" {
+            let mut times = cs.reborrow().init_ev4_inputs();
+            times.set_car_state(input.times.car);
+            times.set_live_parameters(input.times.live);
+            times.set_carrot_man(input.times.nav);
+            times.set_radar_state(input.times.radar);
+            times.set_lateral_plan(input.times.lateral);
+            times.set_selfdrive_state(input.times.selfdrive);
+            times.set_onroad_events(input.times.events);
+            times.set_evaluation((input.now * 1e9).round() as u64);
+            if let Some(t) = controls.ev4_path.last {
+                times.set_clamp((t * 1e9).round() as u64);
+            }
+        }
         cs.set_desired_curvature(controls.desired as f32);
         cs.set_desired_curvature_target(controls.target as f32);
         cs.set_long_control_state(state(controls.longitudinal.state));

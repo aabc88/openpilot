@@ -34,6 +34,7 @@ pub(super) fn publish(
     output.set_car_control_mono_time(subscribers.topic("carControl")?.log_mono_time);
     output.set_model_mono_time(subscribers.topic("modelV2")?.log_mono_time);
     output.set_radar_state_mono_time(subscribers.topic("radarState")?.log_mono_time);
+    output.set_previous_apply_mono_time(std::mem::take(&mut card.previous_apply_ns));
     output.set_actuators_output(
         card.last_actuators
             .get_root_as_reader::<car_control::actuators::Reader>()?,

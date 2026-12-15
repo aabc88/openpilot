@@ -2,6 +2,7 @@ pub mod centering;
 pub mod config;
 pub mod controller;
 mod ev4_path;
+mod high_speed_curve;
 mod feedback;
 pub mod fingerprints;
 mod hud;

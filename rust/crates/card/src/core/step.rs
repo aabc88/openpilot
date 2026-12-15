@@ -263,6 +263,7 @@ impl Card {
                 let output = result?;
                 vehicle.emit_diagnostics(io)?;
                 self.last_actuators = output.actuators;
+                self.previous_apply_ns = now_ns;
                 let applied = io.monotonic_ns();
                 let state = message.get_root_as_reader::<car_state::Reader>()?;
                 let bytes = can_wire::sendcan(

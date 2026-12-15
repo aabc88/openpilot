@@ -25,7 +25,7 @@ pub const LANELESS_SMOOTH_S: f64 = drive::LANELESS_CURVATURE_SMOOTH_TAU;
 
 // Mirror resolve_vehicle_model_steer_ratio, including the manual override.
 // Only the vehicle model changes. The independent vehicle limits still apply.
-fn speed_ratio(base: f64, rate: f64, speed: f64) -> f64 {
+pub fn speed_ratio(base: f64, rate: f64, speed: f64) -> f64 {
     if !speed.is_finite() || !(50.0..=150.0).contains(&rate) || rate == 100.0 {
         return base;
     }
@@ -322,6 +322,7 @@ impl Controls {
             0.
         };
         // (aim, smoothing time constant applied to it)
+        let mut curve_eligible = false;
         let (aim, filter) = if !lateral || !finite_target {
             (self.curvature, None)
         } else if lane_ready && (meb || requested) {
@@ -407,6 +408,7 @@ impl Controls {
             let growing = self.desired * target > 0. && self.desired.abs() < target.abs();
             let clear =
                 ev4_path && boundary == 0. && correction == 0. && boost == 0. && pocket == 0.;
+            curve_eligible = clear;
             let damping = self.ev4_path.narrow.observe(input, clear, growing);
             let tau =
                 drive::laneless_curvature_smooth_tau(cs.speed, target, self.desired)? + damping;
@@ -422,22 +424,27 @@ impl Controls {
             self.lane_change_boost = crate::lane_change_boost::LaneChangeBoost::default();
             self.pocket_hold = crate::pocket_hold::PocketHold::default();
         }
-        let (desired, curvature_limited) =
-            if self.config.fingerprint == "KIA_EV4" && self.config.angle {
-                drive::clip_curvature_with_limits(
-                    cs.speed,
-                    self.desired,
-                    new,
-                    live.roll,
-                    crate::ev4_path::limits(params)?,
-                )?
-            } else {
-                drive::clip_curvature(cs.speed, self.desired, new, live.roll)?
-            };
+        let ev4_limits = if self.config.fingerprint == "KIA_EV4" && self.config.angle {
+            Some(crate::ev4_path::limits(params)?)
+        } else {
+            None
+        };
+        let (desired, curvature_limited) = if let Some(limits) = ev4_limits {
+            drive::clip_curvature_with_limits(cs.speed, self.desired, new, live.roll, limits)?
+        } else {
+            drive::clip_curvature(cs.speed, self.desired, new, live.roll)?
+        };
         self.desired = desired;
-        let lead = if ev4_path {
-            self.ev4_path
-                .lead(input, desired, params.float("LatEntryLead")? * 0.01)
+        let lead = if let Some(limits) = ev4_limits.filter(|_| ev4_path) {
+            let seconds = params.float("LatEntryLead")? * 0.01;
+            let lead = self.ev4_path.lead(input, desired, seconds);
+            lead + self.ev4_path.high.update(
+                input,
+                curve_eligible && seconds > 0. && !curvature_limited,
+                desired,
+                lead,
+                limits,
+            )?
         } else {
             0.
         };

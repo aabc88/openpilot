@@ -72,6 +72,7 @@ pub struct Model {
     pub acceleration_y: Vec<f64>,
     /// Ego lane lines (laneLines[1] left, [2] right) and the plan, for
     /// laneless centring.
+    pub confident_lanes: bool,
     pub lane_x: Vec<f64>,
     pub left_y: Vec<f64>,
     pub right_y: Vec<f64>,
@@ -145,8 +146,22 @@ pub struct Pose {
     pub angular: [f64; 3],
 }
 #[derive(Default)]
+pub struct InputTimes {
+    pub car: u64,
+    pub live: u64,
+    pub nav: u64,
+    pub radar: u64,
+    pub lateral: u64,
+    pub selfdrive: u64,
+    pub events: u64,
+}
+
+#[derive(Default)]
 pub struct Inputs {
+    pub times: InputTimes,
+    pub clamp_time: Option<f64>,
     pub now: f64,
+    pub curve_clear: bool,
     pub narrow_clear: bool,
     pub radar_current: bool,
     pub startup: openpilot_control_policy::lateral_readiness::State,

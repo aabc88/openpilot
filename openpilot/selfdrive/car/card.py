@@ -104,6 +104,7 @@ class Car:
     self.cruise_main_toggle = CruiseMainOpenpilotToggle(ButtonType.mainCruise)
 
     self.last_actuators_output = structs.CarControl.Actuators()
+    self.previous_apply_ns = 0
 
     self.params = Params()
 
@@ -403,7 +404,9 @@ class Car:
     co_send.carOutput.carControlMonoTime = self.sm.logMonoTime['carControl']
     co_send.carOutput.modelMonoTime = self.sm.logMonoTime['modelV2']
     co_send.carOutput.radarStateMonoTime = self.sm.logMonoTime['radarState']
+    co_send.carOutput.previousApplyMonoTime = self.previous_apply_ns
     self.pm.send('carOutput', co_send)
+    self.previous_apply_ns = 0
 
     now_ns = time.monotonic_ns()
     sources = self.xiaoge_blindspot_sources
@@ -492,6 +495,7 @@ class Car:
       if self.remote_blinker is not None:
         self.remote_blinker_update(time.monotonic())
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, model_v2, radar_state)
+      self.previous_apply_ns = now_nanos
       self.apply_timing.mark('apply_ci')
       if self.aprk_diag.busy:
         can_sends = [m for m in can_sends if m[0] not in APRK_DIAG_RESERVED]

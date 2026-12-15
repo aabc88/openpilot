@@ -384,6 +384,7 @@ class Controls:
         cloudlog.error(f"actuators.{p} not finite {actuators.to_dict()}")
         setattr(actuators, p, 0.0)
 
+    self.path_evaluation_ns = round(now * 1e9)
     return CC, lac_log
 
   def lat_hud_state(self, lat_active, lac_log):
@@ -562,6 +563,13 @@ class Controls:
     cs.curvature = self.curvature
     cs.longitudinalPlanMonoTime = self.sm.logMonoTime['longitudinalPlan']
     cs.lateralPlanMonoTime = self.sm.logMonoTime['modelV2']
+    if self.CP.carFingerprint == "KIA_EV4":
+      inputs = cs.init('ev4Inputs')
+      for name in ('carState', 'liveParameters', 'carrotMan', 'radarState', 'lateralPlan', 'selfdriveState', 'onroadEvents'):
+        setattr(inputs, name, self.sm.logMonoTime[name])
+      inputs.evaluation = self.path_evaluation_ns
+      if CC.latActive:
+        inputs.clamp = round((self.clamp_steer_corrector._prev_time or 0.) * 1e9)
     cs.desiredCurvature = self.desired_curvature
     cs.desiredCurvatureTarget = self.desired_curvature_target
     cs.longControlState = self.LoC.long_control_state

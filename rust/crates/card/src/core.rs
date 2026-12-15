@@ -250,6 +250,7 @@ pub struct Card {
     /// Last `CanParserResult` written (canError text2).
     can_parser_result: String,
     pub last_actuators: Message,
+    previous_apply_ns: u64,
     previous_state: Message,
     previous_enabled: bool,
     has_controller: bool,
@@ -293,6 +294,7 @@ impl Card {
             can_timeouts: 0,
             can_parser_result: String::new(),
             last_actuators,
+            previous_apply_ns: 0,
             previous_state,
             previous_enabled: false,
             has_controller,

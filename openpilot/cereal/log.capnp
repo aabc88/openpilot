@@ -880,6 +880,21 @@ struct ControlsState @0x97ff69c53601abf1 {
   # model's action plus corrections, before the 0.1 s filter). lagd measures
   # the lateral delay from this, so the delay includes that filter.
   desiredCurvatureTarget @69 :Float32;
+
+  # Selected input publications, not publication times of computed outputs.
+  # lateralPlanMonoTime above historically refers to modelV2.
+  ev4Inputs @70 :Ev4Inputs;
+  struct Ev4Inputs {
+    carState @0 :UInt64;
+    liveParameters @1 :UInt64;
+    carrotMan @2 :UInt64;
+    radarState @3 :UInt64;
+    lateralPlan @4 :UInt64;
+    selfdriveState @5 :UInt64;
+    onroadEvents @6 :UInt64;
+    evaluation @7 :UInt64; # monotonic ns at path evaluation
+    clamp @8 :UInt64; # monotonic ns at slew limiting, zero when inactive
+  }
   forceDecel @51 :Bool;
 
   activeLaneLine @67 : Bool;
