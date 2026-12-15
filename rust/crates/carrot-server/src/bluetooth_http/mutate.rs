@@ -23,20 +23,30 @@ impl Service {
         }
         let _mutation = self.mutation.lock().await;
         super::http::guard(request, self)?;
-        let mut client = self.client.lock().await;
+        if self.support.image_required
+            && matches!(
+                operation,
+                "radio" | "scan" | "pair" | "connect" | "obd-select" | "b1-register"
+            )
+        {
+            return Err(Failure::Http(
+                hyper::StatusCode::CONFLICT,
+                "콤마 4 블루투스 지원 OS가 필요합니다.".into(),
+            ));
+        }
         match operation {
             "b1-register" => {
                 let mac = address(&body)?;
-                let snapshot = client.snapshot().await?;
+                let snapshot = self.snapshot().await?;
                 if !snapshot.devices.iter().any(|device| {
                     device.address.as_deref() == Some(mac.as_str())
                         && crate::b1::compatible(Some(&device.name), &device.uuids)
                 }) {
-                    return Err(bad("Scan for a Carrot-B1 service first"));
+                    return Err(bad("Scan for a ssikssik B1 service first"));
                 }
-                let _ = std::fs::remove_file(crate::b1::ENROLLMENT);
+                self.remove_enrollment()?;
                 openpilot_bluetooth::atomic_json(
-                    std::path::Path::new(crate::b1::SETUP),
+                    &self.config.with_file_name("b1-discovery.json"),
                     &serde_json::json!({"selected": mac.as_str()}),
                 )?;
                 if let Some(b1) = &self.b1 {
@@ -47,34 +57,52 @@ impl Service {
             }
             "b1-forget" => {
                 openpilot_bluetooth::atomic_json(
-                    std::path::Path::new(crate::b1::SETUP),
+                    &self.config.with_file_name("b1-discovery.json"),
                     &serde_json::json!({"disabled": true}),
                 )?;
-                let _ = std::fs::remove_file(crate::b1::ENROLLMENT);
+                self.remove_enrollment()?;
             }
+            "obd-select" => {
+                let mac = address(&body)?;
+                // BLE dongles need not be paired, but must appear in a current scan.
+                if !self
+                    .snapshot()
+                    .await?
+                    .devices
+                    .iter()
+                    .any(|device| device.address.as_deref() == Some(mac.as_str()))
+                {
+                    return Err(bad("Scan for the OBD dongle first"));
+                }
+                self.set_obd(Some(&mac))?;
+            }
+            "obd-forget" => self.set_obd(None)?,
             "scan" => {
+                let mut client = self.client.lock().await;
                 self.cache(Some(client.snapshot_reader().await?))?;
                 client.scan().await?;
             }
             "pair" => {
                 let mac = address(&body)?;
+                let mut client = self.client.lock().await;
                 self.cache(Some(client.snapshot_reader().await?))?;
                 client.start_pair(&mac).await?;
             }
-            "cancel" => client.cancel_pair().await?,
+            "cancel" => self.client.lock().await.cancel_pair().await?,
             "answer" => {
                 let id = if let Value::Text(_) = body.get("id") {
                     body.get("id").string().unwrap_or_default()
                 } else {
                     String::new()
                 };
-                client.respond(
+                self.client.lock().await.respond(
                     &id,
                     openpilot_logmessaged::JsonValue::parse(&body.get("value").encode()?)?,
                 )?;
             }
             "connect" | "disconnect" | "forget" => {
                 let mac = address(&body)?;
+                let mut client = self.client.lock().await;
                 self.cache(Some(client.snapshot_reader().await?))?;
                 let action = match operation {
                     "connect" => Action::Connect,
@@ -86,9 +114,7 @@ impl Service {
                     self.cancel_pending(&mac)?;
                 }
                 if operation == "forget" {
-                    let mut settings = self.settings();
-                    settings.devices.shift_remove(&mac);
-                    openpilot_bluetooth::atomic_json(&self.config, &settings)?;
+                    self.forget_device(&mac)?;
                 }
             }
             "config" | "device-config" => {
@@ -107,8 +133,7 @@ impl Service {
                     set(&mut devices.1, mac.as_str(), body.get("device").clone())?;
                 }
                 let settings = Config::parse(&proposed.encode()?)?;
-                self.cache(Some(client.snapshot_reader().await?))?;
-                let snapshot = client.snapshot().await?;
+                let snapshot = self.snapshot().await?;
                 if settings.devices.keys().any(|mac| {
                     !snapshot.devices.iter().any(|device| {
                         device.paired && device.address.as_deref() == Some(mac.as_str())
@@ -146,6 +171,7 @@ impl Service {
                 let Value::Bool(enabled) = body.get("enabled") else {
                     return Err(bad("enabled must be boolean"));
                 };
+                let mut client = self.client.lock().await;
                 self.cache(None)?;
                 client.close().await?;
                 drop(client);

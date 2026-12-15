@@ -4,7 +4,6 @@ use crate::{
     http_response::{json_response, text},
     Error,
 };
-use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use hyper::{header, Method, Request, Response, StatusCode};
 use std::sync::Arc;
@@ -45,10 +44,10 @@ pub(super) fn guard<T>(request: &Request<T>, service: &Service) -> Result<(), Fa
             "application/json required".into(),
         ));
     }
-    if !service.runtime()?.get("stationary").truth() {
+    if !service.runtime()?.get("alive").truth() {
         return Err(Failure::Http(
             StatusCode::CONFLICT,
-            "setup requires fresh stationary and disengaged state".into(),
+            "Bluetooth input service unavailable".into(),
         ));
     }
     Ok(())
@@ -61,13 +60,9 @@ fn too_large(size: usize) -> Failure {
     )
 }
 
-async fn read_once(mut body: RequestBody) -> Result<Vec<u8>, Failure> {
+async fn read_body(mut body: RequestBody) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
-    while let Some(frame) = if bytes.is_empty() {
-        body.frame().await
-    } else {
-        body.frame().now_or_never().flatten()
-    } {
+    while let Some(frame) = body.frame().await {
         let frame = frame.map_err(Error::Request)?;
         if let Ok(data) = frame.into_data() {
             let count = data.len().min(32769 - bytes.len());
@@ -188,7 +183,7 @@ pub async fn handle(request: Request<RequestBody>, service: Arc<Service>) -> Res
             }
         }
         let (parts, body) = request.into_parts();
-        let bytes = match read_once(body).await {
+        let bytes = match read_body(body).await {
             Ok(bytes) => bytes,
             Err(error) => return failure(error, head, false),
         };
