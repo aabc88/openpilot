@@ -49,6 +49,31 @@ fn heading(mode: &str) -> (bool, bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Render {
+    Wait,
+    Blank,
+    Draw,
+}
+
+fn render_action(
+    now: f64,
+    next_render: f64,
+    retry_at: f64,
+    was_ready: bool,
+    ready: bool,
+) -> Render {
+    // As in mapsd.py, loss and recovery both bypass the frame interval.
+    // A recovered GPS fix or instruction must not bypass tile retry backoff.
+    if now < next_render && was_ready == ready {
+        Render::Wait
+    } else if ready && now >= retry_at {
+        Render::Draw
+    } else {
+        Render::Blank
+    }
+}
+
 enum Source {
     Mapbox(Mapbox),
     Archive(Archive),
@@ -455,11 +480,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         panel.aim(panel_style.zip(fix.as_ref().map(|f| (f.longitude, f.latitude))));
         let ready = wanted && tracker.is_some() && fix.is_some() && instruction;
-        if now < next_render && (ready || !was_ready) {
-            was_ready = ready;
+        let action = render_action(now, next_render, retry_at, was_ready, ready);
+        was_ready = ready;
+        if action == Render::Wait {
             continue;
         }
-        was_ready = ready;
         let started = monotonic();
         let cpu_started = cpu_time();
         let mut map = Map {
@@ -479,7 +504,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             "tiles"
         };
-        if ready && now >= retry_at {
+        if action == Render::Draw {
             let fix = fix.expect("ready");
             let advance = fix.speed * (now - fix.time).max(0.);
             let tracker = tracker.as_mut().expect("ready");
@@ -578,6 +603,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loss_blanks_immediately_and_recovery_does_not_wait_for_the_next_blank() {
+        use Render::*;
+        assert_eq!(render_action(10., 10.1, 0., true, false), Blank);
+        // Blank frames are normally held for at least a second.
+        assert_eq!(render_action(10.1, 11., 0., false, false), Wait);
+        assert_eq!(render_action(10.2, 11., 0., false, true), Draw);
+        assert_eq!(render_action(10.3, 10.4, 0., true, true), Wait);
+        assert_eq!(render_action(10.4, 10.4, 0., true, true), Draw);
+        assert_eq!(render_action(11., 11., 0., false, false), Blank);
+    }
+
+    #[test]
+    fn recovery_preserves_the_tile_retry_deadline() {
+        use Render::*;
+        assert_eq!(render_action(10., 11., 12., false, true), Blank);
+        assert_eq!(render_action(11., 11., 12., true, true), Blank);
+        assert_eq!(render_action(12., 12., 12., true, true), Draw);
+        assert_eq!(render_action(12., 13., 12., false, true), Draw);
+    }
 
     #[test]
     fn missing_heading_uses_the_same_route_alignment_as_python() {
