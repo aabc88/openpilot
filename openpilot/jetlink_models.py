@@ -29,7 +29,7 @@ MODEL_GROUPS: dict[str, dict[str, tuple[str, int, str | None]]] = {
     "d2523a08c8228028358d260368f28c69afbf2b9210a32df4e9afcacb9b528737": ("Fairy Tale 2 (PR)", 749774001, "2e54b310-8aec-4921-940d-050e97d73506/24576"),
     "bc125a9af33033ded89ac1886e27dbbe296da285275b2eb8fc0b5edb35b56c41": ("Fairy Tale", 766137036, "e0623b24-06b0-46e7-9f2b-79d38cfea203/32768"),
     "4372a461bf5f28e4b85d9e9c9606f7c4d20430e195e4bba87b3db7d76c1f776d": ("Impala", 766137036, "c5a2b4de-7dd6-407d-bb01-051c67e1716e/24576"),
-    "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432": ("Springbock", 766137036, "96459b27-133d-440c-9c50-3eb0f95bcb58/32768"),
+    "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432": ("Springbok", 766137036, "96459b27-133d-440c-9c50-3eb0f95bcb58/32768"),
     "4eca9a8288968bf0a7d2e0d783b2d4cf02438ed189b06d25380872f06ec7c772": ("Warthog", 766224136, "f835f455-7196-4230-b07e-b2108db6ffb5/24576"),
     ETCW: ("ETCW Driving", 768748828, ETCW_URL),
     BEHAVIOR: ("Behavior Conditioning", 767337190, "2830994e-d7c2-4b46-83df-48d01d2efcd3/24576"),
