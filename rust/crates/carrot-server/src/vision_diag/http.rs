@@ -11,14 +11,27 @@ use crate::{
 use hyper::{header, Method, Request, Response, StatusCode};
 use std::sync::Arc;
 
-pub fn matches(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/vision_diag/server_snapshot"
-            | "/api/vision_diag/upload"
-            | "/api/vision_diag/upload_discord"
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Snapshot,
+    Upload,
 }
+
+fn route(raw_path: &str) -> Option<Route> {
+    let path = percent_encoding::percent_decode_str(raw_path)
+        .decode_utf8()
+        .ok()?;
+    match path.as_ref() {
+        "/api/vision_diag/server_snapshot" => Some(Route::Snapshot),
+        "/api/vision_diag/upload" | "/api/vision_diag/upload_discord" => Some(Route::Upload),
+        _ => None,
+    }
+}
+
+pub fn matches(raw_path: &str) -> bool {
+    route(raw_path).is_some()
+}
+
 fn json(status: StatusCode, value: Value, head: bool) -> Response<Body> {
     json_response(status, value, head, "")
         .unwrap_or_else(|error| error_response(error.to_string(), head))
@@ -32,7 +45,10 @@ fn reject(status: StatusCode, message: &str) -> Response<Body> {
 }
 pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Response<Body> {
     let head = request.method() == Method::HEAD;
-    let snapshot_route = request.uri().path() == "/api/vision_diag/server_snapshot";
+    let Some(route) = route(request.uri().path()) else {
+        return text(StatusCode::NOT_FOUND, "404: Not Found", head);
+    };
+    let snapshot_route = route == Route::Snapshot;
     if !(if snapshot_route {
         request.method() == Method::GET || head
     } else {
@@ -116,5 +132,28 @@ pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Res
             false,
         ),
         Err(error) => error_response(error.to_string(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_paths_are_decoded_once_and_only_named_uploads_can_send() {
+        for name in ["server_snapshot", "%73erver_snapshot", "server%5fsnapshot"] {
+            let path = format!("/api/vision_diag/{name}");
+            assert!(matches(&path));
+            assert_eq!(route(&path), Some(Route::Snapshot));
+        }
+        for name in ["upload", "%75pload", "upload_discord", "upload%5Fdiscord"] {
+            assert_eq!(
+                route(&format!("/api/vision_diag/{name}")),
+                Some(Route::Upload)
+            );
+        }
+        for name in ["", "unknown", "%2575pload", "upload%2f", "%ff"] {
+            assert!(!matches(&format!("/api/vision_diag/{name}")));
+        }
     }
 }

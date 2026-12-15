@@ -21,7 +21,7 @@ pub(crate) async fn dispatch(
     ) {
         return Ok(app.obd.handle(request, &path).await);
     }
-    if crate::vision_diag::http::matches(&path) {
+    if crate::vision_diag::http::matches(request.uri().path()) {
         return Ok(crate::vision_diag::http::handle(request, app).await);
     }
     if path == "/stream" {
