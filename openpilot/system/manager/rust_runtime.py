@@ -63,12 +63,32 @@ PROFILES = {"1": {}, "pose": POSE, "estimators": ESTIMATORS, "sensors": SENSORS}
 UBLOX_DECODER_SHA256 = "5a01f62607b3b86db1805045f9cfbbc82e0301ea3057c06bb77bf9091898f24c"
 # Release pins for the path-normalized Git builds. Do not accept a newly
 # compiled decoder against another version of the vehicle messages.
+C4_TIMING_SCHEMA = "82edae91d916e780c8521719fd6216a1e7a7a5f10cc8dc672d05270fdeeb7c92"
 PULL_RELEASES = {
+  C4_TIMING_SCHEMA: (
+    "f0a9587252b4f140e12a6c6bf906bf02c4e1555a4694f5e19e2e940b9c0a5b1b",
+    "834c8f7a8b45c51332a53ec30144f1cca050adf98b68a0585b50f9798da5042d",
+    "2796563404c5d7c16feb4b034a8cab10c8518306f7be1cff250994fa23e01396",
+  ),
   "03d56a8a2c20b3366da1421d17ed34082fd2339a0112fdac4a1fd7ebc339571d": (
     "139ba8447c73943ac6b3d625b04c6ac033a86b34a9093461b421ed75da35c9c3",
     "3c71f38f598c80e02e438ed764e1a179f549b48278642a2429602b8499e63e73",
     "7a1b8c2051f6870cf9d80e949e6bead0982951654e4b3baa2059e9bca2ff900c",
   ),
+}
+# Optional bundles use the same schema as their verified base, with independent receipts.
+PULL_ADDONS = {
+  C4_TIMING_SCHEMA: {
+    "obd": "fd5ff5d5b2e481945147e97731f6eb845ee3116b2ebd09207b0eb3554fd0dc00",
+    "ccnc": "d757ed6ca4c231b242e8e52e4f59818ac7a5ee4190d06108a8cccf08ada4292a",
+    "xiaoge": "0e51d54ebdd953b7c0dc054d4970028a9aef9b9b234e2d2beaa4f1fb79a968cf",
+    "receiver": "7b5cde661812b8aff599ad6c8663a71670e34922305516853be501085fd4949e",
+    "buttons": "0291359c16c65bfc351507a538d8cb6a0b37a881469ecde58fb1355293aae476",
+    "ipc": "7ae63480abeb363e9c330a9e4b92b5a42c57b9e3259f6e490be3fe950cd016f0",
+    "recording": "5e04424a36d569b1f17881668e2e480fcb0120e5dcdf0b051846b5c2f098a18c",
+    "webrtc": "7a0a7a2a6b5288e7cfed042df16c9ba828fa4caefcf9dbac70cd6470d3081426",
+    "webcam": "233bbbe74dccf9b9ce10d463bfce06a152f12d19c580222618afd265faf61d7b",
+  },
 }
 UBLOX_SCHEMA_HASHES = frozenset({
   *PULL_RELEASES,
@@ -169,12 +189,14 @@ def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
     if stage is None or stage[1] != schema:
       return commands
     commands.update(stage[0])
+  addon_pins = PULL_ADDONS.get(schema, {})
   for folder, (group, pin, assets) in PERIPHERALS.items():
-    bundle = _verified_bundle(root, f"rust/bin/{folder}", group, pin, assets, OPENCV if assets else ())
+    bundle = _verified_bundle(root, f"rust/bin/{folder}", group, addon_pins.get(folder, pin), assets, OPENCV if assets else ())
     if bundle is not None and bundle[1] == schema:
       commands.update(bundle[0])
   for folder, addon in OFFLINE.items():
-    bundle = _verified_bundle(root, f"rust/bin/{folder}", addon.services, addon.pin, libraries=addon.libraries)
+    bundle = _verified_bundle(root, f"rust/bin/{folder}", addon.services, addon_pins.get(folder, addon.pin),
+                              libraries=addon.libraries)
     if bundle is not None and bundle[1] == schema:
       commands.update(bundle[0])
   return commands

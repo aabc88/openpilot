@@ -131,7 +131,11 @@ class TestRustDiagnostics(unittest.TestCase):
   def test_ublox_supports_current_and_previous_verified_schemas(self):
     root = Path(__file__).resolve().parents[4]
     schema = "\n".join(f"{hashlib.sha256((root / path).read_bytes()).hexdigest()}  {path}" for path in runtime.SCHEMAS)
-    self.assertIn(hashlib.sha256(schema.encode()).hexdigest(), runtime.UBLOX_SCHEMA_HASHES)
+    key = hashlib.sha256(schema.encode()).hexdigest()
+    self.assertIn(key, runtime.PULL_RELEASES)
+    self.assertEqual(set(runtime.PULL_ADDONS[key]), runtime.PERIPHERALS.keys() | runtime.OFFLINE.keys())
+    for digest in (*runtime.PULL_RELEASES[key], *runtime.PULL_ADDONS[key].values()):
+      self.assertRegex(digest, r"^[0-9a-f]{64}$")
     self.assertIn("b2e4114dd81aeab76db5c136b0944730abca831b0cd2828498dac6a5874875f3", runtime.UBLOX_SCHEMA_HASHES)
 
   def test_optional_ublox_decoder_is_pinned_and_preserves_legacy_profile(self):
@@ -275,6 +279,15 @@ class TestRustDiagnostics(unittest.TestCase):
                         UBLOX_SCHEMA_HASHES={hashlib.sha256(schema.encode()).hexdigest()},
                         SUPPORT_MANIFEST_SHA256=support_pin, GUIDANCE_MANIFEST_SHA256=guidance_pin):
       self.assertEqual(runtime.runtime_binaries(self.root), previous)
+      key = hashlib.sha256(schema.encode()).hexdigest()
+      pins = {folder: group[1] for folder, group in candidates.items()} | {folder: addon.pin for folder, addon in offline.items()}
+      with patch.object(runtime, "PULL_ADDONS", {key: pins}):
+        self.assertEqual(runtime.runtime_binaries(self.root), previous | added | extra)
+        for folder, name in (("obd", "obdd"), ("receiver", "ssikssik_navi")):
+          with patch.dict(pins, {folder: "0" * 64}):
+            self.assertEqual(runtime.runtime_binaries(self.root), {k: v for k, v in (previous | added | extra).items() if k != name})
+      with patch.object(runtime, "PULL_ADDONS", {"0" * 64: pins}):
+        self.assertEqual(runtime.runtime_binaries(self.root), previous)
       with patch.object(runtime, "PERIPHERALS", candidates):
         all_paths = previous | added
         self.assertEqual(len(all_paths), 22)
