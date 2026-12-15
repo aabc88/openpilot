@@ -16,6 +16,7 @@ pub mod read_state;
 mod report;
 mod report_http;
 mod selectors;
+pub(crate) mod share;
 mod upload_health;
 mod upload_health_http;
 mod upload_http;
