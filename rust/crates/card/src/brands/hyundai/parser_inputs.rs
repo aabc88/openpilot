@@ -42,8 +42,6 @@ impl Inputs {
                     "CANFD_HDA_INFO_364",
                     "CANFD_NAVI_POSITION_363",
                     "CANFD_NAVI_SEGMENT_099",
-                    "CANFD_NAVI_PROSHORT_094",
-                    "CANFD_NAVI_STUB_09A",
                     "CANFD_NAVI_TBT_2A3",
                     "CANFD_NAVI_PROFILE_093",
                     "CANFD_NAVI_PROSHORT_094",
@@ -361,6 +359,21 @@ mod tests {
             kick_alt_stalk: false,
             kick_no_stock: false,
             classic_cgw: false,
+        }
+    }
+
+    #[test]
+    fn current_ev4_and_pv5_dbc_register_navigation_once() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        for candidate in ["KIA_EV4", "KIA_PV5"] {
+            let inputs = Inputs::new(&path, &canfd(candidate), 0).unwrap();
+            for address in [0x93, 0x94, 0x98, 0x99, 0x9a, 0x363, 0x364] {
+                assert!(
+                    inputs.pt.states.contains_key(&address),
+                    "{candidate} {address:#x}"
+                );
+            }
         }
     }
 
