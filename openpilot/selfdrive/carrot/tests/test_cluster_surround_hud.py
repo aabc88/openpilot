@@ -20,6 +20,50 @@ from cluster_renderer import ClusterUiRenderer
 from cluster_route_replay import RouteLogParser, blend_frames, frame_to_state
 
 
+def test_turn_edges_follow_flashes_and_clear_when_switching_sides():
+  pulse = hud.TurnEdgePulse()
+  off = (False, False)
+  assert pulse.update(0., off) == (0., 0.)
+  assert pulse.update(.15, (True, False)) == pytest.approx((.5, 0.))
+  assert pulse.update(.30, (True, False)) == (1., 0.)
+  assert pulse.update(.47, off) == pytest.approx((.5, 0.))
+  assert pulse.update(.62, (False, True)) == pytest.approx((0., .5))
+  assert pulse.update(.98, off) == (0., 0.)
+  assert pulse.update(1.28, (True, True)) == pytest.approx((1., 1.))
+  assert pulse.update(2., off) == (0., 0.)
+  pulse.update(2.30, (False, True))
+  pulse.reset()
+  assert pulse.update(2.31, off) == (0., 0.)
+
+
+def test_turn_edge_gradients_are_mirrored_and_fade_before_the_road(monkeypatch):
+  monkeypatch.setattr(hud.rl, "Rectangle", lambda *args: args)
+  build = hud._edge_gradients.__wrapped__
+  left, right = build(False), build(True)
+  assert left[0][0][0] == 0
+  assert left[0][1] > left[0][4] > 0
+  for (rect, tl, bl, br, tr), opposite in zip(left, right, strict=True):
+    x, y, w, h = rect
+    assert opposite == ((hud.DESIGN_WIDTH - x - w, y, w, h), tr, br, bl, tl)
+    assert x + w < hud.DESIGN_WIDTH / 4
+    if x + w == max(q[0][0] + q[0][2] for q in left):
+      assert br == tr == 0
+
+
+@pytest.mark.parametrize("lamps, expected", [
+  ((True, False, False), (True, False)), ((False, False, True), (False, False)),
+  ((True, True, False), (True, True)), (None, (False, True)),
+])
+def test_turn_edges_use_k8_lamp_phases_with_signal_fallback(readouts, monkeypatch, lamps, expected):
+  calls = []
+  monkeypatch.setattr(hud.TurnEdgePulse, "update", lambda self, now, lights: calls.append(lights) or (0., 0.))
+  state = replace(standby_state(), onroad=True, gear_text="D", car_fingerprint="KIA_K8_HEV_PE", rear_lamps=lamps)
+  readouts(state, drive_time=1., signals=(False, True))
+  readouts(state, drive_time=None, signals=(False, True))
+  assert calls == [expected]
+  hud.rl.draw_rectangle_gradient_ex.assert_not_called()
+
+
 def test_assistance_tracks_valid_controls_in_timestamp_order():
   parser = RouteLogParser(recompute_cutins=False)
   cs = SimpleNamespace(canValid=True)
@@ -47,8 +91,9 @@ def test_assistance_tracks_valid_controls_in_timestamp_order():
 def readouts(monkeypatch):
   monkeypatch.setattr(hud, "rl", MagicMock())
 
-  def render(state, theme=DARK_CLUSTER_THEME, metric=True):
+  def render(state, theme=DARK_CLUSTER_THEME, metric=True, drive_time=None, signals=(False, False)):
     renderer = ClusterUiRenderer(language="ko", screen_mode=8, is_metric=metric)
+    renderer._surround_cue_frame_time = drive_time
     labels = {}
     bars = []
     renderer._draw_text = lambda text, x, y, *_args, **_kwargs: labels.update({text: (x, y)})
@@ -56,7 +101,7 @@ def readouts(monkeypatch):
     renderer._rounded_rect = lambda _x, _y, w, h, _r, fill: bars.append(fill) if (w, h) == (29, 12) else None
     renderer._draw_clean_slowdown_badge = MagicMock(return_value=260.)
     renderer._draw_clean_safety_chip = MagicMock()
-    hud.draw_surround_hud(renderer, state, theme, (False, False))
+    hud.draw_surround_hud(renderer, state, theme, signals)
     renderer._draw_clean_safety_chip.assert_called_once_with(state, theme, 260.)
     return labels, bars
   return render

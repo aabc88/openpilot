@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import replace
+from functools import lru_cache
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import pyray as rl
 
 from cluster_config import (
-    AMBER, DESIGN_HEIGHT, DESIGN_WIDTH, MAX_SPEED_KPH, RED, TURN_SIGNAL_BLINK_ON_SECONDS, TURN_SIGNAL_BLINK_PERIOD_SECONDS,
-    WHITE, ClusterTheme,
+    AMBER, DESIGN_HEIGHT, DESIGN_WIDTH, MAX_SPEED_KPH, RED, WHITE, ClusterTheme,
 )
 from cluster_display import CLUSTER_LANGUAGE_KO, display_speed, format_navi_distance, format_radar_distance, speed_unit
 from cluster_models import ClusterUiState
@@ -18,7 +18,6 @@ from cluster_scene import (
     model_path_lateral_at_forward, render_relative_forward_m_from_scene, strip_from_centerline,
 )
 from cluster_stock_guidance import StockLanes, StockTurn, turn_label
-from cluster_utils import blend_color, smoothstep
 from cluster_vehicle_models import ego_model_name
 
 if TYPE_CHECKING:
@@ -27,27 +26,72 @@ if TYPE_CHECKING:
 
 _LEFT = 60.0
 _RIGHT = DESIGN_WIDTH - 64.0
-_RAW_TURN_CUE_SWEEP_SECONDS = 0.35
 SURROUND_LIGHT_MUTED_TEXT = (55, 60, 64)
 
 
-def _draw_turn_cue(direction: int, progress: float, dark: bool) -> None:
-    center_x = DESIGN_WIDTH / 2.0 + direction * 200.0
-    center_y = 350.0
-    muted, highlighted = ((156, 108, 55), (246, 194, 122)) if dark else ((125, 85, 48), (82, 41, 12))
-    for index in range(3):
-        # Emphasize the chevrons from the center of the display outward.
-        weight = smoothstep(1.0 - abs(index - progress * 2.0))
-        color = rl.Color(*blend_color(muted, highlighted, weight), 255)
-        x = center_x + direction * (index - 1) * 19.0
-        top = rl.Vector2(x - direction * 5.5, center_y - 9.0)
-        point = rl.Vector2(x + direction * 5.5, center_y)
-        bottom = rl.Vector2(top.x, center_y + 9.0)
-        width = 3.6 + 1.7 * weight
-        rl.draw_line_ex(top, point, width, color)
-        rl.draw_line_ex(point, bottom, width, color)
-        for joint in (top, point, bottom):
-            rl.draw_circle_v(joint, width * 0.5, color)
+class TurnEdgePulse:
+    """Ease the actual flashes independently of the vehicle lamp animation."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._last: float | None = None
+        self._levels = [0., 0.]
+
+    def update(self, now: float, lights: tuple[bool, bool]) -> tuple[float, float]:
+        if self._last is not None and not 0 <= now - self._last <= .4:
+            self.reset()
+        dt = now - self._last if self._last is not None else 0.
+        self._last = now
+        for i, lit in enumerate(lights):
+            if lit:
+                self._levels[i] = min(1., self._levels[i] + dt / .30)
+            elif lights[1 - i]:
+                self._levels[i] = 0.  # Don't suggest hazards when changing sides.
+            else:
+                self._levels[i] = max(0., self._levels[i] - dt / .34)
+        left, right = self._levels
+        return .5 - .5 * math.cos(math.pi * left), .5 - .5 * math.cos(math.pi * right)
+
+
+@lru_cache(maxsize=2)
+def _edge_gradients(right: bool) -> tuple:
+    # Opacity falls inward from the panel edge. Mirror both the vertices and
+    # their alpha values. Raylib's corner order is TL, BL, BR, TR.
+    vertical = ((0, 180), (16, 160), (34, 111), (54, 59), (82, 29), (120, 10), (192, 0))
+    reach = ((0, 1.), (90, .91), (250, .30), (370, 0.))
+    depth = ((0, 166), (10, 142), (23, 79), (38, 34), (62, 11), (102, 0))
+    quads = []
+
+    def add(x0, x1, y0, y1, tl, bl, br, tr):
+        if right:
+            x0, x1 = DESIGN_WIDTH - x1, DESIGN_WIDTH - x0
+            tl, bl, br, tr = tr, br, bl, tl
+        quads.append((rl.Rectangle(x0, y0, x1 - x0, y1 - y0), tl, bl, br, tr))
+
+    for (x0, a), (x1, b) in pairwise(vertical):
+        add(x0, x1, 0, DESIGN_HEIGHT, a, a, b, b)
+    for (x0, a), (x1, b) in pairwise(reach):
+        for (y0, u), (y1, v) in pairwise(depth):
+            add(x0, x1, y0, y1, a * u, a * v, b * v, b * u)
+            add(x0, x1, DESIGN_HEIGHT - y1, DESIGN_HEIGHT - y0, a * v, a * u, b * u, b * v)
+    return tuple(quads)
+
+
+@lru_cache(maxsize=2)
+def _edge_colors(dark: bool) -> tuple:
+    rgb = (255, 208, 57) if dark else (255, 190, 0)
+    return tuple(rl.Color(*rgb, alpha) for alpha in range(256))
+
+
+def _draw_turn_edge(right: bool, level: float, dark: bool) -> None:
+    if level <= 0.:
+        return
+    colors = _edge_colors(dark)
+    for rect, tl, bl, br, tr in _edge_gradients(right):
+        rl.draw_rectangle_gradient_ex(rect, colors[round(tl * level)], colors[round(bl * level)],
+                                      colors[round(br * level)], colors[round(tr * level)])
 
 
 def _draw_side_shading(dark: bool, guidance: bool) -> None:
@@ -375,6 +419,15 @@ def draw_surround_hud(
     show_turn = state.stock_turn is not None and not state.external_nav_active
     lanes = state.stock_lanes if not state.external_nav_active and state.gear_text not in ("P", "R", "N") else None
     _draw_side_shading(dark, show_turn or lanes is not None)
+    # Draw behind the readouts so the text, limits and blind-spot warnings stay clear.
+    if renderer._surround_cue_frame_time is not None:
+        if state.rear_lamps is not None and ego_model_name(state.car_fingerprint) == "k8":
+            lights = state.rear_lamps[:2]
+        else:
+            lights = renderer._turn_signal_lights(state) if signal_lights is None else signal_lights
+        left, right = renderer._turn_edge_pulse.update(renderer._surround_cue_frame_time, lights)
+        _draw_turn_edge(False, left, dark)
+        _draw_turn_edge(True, right, dark)
 
     gear = (state.gear_text or "").strip().upper()[:2]
     if len(gear) == 1 and gear in "12345678":
@@ -431,25 +484,6 @@ def draw_surround_hud(
         else:
             label = "우측 사각지대" if korean else "Right blind spot"
         draw(label, _RIGHT, 429, 29, AMBER if dark else (119, 64, 0), anchor="right")
-
-    if state.rear_lamps is not None and ego_model_name(state.car_fingerprint) == "k8":
-        elapsed = renderer._k8_rear_lamp_animation.indicator_elapsed(time.monotonic())
-        sweep_seconds = _RAW_TURN_CUE_SWEEP_SECONDS
-    else:
-        lights = renderer._turn_signal_lights(state) if signal_lights is None else signal_lights
-        now = time.perf_counter()
-        hazard_start = renderer._hazard_signal_started_at
-        starts = (renderer._left_turn_signal_started_at, renderer._right_turn_signal_started_at)
-        if hazard_start is not None:
-            starts = (hazard_start, hazard_start)
-        elapsed = tuple(
-            (max(0.0, now - start) % TURN_SIGNAL_BLINK_PERIOD_SECONDS if start is not None else 0.0) if lit else None
-            for lit, start in zip(lights, starts, strict=True)
-        )
-        sweep_seconds = TURN_SIGNAL_BLINK_ON_SECONDS
-    for direction, age in zip((-1, 1), elapsed, strict=True):
-        if age is not None:
-            _draw_turn_cue(direction, min(1.0, age / sweep_seconds), theme.is_dark)
 
     # Keep existing slowdown and speed-camera cues in the lower left strip.
     rl.rl_push_matrix()

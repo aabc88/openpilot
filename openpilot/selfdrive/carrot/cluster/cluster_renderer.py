@@ -125,7 +125,7 @@ from cluster_surround_blindspot import SurroundBlindSpotCue
 from cluster_surround_fork import ForkRoad
 from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_system_monitor import SystemStats, SystemStatsSampler
-from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, LaneStrip, draw_surround_hud
+from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, LaneStrip, TurnEdgePulse, draw_surround_hud
 from cluster_surround_maneuver import ManeuverRoad
 from cluster_vehicle_models import K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
 from cluster_utils import batch_vertex_functions, blink_visible, clamp
@@ -1436,6 +1436,7 @@ class ClusterUiRenderer:
         self._k8_rear_lamp_levels: tuple[int, int, bool] = (0, 0, False)
         self._lane_strip: LaneStrip | None = None
         self._surround_blindspot_cue = SurroundBlindSpotCue()
+        self._turn_edge_pulse = TurnEdgePulse()
         self._surround_cue_frame_time: float | None = None
         self._lead_start_cue = LeadStartCue()
         self._lead_start_age: float | None = None
@@ -2006,6 +2007,7 @@ class ClusterUiRenderer:
         self._lead_start_age = self._lead_start_cue.update(state, now, enabled=surround_drive)
         if not surround_drive:
             self._surround_blindspot_cue.reset()
+            self._turn_edge_pulse.reset()
 
         if park_screen:
             self._ev6_draw_park_screen(state)
