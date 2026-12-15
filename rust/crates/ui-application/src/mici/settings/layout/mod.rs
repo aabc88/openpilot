@@ -52,34 +52,46 @@ impl Settings {
             "icons_mici/settings/horizontal_scroll_indicator.png",
             (96, 48),
         )?);
-        for (title, icon, size, target) in [
-            ("toggles", "icons_mici/settings.png", (64, 64), toggles),
+        let korean = crate::mici::korean(&context);
+        for (title, translated, icon, size, target) in [
+            (
+                "toggles",
+                "기능 설정",
+                "icons_mici/settings.png",
+                (64, 64),
+                toggles,
+            ),
             (
                 "network",
+                "네트워크",
                 "icons_mici/settings/network/wifi_strength_full.png",
                 (76, 56),
                 network,
             ),
             (
                 "device",
+                "기기",
                 "icons_mici/settings/device_icon.png",
                 (72, 58),
                 device,
             ),
             (
                 "firehose",
+                "파이어호스",
                 "icons_mici/settings/firehose.png",
                 (52, 62),
                 firehose,
             ),
             (
                 "eGPU",
+                "외장 GPU",
                 "icons_mici/settings/network/wifi_strength_full.png",
                 (76, 56),
                 egpu,
             ),
             (
                 "developer",
+                "개발자",
                 "icons_mici/settings/developer_icon.png",
                 (64, 60),
                 developer,
@@ -88,7 +100,12 @@ impl Settings {
             if title == "firehose" {
                 scroller.add(Box::new(Pair::new(context.clone(), canvas)?))?;
             }
-            let mut button = Button::new(canvas, title, Icon { path: icon, size }, target)?;
+            let mut button = Button::new(
+                canvas,
+                if korean { translated } else { title },
+                Icon { path: icon, size },
+                target,
+            )?;
             if title == "eGPU" {
                 let ctx = context.clone();
                 button.button.state.visible = Property::Dynamic(Box::new(move || {

@@ -5,7 +5,9 @@ impl Renderer {
     }
 
     pub fn font_for_text(&self, font: Font, text: &str) -> Font {
-        if font != Font::NormalRaw && use_display(self.fallback, self.display.is_some(), text) {
+        if !matches!(font, Font::NormalRaw | Font::SemiBoldRaw)
+            && use_display(self.fallback, self.display.is_some(), text)
+        {
             Font::Display
         } else {
             font
@@ -17,6 +19,11 @@ impl Renderer {
     pub(super) fn font_id(&self, font: Font) -> u32 {
         match font {
             Font::NormalRaw => self.normal,
+            Font::SemiBoldRaw => self
+                .fonts
+                .get("Inter-SemiBold")
+                .copied()
+                .unwrap_or(self.normal),
             Font::Normal => {
                 if self.fallback {
                     self.display.unwrap_or(self.normal)

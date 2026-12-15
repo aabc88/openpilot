@@ -213,6 +213,7 @@ impl Widget for VisionRenderer {
         Self::lane(draw, x + 22.0, y + 23.0, state.left_lane)?;
         Self::text(draw, "R", x + 44.0, y + 24.0, GRAY, 13.0, 110.0)?;
         Self::lane(draw, x + 60.0, y + 23.0, state.right_lane)?;
+        let korean = crate::mici::korean(&self.context);
         let (label, text, color) = if left || right {
             (
                 if left && right {
@@ -222,17 +223,17 @@ impl Widget for VisionRenderer {
                 } else {
                     "R"
                 },
-                "DETECTED",
+                if korean { "감지됨" } else { "DETECTED" },
                 AMBER,
             )
         } else if fresh && !state.clear_side.is_empty() {
             (
                 if state.clear_side == "left" { "L" } else { "R" },
-                "NO DETECTION",
+                if korean { "미감지" } else { "NO DETECTION" },
                 CYAN,
             )
         } else {
-            ("", "STANDBY", GRAY)
+            ("", if korean { "대기 중" } else { "STANDBY" }, GRAY)
         };
         Self::text(
             draw,

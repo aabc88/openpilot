@@ -21,14 +21,39 @@ pub struct Toggles {
     pub scroller: Scroller,
     indices: BTreeMap<&'static str, usize>,
 }
-const DEFINITIONS: &[(&str, &str, bool)] = &[
-    ("ExperimentalMode", "experimental mode", false),
-    ("IsMetric", "use metric units", false),
-    ("IsLdwEnabled", "lane departure warnings", false),
-    ("AlwaysOnDM", "always-on driver monitor", false),
-    ("RecordFront", "record & upload driver camera", true),
-    ("RecordAudio", "record & upload mic audio", true),
-    ("OpenpilotEnabledToggle", "enable openpilot", true),
+const DEFINITIONS: &[(&str, &str, &str, bool)] = &[
+    ("ExperimentalMode", "experimental mode", "실험 모드", false),
+    ("IsMetric", "use metric units", "미터법 사용", false),
+    (
+        "IsLdwEnabled",
+        "lane departure warnings",
+        "차선 이탈 경고",
+        false,
+    ),
+    (
+        "AlwaysOnDM",
+        "always-on driver monitor",
+        "상시 운전자 모니터링",
+        false,
+    ),
+    (
+        "RecordFront",
+        "record & upload driver camera",
+        "운전자 영상 녹화 및 업로드",
+        true,
+    ),
+    (
+        "RecordAudio",
+        "record & upload mic audio",
+        "마이크 녹음 및 업로드",
+        true,
+    ),
+    (
+        "OpenpilotEnabledToggle",
+        "enable ssikssik pilot",
+        "씩씩파일럿 사용",
+        true,
+    ),
 ];
 impl Toggles {
     pub fn create(context: Context, canvas: &mut Canvas) -> Result<WidgetHandle, Error> {
@@ -68,14 +93,24 @@ impl Toggles {
             "icons_mici/settings/horizontal_scroll_indicator.png",
             (96, 48),
         )?);
-        let mut personality = BigButton::new("driving personality", |path, size| {
-            paint::texture(canvas, path, size)
-        })?;
+        let korean = crate::mici::korean(&context);
+        let mut personality = BigButton::new(
+            if korean {
+                "주행 성향"
+            } else {
+                "driving personality"
+            },
+            |path, size| paint::texture(canvas, path, size),
+        )?;
         personality.set_multiple(
-            ["aggressive", "standard", "relaxed", "moreRelaxed"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            (if korean {
+                ["적극적", "표준", "여유롭게", "더 여유롭게"]
+            } else {
+                ["aggressive", "standard", "relaxed", "moreRelaxed"]
+            })
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         )?;
         personality.binding = Some(Binding {
             params: context.params.clone(),
@@ -85,8 +120,11 @@ impl Toggles {
         personality.refresh_param()?;
         scroller.add(Box::new(personality))?;
         let mut indices = BTreeMap::from([("LongitudinalPersonality", 0)]);
-        for (key, text, restart) in DEFINITIONS {
-            let mut button = BigButton::new(text, |path, size| paint::texture(canvas, path, size))?;
+        for (key, text, translated, restart) in DEFINITIONS {
+            let mut button =
+                BigButton::new(if korean { translated } else { text }, |path, size| {
+                    paint::texture(canvas, path, size)
+                })?;
             button.kind = Kind::Toggle(context.params.boolean(key)?);
             button.binding = Some(Binding {
                 params: context.params.clone(),
@@ -154,7 +192,7 @@ impl Toggles {
                 self.context.params.remove("ExperimentalMode")?;
             }
         }
-        for (key, _, _) in DEFINITIONS {
+        for (key, _, _, _) in DEFINITIONS {
             let value = self.context.params.boolean(key)?;
             self.button(key)?.set_checked(value);
         }

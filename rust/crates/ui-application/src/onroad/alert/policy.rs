@@ -68,8 +68,7 @@ pub enum Selection {
     Fallback(Alert),
 }
 impl Policy {
-    pub fn new(compact: bool, tr: impl Fn(&str) -> String) -> Self {
-        let translate = |s: &str| if compact { s.to_owned() } else { tr(s) };
+    pub fn new(compact: bool, translate: impl Fn(&str) -> String) -> Self {
         Self {
             compact,
             startup: Alert {
@@ -121,6 +120,29 @@ impl Policy {
             Selection::None
         } else {
             Selection::Current(input.current.clone())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_alerts_use_the_selected_catalog_without_changing_severity() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../openpilot/selfdrive/ui/translations");
+        for code in ["ko", "main_ko"] {
+            let catalog =
+                openpilot_ui_framework::multilang::Multilang::new(&root, Some(code)).unwrap();
+            assert_eq!(catalog.language(), "ko");
+            let policy = Policy::new(true, |s| catalog.tr(s).to_owned());
+            assert_eq!(policy.startup.text2, "시작 대기 중");
+            assert_eq!(policy.timeout.text1, "즉시 수동 조작하세요");
+            assert_eq!(policy.timeout.text2, "시스템 응답 없음");
+            assert_eq!(policy.reboot.text2, "장치 재시작");
+            assert_eq!((policy.timeout.size, policy.timeout.status), (3, 2));
+            assert_eq!(policy.reboot.size, 3);
         }
     }
 }

@@ -325,6 +325,7 @@ fn cluster(bound: &mut Binding, installation: &Installation) {
         "openpilot/selfdrive/assets/images/traffic_green.png",
         "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_org.png",
         "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_lane.png",
+        "openpilot/selfdrive/assets/icons_mici/settings/device/language.png",
         "openpilot/selfdrive/assets/icons_mici/settings/network/wifi_strength_full.png",
         "openpilot/selfdrive/ssikssik/cluster/assets/images/tpms_toy_car.png",
     ] {

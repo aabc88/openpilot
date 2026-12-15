@@ -17,7 +17,14 @@ pub(crate) struct Pair {
 }
 impl Pair {
     pub fn new(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
-        let mut button = BigButton::new("pair", |path, size| paint::texture(canvas, path, size))?;
+        let mut button = BigButton::new(
+            if crate::mici::korean(&context) {
+                "기기 연결"
+            } else {
+                "pair"
+            },
+            |path, size| paint::texture(canvas, path, size),
+        )?;
         button.value = "connect.comma.ai".into();
         button.font_size = Some(64.0);
         button.icon = Some(paint::texture(
@@ -42,16 +49,25 @@ impl Widget for Pair {
         self.button.set_rect(rect);
     }
     fn update(&mut self, _: &Frame<'_>, _: &mut dyn Draw) -> Result<(), Error> {
+        let korean = crate::mici::korean(&self.context);
         if self.context.prime.is_paired() {
-            self.button.text = "paired".into();
+            self.button.text = (if korean { "연결됨" } else { "paired" }).into();
             self.button.value = if self.context.prime.is_prime() {
-                "subscribed"
+                if korean {
+                    "구독 중"
+                } else {
+                    "subscribed"
+                }
             } else {
-                "upgrade to prime"
+                if korean {
+                    "프라임 가입"
+                } else {
+                    "upgrade to prime"
+                }
             }
             .into();
         } else {
-            self.button.text = "pair".into();
+            self.button.text = (if korean { "기기 연결" } else { "pair" }).into();
             self.button.value = "connect.comma.ai".into();
         }
         Ok(())

@@ -9,6 +9,8 @@ pub enum Font {
     Display,
     Bold,
     SemiBold,
+    /// High-resolution Inter for Latin wordmarks regardless of UI language.
+    SemiBoldRaw,
     Unifont,
     Regular,
 }

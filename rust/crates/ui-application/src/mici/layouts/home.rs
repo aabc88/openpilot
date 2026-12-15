@@ -8,8 +8,7 @@ use openpilot_ui_framework::{
     draw::Draw,
     geometry::{Point, Rect},
     text::Font,
-    text_layout::float,
-    unified_label::UnifiedLabel,
+    text_layout::{draw_text, float, measure},
     widget::{Frame, RenderResult, Widget, WidgetState},
     Error,
 };
@@ -97,17 +96,123 @@ impl NetworkIcon {
 #[derive(serde::Serialize)]
 pub struct Version {
     pub version: String,
-    pub branch: String,
-    pub commit: String,
     pub date: String,
 }
+// The Rust launcher writes ISO dates. Older installations store git's Unix timestamp.
+fn display_version(version: &str, raw: &str, korean: bool) -> Option<Version> {
+    let version = version.split('-').next()?.trim();
+    if version.is_empty() {
+        return None;
+    }
+    let raw = raw.trim().trim_matches('\'');
+    let date = chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|t| t.date_naive())
+        .ok()
+        .or_else(|| {
+            let seconds = raw.split_whitespace().next()?.parse().ok()?;
+            chrono::Local
+                .timestamp_opt(seconds, 0)
+                .single()
+                .map(|t| t.date_naive())
+        })
+        .filter(|t| (1..=9999).contains(&t.year()))
+        .map(|t| {
+            if korean {
+                format!("{}월 {}일", t.month(), t.day())
+            } else {
+                t.format("%b %d").to_string()
+            }
+        })
+        .unwrap_or_default();
+    Some(Version {
+        version: version.into(),
+        date,
+    })
+}
+
+// Keep the Latin wordmark sharp in Korean. Its 200px Inter atlas can be
+// downsampled instead of enlarging the compact 32px Korean atlas.
+fn home_font(text: &str) -> Font {
+    if text.is_ascii() {
+        Font::SemiBoldRaw
+    } else {
+        Font::SemiBold
+    }
+}
+
+// Fit the pair together so that the second part never runs off the panel.
+fn row_scale(bounds: Rect, left: Point, right: Point, gap: f64) -> f64 {
+    let width = (f64::from(bounds.width) - gap).max(0.0);
+    (width / f64::from(left.x + right.x).max(1.0))
+        .min(f64::from(bounds.height) / f64::from(left.y.max(right.y)).max(1.0))
+        .min(1.0)
+}
+
+fn row_positions(
+    bounds: Rect,
+    left: Point,
+    right: Point,
+    scale: f64,
+    right_font: Font,
+) -> (f32, f32) {
+    let center = |height: f32| (bounds.y + (bounds.height - height * float(scale)) / 2.0).round();
+    let y = center(left.y);
+    // Inter's baseline is near 82% of its line box. Hangul fills the box,
+    // so a mixed-font date needs optical centering instead of that baseline.
+    let other = if right_font == Font::SemiBoldRaw {
+        (y + (left.y - right.y) * float(scale) * 0.82).round()
+    } else {
+        center(right.y)
+    };
+    (y, other)
+}
+
+fn paint_row(
+    draw: &mut dyn Draw,
+    bounds: Rect,
+    left: (&str, f64),
+    right: (&str, f64),
+    spacing: f64,
+    gap: f64,
+    gray: u8,
+) -> Result<(), Error> {
+    let a = measure(draw, home_font(left.0), left.0, left.1, spacing);
+    let b = measure(draw, home_font(right.0), right.0, right.1, 0.0);
+    let scale = row_scale(bounds, a, b, gap);
+    let (y, right_y) = row_positions(bounds, a, b, scale, home_font(right.0));
+    draw_text(
+        draw,
+        home_font(left.0),
+        left.0,
+        Point { x: bounds.x, y },
+        left.1 * scale,
+        spacing * scale,
+        paint::color(255, 255, 255, 255),
+    )?;
+    if !right.0.is_empty() {
+        let position = Point {
+            x: (bounds.x + a.x * float(scale) + float(gap)).round(),
+            y: right_y,
+        };
+        draw_text(
+            draw,
+            home_font(right.0),
+            right.0,
+            position,
+            right.1 * scale,
+            0.0,
+            paint::color(gray, gray, gray, 255),
+        )?;
+    }
+    Ok(())
+}
+
 pub struct Home {
     pub state: WidgetState,
     context: Context,
     pub last_refresh: f64,
     pub version: Option<Version>,
     pub experimental: bool,
-    pub address: String,
     mouse_down: Option<f64>,
     pub did_long_press: bool,
     pressed_previous: bool,
@@ -118,50 +223,23 @@ pub struct Home {
     mic: Texture,
     network: NetworkIcon,
     pub carrot_rect: Rect,
-    title: UnifiedLabel,
-    version_label: UnifiedLabel,
-    branch: UnifiedLabel,
-    date: UnifiedLabel,
-    ip: UnifiedLabel,
     pub on_settings: Option<Callback<()>>,
     pub on_carrot_web: Option<Callback<()>>,
 }
 impl Home {
     pub fn new(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
-        fn label(value: &str, size: f64, font: Font, gray: bool) -> UnifiedLabel {
-            let mut l = UnifiedLabel::new(value);
-            l.size = size;
-            l.font = font;
-            l.wrap = false;
-            l.max_width = Some(480.0);
-            l.state.rect = Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 480.0,
-                height: float(size),
-            };
-            if gray {
-                l.color = paint::color(130, 130, 130, 255);
-            }
-            l
-        }
-        let mut branch = label("", 30.0, Font::Regular, true);
-        branch.scroll = true;
-        branch.wrap = true;
-        branch.max_width = None;
         Ok(Self {
             state: WidgetState::default(),
             context,
             last_refresh: 0.0,
             version: None,
             experimental: false,
-            address: "Offline".into(),
             mouse_down: None,
             did_long_press: false,
             pressed_previous: false,
             carrot_pressed: false,
             settings: paint::texture(canvas, "icons_mici/settings.png", (48, 48))?,
-            carrot: paint::texture(canvas, "icons/ssikssik_web.png", (48, 48))?,
+            carrot: paint::texture(canvas, "icons_mici/settings/device/language.png", (48, 48))?,
             experimental_icon: paint::texture(
                 canvas,
                 "icons_mici/experimental_mode.png",
@@ -170,39 +248,18 @@ impl Home {
             mic: paint::texture(canvas, "icons_mici/microphone.png", (32, 46))?,
             network: NetworkIcon::new(canvas)?,
             carrot_rect: Rect::default(),
-            title: label("carrotpilot", 55.0, Font::Display, false),
-            version_label: label("", 30.0, Font::Regular, false),
-            branch,
-            date: label("", 30.0, Font::Regular, true),
-            ip: label("", 30.0, Font::Regular, true),
             on_settings: None,
             on_carrot_web: None,
         })
     }
     fn read_version(&self) -> Result<Option<Version>, crate::Error> {
         let version = self.context.params.string("Version")?;
-        let branch = self.context.params.string("GitBranch")?;
-        let commit = self.context.params.string("GitCommit")?;
-        if version.is_empty() || branch.is_empty() || commit.is_empty() {
-            return Ok(None);
-        }
         let raw = self.context.params.string("GitCommitDate")?;
-        let date = raw
-            .trim_matches('\'')
-            .split(openpilot_ui_framework::text::whitespace)
-            .find(|part| !part.is_empty())
-            .and_then(crate::params::typed::integer_text)
-            .and_then(|v| v.parse::<i64>().ok())
-            .and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
-            .filter(|t| (1..=9999).contains(&t.year()))
-            .map(|t| format!("{}/{:02}/{:02}", t.year(), t.month(), t.day()))
-            .unwrap_or_default();
-        Ok(Some(Version {
-            version,
-            branch,
-            commit: commit.chars().take(7).collect(),
-            date,
-        }))
+        Ok(display_version(
+            &version,
+            &raw,
+            crate::mici::korean(&self.context),
+        ))
     }
     fn refresh_params(&mut self) -> Result<(), crate::Error> {
         self.experimental = self.context.params.boolean("ExperimentalMode")?;
@@ -252,13 +309,6 @@ impl Widget for Home {
         }
         if frame.now - self.last_refresh > 5.0 {
             self.version = self.read_version()?;
-            let address = self.context.memory.string("NetworkAddress")?;
-            let address = openpilot_ui_framework::text::trim(&address);
-            self.address = if address.is_empty() || address == "0.0.0.0" {
-                "Offline".into()
-            } else {
-                address.into()
-            };
             self.last_refresh = frame.now;
             self.refresh_params()?;
         }
@@ -292,41 +342,33 @@ impl Widget for Home {
         self.did_long_press = false;
         Ok(())
     }
-    fn paint(&mut self, frame: &Frame<'_>, draw: &mut dyn Draw) -> Result<RenderResult, Error> {
+    fn paint(&mut self, _: &Frame<'_>, draw: &mut dyn Draw) -> Result<RenderResult, Error> {
         let rect = self.state.rect;
-        let x = rect.x + 6.0;
-        let y = rect.y - 5.0;
-        self.title.set_position(x, y);
-        self.title.render(frame, draw)?;
+        let row = |top, height| Rect {
+            x: rect.x + 12.0,
+            y: rect.y + top,
+            width: rect.width - 24.0,
+            height,
+        };
+        paint_row(
+            draw,
+            row(3.0, 112.0),
+            ("ssikssik", 112.0),
+            ("pilot", 68.0),
+            -0.013 * 112.0,
+            10.0,
+            190,
+        )?;
         if let Some(version) = &self.version {
-            let release =
-                openpilot_runtime_version::RELEASE_BRANCHES.contains(&version.branch.as_str());
-            self.version_label.text = format!(" {}", version.version).into();
-            self.version_label.set_position(
-                float(f64::from(x) + self.title.text_width() + 8.0),
-                y + 25.0,
-            );
-            self.version_label.render(frame, draw)?;
-            self.branch
-                .set_max_width(draw, Some(f64::from(rect.width) - 16.0));
-            self.branch.text = if release {
-                String::from("release").into()
-            } else {
-                version.branch.clone().into()
-            };
-            self.branch.set_position(x, y + 67.0);
-            self.branch.render(frame, draw)?;
-            self.date.text = if release {
-                version.date.clone()
-            } else {
-                format!("{} ({})", version.date, version.commit)
-            }
-            .into();
-            self.date.set_position(x, y + 103.0);
-            self.date.render(frame, draw)?;
-            self.ip.text = self.address.clone().into();
-            self.ip.set_position(x, y + 139.0);
-            self.ip.render(frame, draw)?;
+            paint_row(
+                draw,
+                row(120.0, 56.0),
+                (&version.version, 44.0),
+                (&version.date, 28.0),
+                0.0,
+                15.0,
+                145,
+            )?;
         }
         let y = rect.y + rect.height - 48.0;
         let x = rect.x + 8.0;
@@ -383,5 +425,94 @@ impl Widget for Home {
             )?;
         }
         Ok(RenderResult::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_rows_fit_the_compact_panel_with_both_labels_visible() {
+        for (left, right, height, gap) in [
+            ((476.0, 130.0), (168.0, 79.0), 112.0, 10.0),
+            ((390.0, 51.0), (203.0, 46.0), 56.0, 15.0),
+            ((340.0, 130.0), (100.0, 79.0), 112.0, 10.0),
+        ] {
+            let bounds = Rect {
+                width: 512.0,
+                height,
+                ..Rect::default()
+            };
+            let a = Point {
+                x: left.0,
+                y: left.1,
+            };
+            let b = Point {
+                x: right.0,
+                y: right.1,
+            };
+            let scale = row_scale(bounds, a, b, gap);
+            assert!(scale > 0.0 && scale <= 1.0);
+            assert!(scale * f64::from(a.x + b.x) + gap <= 512.0);
+            assert!(scale * f64::from(a.y.max(b.y)) <= f64::from(height));
+        }
+    }
+
+    #[test]
+    fn korean_date_is_centered_with_the_inter_version() {
+        let bounds = Rect {
+            y: 120.0,
+            height: 56.0,
+            ..Rect::default()
+        };
+        let version = Point {
+            x: 140.0,
+            y: 44.0 * 1.16,
+        };
+        let date = Point {
+            x: 150.0,
+            y: 28.0 * 1.16,
+        };
+        for scale in [1.0, 0.85] {
+            let (left, right) = row_positions(bounds, version, date, scale, home_font("12월 15일"));
+            assert!(
+                (left + version.y * float(scale) / 2.0 - right - date.y * float(scale) / 2.0).abs()
+                    < 1.0
+            );
+        }
+    }
+
+    #[test]
+    fn wordmark_preserves_inter_and_korean_dates_use_the_locale_font() {
+        for text in ["ssikssik", "pilot", "0.11.3", "Dec 15"] {
+            assert_eq!(home_font(text), Font::SemiBoldRaw);
+        }
+        assert_eq!(home_font("12월 15일"), Font::SemiBold);
+    }
+
+    #[test]
+    fn home_release_and_localized_commit_date() {
+        let iso = "2026-12-15T00:10:00+09:00";
+        let version = display_version("0.11.3-dev", iso, true).unwrap();
+        assert_eq!(version.version, "0.11.3");
+        assert_eq!(version.date, "12월 15일");
+        assert_eq!(
+            display_version("0.11.3", iso, false).unwrap().date,
+            "Dec 15"
+        );
+        let noon = chrono::Local
+            .with_ymd_and_hms(2026, 2, 3, 12, 0, 0)
+            .unwrap();
+        let legacy = format!("'{} +0900'", noon.timestamp());
+        assert_eq!(
+            display_version("0.11.3", &legacy, true).unwrap().date,
+            "2월 3일"
+        );
+        assert!(display_version("", iso, true).is_none());
+        assert!(display_version("0.11.3", "invalid", true)
+            .unwrap()
+            .date
+            .is_empty());
     }
 }

@@ -44,8 +44,10 @@ impl Alerts {
         let icons = icons::load(canvas)?;
         Ok(Self {
             state: WidgetState::default(),
+            policy: Policy::new(true, |text| {
+                context.tr(text).replace("openpilot", "ssikssik pilot")
+            }),
             context,
-            policy: Policy::new(true, str::to_owned),
             previous: None,
             title,
             subtitle,

@@ -159,7 +159,7 @@ impl Road {
         let overlay_state = Rc::new(RefCell::new(crate::overlay_state::State::default()));
         model.overlay_state(overlay_state.clone());
         hud.overlay_state(overlay_state.clone());
-        let mut label = UnifiedLabel::new("start the car to\nuse openpilot");
+        let mut label = UnifiedLabel::new("");
         label.size = 54.0;
         label.font = Font::Display;
         label.color = color(255, 255, 255, 229);
@@ -261,13 +261,17 @@ impl Widget for Road {
     }
     fn update(&mut self, _: &Frame<'_>, _: &mut dyn Draw) -> Result<(), Error> {
         let ui = self.context.ui.borrow();
-        self.label.text = (if ui.panda_type == 0 {
-            "system booting"
-        } else if ui.ignition && !ui.started {
-            "openpilot can't start\ncheck alerts"
-        } else {
-            "start the car to\nuse openpilot"
-        })
+        let korean = !self.context.big && crate::mici::korean(&self.context);
+        self.label.text = match (ui.panda_type == 0, ui.ignition && !ui.started, korean) {
+            (true, _, true) => "시스템 시작 중",
+            (true, _, false) => "system booting",
+            (_, true, true) => "시작할 수 없습니다\n알림을 확인하세요",
+            (_, true, false) if self.context.big => "openpilot can't start\ncheck alerts",
+            (_, true, false) => "ssikssik pilot can't start\ncheck alerts",
+            (_, _, true) => "씩씩파일럿을 사용하려면\n시동을 켜세요",
+            (_, _, false) if self.context.big => "start the car to\nuse openpilot",
+            (_, _, false) => "start the car to\nuse ssikssik pilot",
+        }
         .to_owned()
         .into();
         Ok(())
