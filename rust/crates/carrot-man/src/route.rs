@@ -1,8 +1,10 @@
+mod approach;
 use crate::{
     geometry::{path_after_distance, relative_xy, Point},
     geos::Geos,
     Error,
 };
+use approach::{Approach, Turns, DISPLAY_M};
 use openpilot_navd::geometry::{limit_route_points, Coordinate};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +49,14 @@ pub struct RouteInput {
     pub road_limit: f64,
     pub deceleration: f64,
     pub v_ego: f64,
+    #[serde(default = "unit_factor")]
+    pub map_turn_factor: f64,
+    #[serde(default)]
+    pub curve_floor: f64,
+}
+
+fn unit_factor() -> f64 {
+    1.
 }
 
 #[derive(Debug, Serialize)]
@@ -329,7 +339,18 @@ impl RouteState {
             });
         }
         let geos = geos.ok_or(Error::Geometry)?;
-        let path = path_after_distance(self.start_index, &self.points, input.position, 300.);
+        let approach = Approach::new(
+            input.v_ego,
+            input.deceleration,
+            input.map_turn_factor,
+            input.curve_floor,
+        );
+        let path = path_after_distance(
+            self.start_index,
+            &self.points,
+            input.position,
+            approach.horizon() + 40.,
+        );
         self.start_index = path.start_index;
         let Some(reference) = path.closest else {
             return Ok(RouteOutput {
@@ -339,8 +360,11 @@ impl RouteState {
             });
         };
         let relative = relative_xy(&path.points, reference, input.heading_deg);
-        let (points, distances) = geos.sample(&relative)?;
-        let speed = curve_speed(&relative, input.v_ego, input.deceleration);
+        let (mut points, mut distances) = geos.sample(&relative)?;
+        let speed = curve_speed(&relative, &approach, input.road_limit);
+        let visible = distances.partition_point(|&d| d <= DISPLAY_M);
+        points.truncate(visible);
+        distances.truncate(visible);
         Ok(RouteOutput {
             points,
             distances,
@@ -357,14 +381,13 @@ impl RouteState {
 /// -1.2 to +1.5 km/h), while gentle highway curves of 500-600 m radius fell
 /// to about 108 km/h. Here the route is resampled every STEP m, its heading
 /// smoothed with a SIGMA m Gaussian (a polyline corner becomes the arc a car
-/// takes), and each point allows sqrt(LATERAL / curvature), approached after
-/// RESPONSE_S at the configured deceleration.
-pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 {
+/// takes), and each point allows sqrt(LATERAL / curvature), approached using
+/// the configured deceleration and a speed-dependent response reserve.
+fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64) -> f64 {
     const STEP: f64 = 2.;
     const SIGMA: f64 = 6.;
     const SIGMA_MAX: f64 = 60.;
     const SPACING_SHARE: f64 = 0.25;
-    const SPREAD_MAX_TURN: f64 = 40.;
     // Right-hand traffic: a left junction turn crosses the opposing lanes, so
     // the same 90 deg route vertex is driven wider than a right turn. With 6 m
     // every left turn was capped at 13.4 km/h (route 00000d1d segment 4: 12
@@ -373,10 +396,6 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
     // 1.3 (p90 2.6); 10 m passed 3 m/s2 in 11 of them. Right turns keep SIGMA.
     const LEFT_JUNCTION_SIGMA: f64 = 8.;
     const LATERAL: f64 = 1.8;
-    // The planner only brakes once this cap falls below the speed, so it trails
-    // the ramp: at 00000cf5 segment 190 the car reached the right turn at
-    // 37 km/h with a 30 km/h cap and was slowest at the exit. 2 s, not 1.
-    const RESPONSE_S: f64 = 2.;
     const NONE: f64 = 300.;
     let Some(start) = (0..path.len()).min_by(|a, b| {
         path[*a]
@@ -396,7 +415,9 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
     if !total.is_finite() || total < 4. * STEP {
         return NONE;
     }
-    let count = (total / STEP) as usize + 1;
+    // Only geometry gets the additional 40 m needed by a centred window.
+    let horizon = approach.horizon();
+    let count = (total.min(horizon + 40.) / STEP) as usize + 1;
     let mut samples = Vec::with_capacity(count);
     let mut segment = 0;
     for i in 0..count {
@@ -428,10 +449,9 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
     // from 중부대로 to 성남이천로 (00000cf5 segment 8, driven at a 365 m
     // radius) became a 31 m corner and a 24 km/h limit with a fixed 6 m
     // sigma. Each vertex now smooths over SPACING_SHARE of its shorter
-    // segment (6..60 m); the car's projection and the 300 m cut end are not
+    // segment (6..60 m); the car's projection and the horizon cut end are not
     // real vertices, so their truncated segments are not counted. A vertex
-    // turning more than SPREAD_MAX_TURN is a junction turn and keeps its fixed
-    // sigma.
+    // turning more than JUNCTION_DEG keeps its fixed junction sigma.
     let n = path.len();
     let sigmas: Vec<f64> = (0..n)
         .map(|v| {
@@ -446,7 +466,7 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
             let turn = (heading_out - heading_in)
                 .sin()
                 .atan2((heading_out - heading_in).cos());
-            if turn.abs() > SPREAD_MAX_TURN.to_radians() {
+            if turn.abs() > approach::JUNCTION_DEG.to_radians() {
                 // y points right, so a left turn is negative.
                 return if turn < 0. {
                     LEFT_JUNCTION_SIGMA
@@ -463,10 +483,17 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
             (SPACING_SHARE * spacing).clamp(SIGMA, SIGMA_MAX)
         })
         .collect();
-    let sigma_at = |s: f64| -> f64 {
-        let nearest = (1..n.saturating_sub(1))
-            .min_by(|a, b| (along[*a] - s).abs().total_cmp(&(along[*b] - s).abs()));
-        nearest.map_or(SIGMA, |v| sigmas[v])
+    // The sample distances increase monotonically. Visit each vertex at
+    // most once even on a dense 800 m route, keeping the first on ties.
+    let mut nearest = 1;
+    let mut sigma_at = |s: f64| -> f64 {
+        if n <= 2 {
+            return SIGMA;
+        }
+        while nearest + 2 < n && (along[nearest] + along[nearest + 1]) * 0.5 < s {
+            nearest += 1;
+        }
+        sigmas[nearest]
     };
     let last = heading.len() as isize - 1;
     let smooth: Vec<f64> = (0..heading.len() as isize)
@@ -482,7 +509,8 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
             sum / norm
         })
         .collect();
-    let mut best = f64::INFINITY;
+    let turns = Turns::new(path, &along);
+    let mut targets = Vec::with_capacity(smooth.len());
     for i in 0..smooth.len() {
         let (a, b) = (i.saturating_sub(1), (i + 1).min(smooth.len() - 1));
         let curvature = if b > a {
@@ -490,16 +518,53 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
         } else {
             0.
         };
-        let curve_ms = (LATERAL / curvature.max(1e-6)).sqrt();
-        let room = (i as f64 * STEP - v_ego.max(0.) * RESPONSE_S).max(0.);
-        best = best.min((curve_ms * curve_ms + 2. * deceleration.max(0.1) * room).sqrt());
+        targets.push((LATERAL / curvature.max(1e-6)).sqrt());
     }
-    NONE.min(best * 3.6)
+    let mut best = f64::INFINITY;
+    const HALF: usize = (40. / STEP) as usize;
+    const STRIDE: usize = (10. / STEP) as usize;
+    // Like RouteGeometry.speeds, keep the last two 10 m samples for
+    // geometry. Extra chord support must not extend the planning range.
+    let last_constraint = (horizon / 10.).floor() * 10. - 20.;
+    for (i, &target) in targets.iter().enumerate() {
+        let distance = i as f64 * STEP;
+        if distance > last_constraint {
+            break;
+        }
+        let mut speed = target;
+        // Within 40 m of a trimmed start use the same forward-only
+        // fallback as RouteGeometry.speeds. Never extrapolate past the end.
+        let center = if i < HALF { i + HALF } else { i };
+        if i % STRIDE == 0
+            && center + HALF < samples.len()
+            && turns.junction_ahead(distance, (center + HALF) as f64 * STEP)
+        {
+            let junction = approach::junction_speed(
+                &samples[center - HALF..=center + HALF],
+                i < HALF,
+                road_limit,
+            );
+            // Preserve the calibrated minimum for this turn, including
+            // the different left and right junction radii.
+            let apex = targets[i..center + HALF]
+                .iter()
+                .copied()
+                .fold(target, f64::min);
+            speed = speed.min(junction.max(apex));
+        }
+        best = best.min(approach.ceiling(speed, distance, turns.extra(distance)));
+    }
+    // serv/tick applies the map factor when selecting the route source.
+    NONE.min(best * 3.6 / approach.factor)
 }
 
 #[cfg(test)]
 mod curve_speed_tests {
-    use super::curve_speed;
+    use super::{Approach, Point};
+
+    fn curve_speed(path: &[Point], v: f64, a: f64) -> f64 {
+        super::curve_speed(path, &Approach::new(v, a, 1., 0.), 50.)
+    }
 
     fn straight_then(turn_at: f64, radius: f64, angle_deg: f64) -> Vec<(f64, f64)> {
         let mut path: Vec<(f64, f64)> =
@@ -525,7 +590,7 @@ mod curve_speed_tests {
         // One 90 deg vertex 6 m ahead, 200 m of straight after it: the long
         // segment must not spread the junction turn.
         let path = [(0., 0.), (6., 0.), (6., 200.)];
-        let limit = super::curve_speed(&path, 30. / 3.6, 1.);
+        let limit = curve_speed(&path, 30. / 3.6, 1.);
         assert!(limit < 30., "junction turn: {limit:.0} km/h");
     }
 
@@ -553,7 +618,7 @@ mod curve_speed_tests {
                 last.1 + length * heading.sin(),
             ));
         }
-        let limit = super::curve_speed(&path, 50. / 3.6, 1.);
+        let limit = curve_speed(&path, 50. / 3.6, 1.);
         assert!(limit > 55., "gentle ramp: {limit:.0} km/h");
     }
 
@@ -576,9 +641,70 @@ mod curve_speed_tests {
         let corner = straight_then(30., 0.01, 90.);
         let speed = curve_speed(&corner, 40. / 3.6, 1.2);
         assert!((15. ..35.).contains(&speed), "{speed}");
-        // further away it allows more
-        let far = curve_speed(&straight_then(120., 0.01, 90.), 40. / 3.6, 1.2);
-        assert!(far > 50., "{far}");
+        // With up to 4 s of lead the unfloored cap at 120 m is lower
+        // than the old fixed 2 s cap but still above the approach speed.
+        let path = straight_then(120., 0.01, 90.);
+        let far = curve_speed(&path, 40. / 3.6, 1.2);
+        // The 110 m constraint uses the calibrated junction speed,
+        // bounded by 15..20 km/h, and a full four seconds of response.
+        let expected = |kph: f64| {
+            ((kph / 3.6).powi(2) + 2. * 1.2 * 110. + 4.8_f64.powi(2)).sqrt() * 3.6 - 4.8 * 3.6
+        };
+        assert!((expected(15.)..expected(20.)).contains(&far), "{far}");
+        let floored = super::curve_speed(&path, &Approach::new(40. / 3.6, 1.2, 1., 25.), 50.);
+        assert!((floored - 50.356254).abs() < 1e-5, "{floored}");
+    }
+
+    #[test]
+    fn long_approach_matches_python_at_the_same_physical_targets() {
+        // Reference: RouteGeometry.speeds + route_turn_speed_preview.
+        for side in [-1., 1.] {
+            for (d, expected) in [
+                (425., 108.90808),
+                (400., 105.89416),
+                (305., 89.60594),
+                (300., 89.60594),
+                (295., 87.84387),
+                (125., 51.66909),
+            ] {
+                let path = [(0., 0.), (d, 0.), (d, side * 300.)];
+                let plan = Approach::new(110. / 3.6, 1.5, 1., 25.);
+                let speed = super::curve_speed(&path, &plan, 50.);
+                assert!((speed - expected).abs() < 1e-4, "{d} {side} {speed}");
+            }
+        }
+    }
+
+    #[test]
+    fn horizon_tracks_speed_and_deceleration_and_releases_passed_turns() {
+        let path = [(0., 0.), (425., 0.), (425., 300.)];
+        let low = Approach::new(50. / 3.6, 1.5, 1., 25.);
+        assert_eq!(super::curve_speed(&path, &low, 50.), 300.);
+        let early = Approach::new(90. / 3.6, 0.7, 1., 25.);
+        assert!(super::curve_speed(&path, &early, 50.) < 90.);
+        assert_eq!(
+            super::curve_speed(&[(-425., 0.), (0., 0.), (0., 300.)], &early, 50.),
+            300.
+        );
+        let distant = [(0., 0.), (850., 0.), (850., 300.)];
+        assert_eq!(super::curve_speed(&distant, &early, 50.), 300.);
+    }
+
+    #[test]
+    fn closing_on_a_junction_does_not_release_the_cap_at_the_window_boundary() {
+        for side in [-1., 1.] {
+            let plan = Approach::new(110. / 3.6, 1.5, 1., 25.);
+            let mut previous = 300.;
+            for d in (1..=130).rev().map(f64::from) {
+                let path = [(0., 0.), (d, 0.), (d, side * 300.)];
+                let speed = super::curve_speed(&path, &plan, 50.);
+                assert!(speed <= previous + 1e-6, "{d}: {previous} -> {speed}");
+                if d <= 50. {
+                    assert!((speed - 25.).abs() < 1e-6, "{d}: {speed}");
+                }
+                previous = speed;
+            }
+        }
     }
 
     #[test]
@@ -738,6 +864,8 @@ mod route_update_tests {
                     road_limit: 60.,
                     deceleration: 1.5,
                     v_ego: 0.,
+                    map_turn_factor: 1.,
+                    curve_floor: 25.,
                 },
                 None,
             )?;

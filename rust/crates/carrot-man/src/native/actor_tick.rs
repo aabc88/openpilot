@@ -172,6 +172,8 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
             position: (owner.serv.gps.longitude, owner.serv.gps.latitude),
             heading_deg: owner.serv.gps.bearing,
             road_limit: owner.serv.nav.road_limit,
+            map_turn_factor: owner.serv.settings.map_turn_factor,
+            curve_floor: owner.serv.curve_floor(mono),
             deceleration: owner.serv.settings.deceleration,
             v_ego: inputs.car.as_ref().map_or(0., |c| c.v_ego),
         },
