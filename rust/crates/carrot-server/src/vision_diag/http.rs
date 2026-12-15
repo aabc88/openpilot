@@ -14,7 +14,9 @@ use std::sync::Arc;
 pub fn matches(path: &str) -> bool {
     matches!(
         path,
-        "/api/vision_diag/server_snapshot" | "/api/vision_diag/upload_discord"
+        "/api/vision_diag/server_snapshot"
+            | "/api/vision_diag/upload"
+            | "/api/vision_diag/upload_discord"
     )
 }
 fn json(status: StatusCode, value: Value, head: bool) -> Response<Body> {
@@ -47,6 +49,11 @@ pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Res
         );
         return response;
     }
+    if !snapshot_route {
+        if let Err(message) = crate::nas::check_origin(request.headers()) {
+            return reject(StatusCode::FORBIDDEN, message);
+        }
+    }
     let config = match &app.vision_diag {
         Some(config) => Ok(config.clone()),
         None => Config::original(&app),
@@ -73,7 +80,7 @@ pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Res
     let body = match crate::http_request::read_json_detailed(request).await {
         Ok(body) => body,
         Err(Error::Source(message)) if message == "Request Entity Too Large" => {
-            return reject(StatusCode::PAYLOAD_TOO_LARGE, "diagnostic upload too large")
+            return reject(StatusCode::PAYLOAD_TOO_LARGE, "diagnostic upload too large");
         }
         Err(error) => {
             return crate::http_response::parser_response(&error, false).unwrap_or_else(|| {
@@ -81,18 +88,12 @@ pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Res
                     StatusCode::BAD_REQUEST,
                     &format!("invalid diagnostic upload json: {error}"),
                 )
-            })
+            });
         }
     };
     let input = match Upload::parse(&body) {
         Ok(input) => input,
-        Err(_) => {
-            return text(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "500 Internal Server Error\n\nServer got itself in trouble",
-                false,
-            )
-        }
+        Err(_) => return reject(StatusCode::BAD_REQUEST, "invalid diagnostic upload json"),
     };
     if input
         .bundle
@@ -103,14 +104,14 @@ pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Res
     }
     match upload::send(config, history, input).await {
         Ok(result) => json(
-            if result.get("ok").truth() || result.get("skipped").truth() {
+            if result.get("ok").truth() {
                 StatusCode::OK
             } else {
                 StatusCode::BAD_GATEWAY
             },
             Value::object([
                 ("ok", Value::Bool(result.get("ok").truth())),
-                ("discord", result),
+                ("nas", result),
             ]),
             false,
         ),
