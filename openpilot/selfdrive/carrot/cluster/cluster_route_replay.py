@@ -4877,6 +4877,7 @@ def live_track_to_radar_point(
         relative_accel_mps2=safe_optional_float(track, "aRel"),
         probability=0.72 if measured else 0.38,
         valid=1 if measured else 0,
+        radar_track_id=track_id,
     )
 
 

@@ -324,6 +324,7 @@ class RadarPoint:
     object_kind: str = ""
     measured_at: float | None = field(default=None, compare=False)
     identity_since: float | None = field(default=None, compare=False)
+    radar_track_id: int | None = field(default=None, compare=False)
 
 
 RADAR_ZERO_POSITION_EPS_M = 1e-3

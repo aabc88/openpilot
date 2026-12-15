@@ -125,8 +125,9 @@ def test_vehicle_mesh_follows_measured_identity_without_creating_targets():
     assert step(3.7, "car", since=3.7) == ("", "")  # Same numeric track ID, new lifetime.
     assert step(3.75, "car", since=3.7) == ("car", "car")
     assert step(3.8, "truck", since=3.7) == ("car", "car")
-    assert step(3.85, "person", since=3.7) == ("person", "person")
-    assert step(3.9, "", since=3.7) == ("", "")
+    assert step(3.85, "person", since=3.7) == ("car", "car")
+    assert step(3.9, "person", since=3.7) == ("person", "person")
+    assert step(3.95, "", since=3.7) == ("person", "person")
     assert memory.update((), (), 4., 4., 4., {}, {}) == ((), ())
     assert not memory.tracks
 
@@ -166,3 +167,87 @@ def test_zone_does_not_inherit_previous_radar_occupant_at_the_same_position():
     assert frame(2.20, "car", [2]) == "car"
     assert frame(2.25, "", [2, 3]) == ""
     assert not memory.tracks
+
+
+@pytest.mark.parametrize("kind", ["motorcycle", "person", "bicycle", "cone", "truck", "car"])
+def test_independent_observations_only_and_no_flicker_on_short_gaps(kind):
+    memory = VehicleShapeMemory()
+
+    def show(t, observed, stamp=None):
+        p = replace(track(stamp=t), object_kind=observed)
+        return memory.update((), (p,), t if stamp is None else stamp, t, t, {}, {})[1][0].object_kind
+
+    assert show(2., kind) == ""
+    assert show(2.03, kind, 2.) == ""
+    assert show(2.06, kind) == kind
+    assert show(2.1, "car" if kind != "car" else "cone") == kind
+    assert show(2.15, "") == kind
+    assert show(2.2, kind) == kind
+    assert show(2.4, "") == kind
+    assert show(2.55, "") == (kind if kind in ("car", "truck") else "")
+    assert memory.update((), (), 2.6, 2.6, 2.6, {}, {}) == ((), ())
+    assert show(2.65, "") == ""
+
+
+def test_repeated_class_correction_and_new_pedestrian_in_zone():
+    memory = VehicleShapeMemory()
+
+    def show(t, kind):
+        v = DetectedVehicle("RF", 6., 3., source="carState", object_kind=kind)
+        return memory.update((v,), (), t, t, t, {}, {"carState": t})[0][0].object_kind
+
+    assert show(2., "person") == "person"
+    assert show(2.05, "car") == "person"
+    assert show(2.1, "car") == "person"
+    assert show(2.15, "car") == "person"
+    assert show(2.25, "car") == "car"
+    assert show(2.3, "truck") == "car"
+    assert show(2.45, "truck") == "car"
+    assert show(2.5, "truck") == "truck"
+
+
+def test_mutual_track_id_and_position_required_during_fused_lead_dropout():
+    memory = VehicleShapeMemory()
+
+    def show(t, dx, tid=2264, duplicate=False, lifetime=1.8):
+        point = replace(track(stamp=t), radar_track_id=2264, identity_since=lifetime, object_kind="truck")
+        ps = (point, replace(point, label="second")) if duplicate else (point,)
+        lead = DetectedVehicle("L2", point.longitudinal_m + dx, 3.35, source="radarState", radar_track_id=tid)
+        (result,), _ = memory.update((lead,), ps, t, t, t, {}, {})
+        assert replace(result, object_kind="") == lead
+        return result.object_kind
+
+    assert show(2., 2.5) == ""
+    assert show(2.05, 2.5) == "truck"
+    assert show(2.10, 2.9) == "truck"  # Same track moves around the initial association limit.
+    assert show(2.15, 3.2) == ""
+    assert show(2.20, .2, tid=2265) == ""
+    assert show(2.25, .2, duplicate=True) == ""
+    assert show(2.30, .2, lifetime=2.3) == ""
+
+
+@pytest.mark.parametrize("change", ["none", "different-id", "two-returns", "opposite-side", "conflict", "both-zones", "far-front"])
+def test_truck_passing_from_front_to_rear_zone(change):
+    memory = VehicleShapeMemory()
+    for i in range(4):
+        t = 2. + .05 * i
+        point = replace(track(stamp=t, distance=0.), radar_track_id=2768, object_kind="truck" if i < 2 else "")
+        points = (point,)
+        front = DetectedVehicle("RF", .9, 2.9, source="carState", object_kind="truck")
+        detections = (front,) if i < 2 else ()
+        if i == 3:
+            rear = replace(front, label="RR", longitudinal_m=-.25, object_kind="")
+            if change == "different-id":
+                points = (replace(point, radar_track_id=2769),)
+            if change == "two-returns":
+                points = (point, replace(point, radar_track_id=2769, label="other"))
+            if change == "opposite-side":
+                rear = replace(rear, label="LR", lateral_m=-2.9)
+            if change == "conflict":
+                rear = replace(rear, object_kind="person")
+            detections = (rear, front) if change == "both-zones" else (rear,)
+            if change == "far-front":
+                detections = (rear, replace(front, longitudinal_m=42.2))
+        ds, ps = memory.update(detections, points, t, t, t, {}, {"carState": t})
+        assert len(ds) == len(detections) and len(ps) == len(points)
+    assert ds[0].object_kind == {"none": "truck", "far-front": "truck", "conflict": "person"}.get(change, "")
