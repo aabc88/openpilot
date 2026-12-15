@@ -303,7 +303,7 @@ hardware path.
 `--usb-h264-align 16` deliberately tests macroblock-aligned output such as
 1920x464. When `--fps` is omitted, non-live H264 USB runs use
 `--usb-h264-fps 30` as the render cap. Device live USB output fixes rendering,
-encoding and the TURZX controller to `ClusterHudSurroundFps` (5–30, default 30) in 3D Surround (8). Other layouts use 10 FPS, or 5 FPS with an active eGPU.
+encoding and the TURZX controller to `ClusterHudSurroundFps` (5–60, default 30) in 3D Surround (8). Other layouts use 10 FPS, or 5 FPS with an active eGPU.
 Manager moves an existing 15 FPS setting to 30 once. Subsequent selections, including 15, persist across restarts.
 Diagnostic non-live runs still accept explicit FPS overrides. H264 chunks are no-ACK by
 default like JPEG frame uploads; use

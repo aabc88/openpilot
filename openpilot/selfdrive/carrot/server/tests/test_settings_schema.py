@@ -695,7 +695,7 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
 
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   fps = by_name["ClusterHudSurroundFps"]
-  assert (fps["min"], fps["max"], fps["unit"], fps["default"]) == (5, 30, 1, 30)
+  assert (fps["min"], fps["max"], fps["unit"], fps["default"]) == (5, 60, 1, 30)
   assert '{"ClusterHudSurroundFps", {PERSISTENT, INT, "30"}}' in params_keys
   assert '{"ClusterHudBrightness", {PERSISTENT, INT, "0"}}' in params_keys
   assert '{"ClusterHudOrientation", {PERSISTENT, INT, "0"}}' in params_keys

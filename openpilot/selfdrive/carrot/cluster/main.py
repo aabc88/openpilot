@@ -1973,7 +1973,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Target refresh rate. Use 0 for uncapped/as-fast-as-possible. "
-            "Live USB 3D Surround targets 5-30 FPS (default 15); other layouts use 10 FPS, or 5 FPS with eGPU."
+            "Live USB 3D Surround targets 5-60 FPS (default 30). Other layouts use 10 FPS, or 5 FPS with eGPU."
         ),
     )
     parser.add_argument(

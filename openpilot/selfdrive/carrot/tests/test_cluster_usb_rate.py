@@ -10,7 +10,7 @@ import pytest
 from openpilot.common.cluster_hud_params import migrate_cluster_hud_fps
 
 
-@pytest.mark.parametrize("old", [None, 5, 15, 23, 30])
+@pytest.mark.parametrize("old", [None, 5, 15, 23, 30, 60])
 def test_surround_migration_changes_only_old_default_and_runs_once(old):
   fps = "ClusterHudSurroundFps"
   values = {} if old is None else {fps: old}
@@ -93,9 +93,13 @@ def test_surround_rate_switches_with_layout_and_camera(monkeypatch, codec, activ
   fps, _, reader, panel, auto = scope['resolve_usb_output_rate'](args)
   assert (fps, panel, auto) == (30, 30, True)
   assert scope['resolved_h264_encoder_fps'](fps, 10) == 30
-  for selected, expected in ((5, 5), (20, 20), (30, 30), (50, 30), (2, 5), (0, 30), (15, 15)):
+  for selected, expected in ((5, 5), (20, 20), (30, 30), (31, 31), (50, 50), (60, 60), (61, 60), (2, 5), (0, 30), (15, 15)):
     state['ClusterHudSurroundFps'] = selected
     assert reader.read() == expected
+  state['ClusterHudSurroundFps'] = 60
+  fps, _, _, panel, auto = scope['resolve_usb_output_rate'](args)
+  assert (fps, panel, auto) == (60, 60, True)
+  assert scope['resolved_h264_encoder_fps'](fps, args.usb_h264_fps) == 60
   state['ClusterHudSurroundFps'] = 27
   state['ClusterHudCameraViewMode'] = 2
   assert reader.read() == (5 if active else 10)

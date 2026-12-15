@@ -304,7 +304,7 @@ def cluster_camera_view_is_road_camera(mode: object) -> bool:
 
 def cluster_live_usb_fps(screen_mode, camera_view_mode, egpu_active: bool, surround_fps: int = 30) -> int:
     if normalize_cluster_screen_mode(screen_mode) == CLUSTER_SCREEN_MODE_SURROUND and not cluster_camera_view_is_road_camera(camera_view_mode):
-        return min(30, max(5, surround_fps)) if surround_fps > 0 else 30
+        return min(60, max(5, surround_fps)) if surround_fps > 0 else 30
     return 5 if egpu_active else 10
 
 
