@@ -143,3 +143,57 @@ fn direct_ap_active() -> bool {
             .as_f64()
             .is_some_and(|updated| (0. ..8.).contains(&(now - updated)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn snapshots_keep_scan_results_but_refresh_settings_without_running_nmcli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let native = openpilot_params::Params::open(tmp.path(), "d").unwrap();
+        let params = Backend::native(native.clone(), tmp.path().into());
+        let network = Network::new(tmp.path().join("missing-nmcli"));
+        let snapshot = || {
+            let bytes = network.snapshot(&params).unwrap().encode().unwrap();
+            serde_json::from_str::<serde_json::Value>(&bytes).unwrap()
+        };
+        let empty = snapshot();
+        assert_eq!(empty["wifi"], json!([]));
+        assert_eq!(empty["ip_address"], "");
+
+        // Same nmcli fixture as Python's get_wifi_networks / get_wifi_ip_address.
+        let scan = Probe {
+            wifi: wifi::networks(concat!(
+                "yes:  한국\\:테스트 :WPA2:26\nno:guest:--:55\nno:hidden::xx\n",
+                "no:guest:--:77\nyes:foo:WPA3:0\ninvalid\nno::test:20\n",
+            )),
+            address: wifi::address("IP4.ADDRESS[1]:192.0.2.33/24\n"),
+        };
+        network.publish(scan, &params).unwrap();
+        native.put("HotspotOnBoot", b"1").unwrap();
+        native.put_bool("GsmRoaming", true).unwrap();
+        native.put_bool("GsmMetered", true).unwrap();
+        native.put("GsmApn", b"test").unwrap();
+        let current = snapshot();
+        assert_eq!(
+            current,
+            json!({
+                "wifi": [
+                    {"ssid":"한국:테스트","connected":true,"security":"WPA2","signal":26,"secure":true},
+                    {"ssid":"foo","connected":true,"security":"WPA3","signal":0,"secure":true},
+                    {"ssid":"guest","connected":false,"security":"--","signal":77,"secure":false},
+                    {"ssid":"hidden","connected":false,"security":"","signal":null,"secure":false}
+                ],
+                "ip_address":"192.0.2.33",
+                "tethering_enabled":1, "roaming_enabled":true, "gsm_metered":true, "apn":"test",
+            })
+        );
+        network.refresh(&params).unwrap();
+        let offline = snapshot();
+        assert_eq!(offline["wifi"], json!([]));
+        assert_eq!(offline["ip_address"], "");
+        assert_eq!(offline["apn"], "test");
+    }
+}
