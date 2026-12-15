@@ -27,6 +27,17 @@ def test_dependencies(monkeypatch):
   assert "openpilot-locationd" in {p.name for p in update.affected(["rednose_repo/rednose/helpers/ekf_sym.cc"], targets)}
 
 
+def test_version_header_selects_only_installed_logger(monkeypatch):
+  monkeypatch.chdir(Path(__file__).resolve().parents[2])
+  with patch.object(Path, "is_file", return_value=True):
+    targets = update.binaries(update.installed("estimators"))
+  header = "openpilot/common/version.h"
+  logger = Path("rust/bin/recording/openpilot-loggerd")
+  assert update.affected([header], targets) == {logger}
+  assert not update.affected([header + ".md"], targets)
+  assert not update.affected([header], set(targets) - {logger})
+
+
 def test_parked_window_and_cancellation(monkeypatch, tmp_path):
   monkeypatch.setenv("SSIKSSIK_RUST", "estimators")
   state = SimpleNamespace(started=False, thermalStatus="green")
@@ -202,6 +213,22 @@ def test_prepare_then_activate(checkout):
   assert (update.CACHE / "previous" / outputs[0]).read_bytes().endswith(b"old")
   update.prepare(head, "1")
   assert not (update.CACHE / "pending").exists()
+
+
+def test_uncommitted_version_header_blocks_update(checkout):
+  _, _, outputs = checkout
+  header = Path("openpilot/common/version.h")
+  header.parent.mkdir(parents=True, exist_ok=True)
+  header.write_text('#define COMMA_VERSION "1.0"\n')
+  git("add", "--", str(header))
+  head = commit()
+  update.prepare(head, "1")
+  header.write_text('#define COMMA_VERSION "uncommitted"\n')
+  with pytest.raises(ValueError, match="dirty build inputs"):
+    update.activate("1")
+  assert all(p.read_bytes().endswith(b"old") for p in outputs)
+  with pytest.raises(ValueError, match="dirty build inputs"):
+    update.prepare(head, "1")
 
 
 @pytest.mark.parametrize("fault", ["compile", "hash", "ldd", "dirty", "moved", "refresh", "rollback"])

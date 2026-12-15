@@ -23,7 +23,10 @@ IMPORTED_ESTIMATORS = "eda546cb3e27575a50b343689aed8f5c716677e4da5c8bba09f379548
 GLOBAL = ("rust/Cargo.", "rust/rust-toolchain.", "rust/vendor/", "rust/native/", "rust/tools/device_cxx.sh",
           "rust/tools/ssikssik_build.sh", "rust/tools/ssikssik_toolchain.sh", "rust/ci/runtime/ssikssik-gcc.sha256",
           "rust/ci/runtime/build-args.json")
+# Non-crate inputs shared by build selection and the clean checkout check.
+# A trailing slash marks a directory. loggerd embeds COMMA_VERSION in initData.
 INPUTS = {"cereal": ("openpilot/cereal/include/", *rt.SCHEMAS), "msgq": ("msgq_repo/", "third_party/linux/"),
+          "loggerd": ("openpilot/common/version.h",),
           "locationd": ("rednose_repo/",), "paramsd": ("rednose_repo/",),
           "params": ("openpilot/common/params.h", "openpilot/common/params_keys.h")}
 
@@ -39,8 +42,9 @@ def git(*args):
 
 def clean(head):
   require(git("rev-parse", "HEAD") == head, "checkout moved")
-  require(not git("status", "--porcelain", "--untracked-files=normal", "--", "rust", *rt.SCHEMAS, "openpilot/common/params*.h",
-                  "openpilot/system/manager", "msgq_repo", "rednose_repo", "third_party/linux", "openpilot/cereal/include",
+  paths = sorted({p.rstrip("/") for inputs in INPUTS.values() for p in inputs})
+  require(not git("status", "--porcelain", "--untracked-files=normal", "--", "rust", *paths, "openpilot/common/params*.h",
+                  "openpilot/system/manager",
                   "openpilot/selfdrive/ssikssik/lane_type/assets", "openpilot/selfdrive/ssikssik/xiaoge"), "dirty build inputs")
 
 
@@ -145,7 +149,9 @@ def affected(changed, targets, lock_packages=()):
       direct.add(private[path.split("/")[4]])
     elif path.startswith("rust/crates/") and not path.endswith(".md"):
       dirty.add(path.split("/")[2])
-  dirty.update(name for name, prefixes in INPUTS.items() if any(p.startswith(prefixes) for p in changed))
+  for name, inputs in INPUTS.items():
+    if any(path.startswith(p) if p.endswith("/") else path == p for p in inputs for path in changed):
+      dirty.add(name)
   closure(dirty, deps)
   return {p for p in targets if p.name in direct or owners[p.name] in dirty}
 
