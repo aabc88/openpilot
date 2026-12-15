@@ -14,4 +14,6 @@ if [[ $# != 0 || ${SSIKSSIK_RUST:-} != full ]]; then
   echo 'Use --check-services for inspection. Full startup requires SSIKSSIK_RUST=full.' >&2
   exit 2
 fi
+# Standalone packages contain only the native eGPU worker.
+export USBGPU_NATIVE_WORKER=1
 exec ./rust/bin/openpilot-launch --root "$root"

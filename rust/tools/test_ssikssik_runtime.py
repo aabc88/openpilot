@@ -199,14 +199,15 @@ def test_full_entrypoints_are_explicit_and_do_not_run_the_checkout(tmp_path):
   directory = root / "rust/bin"
   directory.mkdir(parents=True)
   launcher = directory / "openpilot-launch"
-  launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+  launcher.write_text('#!/bin/sh\nif [ "$#" = 2 ] && [ "$USBGPU_NATIVE_WORKER" != 1 ]; then exit 1; fi\nprintf "%s\\n" "$@"\n')
   launcher.chmod(0o755)
   runtime.entrypoints(root)
   for name in runtime.ENTRYPOINTS:
     entry = root / name
 
     def invoke(*args, mode="full", entry=entry):
-      return subprocess.run([entry, *args], cwd=tmp_path, env=dict(os.environ, SSIKSSIK_RUST=mode), capture_output=True, text=True)
+      env = dict(os.environ, SSIKSSIK_RUST=mode, USBGPU_NATIVE_WORKER="0")
+      return subprocess.run([entry, *args], cwd=tmp_path, env=env, capture_output=True, text=True)
 
     manifest = root / "rust/runtime-manifest.json"
     assert invoke().returncode == 1

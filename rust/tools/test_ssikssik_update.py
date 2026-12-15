@@ -368,3 +368,30 @@ def test_schema_change_rebuilds_installed_group(checkout, monkeypatch):
   update.activate("1")
   assert set(update.rt.runtime_binaries()) == set(update.rt.SERVICES)
   assert all(p.read_bytes().endswith(b"schema2") for p in outputs)
+
+
+@pytest.mark.parametrize("fault", ["before_receipt", "after_receipt", "prepare_again", "corrupt", "backup_changed"])
+def test_interrupted_activation(checkout, fault):
+  head, _, outputs = checkout
+  update.prepare(head, "1")
+  pending = update.CACHE / "pending"
+  update.exchange(update.BIN, pending / update.BIN)
+  live = outputs[0].stat().st_ino
+  if fault == "after_receipt":
+    update.write(update.CACHE / "last.json", {"head": head, "receipts": update.receipts(update.installed("1"))})
+  if fault == "prepare_again":
+    update.prepare(head, "1")
+  if fault in ("corrupt", "backup_changed"):
+    if fault == "corrupt":
+      outputs[0].write_bytes(b"bad")
+    else:
+      (pending / update.BIN / update.MANIFEST).write_bytes(b"bad")
+    with pytest.raises(ValueError):
+      update.activate("1")
+    assert (pending / outputs[0]).read_bytes().endswith(b"old")
+    return
+  update.activate("1")
+  assert outputs[0].stat().st_ino == live
+  assert (update.CACHE / "previous" / outputs[0]).read_bytes().endswith(b"old")
+  assert not pending.exists()
+  assert not update.changes(head, update.installed("1"), update.receipts(update.installed("1")))

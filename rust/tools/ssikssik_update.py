@@ -150,11 +150,11 @@ def affected(changed, targets, lock_packages=()):
   return {p for p in targets if p.name in direct or owners[p.name] in dirty}
 
 
-def receipts(groups):
-  checks = {str(folder): digest(folder / MANIFEST) for folder in groups}
+def receipts(groups, root=Path(".")):
+  checks = {str(folder): digest(root / folder / MANIFEST) for folder in groups}
   decoder = BIN / "estimators/openpilot-ubloxd"
-  if BIN / "estimators" in groups and decoder.is_file():
-    checks[str(decoder)] = digest(decoder)
+  if BIN / "estimators" in groups and (root / decoder).is_file():
+    checks[str(decoder)] = digest(root / decoder)
   return checks
 
 
@@ -247,15 +247,26 @@ def verify(stage, groups, selected):
 
 def check_pending(pending, groups, head, mode, before):
   ready = json.loads((pending / "ready.json").read_text())
-  require(isinstance(ready, dict) and ready.get("head") == head and ready.get("mode") == mode and
+  # An interrupted exchange leaves the new directory live and the old one
+  # in pending. Never exchange them a second time on the next boot.
+  require(isinstance(ready, dict), "invalid staging record")
+  swapped = ready.get("bin_inode") == BIN.stat().st_ino
+  if swapped:
+    require(ready.get("old_inode") == (pending / BIN).stat().st_ino, "backup directory changed")
+    require(ready.get("after") == before, "activated receipts changed")
+    before = receipts(groups, pending)
+  require(ready.get("head") == head and ready.get("mode") == mode and
           ready.get("before") == before, "installation or checkout changed")
   targets = binaries(groups)
-  selected = changes(head, groups, before)
-  require(selected and isinstance(ready.get("files"), dict) and
-          set(ready["files"]) == {str(p) for p in selected}, "incomplete staged artifact list")
+  root = Path(".") if swapped else pending
+  require(isinstance(ready.get("files"), dict) and ready["files"], "empty staged artifact list")
+  selected = set(targets) if swapped else changes(head, groups, before)
+  if not swapped:
+    require(set(ready["files"]) == {str(p) for p in selected}, "incomplete staged artifact list")
   for name, expected in ready["files"].items():
-    require(Path(name) in targets and digest(pending / name) == expected, "staged artifact changed")
-  verify(pending, groups, selected)
+    require(Path(name) in targets and digest(root / name) == expected, "staged artifact changed")
+  verify(root, groups, selected)
+  return swapped
 
 
 def prepare(head, mode):
@@ -301,6 +312,8 @@ def prepare(head, mode):
   clean(head)
   require(before == receipts(groups), "installed bundles changed")
   write(stage / "ready.json", {"head": head, "mode": mode, "before": before,
+                              "old_inode": BIN.stat().st_ino, "bin_inode": (stage / BIN).stat().st_ino,
+                              "after": receipts(groups, stage),
                               "files": {str(p): digest(stage / p) for p in selected}})
   if pending.exists():
     shutil.rmtree(pending)
@@ -320,14 +333,16 @@ def activate(mode):
   head = git("rev-parse", "HEAD")
   groups = installed(mode)
   clean(head)
-  check_pending(pending, groups, head, mode, receipts(groups))
+  swapped = check_pending(pending, groups, head, mode, receipts(groups))
   clean(head)
-  exchange(BIN, pending / BIN)
+  if not swapped:
+    exchange(BIN, pending / BIN)
   try:
     require(set(rt.runtime_binaries()) == {name for group in groups.values() for name in group}, "activation failed")
     write(CACHE / "last.json", {"head": head, "receipts": receipts(groups)})
   except Exception:
-    exchange(BIN, pending / BIN)
+    if not swapped:
+      exchange(BIN, pending / BIN)
     raise
   previous = CACHE / "previous"
   if previous.exists():
