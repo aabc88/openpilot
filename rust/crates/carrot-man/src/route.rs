@@ -567,29 +567,45 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64, entry: Opti
             break;
         }
         let mut speed = target;
-        // Within 40 m of a trimmed start use the same forward-only
-        // fallback as RouteGeometry.speeds. Never extrapolate past the end.
-        let center = if i < HALF { i + HALF } else { i };
-        if i % STRIDE == 0
-            && center + HALF < samples.len()
-            && turns.junction_ahead(distance, (center + HALF) as f64 * STEP)
-        {
-            let junction = approach::junction_speed(
-                &samples[center - HALF..=center + HALF],
-                i < HALF,
-                road_limit,
-            );
-            // Preserve the calibrated minimum for this turn, including
-            // the different left and right junction radii.
-            let apex = targets[i..center + HALF]
-                .iter()
-                .copied()
-                .fold(target, f64::min);
-            speed = speed.min(junction.max(apex));
+        if i % STRIDE == 0 {
+            // Use the same forward support with or without travelled
+            // coordinates. Only complete chords participate.
+            let forward_only = i < HALF;
+            let center = if forward_only { i + HALF } else { i };
+            let end = center + HALF;
+            if end < samples.len() {
+                if let Some(turn) = turns.junction(distance, end as f64 * STEP) {
+                    let junction = approach::junction_speed(
+                        &samples[center - HALF..=end],
+                        forward_only,
+                        road_limit,
+                    );
+                    // Keep the calibrated apex for conflicting vertices and
+                    // unfloored profiles. A confirmed turn also constrains
+                    // the planned speed independently of the native radius.
+                    let bound = if approach.has_floor() && turn > approach::JUNCTION_DEG {
+                        junction
+                    } else {
+                        let apex = targets[i..end].iter().copied().fold(target, f64::min);
+                        junction.max(apex)
+                    };
+                    speed = speed.min(bound);
+                }
+            }
+            // Anchor sharp vertices in the initial 80 m support window.
+            // A centred short chord only sees the next 20 m.
+            if i <= 2 * HALF && approach.has_floor() {
+                let turn = turns.short_turn(distance, !forward_only);
+                if turn > approach::JUNCTION_DEG {
+                    speed = speed.min(approach::curvature_speed(
+                        turn.to_radians() / 40.,
+                        road_limit,
+                    ));
+                }
+            }
         }
         best = best.min(approach.ceiling(speed, distance, turns.extra(distance)));
     }
-    let best = approach.limit_junction(best, &turns, road_limit);
     // serv/tick applies the map factor when selecting the route source.
     NONE.min(best * 3.6 / approach.factor)
 }
@@ -755,6 +771,52 @@ mod curve_speed_tests {
             }
             let exit = [(0., 0.), (0., 0.), (0., side * 300.)];
             assert_eq!(super::curve_speed(&exit, &plan, 50., None), 300.);
+        }
+    }
+
+    #[test]
+    fn approach_matches_the_map_profile_for_both_turn_directions() {
+        // Physical caps from the paired RouteGeometry fixtures. The
+        // projection may fall on either side of a sampling boundary.
+        for (distance, ego, factor, floor, expected) in [
+            (25., 20., 1.2, 15., 15.),
+            (46., 20., 1.2, 20., 20.),
+            (70., 110., 1.2, 15., 22.16725648),
+            (79., 20., 1.2, 15., 37.24403863),
+            (93.5, 40., 1., 17., 40.57684456),
+            (100., 110., 1.2, 15., 43.13607958),
+        ] {
+            let plan = Approach::new(ego / 3.6, 1.5, factor, floor);
+            for side in [-1., 1.] {
+                for d in [distance - 1e-9, distance, distance + 1e-9] {
+                    let path = [(0., 0.), (d, 0.), (d, 0.), (d, side * 300.)];
+                    let cap = super::curve_speed(&path, &plan, 50., None) * factor;
+                    assert!((cap - expected).abs() < 1e-5, "{d} {side}: {cap}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn low_floor_does_not_release_on_approach() {
+        for side in [-1., 1.] {
+            for (ego, factor, floor) in [(20., 1.2, 15.), (110., 0.8, 20.)] {
+                let plan = Approach::new(ego / 3.6, 1.5, factor, floor);
+                let mut previous = 300.;
+                for step in (1..=200).rev() {
+                    let d = f64::from(step) * 0.5;
+                    let path = [(0., 0.), (d, 0.), (d, side * 300.)];
+                    let cap = super::curve_speed(&path, &plan, 50., None) * factor;
+                    assert!(
+                        cap >= floor - 1e-6 && cap <= previous + 1e-6,
+                        "{d}: {previous} -> {cap}"
+                    );
+                    if d <= 40. {
+                        assert!((cap - floor).abs() < 1e-6);
+                    }
+                    previous = cap;
+                }
+            }
         }
     }
 

@@ -211,3 +211,31 @@ def test_short_incoming_leg_does_not_turn_a_small_kink_into_a_junction():
   angle = math.radians(6.)
   g = RouteGeometry(lonlat([(0., 0.), (5., 0.), (305., 300. * math.tan(angle))]))
   assert min(g.speeds(0., 300., 50.)[2]) > 100.
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+@pytest.mark.parametrize('remaining, speed, factor, floor, expected', [
+  (25., 20., 1.2, 15., 15.),
+  (46., 20., 1.2, 20., 20.),
+  (70., 110., 1.2, 15., 22.16725648),
+  (79., 20., 1.2, 15., 37.24403863),
+  (93.5, 40., 1., 17., 40.57684456),
+  (100., 110., 1.2, 15., 43.13607958),
+])
+def test_junction_approach_is_independent_of_travelled_coordinates(side, remaining, speed, factor, floor, expected):
+  for history in (0., 15., 40., 100.):
+    corner = history + remaining
+    g = RouteGeometry(lonlat([(0., 0.), (corner, 0.), (corner, 0.), (corner, side * 300.)]))
+    at = max(0., g.distance[1] - remaining)
+    _, offsets, raw = g.speeds(at, route_horizon(speed / 3.6, 1.5), 50.)
+    mask = g.extra_lead_mask(at + offsets[:len(raw)])
+    cap = route_turn_speed_preview(np.maximum(raw * factor, floor), 10., speed / 3.6, 1.5, extra_lead_mask=mask)
+    assert cap == pytest.approx(expected, abs=1e-5)
+
+
+def test_junction_support_rejects_opposite_turns_and_smooth_arcs():
+  chicane = RouteGeometry(lonlat([(0., 0.), (10., 0.), (10., 20.), (300., 20.)]))
+  assert chicane._junction_turn(0., 0, 40.) == 0.
+  theta = np.linspace(0., math.pi / 2, 30)
+  arc = RouteGeometry(lonlat([(20. * math.sin(a), 20. * (1. - math.cos(a))) for a in theta]))
+  assert arc._junction_turn(0., 0, 40.) == 0.

@@ -4,6 +4,8 @@ use super::Point;
 
 pub(super) const DISPLAY_M: f64 = 300.;
 pub(super) const MAP_STEP_M: f64 = 10.;
+// Match RouteGeometry's sub-millimetre tolerance at a window boundary.
+const POSITION_EPS_M: f64 = 1e-4;
 const BASE_S: f64 = 2.;
 const EXTRA_S: f64 = 2.;
 
@@ -54,40 +56,8 @@ impl Approach {
             .max(reachable(near, base))
     }
 
-    /// Apply the current-position constraint from RouteGeometry.speeds
-    /// separately from the Gaussian apex used to plan the approach.
-    pub fn limit_junction(&self, planned: f64, turns: &Turns, road_limit: f64) -> f64 {
-        // A missing floor is the legacy raw left/right calibration path.
-        if self.floor <= 0. {
-            return planned;
-        }
-        const WINDOW: f64 = 40.;
-        const NEAR: f64 = (WINDOW + MAP_STEP_M) / 2.;
-        let ahead = &turns.0[..turns.0.partition_point(|&(d, _)| d < WINDOW)];
-        let net: f64 = ahead.iter().map(|&(_, delta)| delta).sum();
-        if net.abs() <= JUNCTION_DEG {
-            return planned;
-        }
-
-        let mut best = planned;
-        for &(distance, delta) in ahead {
-            // Smooth arcs and opposite changes cannot create a junction.
-            let angle = (delta * net.signum()).min(net.abs());
-            if angle <= JUNCTION_DEG {
-                continue;
-            }
-            let target = self.target(curvature_speed(angle.to_radians() / WINDOW, road_limit));
-            if target >= best {
-                continue;
-            }
-            // Use the full bound within half a window plus half a map
-            // sample. Blend squared speeds over the remaining distance
-            // so crossing that boundary cannot introduce a speed step.
-            let weight = ((distance - NEAR) / (WINDOW - NEAR)).max(0.);
-            let cap = (target * target + weight * (planned * planned - target * target)).sqrt();
-            best = best.min(cap);
-        }
-        best
+    pub fn has_floor(&self) -> bool {
+        self.floor > 0.
     }
 }
 
@@ -117,10 +87,12 @@ impl Turns {
     }
 
     pub fn extra(&self, s: f64) -> bool {
-        let start = self.0.partition_point(|&(d, _)| d < s - 40.);
+        let start = self
+            .0
+            .partition_point(|&(d, _)| d < s - 40. - POSITION_EPS_M);
         let (mut net, mut before, mut after) = (0_f64, 0_f64, 0_f64);
         for &(d, turn) in &self.0[start..] {
-            if d >= s + 40. {
+            if d > s + 40. + POSITION_EPS_M {
                 break;
             }
             if turn.abs() >= 20. {
@@ -138,14 +110,40 @@ impl Turns {
         net.abs() >= 20. || (net.abs() >= 6. && support >= 0.15 * net.abs())
     }
 
-    // At a junction the Gaussian apex and the first 10 m map sample
-    // that requires braking need not coincide.
-    pub fn junction_ahead(&self, s: f64, end: f64) -> bool {
-        let first = self.0.partition_point(|&(d, _)| d < s);
-        self.0[first..]
-            .iter()
-            .take_while(|&&(d, _)| d < end)
-            .any(|&(_, turn)| turn.abs() > JUNCTION_DEG)
+    /// None when there is no sharp vertex. A small returned angle means
+    /// opposite vertices cancel, so the native curve model keeps priority.
+    pub fn junction(&self, start: f64, end: f64) -> Option<f64> {
+        self.vertex_turn(start, end, end + POSITION_EPS_M)
+    }
+
+    pub fn short_turn(&self, start: f64, centred: bool) -> f64 {
+        let end = start + 40.;
+        let last = if centred {
+            start + 20. - POSITION_EPS_M
+        } else {
+            end + POSITION_EPS_M
+        };
+        self.vertex_turn(start, end, last).unwrap_or(0.)
+    }
+
+    fn vertex_turn(&self, start: f64, end: f64, last: f64) -> Option<f64> {
+        let first = self.0.partition_point(|&(d, _)| d < start - POSITION_EPS_M);
+        let (mut net, mut left, mut right) = (0_f64, 0_f64, 0_f64);
+        for &(d, delta) in &self.0[first..] {
+            if d > end + POSITION_EPS_M {
+                break;
+            }
+            net += delta;
+            if d < last {
+                left = left.max(-delta);
+                right = right.max(delta);
+            }
+        }
+        if left.max(right) <= JUNCTION_DEG {
+            return None;
+        }
+        let strongest = if net < 0. { left } else { right };
+        Some(strongest.min(net.abs()))
     }
 }
 
@@ -187,7 +185,7 @@ pub(super) fn junction_speed(window: &[Point], forward_only: bool, road_limit: f
     curvature_speed(k, road_limit)
 }
 
-fn curvature_speed(k: f64, road_limit: f64) -> f64 {
+pub(super) fn curvature_speed(k: f64, road_limit: f64) -> f64 {
     // V_CURVE_LOOKUP_BP / V_CRUVE_LOOKUP_VALS in route_speed.py
     let table = [
         (0., 300.),
@@ -257,22 +255,24 @@ mod tests {
     }
 
     #[test]
-    fn current_bound_needs_a_matching_sharp_vertex_and_cannot_raise_the_plan() {
-        let plan = Approach::new(20., 1.5, 1.2, 15.);
-        let cap = |turns| plan.limit_junction(8., &Turns(turns), 50.);
-        assert_eq!(cap(vec![]), 8.);
-        assert_eq!(cap(vec![(10., 90.), (30., -90.)]), 8.);
-        assert_eq!(cap(vec![(10., 35.), (15., 35.), (20., 20.)]), 8.);
-        assert_eq!(cap(vec![(40., 90.)]), 8.);
-        assert_eq!(cap(vec![(5., 90.)]), 15. / 3.6);
-        assert_eq!(plan.limit_junction(4., &Turns(vec![(5., 90.)]), 50.), 4.);
-        let mut last = 8.;
-        for d in (0..=400).rev() {
-            let current = cap(vec![(f64::from(d) / 10., -90.)]);
-            assert!(current <= last && current >= 15. / 3.6);
-            assert!(last - current < 0.05);
-            last = current;
-        }
+    fn junction_requires_a_real_vertex_and_matching_net_turn() {
+        assert_eq!(Turns(vec![]).junction(0., 40.), None);
+        assert_eq!(
+            Turns(vec![(10., 35.), (15., 35.), (20., 20.)]).junction(0., 40.),
+            None
+        );
+        assert_eq!(
+            Turns(vec![(10., 90.), (30., -90.)]).junction(0., 40.),
+            Some(0.)
+        );
+        assert_eq!(
+            Turns(vec![(10., -90.), (30., 15.)]).junction(0., 40.),
+            Some(75.)
+        );
+        let turns = Turns(vec![(40., 90.)]);
+        assert_eq!(turns.junction(0., 40. - 1e-9), Some(90.));
+        assert_eq!(turns.junction(0., 39.99), None);
+        assert_eq!(turns.junction(40.01, 80.), None);
     }
 
     #[test]
@@ -287,7 +287,8 @@ mod tests {
             None,
         );
         assert!(right.extra(100.));
-        assert!(!right.extra(60.));
+        assert!(right.extra(60.));
+        assert!(!right.extra(59.99));
         assert!(!right.extra(141.));
     }
 }

@@ -8,6 +8,8 @@ import numpy as np
 ROUTE_RESPONSE_SECONDS = 2.0
 ROUTE_EXTRA_LEAD_SECONDS = 2.0
 ROUTE_STEP_M = 10.0
+POSITION_EPS_M = 1e-4
+JUNCTION_ANGLE = math.radians(40.)
 V_CURVE_LOOKUP_BP = [0., 1./800., 1./670., 1./560., 1./440., 1./360., 1./265., 1./190., 1./135., 1./85., 1./55., 1./30., 1./25.]
 V_CRUVE_LOOKUP_VALS = [300, 150, 120, 110, 100, 90, 80, 70, 60, 50, 40, 15, 5]
 
@@ -96,13 +98,29 @@ class RouteGeometry:
     self.turn_sum = np.r_[0., np.cumsum(np.abs(changes))]
     self.signed_turn_sum = np.r_[0., np.cumsum(changes)]
     self.sharp_turns = self.turn_at[np.abs(changes) >= math.radians(20)]
+    junction = np.abs(changes) > JUNCTION_ANGLE
+    self.junctions = self.turn_at[junction]
+    self.junction_angles = changes[junction]
+
+  def _junction_turn(self, start, first, span, *, centred=False):
+    """Strongest real vertex consistent with the net change over this span."""
+    # A centred short chord sees only its forward half. Exclude the
+    # endpoint where the outgoing leg has zero length.
+    end = start + (span / 2. - POSITION_EPS_M if centred else span + POSITION_EPS_M)
+    lo, hi = np.searchsorted(self.junctions, [start - POSITION_EPS_M, end])
+    if lo == hi:
+      return 0.
+    stop = np.searchsorted(self.turn_at, start + span + POSITION_EPS_M)
+    net = self.signed_turn_sum[stop] - self.signed_turn_sum[first]
+    turn = float(np.max(self.junction_angles[lo:hi] * np.sign(net)))
+    return min(abs(net), turn) if turn > JUNCTION_ANGLE and abs(net) > JUNCTION_ANGLE else 0.
 
   def extra_lead_mask(self, positions: np.ndarray) -> np.ndarray:
     """Use original vertices: resampling one kink can manufacture several curved samples."""
     # Match the 80 m curvature window. A sharp corner can be a single vertex.
     # Otherwise require same-direction support on both sides of the central 20 m.
     left, inner_left, inner_right, right = np.searchsorted(
-      self.turn_at, positions[None, :] + np.array([-40., -10., 10., 40.])[:, None])
+      self.turn_at, positions[None, :] + np.array([-40. - POSITION_EPS_M, -10., 10., 40. + POSITION_EPS_M])[:, None])
     heading = self.signed_turn_sum
     net = heading[right] - heading[left]
     direction = np.sign(net)
@@ -110,7 +128,7 @@ class RouteGeometry:
                          (heading[right] - heading[inner_right]) * direction)
     sustained = (np.abs(net) >= math.radians(6)) & (support >= .15 * np.abs(net))
     # Opposite sharp turns can cancel in the net heading of a short S bend.
-    first, last = np.searchsorted(self.sharp_turns, [positions - 40., positions + 40.])
+    first, last = np.searchsorted(self.sharp_turns, [positions - 40. - POSITION_EPS_M, positions + 40. + POSITION_EPS_M])
     return (last > first) | (np.abs(net) >= math.radians(20)) | sustained
 
   def position(self, index: int, point) -> float:
@@ -137,6 +155,7 @@ class RouteGeometry:
     # At the beginning of a trimmed route there is no past support. Use the
     # supported one-sided estimate rather than inventing travelled geometry.
     unsupported = sample_at[:len(curvature)] < 40.
+    fallback = None
     if np.any(unsupported):
       fallback = route_curvatures(points)
       curvature[unsupported] = fallback[unsupported]
@@ -158,21 +177,22 @@ class RouteGeometry:
     weight = np.clip((angle - math.radians(30)) / math.radians(15), 0., 1.)
     weight *= (positions >= 20.) & (positions + 20. <= self.distance[-1])
     curvature += weight * np.maximum(0., tight - curvature)
-    begin = np.searchsorted(self.turn_at, positions - 1e-4)
+    begin = np.searchsorted(self.turn_at, positions - POSITION_EPS_M)
     end = np.searchsorted(self.turn_at, positions + 80., side='right')
-    # The last incoming metres disappear inside a resampled chord. Anchor
-    # only the current target to a real junction in the near half of the
-    # 40 m window (allow half a sample for alignment). No past vertices,
-    # smooth arcs or cancelling changes may create a new junction.
-    if len(curvature):
-      first = begin[0]
-      near, far = np.searchsorted(self.turn_at, [at + 20. + ROUTE_STEP_M / 2., at + 40.])
-      if near > first:
-        changes = np.diff(self.signed_turn_sum[first:near + 1])
-        net = self.signed_turn_sum[far] - self.signed_turn_sum[first]
-        turn = min(abs(net), float(np.max(changes * np.sign(net))))
-        if turn > math.radians(40.):
-          curvature[0] = max(curvature[0], turn / 40.)
+    # Align sharp vertices throughout the first 80 m of support. A sender
+    # trimming past coordinates must not change the approach. The first
+    # 40 m use forward chords, then the short chord is centred.
+    if len(positions) and len(self.junctions):
+      lo, hi = np.searchsorted(self.junctions, [at - POSITION_EPS_M, at + 120. + POSITION_EPS_M])
+      if hi > lo:
+        for i, pos in enumerate(positions[:int(80. / ROUTE_STEP_M) + 1]):
+          centred = offsets[i] >= 40.
+          turn = self._junction_turn(pos, begin[i], 40., centred=centred)
+          curvature[i] = max(curvature[i], turn / 40.)
+          if not centred and pos + 80. <= sample_at[-1] + POSITION_EPS_M and self._junction_turn(pos, begin[i], 80.):
+            if fallback is None:
+              fallback = route_curvatures(points)
+            curvature[i] = max(curvature[i], fallback[i])
     curvature = np.where(self.turn_sum[end] - self.turn_sum[begin] > 1e-5, curvature, 0.)
     speeds = np.interp(curvature, V_CURVE_LOOKUP_BP, V_CRUVE_LOOKUP_VALS)
     speeds = np.where(curvature < .02, np.maximum(speeds, road_limit), speeds)
