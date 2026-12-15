@@ -13,9 +13,44 @@ trial_record() {
   sync -f trial.log
 }
 
+trial_inputs_valid() {
+  local boot=$1 armed line file
+  [[ -f armed-boot && ! -L armed-boot && -f trial.sha256 && ! -L trial.sha256 &&
+     -x ssikssik_bench && ! -e samples.jsonl && ! -L samples.jsonl &&
+     ! -e trial.log && ! -L trial.log ]] || return 1
+  IFS= read -r armed <armed-boot || return 1
+  [[ $boot =~ ^[0-9a-f]{64}$ && $armed =~ ^[0-9a-f]{64}$ && $armed != "$boot" ]] || return 1
+  cmp -s armed-boot <(printf '%s\n' "$armed") || return 1
+
+  # Only hash regular files in this staging directory. Never follow links,
+  # wait for a FIFO, or accept two receipts for the same worker.
+  local -A listed=()
+  local pattern='^[[:xdigit:]]{64}  ([a-zA-Z0-9_][a-zA-Z0-9_.-]*)$'
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ $pattern ]] || return 1
+    file=${BASH_REMATCH[1]}
+    [[ -f $file && -s $file && ! -L $file && ! ${listed[$file]+present} ]] || return 1
+    listed[$file]=1
+  done <trial.sha256
+  for file in block mount-app launch-app ssikssik_bench; do
+    [[ ${listed[$file]+present} ]] || return 1
+  done
+  sha256sum --strict --status -c trial.sha256
+}
+
 ssikssik_trial_once() {
   local data=$1 base=$2 boot=$3 expected=$4
   cd -- "$base"
+  # Two invocations may both have read the one-shot selector before it
+  # was restored. Only its owner may start a manager or schedule a return.
+  local lock locked=0
+  exec {lock}<.
+  if flock -n -E 75 "$lock"; then
+    locked=1
+  elif [[ $? == 75 ]]; then
+    return 0
+  fi
+  if trial_verified "$data/continue.sh" "$expected"; then return 0; fi
   # 'previous' is a hard link made before installing the one-shot script.
   # Restore before inspecting the package, starting a worker or waiting on IPC.
   if ! trial_verified previous "$expected"; then
@@ -32,26 +67,15 @@ ssikssik_trial_once() {
   sync -f "$data"
   trial_verified "$data/continue.sh" "$expected" || return 1
   trial_verified original "$expected" || exec "$data/continue.sh"
-  if [[ ! -s armed-boot || "$(cat armed-boot)" == "$boot" ||
-        -e "$data/__system_reset__" || -e "$data/safe_staging" ||
-        ! -x ssikssik_bench || ! -f mount-app || -e samples.jsonl || ! -s trial.sha256 ]] ||
-     ! sha256sum --strict --status -c trial.sha256; then
+  if [[ $locked != 1 || -e "$data/__system_reset__" || -e "$data/safe_staging" ]] ||
+     ! trial_inputs_valid "$boot"; then
     exec "$data/continue.sh"
   fi
-  local file worker
-  for file in block mount-app launch-app ssikssik_bench; do
-    if [[ -L $file ]] || ! grep -Eq "^[[:xdigit:]]{64}  ${file}$" trial.sha256; then
-      exec "$data/continue.sh"
-    fi
-  done
-  local BLOCK
+  local worker BLOCK
   BLOCK=$(cat block)
   for worker in pandad _pandad card obdd controlsd selfdrived ssikssik_bt2 jetlinkd; do
     if [[ ",$BLOCK," != *",$worker,"* ]]; then exec "$data/continue.sh"; fi
   done
-  if [[ -e trial.log ]]; then
-    exec "$data/continue.sh"
-  fi
   # Independent of SSH and of the trial's private network. A failed monitor,
   # hang or early exit cannot cancel the return. Never run two managers.
   if ! sudo -n systemd-run --quiet --unit=ssikssik-c4-return --on-active=180s \

@@ -1,5 +1,6 @@
 """Linux host fixtures. No real device paths, timer, sudo or reboot."""
 import hashlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,10 @@ HELPER = Path(__file__).resolve().parents[1] / "ssikssik_trial_once.sh"
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux boot script")
 class TestTrial(unittest.TestCase):
+  rejected = ("corrupt", "backup", "block", "original", "same-boot", "bad-boot", "extra-line",
+              "marker-link", "manifest-link", "missing-entry", "duplicate-entry", "empty-launch",
+              "samples-link", "log-link", "old-log", "old-samples", "lock-error", "worker-link", "worker-fifo")
+
   def exercise(self, failure):
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
@@ -22,24 +27,51 @@ class TestTrial(unittest.TestCase):
         (stage / name).write_text(original)
         (stage / name).chmod(0o700)
       (root / "continue.sh").write_text("one-shot")
-      (stage / "armed-boot").write_text("old")
-      (stage / "mount-app").touch()
+      marker = stage / "armed-boot"
+      marker.write_text("a" * 64 + "\n")
+      (stage / "mount-app").write_text("#!/bin/bash\n")
       monitor = stage / "ssikssik_bench"
       monitor.write_text('#!/bin/bash\ntest "$NOBOARD" = 1 && test "$1" = --idle || exit 2\n'
                          'echo sample > "$2"\ntest "$failure" != observer\n')
       monitor.chmod(0o700)
-      (stage / "launch-app").touch()
+      (stage / "launch-app").write_text("" if failure == "empty-launch" else "#!/bin/bash\n")
       (stage / "block").write_text("pandad,_pandad,card,obdd,controlsd,selfdrived,ssikssik_bt2,jetlinkd" if failure != "block" else "card")
       names = ["mount-app", "launch-app", "block", "ssikssik_bench"]
-      (stage / "trial.sha256").write_text("".join(f"{hashlib.sha256((stage / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
+      if failure == "missing-entry":
+        names.remove("block")
+      if failure == "duplicate-entry":
+        names.append("launch-app")
+      if failure == "panel":
+        (stage / "collect-panel").write_text("#!/bin/bash\n")
+        names.append("collect-panel")
+      manifest = stage / "trial.sha256"
+      manifest.write_text("".join(f"{hashlib.sha256((stage / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
       if failure == "corrupt":
         (stage / "mount-app").write_text("corrupt")
+      if failure in ("worker-link", "worker-fifo"):
+        worker = stage / "launch-app"
+        target = worker.rename(stage / "other")
+        if failure == "worker-link":
+          worker.symlink_to(target)
+        else:
+          os.mkfifo(worker)
       if failure == "backup":
         (stage / "previous").unlink()
       if failure == "original":
         (stage / "original").write_text("damaged")
       if failure == "same-boot":
-        (stage / "armed-boot").write_text("new")
+        marker.write_text("b" * 64 + "\n")
+      if failure == "bad-boot":
+        marker.write_text("truncated\n")
+      if failure == "extra-line":
+        marker.write_text("b" * 64 + "\nextra\n")
+      if failure in ("marker-link", "manifest-link"):
+        f = marker if failure == "marker-link" else manifest
+        f.symlink_to(f.rename(stage / "copy"))
+      if failure in ("samples-link", "log-link"):
+        (stage / ("trial.log" if failure == "log-link" else "samples.jsonl")).symlink_to(root / "outside")
+      if failure in ("old-log", "old-samples"):
+        (stage / ("trial.log" if failure == "old-log" else "samples.jsonl")).touch()
       subprocess.run(["bash", "-c", """
         source "$1"
         export failure=$3
@@ -52,11 +84,24 @@ class TestTrial(unittest.TestCase):
           esac
         }
         sleep() { echo waiting >> events; }
-        ssikssik_trial_once "$2" "$2/stage" new "$4"
-      """, "_", str(HELPER), tmp, failure, hashlib.sha256(original.encode()).hexdigest()], check=True, timeout=5)
+        if [[ $failure == lock-error ]]; then
+          flock() { return 1; }
+        elif [[ $failure == concurrent ]]; then
+          exec 8<"$2/stage"
+          flock -n 8
+          (ssikssik_trial_once "$2" "$2/stage" "$5" "$4")
+          [[ $(cat "$2/continue.sh") == one-shot && ! -e "$2/stage/events" ]]
+          flock -u 8
+        fi
+        (ssikssik_trial_once "$2" "$2/stage" "$5" "$4")
+        if [[ $failure == repeat ]]; then
+          ssikssik_trial_once "$2" "$2/stage" "$5" "$4"
+        fi
+      """, "_", str(HELPER), tmp, failure, hashlib.sha256(original.encode()).hexdigest(), "b" * 64], check=True, timeout=5)
       self.assertEqual((root / "continue.sh").read_text(), original)
       events = (stage / "events").read_text().splitlines()
-      if failure in ("corrupt", "backup", "block", "original", "same-boot"):
+      self.assertFalse((root / "outside").exists())
+      if failure in self.rejected:
         self.assertEqual(events, ["default"])
       elif failure == "timer":
         self.assertEqual(events, ["timer", "default"])
@@ -68,6 +113,6 @@ class TestTrial(unittest.TestCase):
         self.assertIn("observation-failed" if failure == "observer" else "observation-complete", record)
 
   def test_return_timer_is_independent_of_both_children(self):
-    for failure in ("timer", "launcher", "observer", "none", "corrupt", "backup", "block", "original", "same-boot"):
+    for failure in ("timer", "launcher", "observer", "none", "panel", "repeat", "concurrent", *self.rejected):
       with self.subTest(failure=failure):
         self.exercise(failure)
