@@ -164,6 +164,65 @@ mod tests {
     use std::fs;
 
     #[tokio::test]
+    async fn stale_json_sidecars_are_refreshed_only_in_source_mode() {
+        use flate2::read::{GzDecoder, GzEncoder};
+        use std::io::Read;
+
+        let mut stale = Vec::new();
+        GzEncoder::new(&br#"{"v":1}"#[..], flate2::Compression::fast())
+            .read_to_end(&mut stale)
+            .unwrap();
+        let current = br#"{"v":2}"#;
+        for packaged in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let config = Config::from_environment(root);
+            let path = config.web.join("assets/models.json");
+            let gzip = path.with_extension("json.gz");
+            let brotli = path.with_extension("json.br");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, current).unwrap();
+            fs::write(&gzip, &stale).unwrap();
+            fs::write(&brotli, "invalid").unwrap();
+            if packaged {
+                fs::create_dir(root.join("rust")).unwrap();
+                fs::write(root.join("rust/runtime-manifest.json"), "{}").unwrap();
+            }
+            let web = StaticWeb::new(config);
+            let request = Request::get("/assets/models.json?v=1")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(())
+                .unwrap();
+            let response = web.handle(&request, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+            if packaged {
+                assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    &current[..]
+                );
+                assert_eq!(fs::read(gzip).unwrap(), stale);
+                assert_eq!(fs::read(brotli).unwrap(), b"invalid");
+            } else {
+                assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let mut decoded = Vec::new();
+                GzDecoder::new(&bytes[..])
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+                assert_eq!(decoded, current);
+                if let Some(codec) = super::brotli::Brotli::load() {
+                    assert!(codec.matches(&fs::read(brotli).unwrap(), current));
+                } else {
+                    assert!(!brotli.exists());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn packaged_scripts_are_served_without_writing_or_trusting_sidecars() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
