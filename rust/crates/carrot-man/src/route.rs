@@ -561,6 +561,12 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64, entry: Opti
     // Like RouteGeometry.speeds, keep the last two 10 m samples for
     // geometry. Extra chord support must not extend the planning range.
     let last_constraint = ((horizon / MAP_STEP_M).floor() - 2.) * MAP_STEP_M;
+    let last_map = last_constraint.min(((total / MAP_STEP_M).floor() - 2.) * MAP_STEP_M);
+    if approach.has_floor() && last_map >= 0. {
+        for (distance, speed) in turns.constraints(last_map, road_limit) {
+            best = best.min(approach.ceiling(speed, distance, turns.extra(distance)));
+        }
+    }
     for (i, &target) in targets.iter().enumerate() {
         let distance = i as f64 * STEP;
         if distance > last_constraint {
@@ -575,15 +581,17 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64, entry: Opti
             let end = center + HALF;
             if end < samples.len() {
                 if let Some(turn) = turns.junction(distance, end as f64 * STEP) {
+                    let confirmed = approach.has_floor() && turn > approach::JUNCTION_DEG;
                     let junction = approach::junction_speed(
                         &samples[center - HALF..=end],
                         forward_only,
                         road_limit,
+                        confirmed,
                     );
                     // Keep the calibrated apex for conflicting vertices and
                     // unfloored profiles. A confirmed turn also constrains
                     // the planned speed independently of the native radius.
-                    let bound = if approach.has_floor() && turn > approach::JUNCTION_DEG {
+                    let bound = if confirmed {
                         junction
                     } else {
                         let apex = targets[i..end].iter().copied().fold(target, f64::min);
@@ -704,25 +712,29 @@ mod curve_speed_tests {
         };
         assert!((expected(15.)..expected(20.)).contains(&far), "{far}");
         let floored = super::curve_speed(&path, &Approach::new(40. / 3.6, 1.2, 1., 25.), 50., None);
+        // Two 45 degree vertices do not create a single 90 degree anchor.
         assert!((floored - 50.356254).abs() < 1e-5, "{floored}");
     }
 
     #[test]
     fn long_approach_matches_python_at_the_same_physical_targets() {
-        // Reference: RouteGeometry.speeds + route_turn_speed_preview.
+        // Every metre through the part of the horizon with full support,
+        // including positions between the 2 m native and 10 m map samples.
+        // Here the time reserve, not the half-distance bound, is limiting.
         for side in [-1., 1.] {
-            for (d, expected) in [
-                (425., 108.90808),
-                (400., 105.89416),
-                (305., 89.60594),
-                (300., 89.60594),
-                (295., 87.84387),
-                (125., 51.66909),
-            ] {
-                let path = [(0., 0.), (d, 0.), (d, side * 300.)];
-                let plan = Approach::new(110. / 3.6, 1.5, 1., 25.);
-                let speed = super::curve_speed(&path, &plan, 50., None);
-                assert!((speed - expected).abs() < 1e-4, "{d} {side} {speed}");
+            for (v, end) in [(40., 300), (110., 500)] {
+                let plan = Approach::new(v / 3.6, 1.5, 1., 25.);
+                let at = ((v - 25.) / 3.6).min(1.5 * 4.);
+                for d in (108..=end).map(f64::from) {
+                    let path = [(0., 0.), (d, 0.), (d, side * 300.)];
+                    let speed = super::curve_speed(&path, &plan, 50., None);
+                    let distance = d - 20. - (150. - d).max(0.) / 4.;
+                    let expected = ((25_f64 / 3.6).powi(2) + 3. * distance + at * at).sqrt() - at;
+                    assert!(
+                        (speed - expected * 3.6).abs() < 1e-4,
+                        "{v} {d} {side} {speed}"
+                    );
+                }
             }
         }
     }
@@ -783,8 +795,8 @@ mod curve_speed_tests {
             (46., 20., 1.2, 20., 20.),
             (70., 110., 1.2, 15., 22.16725648),
             (79., 20., 1.2, 15., 37.24403863),
-            (93.5, 40., 1., 17., 40.57684456),
-            (100., 110., 1.2, 15., 43.13607958),
+            (93.5, 40., 1., 17., 33.75395198),
+            (100., 110., 1.2, 15., 35.98437288),
         ] {
             let plan = Approach::new(ego / 3.6, 1.5, factor, floor);
             for side in [-1., 1.] {
@@ -792,6 +804,30 @@ mod curve_speed_tests {
                     let path = [(0., 0.), (d, 0.), (d, 0.), (d, side * 300.)];
                     let cap = super::curve_speed(&path, &plan, 50., None) * factor;
                     assert!((cap - expected).abs() < 1e-5, "{d} {side}: {cap}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn junction_caps_are_continuous_between_map_samples() {
+        for side in [-1., 1.] {
+            for (v, factor, floor) in [
+                (20., 1., 20.),
+                (20., 0.8, 15.),
+                (40., 1., 25.),
+                (110., 1., 25.),
+            ] {
+                let plan = Approach::new(v / 3.6, 1.5, factor, floor);
+                let mut previous = None;
+                for step in 650..=1550 {
+                    let d = f64::from(step) / 10.;
+                    let path = [(0., 0.), (d, 0.), (d, side * 300.)];
+                    let cap = super::curve_speed(&path, &plan, 50., None) * factor;
+                    if let Some(last) = previous {
+                        assert!((-1e-6..0.4).contains(&(cap - last)), "{d}: {last} -> {cap}");
+                    }
+                    previous = Some(cap);
                 }
             }
         }

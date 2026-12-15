@@ -126,6 +126,33 @@ impl Turns {
         self.vertex_turn(start, end, last).unwrap_or(0.)
     }
 
+    // The last forward-only sample (30 m) reaches 40 m ahead. Blend
+    // into centred support over one 80 m window, independently of grid phase.
+    pub fn constraints(&self, last: f64, road_limit: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.0.iter().filter_map(move |&(d, angle)| {
+            if angle.abs() <= JUNCTION_DEG || d < 20. || d >= last + 40. {
+                return None;
+            }
+            let forward_end = 40. - MAP_STEP_M + 40.;
+            let lead = 40. - 20. * ((d - forward_end) / 80.).clamp(0., 1.);
+            let start = (d - lead).clamp(0., last);
+            let first = self.0.partition_point(|&(s, _)| s < start - POSITION_EPS_M);
+            let net: f64 = self.0[first..]
+                .iter()
+                .take_while(|&&(s, _)| s <= start + 40. + POSITION_EPS_M)
+                .map(|&(_, turn)| turn)
+                .sum();
+            let turn = net.abs().min(angle * net.signum());
+            if turn <= JUNCTION_DEG {
+                return None;
+            }
+            // Geometry beyond the horizon cannot extend braking distance.
+            let support = ((last + 40. - d) / 20.).min(1.);
+            let k = turn.to_radians() * support.powi(2) / 40.;
+            Some((start, curvature_speed(k, junction_floor(k, road_limit))))
+        })
+    }
+
     fn vertex_turn(&self, start: f64, end: f64, last: f64) -> Option<f64> {
         let first = self.0.partition_point(|&(d, _)| d < start - POSITION_EPS_M);
         let (mut net, mut left, mut right) = (0_f64, 0_f64, 0_f64);
@@ -163,12 +190,39 @@ fn chord(a: Point, b: Point, c: Point) -> (f64, f64) {
     (k, angle)
 }
 
-pub(super) fn junction_speed(window: &[Point], forward_only: bool, road_limit: f64) -> f64 {
+fn junction_floor(k: f64, road_limit: f64) -> f64 {
+    road_limit * (1. - k / 0.02).max(0.)
+}
+
+pub(super) fn junction_speed(
+    window: &[Point],
+    forward_only: bool,
+    road_limit: f64,
+    confirmed: bool,
+) -> f64 {
     let mid = window.len() / 2;
     let (a, b, c) = (window[0], window[mid], window[2 * mid]);
     let (mut k, angle) = chord(a, b, c);
     k = k.max(crate::geometry::curvature(a, b, c).abs());
-    if angle >= 60_f64.to_radians() {
+    if forward_only && confirmed {
+        // Match route_curvatures: sum absolute heading changes between
+        // overlapping 20 m chords, spaced at 10 m, over this 80 m window.
+        let step = mid / 4;
+        let mut variation = 0.;
+        let mut previous: Option<f64> = None;
+        for i in (0..=2 * mid - 2 * step).step_by(step) {
+            let (p, q) = (window[i], window[i + 2 * step]);
+            let heading = (q.1 - p.1).atan2(q.0 - p.0);
+            if let Some(last) = previous {
+                let delta = heading - last;
+                variation += delta.sin().atan2(delta.cos()).abs();
+            }
+            previous = Some(heading);
+        }
+        let turn = angle.max(variation);
+        let weight = ((turn.to_degrees() - 45.) / 15.).clamp(0., 1.);
+        k += weight * (turn / 80. - k).max(0.);
+    } else if angle >= 60_f64.to_radians() {
         k = k.max(angle / 80.);
     }
 
@@ -182,7 +236,13 @@ pub(super) fn junction_speed(window: &[Point], forward_only: bool, road_limit: f
     let weight = ((delta.to_degrees() - 30.) / 15.).clamp(0., 1.);
     k += weight * (tight - k).max(0.);
 
-    curvature_speed(k, road_limit)
+    // Do not drop the entire road floor at radius 50 m on approach.
+    let floor = if forward_only && confirmed {
+        junction_floor(k, road_limit)
+    } else {
+        road_limit
+    };
+    curvature_speed(k, floor)
 }
 
 pub(super) fn curvature_speed(k: f64, road_limit: f64) -> f64 {

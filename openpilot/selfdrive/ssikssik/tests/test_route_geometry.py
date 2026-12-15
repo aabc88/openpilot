@@ -219,8 +219,8 @@ def test_short_incoming_leg_does_not_turn_a_small_kink_into_a_junction():
   (46., 20., 1.2, 20., 20.),
   (70., 110., 1.2, 15., 22.16725648),
   (79., 20., 1.2, 15., 37.24403863),
-  (93.5, 40., 1., 17., 40.57684456),
-  (100., 110., 1.2, 15., 43.13607958),
+  (93.5, 40., 1., 17., 33.75395198),
+  (100., 110., 1.2, 15., 35.98437288),
 ])
 def test_junction_approach_is_independent_of_travelled_coordinates(side, remaining, speed, factor, floor, expected):
   for history in (0., 15., 40., 100.):
@@ -228,8 +228,9 @@ def test_junction_approach_is_independent_of_travelled_coordinates(side, remaini
     g = RouteGeometry(lonlat([(0., 0.), (corner, 0.), (corner, 0.), (corner, side * 300.)]))
     at = max(0., g.distance[1] - remaining)
     _, offsets, raw = g.speeds(at, route_horizon(speed / 3.6, 1.5), 50.)
-    mask = g.extra_lead_mask(at + offsets[:len(raw)])
-    cap = route_turn_speed_preview(np.maximum(raw * factor, floor), 10., speed / 3.6, 1.5, extra_lead_mask=mask)
+    positions, raw = g.constraints(at, offsets, raw, 50.)
+    mask = g.extra_lead_mask(at + positions)
+    cap = route_turn_speed_preview(np.maximum(raw * factor, floor), 10., speed / 3.6, 1.5, extra_lead_mask=mask, distances=positions)
     assert cap == pytest.approx(expected, abs=1e-5)
 
 
@@ -239,3 +240,38 @@ def test_junction_support_rejects_opposite_turns_and_smooth_arcs():
   theta = np.linspace(0., math.pi / 2, 30)
   arc = RouteGeometry(lonlat([(20. * math.sin(a), 20. * (1. - math.cos(a))) for a in theta]))
   assert arc._junction_turn(0., 0, 40.) == 0.
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+@pytest.mark.parametrize('speed,factor,floor', [(20., 1., 20.), (20., .8, 15.), (40., 1., 25.), (110., 1., 25.)])
+def test_continuous_junction_bound_across_chord_and_map_boundaries(side, speed, factor, floor):
+  g = RouteGeometry(lonlat([(0., 0.), (500., 0.), (500., side * 300.)]))
+  v = speed / 3.6
+
+  def cap(d):
+    at = 500. - d
+    _, offsets, raw = g.speeds(at, route_horizon(v, 1.5), 50.)
+    positions, raw = g.constraints(at, offsets, raw, 50.)
+    return route_turn_speed_preview(np.maximum(raw * factor, floor), 10., v, 1.5,
+                                    extra_lead_mask=g.extra_lead_mask(at + positions), distances=positions)
+
+  for boundary in (70., 91.72, 97.32, 100., 108., 109., 110., 150., 200.):
+    changes = np.diff([cap(boundary + i / 10.) for i in range(-5, 6)])
+    assert min(changes) >= -1e-6 and max(changes) < .4
+  assert 0. <= cap(92.) - cap(91.) < 2.
+  if speed == 110.:
+    # Physical target 25 km/h, 405 m to the constraint at 425 m.
+    assert cap(425.) == pytest.approx((math.sqrt((25. / 3.6)**2 + 3. * 405. + 36.) - 6.) * 3.6)
+
+
+def test_junction_constraints_require_consistent_heading_and_real_support():
+  g = RouteGeometry(lonlat([(0, 0), (180, 0), (180, 10), (500, 10)]))
+  _, offsets, raw = g.speeds(0., 300., 50.)
+  positions, limits = g.constraints(0., offsets, raw, 50.)
+  assert np.array_equal(limits, raw)
+  assert np.array_equal(positions, offsets[:len(raw)])
+  g = RouteGeometry(lonlat([(0, 0), (305, 0), (305, 300)]))
+  _, offsets, raw = g.speeds(0., 300., 50.)
+  positions, limits = g.constraints(0., offsets, raw, 50.)
+  assert positions[-1] == max(positions) == 280.
+  assert 25. < limits[-1] < 300.

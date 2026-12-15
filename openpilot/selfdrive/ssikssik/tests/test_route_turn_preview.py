@@ -110,18 +110,22 @@ def test_production_uses_physical_targets_once_and_reuses_geometry_cache(monkeyp
   man.sm = {'carState': NS(vEgo=20.)}
   seen = []
 
-  def capture(targets, step, speed, deceleration, *, extra_lead_mask):
-    seen.append(list(targets))
-    return route_turn_speed_preview(targets, step, speed, deceleration, extra_lead_mask=extra_lead_mask)
+  def capture(targets, step, speed, deceleration, *, extra_lead_mask, distances):
+    seen.append((targets, distances))
+    return route_turn_speed_preview(targets, step, speed, deceleration, extra_lead_mask=extra_lead_mask, distances=distances)
 
   monkeypatch.setattr(module, 'route_turn_speed_preview', capture)
   first = man.ssikssik_navi_route()
   cache = man._route_geometry
   assert man.ssikssik_navi_route() == first
   assert man._route_geometry is cache
+  targets, positions = seen[0]
   raw = cache.speeds(0., 400., 0.)[2]
-  assert seen[0] == pytest.approx(np.maximum(raw[:len(seen[0])] * factor, floor))
-  assert first[2] * factor == pytest.approx(route_turn_speed_preview(seen[0], 10., 20., 1.5))
+  assert targets[:-1] == pytest.approx(np.maximum(raw[:len(targets)-1] * factor, floor))
+  assert targets[-1] == pytest.approx(floor)
+  assert positions[-1] == pytest.approx(180.)
+  assert first[1] == pytest.approx(np.arange(0., 301., 10.))
+  assert first[2] * factor == pytest.approx(route_turn_speed_preview(targets, 10., 20., 1.5, distances=positions))
   man.navi_points = list(path)
   man.ssikssik_navi_route()
   assert man._route_geometry is not cache
