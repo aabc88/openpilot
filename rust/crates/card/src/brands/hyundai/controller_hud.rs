@@ -22,6 +22,8 @@ pub fn input(
         .unwrap_or(0.);
     Ok(HudInput {
         frame,
+        ev4: candidate == "KIA_EV4",
+        roundabout: cs.get_navi_roundabout(),
         dm_alert: hud.get_driver_monitoring_alert(),
         enabled: cc.get_enabled(),
         active: cc.get_lat_active(),

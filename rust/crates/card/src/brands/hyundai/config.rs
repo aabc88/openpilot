@@ -47,18 +47,27 @@ impl CarConfig {
             wheel_speed_factor: f64::from(cp.get_wheel_speed_factor()),
             wheelbase: f64::from(cp.get_wheelbase()),
             steer_ratio: f64::from(cp.get_steer_ratio()),
+            // 0x8000 is also PALISADE_CGW_TEST on the classic ssikssik profile.
+            // Never combine the model of one Panda with a bit from another.
             kick: !cp.get_passive()
-                && cp
-                    .get_safety_configs()?
-                    .iter()
-                    .any(|config| config.get_safety_param() & f::safety::CANFD_BLINKER_KICK != 0),
+                && flags & f::CANFD != 0
+                && cp.get_safety_configs()?.iter().any(|config| {
+                    matches!(
+                        config.get_safety_model(),
+                        Ok(car_params::SafetyModel::HyundaiCanfd)
+                    ) && config.get_safety_param() & f::safety::CANFD_BLINKER_KICK != 0
+                }),
             kick_no_lever: cp.get_ext_flags() & f::ext::KICK_NO_LEVER != 0,
             kick_alt_stalk: cp.get_ext_flags() & f::ext::CANFD_ALT_BLINKER_STALKS != 0,
             kick_no_stock: cp.get_ext_flags() & f::ext::KICK_NO_STOCK != 0,
             classic_cgw: !cp.get_passive()
                 && flags & f::CANFD == 0
                 && cp.get_safety_configs()?.iter().any(|config| {
-                    config.get_safety_param() & f::safety::CLASSIC_CGW_BLINKER != 0
+                    matches!(
+                        config.get_safety_model(),
+                        Ok(car_params::SafetyModel::Hyundai
+                            | car_params::SafetyModel::HyundaiLegacy)
+                    ) && config.get_safety_param() & f::safety::CLASSIC_CGW_BLINKER != 0
                 }),
             bus: CanBus::with_offset(
                 offset,

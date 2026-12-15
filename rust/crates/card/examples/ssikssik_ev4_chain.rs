@@ -7,7 +7,8 @@
 //! distinguish controller differences from timing and vehicle interface effects.
 //! Legacy only: --model-delay-us=N accounts for the gap from model creation
 //! to availability at the card subscriber. --before-high-speed-curve replays
-//! the pre-feature policy. Neither option is allowed with --require-match.
+//! the pre-feature policy. --before-ev4-transition selects speed feedback
+//! before db903b2817. No legacy option is allowed with --require-match.
 #[path = "ev4_chain/audit.rs"]
 mod audit;
 use audit::{CanAudit, Clocks, Differences};
@@ -145,6 +146,8 @@ struct Stats {
     missing_control: usize,
     recorded_control: bool,
     before_high_speed_curve: bool,
+    before_ev4_transition: bool,
+    current_transition_inputs: usize,
     model_delay_us: u64,
     input_stamps: usize,
     apply_stamps: usize,
@@ -160,6 +163,7 @@ struct Stats {
     inferred_ticks: usize,
     deferred_car: usize,
     deferred_live: usize,
+    deferred_navigation: usize,
     unresolved_sensor: usize,
     inferred_older: usize,
     startup_can_packets: usize,
@@ -182,6 +186,10 @@ struct Stats {
     unanchored: usize,
     max_control_age_us: u64,
     max_torque_delta: u8,
+    angle_diff_same_command: usize,
+    torque_diff_same_command: usize,
+    torque_diff_with_authority: usize,
+    torque_diff_explained_by_caps: usize,
     ambiguous_mode_diff: usize,
     ambiguous_torque_diff: usize,
     ambiguous_accel_diff: usize,
@@ -296,11 +304,13 @@ impl Sensors {
     fn resolve(
         &self,
         stamp: u64,
+        poll: u64,
         observed: f32,
         config: &Config,
         tuning: [f64; 3],
     ) -> Result<Option<[u64; 2]>> {
         use openpilot_control_policy::{drive, vehicle::VehicleModel};
+        let mut late = None;
         for (ct, c) in self.cars.0.iter().rev().take(3) {
             if *ct < self.used[0] || *ct > stamp || stamp - ct > 30_000_000 {
                 continue;
@@ -331,13 +341,56 @@ impl Sensors {
                     - f64::from(lp.get_angle_offset_deg()))
                 .to_radians();
                 if (-vm.curvature(angle, speed, f64::from(lp.get_roll()))? as f32) == observed {
-                    return Ok(Some([*ct, *lt]));
+                    // Multiple states can produce exactly the same Float32
+                    // curvature. Prefer the most recent matching pair already
+                    // published when selfdriveState woke controlsd. A unique
+                    // later match remains possible when scheduling was delayed.
+                    if *ct <= poll && *lt <= poll {
+                        return Ok(Some([*ct, *lt]));
+                    }
+                    late.get_or_insert([*ct, *lt]);
                 }
             }
         }
-        Ok(None)
+        Ok(late)
     }
 }
+// On older logs a producer stamps carrotMan before filling the message.
+// If the logger saw the selected carState and then selfdriveState, use
+// the navigation publication it had actually seen at this boundary. When
+// the logger drains services in batches the selected carState may not yet
+// be present. In that case retain the original poll-time estimate.
+#[derive(Default)]
+struct LegacyPoll {
+    car: Option<u64>,
+    nav: Option<u64>,
+}
+
+impl LegacyPoll {
+    fn observe(&mut self, name: &str, stamp: u64) -> Option<(u64, u64)> {
+        match name {
+            "carState" => self.car = Some(stamp),
+            "carrotMan" => self.nav = Some(stamp),
+            "selfdriveState" => return self.car.take().zip(self.nav),
+            _ => {}
+        }
+        None
+    }
+}
+
+fn nav_cutoff(poll: u64, observed: Option<(u64, u64)>, selected_car: u64) -> u64 {
+    match observed {
+        Some((car, nav)) if car == selected_car && car <= poll => nav.min(poll),
+        _ => poll,
+    }
+}
+
+// The wire uses floor(x + 0.5) on the original double. carOutput
+// preserves only a Float32, so a tie here is evidence, not a pairing key.
+fn matches_cap(cap: f32, byte: u8) -> bool {
+    (f64::from(cap) + 0.5).floor() == f64::from(byte)
+}
+
 fn apply_clock(stamp: Option<u64>, state: u64, send: u64) -> Result<u64> {
     match stamp {
         None => Ok(state),
@@ -356,6 +409,8 @@ fn main() -> Result<()> {
         .first()
         .is_some_and(|a| a == "--before-high-speed-curve");
     let args = &args[usize::from(before_high_speed_curve)..];
+    let before_ev4_transition = args.first().is_some_and(|a| a == "--before-ev4-transition");
+    let args = &args[usize::from(before_ev4_transition)..];
     let delay = args
         .first()
         .and_then(|s| s.to_str()?.strip_prefix("--model-delay-us="));
@@ -364,7 +419,11 @@ fn main() -> Result<()> {
         .transpose()?
         .unwrap_or_default();
     if model_delay_us > 20_000
-        || (strict && (recorded_control || before_high_speed_curve || delay.is_some()))
+        || (strict
+            && (recorded_control
+                || before_high_speed_curve
+                || before_ev4_transition
+                || delay.is_some()))
     {
         return Err("invalid legacy replay options".into());
     }
@@ -388,6 +447,7 @@ fn main() -> Result<()> {
         recorded_control,
         model_delay_us,
         before_high_speed_curve,
+        before_ev4_transition,
         ..Stats::default()
     };
     // SubMaster delivers at most one update per topic per poll.
@@ -410,6 +470,8 @@ fn main() -> Result<()> {
     ];
     let mut queues: [Stream; 5] = std::array::from_fn(|_| Stream::default());
     let mut trigger = 0;
+    let mut observed_at_poll = None;
+    let mut stream_order = LegacyPoll::default();
     let mut model_queue = Stream::default();
     let mut plan_queue = Stream::default();
     let mut anchors = None;
@@ -499,6 +561,7 @@ fn main() -> Result<()> {
                             | "CcncClusterDisplay"
                             | "CcncTrafficBackground"
                             | "CcncFrontRadarSide"
+                            | "LaneLineCheck"
                             | "CanfdDebug"
                             | "EnableCornerRadar"
                             | "HDPuse"
@@ -537,12 +600,13 @@ fn main() -> Result<()> {
                     ev.get_log_mono_time(),
                     name,
                     start[..start.len() - stream.len()].to_vec(),
+                    stream_order.observe(name, ev.get_log_mono_time()),
                 ));
             }
         }
         events.sort_by_key(|e| e.0);
         if index == 0 {
-            if let Some((first, _, _)) = events.iter().find(|e| e.1 == "sendcan") {
+            if let Some((first, _, _, _)) = events.iter().find(|e| e.1 == "sendcan") {
                 let times: Vec<_> = events
                     .iter()
                     .filter(|e| e.1 == "carState")
@@ -554,7 +618,7 @@ fn main() -> Result<()> {
         if let Some(end) = prior_end {
             if !events
                 .iter()
-                .any(|(ns, _, _)| *ns > end && *ns - end <= 1_000_000_000)
+                .any(|(ns, _, _, _)| *ns > end && *ns - end <= 1_000_000_000)
             {
                 return Err("missing or out-of-order segment".into());
             }
@@ -584,7 +648,7 @@ fn main() -> Result<()> {
         let mut previous_output = None;
         let mut apply_times = std::collections::BTreeMap::new();
         let mut authorities = std::collections::BTreeMap::new();
-        for (stamp, name, buf) in &events {
+        for (stamp, name, buf, _) in &events {
             if *name != "carOutput" {
                 continue;
             }
@@ -643,14 +707,17 @@ fn main() -> Result<()> {
             chain = Some((controls, vehicle, state));
         }
         let (controls, vehicle, state) = chain.as_mut().unwrap();
-        for (ns, name, packet_bytes) in current {
+        for (ns, name, packet_bytes, observed_nav) in current {
             last = Some(ns);
             let mut bytes = packet_bytes.as_slice();
             // card reads its subscribers before publishing carOutput, then
             // publishes carState and applies once. carControl is independent:
             // it may arrive during apply, repeat, or be superseded before the next tick.
             match name {
-                "selfdriveState" => trigger = ns,
+                "selfdriveState" => {
+                    trigger = ns;
+                    observed_at_poll = observed_nav;
+                }
 
                 "modelV2" => {
                     model.push(ns, packet_bytes.clone());
@@ -669,7 +736,7 @@ fn main() -> Result<()> {
                     };
                     let cs = cs?;
                     let times = if cs.has_ev4_inputs() {
-                        if before_high_speed_curve || model_delay_us != 0 {
+                        if before_high_speed_curve || before_ev4_transition || model_delay_us != 0 {
                             return Err("legacy override with stamped inputs".into());
                         }
                         let t = cs.get_ev4_inputs()?;
@@ -703,6 +770,7 @@ fn main() -> Result<()> {
                         cs.get_longitudinal_plan_mono_time(),
                         cs.get_curvature(),
                         trigger,
+                        observed_at_poll,
                         times,
                     ));
                     continue;
@@ -839,7 +907,7 @@ fn main() -> Result<()> {
                     });
                 }
                 event::CarControl(original) => {
-                    let Some((stamp, mt, lt, observed, poll, times)) = anchors.take() else {
+                    let Some((stamp, mt, lt, observed, poll, nav, times)) = anchors.take() else {
                         stats.unanchored += 1;
                         continue;
                     };
@@ -862,7 +930,7 @@ fn main() -> Result<()> {
                         }
                         Some(sensor)
                     } else {
-                        sensors.resolve(stamp, observed, &controls.config, tuning)?
+                        sensors.resolve(stamp, poll, observed, &controls.config, tuning)?
                     };
                     stats.unresolved_sensor += usize::from(resolved.is_none());
                     for (i, (name, history)) in [
@@ -901,7 +969,17 @@ fn main() -> Result<()> {
                         let target = if let Some((_, other, _, _)) = times {
                             other[i]
                         } else {
-                            let cutoff = if OTHER[i] == "carrotMan" { poll } else { ns };
+                            let cutoff = if OTHER[i] == "carrotMan" {
+                                let t = nav_cutoff(poll, nav, sensors.used[0]);
+                                stats.deferred_navigation += usize::from(
+                                    q.pending
+                                        .iter()
+                                        .any(|(stamp, _)| *stamp > t && *stamp <= poll),
+                                );
+                                t
+                            } else {
+                                ns
+                            };
                             q.pending
                                 .iter()
                                 .rev()
@@ -945,6 +1023,10 @@ fn main() -> Result<()> {
                     }
                     if before_high_speed_curve {
                         input.curve_clear = false;
+                    }
+                    stats.current_transition_inputs += usize::from(input.transition.current);
+                    if before_ev4_transition {
+                        input.transition.current = false;
                     }
                     let command = controls.control(&input, &mut p)?;
                     if !command.errors.is_empty() {
@@ -1166,6 +1248,22 @@ fn main() -> Result<()> {
                         }
                         stats.max_angle_delta_tenths =
                             stats.max_angle_delta_tenths.max(raw.abs_diff(r));
+                        // Diagnostic only. Equal current requests do not imply
+                        // equal previous state or the same model receipt.
+                        let same_command = applied.get_lat_active() == reference.get_lat_active()
+                            && applied.get_actuators()?.get_steering_angle_deg()
+                                == reference.get_actuators()?.get_steering_angle_deg();
+                        stats.angle_diff_same_command += usize::from(raw != r && same_command);
+                        stats.torque_diff_same_command += usize::from(torque != t && same_command);
+                        if torque != t {
+                            if let Some(&cap) = authorities.get(&out_ns) {
+                                stats.torque_diff_with_authority += 1;
+                                stats.torque_diff_explained_by_caps += usize::from(
+                                    matches_cap(cap, t)
+                                        && matches_cap(act.get_torque_output_can(), torque),
+                                );
+                            }
+                        }
                         stats.angle_diff += usize::from(raw != r);
                         stats.ambiguous_angle_diff += usize::from(ambiguous && raw != r);
                         stats.ambiguous_mode_diff += usize::from(ambiguous && mode != m);
@@ -1264,6 +1362,79 @@ mod tests {
             fault(&mut stats);
             assert!(stats.require_match().is_err());
         }
+    }
+
+    #[test]
+    fn navigation_publication_races_the_control_poll() {
+        let mut order = LegacyPoll::default();
+        order.observe("carrotMan", 10);
+        order.observe("carState", 15);
+        let receipt = order.observe("selfdriveState", 20);
+        // The new message was created at 19 but logged after the poll.
+        order.observe("carrotMan", 19);
+        assert_eq!(nav_cutoff(20, receipt, 15), 10);
+        // No coherent carState boundary in a batch of selfdriveState events.
+        assert_eq!(nav_cutoff(21, order.observe("selfdriveState", 21), 15), 21);
+        assert_eq!(nav_cutoff(20, receipt, 12), 20);
+        assert_eq!(nav_cutoff(20, Some((15, 25)), 15), 20);
+        order.observe("carState", 25);
+        assert_eq!(nav_cutoff(30, order.observe("selfdriveState", 30), 25), 19);
+    }
+
+    #[test]
+    fn tied_curvature_uses_pre_poll_state_without_discarding_unique_late_input() {
+        use openpilot_cereal::car_capnp::car_params;
+        let mut params = capnp::message::Builder::new_default();
+        let mut cp = params.init_root::<car_params::Builder<'_>>();
+        cp.set_brand("hyundai");
+        cp.set_car_fingerprint("KIA_EV4");
+        cp.set_mass(1800.);
+        cp.set_wheelbase(3.);
+        cp.set_center_to_front(1.5);
+        cp.set_tire_stiffness_front(80000.);
+        cp.set_tire_stiffness_rear(80000.);
+        cp.set_steer_ratio(15.);
+        let config = Config::decode(&serialize::write_message_to_words(&params)).unwrap();
+        let mut sensors = Sensors::default();
+        let mut live = capnp::message::Builder::new_default();
+        let mut lp = live
+            .init_root::<event::Builder<'_>>()
+            .init_live_parameters();
+        lp.set_steer_ratio(15.);
+        lp.set_stiffness_factor(1.);
+        sensors
+            .live
+            .push(4, serialize::write_message_to_words(&live));
+        for (t, v) in [(10, 12.), (20, 12.5)] {
+            let mut msg = capnp::message::Builder::new_default();
+            msg.init_root::<event::Builder<'_>>()
+                .init_car_state()
+                .set_v_ego(v);
+            sensors
+                .cars
+                .push(t, serialize::write_message_to_words(&msg));
+        }
+        assert_eq!(
+            sensors.resolve(22, 15, 0., &config, [0.; 3]).unwrap(),
+            Some([10, 4])
+        );
+        assert_eq!(
+            sensors.resolve(22, 21, 0., &config, [0.; 3]).unwrap(),
+            Some([20, 4])
+        );
+        sensors.used = [20, 4];
+        assert_eq!(
+            sensors.resolve(22, 15, 0., &config, [0.; 3]).unwrap(),
+            Some([20, 4])
+        );
+    }
+
+    #[test]
+    fn authority_diagnostic_rounds_without_truncation_or_tolerance() {
+        assert!(matches_cap(234.5, 235));
+        assert!(!matches_cap(234.5, 234));
+        assert!(matches_cap(234.499, 234));
+        assert!(!matches_cap(f32::NAN, 0));
     }
 
     #[test]

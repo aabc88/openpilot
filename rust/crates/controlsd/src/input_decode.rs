@@ -113,6 +113,18 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
     Ok(value)
 }
 
+// Delivery of a new plan does not renew its underlying sensor timestamps.
+fn transition_fresh(now: u64, plan: u64, radar: u64, model_input: u64, radar_input: u64) -> bool {
+    [plan, radar]
+        .into_iter()
+        .all(|stamp| now.checked_sub(stamp).is_some_and(|age| age <= 100_000_000))
+        && [model_input, radar_input].into_iter().all(|stamp| {
+            stamp > 0
+                && stamp <= plan
+                && now.checked_sub(stamp).is_some_and(|age| age <= 150_000_000)
+        })
+}
+
 // Both the stop-object display and coasting depend on a current plan and
 // radar. A stalled control loop or delayed delivery must not extend 200 ms.
 fn current_motion(topic: &Topic, frame: i64, now: f64) -> bool {
@@ -313,6 +325,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         ]
         .iter()
         .all(|k| state.topic(k).is_ok_and(|topic| topic.fresh(now, 0.25)));
+    let closing_merge = radar.get_closing_merge();
     let radar = Radar {
         lead: Lead {
             probability: f64::from(lead.get_model_prob()),
@@ -350,6 +363,30 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
     let assistance = state.topic("driverAssistance")?;
     let startup = crate::readiness::decode(state)?;
     let mut input = Inputs {
+        transition: TransitionInputs {
+            current: state.all_checks(&[
+                "longitudinalPlan",
+                "modelV2",
+                "carState",
+                "selfdriveState",
+                "radarState",
+            ])? && (0..=10)
+                .contains(&state.frame().saturating_sub(radar_topic.receive_frame))
+                && transition_fresh(
+                    (now * 1e9).round() as u64,
+                    plan_topic.log_mono_time,
+                    radar_topic.log_mono_time,
+                    plan.get_model_mono_time(),
+                    plan.get_deprecated().get_radar_state_mono_time(),
+                ),
+            allow_throttle: plan.get_allow_throttle(),
+            signal_action: plan.get_signal_assist_action(),
+            smooth_stop: plan.get_smooth_lead_stop(),
+            closing_merge,
+            track_id: lead.get_radar_track_id(),
+            lead_speed: f64::from(lead.get_v_lead()),
+            lead_accel: f64::from(lead.get_a_lead_k()),
+        },
         curve_clear,
         narrow_clear: narrow_clear && (carrot.turn_info <= 0 || carrot.turn_distance > 60.),
         now,
@@ -456,6 +493,23 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transition_checks_both_message_ages_and_the_planners_original_sensor_times() {
+        let now = 1_000_000_000;
+        let valid = |t: [u64; 4]| transition_fresh(now, t[0], t[1], t[2], t[3]);
+        let times = [900_000_000, 900_000_000, 850_000_000, 850_000_000];
+        assert!(valid(times));
+        for i in 0..4 {
+            for stamp in [0, times[i] - 1, now + 1] {
+                let mut stale = times;
+                stale[i] = stamp;
+                assert!(!valid(stale));
+            }
+        }
+        assert!(!valid([times[0], now, times[0] + 1, times[3]]));
+        assert!(!valid([times[0], now, times[2], times[0] + 1]));
+    }
 
     #[test]
     fn expired_lane_departure_is_not_replayed_on_the_hud() {

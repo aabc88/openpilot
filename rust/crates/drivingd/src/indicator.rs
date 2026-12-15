@@ -23,8 +23,9 @@ fn read(name: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `HyundaiSafetyFlags.CANFD_BLINKER_KICK`.
+/// Rust CAN-FD Kick bit. On classic ssikssik this bit means PALISADE_CGW_TEST.
 const CANFD_BLINKER_KICK: u16 = 32768;
+const HYUNDAI_CANFD: u32 = 1 << 13;
 /// Hyundai ext flag `KICK_NO_LEVER` (card flags.rs ext): the Kick runs on a
 /// car with no 0x3C1 lever message (CanfdBlinkerKickNoLever).
 const HYUNDAI_EXT_KICK_NO_LEVER: u32 = 1 << 23;
@@ -47,10 +48,13 @@ impl Support {
         let passive = cp.get_passive();
         let any_kick = !passive
             && cp.get_brand()?.to_str()? == "hyundai"
-            && cp
-                .get_safety_configs()?
-                .iter()
-                .any(|config| config.get_safety_param() & CANFD_BLINKER_KICK != 0);
+            && cp.get_flags() & HYUNDAI_CANFD != 0
+            && cp.get_safety_configs()?.iter().any(|config| {
+                matches!(
+                    config.get_safety_model(),
+                    Ok(car_params::SafetyModel::HyundaiCanfd)
+                ) && config.get_safety_param() & CANFD_BLINKER_KICK != 0
+            });
         let no_lever = any_kick && cp.get_ext_flags() & HYUNDAI_EXT_KICK_NO_LEVER != 0;
         Ok(Self {
             external: !passive,
@@ -317,12 +321,37 @@ mod kick_support_tests {
         let mut message = capnp::message::Builder::new_default();
         let mut cp = message.init_root::<car_params::Builder<'_>>();
         cp.set_brand("hyundai");
+        cp.set_flags(HYUNDAI_CANFD);
         cp.set_ext_flags(ext);
         let mut configs = cp.reborrow().init_safety_configs(1);
         let mut config = configs.reborrow().get(0);
         config.set_safety_model(SafetyModel::HyundaiCanfd);
         config.set_safety_param(param);
         Support::read(cp.into_reader()).unwrap()
+    }
+
+    #[test]
+    fn classic_test_bit_does_not_admit_a_canfd_lever() {
+        for model in [
+            SafetyModel::Hyundai,
+            SafetyModel::HyundaiLegacy,
+            SafetyModel::NoOutput,
+        ] {
+            let mut message = capnp::message::Builder::new_default();
+            let mut cp = message.init_root::<car_params::Builder<'_>>();
+            cp.set_brand("hyundai");
+            cp.set_flags(HYUNDAI_CANFD);
+            let mut configs = cp.reborrow().init_safety_configs(2);
+            configs.reborrow().get(0).set_safety_model(model);
+            configs.reborrow().get(0).set_safety_param(0x8000);
+            configs
+                .reborrow()
+                .get(1)
+                .set_safety_model(SafetyModel::HyundaiCanfd);
+            configs.reborrow().get(1).set_safety_param(189);
+            let support = Support::read(cp.into_reader()).unwrap();
+            assert!(!support.kick && !support.kick_no_lever);
+        }
     }
 
     #[test]

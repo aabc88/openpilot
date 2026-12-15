@@ -156,8 +156,22 @@ pub struct InputTimes {
     pub events: u64,
 }
 
+/// Snapshot of the plan and radar fields used by EV4 transition feedback.
+#[derive(Default)]
+pub struct TransitionInputs {
+    pub current: bool,
+    pub allow_throttle: bool,
+    pub signal_action: u8,
+    pub smooth_stop: bool,
+    pub closing_merge: bool,
+    pub track_id: i32,
+    pub lead_speed: f64,
+    pub lead_accel: f64,
+}
+
 #[derive(Default)]
 pub struct Inputs {
+    pub transition: TransitionInputs,
     pub times: InputTimes,
     pub clamp_time: Option<f64>,
     pub now: f64,

@@ -4,6 +4,10 @@ use openpilot_control_policy::{
     pid::{Gains, Pid, Step},
 };
 
+mod ev4_transition;
+
+const LANE_HOLD_FRAMES: u8 = 150;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Off,
@@ -20,6 +24,7 @@ pub struct Longitudinal {
     pub reads: u8,
     pub smooth_lead: bool,
     propulsion: Propulsion,
+    response: ev4_transition::Response,
 }
 /// carrot `is_ray_pedal_control`: the Ray EV Comma Pedal keeps adjustable
 /// speed PID gains instead of Hyundai's fixed longitudinal tuning.
@@ -76,6 +81,7 @@ impl Longitudinal {
             reads: 0,
             smooth_lead: false,
             propulsion: Propulsion::default(),
+            response: ev4_transition::Response::default(),
         };
         out.refresh_stop(params)?;
         if ray {
@@ -91,6 +97,7 @@ impl Longitudinal {
     }
     pub fn reset(&mut self) {
         self.pid.reset();
+        self.response.reset();
         self.correction = 0.;
     }
     fn transition(&mut self, config: &Config, active: bool, input: &Inputs) {
@@ -147,13 +154,19 @@ impl Longitudinal {
         // Match controlsd.py: retain the engagement decision, but reset the
         // speed loop while SCC ignores acceleration under a held paddle.
         let active = active && !input.car.paddle_pause;
-        let (cap, held) = if config.fingerprint == "KIA_EV4" && config.openpilot_long {
+        let ev4 = config.fingerprint == "KIA_EV4" && config.openpilot_long;
+        let (cap, held) = if ev4 {
             self.propulsion.limit(active, input, self.last)
         } else {
             (f64::INFINITY, false)
         };
         let previous = self.state;
         self.transition(config, active, input);
+        let response_ready = self.response.update(
+            input,
+            active && ev4,
+            self.propulsion.arm == 0 && cap.is_infinite(),
+        );
         self.smooth_lead = false;
         if config.fingerprint == "KIA_EV4"
             && matches!(previous, State::Pid | State::Stopping)
@@ -196,7 +209,12 @@ impl Longitudinal {
                 let error = if config.brand == "toyota" {
                     plan.acceleration - input.car.accel
                 } else {
-                    plan.speed - input.car.speed
+                    let error = plan.speed - input.car.speed;
+                    if response_ready {
+                        self.response.error(input, error)
+                    } else {
+                        error
+                    }
                 };
                 let mut step = Step::new(error, input.car.speed, plan.acceleration);
                 let previous = self.pid.i;
@@ -298,24 +316,20 @@ impl Propulsion {
         if !active {
             self.curve = 0;
         } else if s.model.lane_change && s.model_checks {
-            self.curve = 150;
+            self.curve = LANE_HOLD_FRAMES;
         }
         if active && self.curve > 0 {
             if !s.model.lane_change || !s.model_checks {
                 self.curve -= 1;
             }
-            if s.carrot_fresh
-                && matches!(
-                    s.carrot.desired_source.as_str(),
-                    "route" | "vturn" | "hda_curve" | "hda_ramp"
-                )
-            {
+            let curve = ev4_transition::curve_kph(s);
+            if curve.is_finite() {
                 let ratio = if cs.cluster_ratio > 0.5 && cs.cluster_ratio < 1. {
                     cs.cluster_ratio
                 } else {
                     1.
                 };
-                cap = cap.min((s.carrot.desired * (1. / 3.6) * ratio - v).max(0.));
+                cap = cap.min((curve * (1. / 3.6) * ratio - v).max(0.));
             }
         }
         (cap, self.blocked)

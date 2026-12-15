@@ -8,6 +8,8 @@ use super::{
 #[cfg_attr(test, derive(Default))]
 pub struct HudInput {
     pub frame: u32,
+    pub ev4: bool,
+    pub roundabout: bool,
     pub dm_alert: u8,
     pub enabled: bool,
     pub active: bool,
@@ -52,7 +54,10 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
     // Steering pauses at standstill; keep the steering/lane-change icons as if
     // it were active.
     let lat_icon = i.active || (i.enabled && i.lat_enabled && i.standstill);
-    let traffic_state = if ccnc.traffic_background {
+    // EV4's Python 0x161 sender encodes these fields unconditionally.
+    // Keep the independent popup, sound and other message options untouched.
+    let lane_and_gap = i.ev4 || ccnc.display;
+    let traffic_state = if i.ev4 || ccnc.traffic_background {
         display.traffic_state(ccnc.traffic_state, i.frame)
     } else {
         0
@@ -96,7 +101,7 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
                 if i.lead_visible {
                     if i.enabled {
                         2.
-                    } else if i.main_enabled || ccnc.display {
+                    } else if i.main_enabled || lane_and_gap {
                         1.
                     } else {
                         0.
@@ -133,6 +138,9 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
             (
                 "BACKGROUND",
                 ccnc_display::traffic_background(traffic_state).unwrap_or_else(|| {
+                    if i.ev4 && i.roundabout {
+                        return 6.;
+                    }
                     background(
                         i.enabled,
                         i.active,
@@ -204,7 +212,7 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
             ("FCA_ALT_ICON", 0.),
         ],
     );
-    if ccnc.display {
+    if lane_and_gap {
         // Blue when engaged, white otherwise; the ring marks the gap
         // openpilot keeps while engaged, else the stock value stays.
         data.insert(
@@ -240,7 +248,7 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
     cluster_fields::driver_monitoring_alert(data, i.dm_alert, &stock)?;
     // An unseen line is drawn as nothing (14), a dashed camera line dashed.
     let lane_display = i.lane_lines.map(|raw| {
-        !ccnc.lane_wip_car && (ccnc.display || (ccnc.markings.is_some() && raw.div_euclid(10) == 0))
+        !ccnc.lane_wip_car && (lane_and_gap || (ccnc.markings.is_some() && raw.div_euclid(10) == 0))
     });
     let mut seen = i.lane_visible;
     for (index, seen) in seen.iter_mut().enumerate() {
@@ -335,7 +343,7 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
             if !i.trailer && desire { 1. } else { 0. },
         );
     }
-    if ccnc.display {
+    if lane_and_gap {
         ccnc_display::highlight(data, ccnc.lat_hud, i.desire)?;
     }
     Ok(())
@@ -379,14 +387,82 @@ mod recognition_tests {
         reset_ns: None,
     };
 
-    fn lanes(display: &mut CcncDisplay, input: &HudInput) -> [f64; 2] {
+    fn fields(display: &mut CcncDisplay, input: &HudInput) -> Values {
         let mut data = Values::default();
+        data.insert("TARGET_DISTANCE".into(), 204.6);
+        data.insert("LANE_HIGHLIGHT".into(), 0.);
         for n in 1..=6 {
             data.insert(format!("ALERTS_{n}").into(), 0.);
             data.insert(format!("SOUNDS_{n}").into(), 0.);
         }
         hud(&mut data, input, display).unwrap();
+        data
+    }
+
+    fn lanes(display: &mut CcncDisplay, input: &HudInput) -> [f64; 2] {
+        let data = fields(display, input);
         [data["LANELINE_LEFT"], data["LANELINE_RIGHT"]]
+    }
+
+    #[test]
+    fn ev4_encodes_the_requested_gap_and_lanes_without_enabling_extra_alerts() {
+        let mut display = CcncDisplay::default();
+        let mut input = HudInput {
+            ev4: true,
+            lead_visible: true,
+            lead_distance: 12.,
+            lane_lines: [10, 11],
+            lane_visible: [true; 2],
+            lane_check: 1,
+            ..Default::default()
+        };
+        input.ccnc.non_dbc_car = true;
+        input.ccnc.desired_distance = 32.;
+        input.ccnc.lat_hud = 1;
+        let off = fields(&mut display, &input);
+        assert_eq!((off["TARGET"], off["DISTANCE_LEAD"]), (3., 1.));
+        assert_eq!(off["TARGET_DISTANCE"], 204.6);
+        input.enabled = true;
+        let on = fields(&mut display, &input);
+        assert_eq!((on["TARGET"], on["TARGET_DISTANCE"]), (1., 32.));
+        assert_eq!((on["LANELINE_LEFT"], on["LANELINE_RIGHT"]), (8., 4.));
+        assert_eq!(on["LANE_HIGHLIGHT"], 1.);
+        assert_eq!((on["ALERTS_5"], on["SOUNDS_4"]), (0., 0.));
+        input.ccnc.desired_distance = 0.;
+        input.lane_visible[0] = false;
+        let missing = fields(&mut display, &input);
+        assert_eq!(missing["TARGET_DISTANCE"], 204.6);
+        assert_eq!(
+            (missing["LANELINE_LEFT"], missing["LANE_HIGHLIGHT"]),
+            (14., 0.)
+        );
+        input.ev4 = false;
+        let other = fields(&mut display, &input);
+        assert_eq!(
+            (other["TARGET_DISTANCE"], other["LANELINE_LEFT"]),
+            (12., 0.)
+        );
+    }
+
+    #[test]
+    fn ev4_traffic_state_precedes_roundabout_until_green_expires() {
+        let mut display = CcncDisplay::default();
+        let mut input = HudInput {
+            ev4: true,
+            roundabout: true,
+            ..Default::default()
+        };
+        for (frame, traffic, expected) in [
+            (0, 0, 6.),
+            (5, 1, 5.),
+            (10, 2, 8.),
+            (205, 2, 8.),
+            (210, 2, 6.),
+        ] {
+            input.frame = frame;
+            input.ccnc.traffic_state = traffic;
+            assert_eq!(fields(&mut display, &input)["BACKGROUND"], expected);
+        }
     }
 
     #[test]
