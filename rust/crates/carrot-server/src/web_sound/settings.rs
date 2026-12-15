@@ -92,3 +92,45 @@ impl Settings {
         }
     }
 }
+
+/// Only resolved directories are part of a soundState change. An inactive
+/// Korean voice pack must not trigger a resend in another language.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Packs {
+    tts: i32,
+    chime: i32,
+}
+
+impl Packs {
+    pub(super) fn read(params: &Params) -> Self {
+        let pack = |key: &str| {
+            params
+                .get(key)
+                .ok()
+                .flatten()
+                .and_then(|bytes| openpilot_beepd::integer(&bytes).ok())
+                .unwrap_or_default()
+        };
+        Self {
+            tts: pack("SoundTtsPack"),
+            chime: pack("SoundChimePack"),
+        }
+    }
+
+    pub(super) fn directories(self, base: &'static str) -> (&'static str, &'static str) {
+        let tts = match (base, self.tts) {
+            ("sounds", 1) => "sounds_tts_clova",
+            ("sounds", 2) => "sounds_tts_gemini",
+            _ => base,
+        };
+        let chime = match self.chime {
+            1 => "sounds_chime_v1",
+            2 => "sounds_chime_v2",
+            3 => "sounds_chime_tesla",
+            4 => "sounds_chime_cadillac",
+            5 => "sounds_chime_apple",
+            _ => base,
+        };
+        (tts, chime)
+    }
+}
