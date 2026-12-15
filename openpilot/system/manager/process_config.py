@@ -165,7 +165,12 @@ _rust = runtime_binaries() if TICI else {}
 
 
 def rust_process(process):
-  if process.name not in _rust or not isinstance(process, PythonProcess):
+  if process.name not in _rust:
+    return process
+  if type(process) is NativeProcess and process.name in ("bridge", "loggerd"):
+    process.cmdline = runtime_command(process.name, _rust[process.name])
+    return process
+  if not isinstance(process, PythonProcess):
     return process
   command = runtime_command(process.name, _rust[process.name])
   native = NativeProcess(process.name, ".", command, process.should_run, enabled=process.enabled, sigkill=process.sigkill)

@@ -104,7 +104,7 @@ impl Application {
             }
         }
         if road && !foreign.is_empty() && !request.takeover {
-            return reply(StatusCode::CONFLICT, "{\"ok\": false, \"code\": \"carrot_vision_busy\", \"error\": \"Carrot Vision is already active on another client\"}".to_owned(), true, false);
+            return reply(StatusCode::CONFLICT, "{\"ok\": false, \"code\": \"carrot_vision_busy\", \"error\": \"ssikssik Vision is already active on another client\"}".to_owned(), true, false);
         }
         let session = match Session::new(
             &request,

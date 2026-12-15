@@ -182,3 +182,37 @@ fn physical_indicators_have_their_own_journal() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn ssikssik_hazards_preserve_the_mapping_and_do_not_enter_cruise() {
+    let config = Config::parse(
+        r#"{"devices":{"00:11:22:33:44:55":{"profile":"generic","enabled":true,"mapping":{"key:115":"hazard","key:116":"hazardFast"}}}}"#,
+    )
+    .unwrap();
+    let (address, device) = config.devices.iter().next().unwrap();
+    let dir = std::env::temp_dir().join(format!("bt-hazard-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut writer = CommandWriter::new(&dir);
+    for action in device.mapping.0.values() {
+        assert!(!action.repeats());
+        writer
+            .send(Intent {
+                address: address.clone(),
+                action: *action,
+                at: Seconds(10.),
+                hold: None,
+                repeat: false,
+            })
+            .unwrap();
+    }
+    let raw = std::fs::read(dir.join("blinker.json")).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let events = data["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for action in ["hazard", "hazardFast"] {
+        assert!(events.iter().any(|event| event["action"] == action));
+    }
+    assert!(!dir.join("cruise.json").exists());
+    assert!(!dir.join("lane.json").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

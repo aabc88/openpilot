@@ -10,7 +10,8 @@
 | 추가 서비스 | bt2에서 검증된 9개 구성에 `support`를 별도 설치하면 GPS 수신, 녹음 입력 처리, 북마크, 시스템 로그, 시계, 로그 정리, 웹 주소 알림, 오류 기록까지 총 17개를 선택합니다. |
 | EV4 조향·가감속·차로변경·추월 | 기존 씩씩파일럿을 사용합니다. Rust 후보는 오프라인 비교용입니다. EV4 조향각 한도는 ±175°입니다. |
 | 내비 안내와 알림음 | 기존 17개에 검증한 `guidance`를 추가하면 `navd`와 `soundd`까지 총 19개를 선택합니다. |
-| OBD 동글·순정 내비 차선 인식·Xiaoge 데이터 공유 | 기존 19개에 `obd`, `ccnc`, `xiaoge`를 개별로 추가할 수 있습니다. 총 22개까지 Rust로 선택하고, 기능마다 기존 실행 조건을 따릅니다. |
+| OBD 동글·순정 내비 차선 인식·Xiaoge 데이터 공유 | 기존 19개에 `obd`, `ccnc`, `xiaoge`를 개별로 추가할 수 있습니다. 이 세 가지까지 포함하면 22개입니다. 각 기능은 기존 실행 조건을 따릅니다. |
+| 외부 내비 수신·리모컨·영상·기록 | `offline`으로 만든 6개 묶음에서 7개 서비스를 추가할 수 있습니다. 모두 포함하면 64개 중 29개를 선택합니다. |
 | vNAVI·ATC·지도 처리(`mapsd`)·화면·웹 | 기존 경로를 유지합니다. |
 | 블루투스 OS 설치 관리·순정 내비 차선 인식·OBD 동글 | Rust 매니저에 세 실행 파일을 연결했습니다. Rust 전용 구성에서도 계기판·차로변경 판단에 차선 인식 결과를 반영하고, 웹 진단기에서 OBD 동글을 이용할 수 있습니다. |
 | 젯링크 | Rust 후보에 N16 KR T6w5 (v9) 등 N16 4종을 포함한 기본 모델 41개를 등록했습니다. 모의 USB 요청을 확인했습니다. 젯슨에서의 엔진 준비와 추론은 검증하지 않았습니다. |
@@ -102,6 +103,7 @@ sha256sum -c rust/bin/ssikssik-services.sha256
 - `sensor-compare`는 센서 결과 비교 도구만 빌드하고 실행 파일 경로를 출력합니다. 서비스 실행 폴더에는 복사하지 않습니다.
 - `peripherals`는 블루투스 OS 설치 관리, 순정 내비 차선 인식, OBD 동글의 실행 파일을 빌드하고 경로를 출력합니다. 콤마의 실행 구성을 바꾸지 않습니다.
 - `obd`, `ccnc`, `xiaoge`는 기존 Python 매니저가 각각 선택할 수 있는 추가 묶음을 만듭니다.
+- `offline`은 내비 수신, 리모컨, 메시지 브리지, 로그 저장, WebRTC, 웹캠을 별도 폴더에 빌드합니다. `offline-test`는 차량과 분리된 ARM64 Linux에서 관련 Rust 시험을 실행합니다.
 - `peripherals-test`는 세 서비스의 단위 시험과 격리 실행 시험, Xiaoge의 모델 추론 및 오류 복구 시험을 수행합니다. 카메라 입력에는 Linux 공유 메모리를 사용합니다.
 - `all`은 [전체 빌드 목록](ci/runtime/build-args.json)을 컴파일합니다. 실행 폴더에 복사하는 것은 같은 진단 서비스 3개뿐입니다.
 - `runtime cd210`, `runtime cheddar`, `runtime dtr6`는 첫 부팅에 사용할 내부 모델을 명시해 아래의 전체 Rust 시험 묶음을 만듭니다. 현재 사용 중인 실행 폴더를 변경하지 않습니다.
@@ -173,7 +175,7 @@ bt2의 `estimators` 구성에서는 추가로 `ubloxd` 실행 파일과 메시�
 
 ### 콤마 4의 OBD 동글, 차선 인식과 데이터 공유
 
-AGNOS 20.8-ssikssik-bt2에서 기존 `SSIKSSIK_RUST=estimators`와 `support`, `guidance`까지 19개가 선택돼야 추가 묶음을 검사합니다. 22개는 매니저가 선택할 수 있는 서비스 수입니다. 동시에 실행되는 수는 차종, 주행 상태, 설정에 따라 달라집니다.
+AGNOS 20.8-ssikssik-bt2에서 기존 `SSIKSSIK_RUST=estimators`와 `support`, `guidance`까지 19개가 선택돼야 추가 묶음을 검사합니다. 아래 세 묶음까지 더하면 매니저가 22개를 선택할 수 있습니다. 동시에 실행되는 수는 차종, 주행 상태, 설정에 따라 달라집니다.
 
 | 빌드 이름 | 서비스 | 기존 시작 조건 |
 | --- | --- | --- |
@@ -195,6 +197,43 @@ bash rust/tools/ssikssik_build.sh peripherals-test
 매니저는 기동 시 각 목록의 SHA-256을 [검증한 값](../openpilot/system/manager/rust_runtime.py)과 대조하고 실행 파일과 메시지 정의를 검사합니다. 두 영상 서비스는 저장소의 모델과 부속 파일, 각 묶음의 OpenCV 라이브러리 3개도 검사합니다. 빌드 경로나 도구가 달라 목록 해시가 바뀌면 재검증이 필요합니다. 검사를 통과하지 못한 서비스만 Python으로 유지합니다. 실행 도중 프로세스를 자동으로 바꾸지 않습니다.
 
 ARM64 격리 시험에서 묶음별 누락과 손상, 시작과 종료, Xiaoge의 TCP 연속 응답과 웹 설정·상태 조회를 확인했습니다. 실제 동글·ECU 통신과 차량 카메라를 사용한 주행 중 동작은 별도 검증이 필요합니다. 차로변경 판단과 조향·가감속, 블루투스 OS 설치 절차는 그대로 유지합니다.
+
+### 외부 내비 수신, 리모컨, 영상과 로그
+
+기존 19개 구성이 검증되면 [추가 묶음](../openpilot/system/manager/rust_offline.py)을 각각 확인합니다. OBD·CCNC·Xiaoge 설치 여부와 무관합니다. 6개 묶음을 모두 추가하면 기존 19개에서 26개로 늘어납니다. 앞의 세 기능까지 포함한 29개는 Python 54개 중 27개와 기존 C++ 서비스 2개입니다. 이 숫자는 코드 이식률이나 실제 실행 중인 프로세스 수를 나타내지 않습니다.
+
+| 폴더 | 서비스 | 기존 실행 조건과 확인한 동작 |
+| --- | --- | --- |
+| `receiver` | `ssikssik_navi` | 상시 실행합니다. 외부 내비의 28개 항목 협상과 차량 정보 수신, 연결 종료 후 새 세션을 확인했습니다. 잘못된 지도 설정은 기본값으로 복구합니다. |
+| `buttons` | `ssikssik_bluetooth` | 콤마에서 상시 실행합니다. 리모컨 입력 처리, 일반·빠른 비상등 설정과 기록 분리, 중지 처리를 확인했습니다. OS 설치 절차는 유지합니다. |
+| `recording` | `loggerd` | 기존 기록 조건과 실행 폴더를 유지합니다. 합성 영상을 넣어 구간 교체 후 각 구간의 `rlog.zst`, `qlog.zst`, `qcamera.ts`를 읽었습니다. |
+| `webrtc` | `ssikssik_webrtcd`, `webrtcd` | 차량에서는 Vision 설정을 따르고 비차량 모드에서는 일반 서비스를 실행합니다. 두 서비스의 로컬 H.264 수신·재연결과 Vision 중복 접속 거절을 확인했습니다. |
+| `ipc` | `bridge` | 비차량 모드에서만 실행합니다. 합성 영상이 메시지 큐에서 ZMQ로 전달되는지 확인했습니다. |
+| `webcam` | `webcamerad` | `USE_WEBCAM`을 지정한 환경에서만 기존 시작 조건을 따릅니다. 공유 메모리로 가상 카메라 3대의 프레임을 확인했습니다. 기본 카메라에는 영향이 없습니다. |
+
+각 묶음의 실행 파일, 메시지 정의, 필요한 라이브러리의 목록과 SHA-256을 검사합니다. 실패한 묶음만 다음 기동에서 원래 구현을 사용합니다. WebRTC 두 서비스는 한 묶음입니다. 실행 중 장애가 발생했을 때 다른 구현으로 자동 교체하지 않습니다.
+
+Ubuntu 24.04 ARM64 호스트에서 아래 순서로 시험할 수 있습니다. 마지막 통합 시험은 Python 3.12 환경의 aiortc 1.14, websockets 15, requests, pyzmq, zstandard, PyAV를 사용합니다. `offline`은 SDK와 Ubuntu ARM64의 `libx264-164`가 필요합니다. 빌드마다 목록 해시가 달라질 수 있으므로 검증한 값과 다른 결과물을 설치하지 마세요.
+
+```bash
+export OPENPILOT_BUILD_STORE="${OPENPILOT_BUILD_STORE:-$HOME/.cache/ssikssik-rust}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$OPENPILOT_BUILD_STORE/target}"
+bash rust/tools/ssikssik_build.sh offline
+bash rust/tools/ssikssik_build.sh offline-test
+PYTHONPATH=. python3 rust/tools/ssikssik_offline_check.py "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release"
+```
+
+기기에서 확인할 항목은 실제 리모컨, 외부 내비 앱, 차량 카메라 인코더와 장시간 로그 보존입니다. 차량과 분리한 호스트의 결과만으로 주행 중 동작을 판단할 수 없습니다.
+
+### 기존 경로에 남긴 35개
+
+| 범위 | 서비스 | 다음 확인 사항 |
+| --- | --- | --- |
+| 차량 입출력 및 판단 10개 | `card`, `controlsd`, `selfdrived`, `plannerd`, `torqued`, `radarcan`, `radard`, `pandad`, `_pandad`, `ssikssik_man` | 차량 신호, 운전자 개입, 주행 판단 및 제어 결과를 대조합니다. 비활성 항목도 매니저 집계에 포함됩니다. |
+| 모델과 카메라 9개 | `modeld`, `dmonitoringmodeld`, `dmonitoringd`, `signalcolord`, `camerad`, `encoderd`, `stream_encoderd`, `ssikssik_vision_encoderd`, `jetlinkd` | 실제 카메라와 가속기, USB 연결과 프레임 지연을 확인합니다. |
+| 지도·화면·웹 4개 | `mapsd`, `ui`, `ssikssik_cluster`, `ssikssik_server` | 순정 내비와 N16 지도 요청, 누락 분기 발행, 실제 화면·HUD 출력, 외부 웹 감시 프로세스와 전용 API를 대조합니다. |
+| 기기·OS·통신 7개 | `hardwared`, `modem`, `qcomgpsd`, `beep`, `updated`, `ssikssik_bt2`, `manage_athenad` | 전원, 모뎀, GPS 수신기, 부저, 업데이트와 복구, 선택적 외부 연결을 확인합니다. |
+| 조작·시험 모드 5개 | `joystick`, `joystickd`, `webjoystick`, `maneuversd`, `lateral_maneuversd` | 제어 입력을 만드는 도구입니다. 실제 차량과 분리된 별도 제어 시험 환경에서 확인합니다. |
 
 ### EV4 추정기 비교
 

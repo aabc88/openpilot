@@ -124,7 +124,7 @@ pub async fn serve(host: &str, port: u16, profile: Profile, network: Network) ->
 
 fn affinity() -> Result<(), Error> {
     let configured =
-        std::env::var("CARROT_VISION_WEBRTC_CORES").unwrap_or_else(|_| "0,1,2,3".to_owned());
+        std::env::var("CARROT_VISION_WEBRTC_CORES").unwrap_or_else(|_| "0,1,2".to_owned());
     let mut cores = Vec::new();
     for core in configured.split(',').filter(|core| {
         !core
@@ -139,11 +139,11 @@ fn affinity() -> Result<(), Error> {
             .any(|value| !value.is_numeric() && !matches!(value, '+' | '-' | '_'))
             || text.chars().filter(|value| value.is_numeric()).count() > 4300
         {
-            return Err(Error::Contract("invalid Carrot Vision CPU affinity"));
+            return Err(Error::Contract("invalid ssikssik Vision CPU affinity"));
         }
         cores.push(
             openpilot_runtime_core::python_float::parse(text)
-                .ok_or(Error::Contract("invalid Carrot Vision CPU affinity"))?,
+                .ok_or(Error::Contract("invalid ssikssik Vision CPU affinity"))?,
         );
     }
     if cores.is_empty() || !std::path::Path::new("/TICI").is_file() {
@@ -153,7 +153,7 @@ fn affinity() -> Result<(), Error> {
     for core in cores {
         set.set(
             num_traits::ToPrimitive::to_usize(&core)
-                .ok_or(Error::Contract("Carrot Vision CPU affinity out of range"))?,
+                .ok_or(Error::Contract("ssikssik Vision CPU affinity out of range"))?,
         )?;
     }
     nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &set)?;
@@ -168,6 +168,7 @@ pub fn entrypoint(carrot: bool) -> Result<(), Error> {
     let mut host = "0.0.0.0".to_owned();
     let mut port = 5001;
     let mut debug = false;
+    let mut loopback = false;
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -180,8 +181,9 @@ pub fn entrypoint(carrot: bool) -> Result<(), Error> {
                     .map_err(|_| Error::Contract("invalid port"))?;
             }
             "--debug" => debug = true,
+            "--loopback" => loopback = true,
             "--help" | "-h" => {
-                println!("Usage: webrtcd [--host HOST] [--port PORT] [--debug]");
+                println!("Usage: webrtcd [--host HOST] [--port PORT] [--debug] [--loopback]");
                 return Ok(());
             }
             _ => return Err(Error::Contract("unknown argument")),
@@ -189,19 +191,21 @@ pub fn entrypoint(carrot: bool) -> Result<(), Error> {
     }
     if carrot {
         if let Err(error) = affinity() {
-            eprintln!("WebRTC Carrot Vision affinity failed: {error}");
+            eprintln!("WebRTC ssikssik Vision affinity failed: {error}");
         }
     }
+    // Local peer tests must not advertise external interfaces or contact STUN.
+    let network = if loopback {
+        host = "127.0.0.1".to_owned();
+        Network::owned(vec![std::net::Ipv4Addr::LOCALHOST.into()], None)
+    } else {
+        Network::for_runtime()
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     tokio::task::LocalSet::new().block_on(
         &runtime,
-        serve(
-            &host,
-            port,
-            Profile { carrot, debug },
-            Network::for_runtime(),
-        ),
+        serve(&host, port, Profile { carrot, debug }, network),
     )
 }

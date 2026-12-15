@@ -21,6 +21,8 @@ pub enum Action {
     BlinkerRight,
     PaddleDecel,
     CarrotCruise,
+    Hazard,
+    HazardFast,
 }
 
 impl Action {

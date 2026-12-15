@@ -37,7 +37,7 @@ pub fn run(environment: Environment) -> Result<(), Error> {
     }
     if environment.device != openpilot_cereal::log_capnp::init_data::DeviceType::Pc {
         let mut cores = rustix::thread::CpuSet::new();
-        for index in 0..4 {
+        for index in 0..3 {
             cores.set(index);
         }
         rustix::thread::sched_setaffinity(None, &cores).map_err(std::io::Error::from)?;

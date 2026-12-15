@@ -86,3 +86,24 @@ def test_native_gps_keeps_spawn_and_single_owner(factories):
   default.assert_not_called()
   control = ns["PythonProcess"]("controlsd", "module", lambda *_: True)
   assert ns["rust_process"](control) is control
+
+
+@pytest.mark.parametrize("name,cwd", [("loggerd", "openpilot/system/loggerd"), ("bridge", "openpilot/cereal/messaging")])
+def test_native_rust_switch_preserves_launch_context(factories, name, cwd):
+  ns, default, _ = factories
+  base = Path(__file__).parents[1]
+  ns.update(os=os, BASEDIR="/checkout", nativelauncher=Mock(), _rust={}, runtime_command=lambda _, path: [path])
+  for file, definition in (("process.py", "NativeProcess"), ("process_config.py", "rust_process")):
+    node = next(n for n in ast.parse((base / file).read_text()).body if getattr(n, "name", None) == definition)
+    exec(compile(ast.Module(body=[node], type_ignores=[]), file, "exec"), ns)
+  gate = Mock()
+  source = ns["NativeProcess"](name, cwd, ["./" + name], gate, sigkill=True)
+  assert ns["rust_process"](source).cmdline == ["./" + name]
+  ns["_rust"] = {name: "/checkout/rust/bin/" + name, "camerad": "unexpected"}
+  selected = ns["rust_process"](source)
+  assert selected.should_run is gate and selected.sigkill
+  selected.start()
+  default.assert_called_once_with(name=name, target=ns["nativelauncher"],
+                                  args=([ns["_rust"][name]], "/checkout/" + cwd, name))
+  other = ns["NativeProcess"]("camerad", ".", ["./camerad"], gate)
+  assert ns["rust_process"](other).cmdline == ["./camerad"]

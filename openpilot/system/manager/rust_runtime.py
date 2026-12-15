@@ -5,6 +5,7 @@ import platform
 from pathlib import Path
 
 from openpilot.common.basedir import BASEDIR
+from openpilot.system.manager.rust_offline import OFFLINE
 from openpilot.selfdrive.ssikssik.bluetooth.support import c4_variant
 
 SERVICES = {
@@ -80,7 +81,8 @@ def _verified_decoder(path: Path) -> bool:
 
 
 def _verified_bundle(root: Path, relative_dir: str, services: dict[str, str],
-                     pin: str | None = None, vision_assets: tuple[str, ...] = ()) -> tuple[dict[str, str], str] | None:
+                     pin: str | None = None, assets: tuple[str, ...] = (),
+                     libraries: tuple[str, ...] = ()) -> tuple[dict[str, str], str] | None:
   directory = root / relative_dir
   manifest = directory / "ssikssik-services.sha256"
   commands = {name: f"{relative_dir}/{binary}" for name, binary in services.items()}
@@ -100,14 +102,13 @@ def _verified_bundle(root: Path, relative_dir: str, services: dict[str, str],
       return None
     expected = data.decode("ascii").splitlines()
     actual = []
-    assets = vision_assets
-    if vision_assets:
+    if libraries:
       lib = directory / "lib"
-      if lib.is_symlink() or {p.name for p in lib.iterdir()} != set(OPENCV):
+      if lib.is_symlink() or {p.name for p in lib.iterdir()} != set(libraries):
         return None
-      if any((root / parent).is_symlink() for name in vision_assets for parent in Path(name).parents):
+      if any((root / parent).is_symlink() for name in assets for parent in Path(name).parents):
         return None
-      assets += tuple(f"{relative_dir}/lib/{name}" for name in OPENCV)
+      assets += tuple(f"{relative_dir}/lib/{name}" for name in libraries)
     for relative in (*executables, *assets, *SCHEMAS):
       path = root / relative
       if not path.is_file() or path.is_symlink():
@@ -157,13 +158,24 @@ def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
       return commands
     commands.update(stage[0])
   for folder, (group, pin, assets) in PERIPHERALS.items():
-    bundle = _verified_bundle(root, f"rust/bin/{folder}", group, pin, assets)
+    bundle = _verified_bundle(root, f"rust/bin/{folder}", group, pin, assets, OPENCV if assets else ())
+    if bundle is not None and bundle[1] == schema:
+      commands.update(bundle[0])
+  for folder, addon in OFFLINE.items():
+    bundle = _verified_bundle(root, f"rust/bin/{folder}", addon.services, addon.pin, libraries=addon.libraries)
     if bundle is not None and bundle[1] == schema:
       commands.update(bundle[0])
   return commands
 
 
 def runtime_command(name: str, binary: str) -> list[str]:
+  for addon in OFFLINE.values():
+    if name in addon.services:
+      # loggerd and bridge retain their original cwd. Scope library lookup to this child.
+      path = Path(BASEDIR) / binary
+      if addon.libraries:
+        return ["/usr/bin/env", f"LD_LIBRARY_PATH={path.parent / 'lib'}", str(path)]
+      return [str(path)]
   if name == "xiaoge_data":
     return [binary, "--root", "."]
   if name == "deleter":

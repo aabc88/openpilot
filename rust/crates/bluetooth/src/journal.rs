@@ -97,7 +97,9 @@ impl CommandWriter {
 
     pub fn send(&mut self, intent: Intent) -> Result<(), Error> {
         let channel = match intent.action {
-            Action::BlinkerLeft | Action::BlinkerRight => Channel::Blinker,
+            Action::BlinkerLeft | Action::BlinkerRight | Action::Hazard | Action::HazardFast => {
+                Channel::Blinker
+            }
             Action::LaneLeft | Action::LaneRight => Channel::Lane,
             Action::None
             | Action::AccelCruise

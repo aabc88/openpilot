@@ -16,33 +16,33 @@ impl MapReader {
             options,
         })
     }
-    fn read_int(&self, key: &str) -> Result<i32, Error> {
+    fn read_int(&self, key: &str, default: i32) -> Result<i32, Error> {
         let bytes = match self.params.get(key) {
             Ok(bytes) => bytes.unwrap_or_default(),
             Err(ParamsError::Io(_)) => Vec::new(),
             Err(error) => return Err(Error::typed("ParamsError", error.to_string())),
         };
-        integer(&bytes)
-            .map_err(|error| Error::typed("SourceNativeIntegerFatal", format!("{key}: {error}")))
+        // Match ClusterNaviMapParamReader: a damaged setting must not stop reception.
+        Ok(integer(&bytes).unwrap_or(default))
     }
     pub fn read(&self) -> Result<MapConfig, Error> {
-        let theme = match self.read_int("ClusterNaviMapTheme")? {
+        let theme = match self.read_int("ClusterNaviMapTheme", 1)? {
             0 => "auto",
             2 => "light",
             _ => "dark",
         };
-        let map_type = if self.read_int("ClusterNaviMapType")? == 1 {
+        let map_type = if self.read_int("ClusterNaviMapType", 0)? == 1 {
             "satellite"
         } else {
             "normal"
         };
-        let hz = match self.read_int("ClusterNaviMapFps")? {
+        let hz = match self.read_int("ClusterNaviMapFps", 1)? {
             0 => 5,
             2 => 20,
             3 => 30,
             _ => 10,
         };
-        let screen_center_y_ratio = if self.read_int("CarrotNaviHudMapProfile")? == 1 {
+        let screen_center_y_ratio = if self.read_int("CarrotNaviHudMapProfile", 0)? == 1 {
             0.68
         } else {
             0.8

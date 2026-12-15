@@ -8,8 +8,8 @@ mode=${1:-services}
 case "$mode" in
   runtime)
     [[ $# == 2 && ( $2 == cd210 || $2 == cheddar || $2 == dtr6 || $2 == springbock ) ]] || { echo "usage: $0 runtime cd210|cheddar|dtr6|springbock" >&2; exit 2; } ;;
-  services|support|guidance|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|support|guidance|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock]" >&2; exit 2 ;;
+  services|support|guidance|offline|offline-test|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|support|guidance|offline|offline-test|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -135,6 +135,20 @@ case $mode in
     done
     for bin in "${bins[@]}"; do args+=(--bin "$bin"); done
     args+=(--features openpilot-sensord/native,openpilot-locationd/native,openpilot-calibrationd/native-skip-miri,openpilot-paramsd/native,openpilot-ublox/native) ;;
+  offline-test)
+    [[ ! -e /TICI ]] || { echo "Isolated ARM64 host required" >&2; exit 1; }
+    command=test
+    args=(-p openpilot-bluetooth -p openpilot-carrot-navi -p openpilot-loggerd -p openpilot-bridge
+          -p openpilot-webcam -p openpilot-webrtc
+          --features openpilot-carrot-navi/native,openpilot-webcam/native,openpilot-webrtc/native) ;;
+  offline)
+    [[ ! -e /TICI ]] || { echo "Isolated ARM64 host required" >&2; exit 1; }
+    # Keep the same native features and SDK as the standalone runtime.
+    mapfile -t args < <(python3 -c 'import json; a=json.load(open("rust/ci/runtime/build-args.json")); print(*(a[a.index("-p"):a.index("--bin")] + a[-2:]),sep="\n")')
+    mapfile -t bins < <(PYTHONPATH="$root" python3 -B -c 'from openpilot.system.manager.rust_offline import OFFLINE; print(*(b for group in OFFLINE.values() for b in group.services.values()),sep="\n")')
+    [[ ${args[0]} == -p && ${#bins[@]} -gt 0 ]]
+    for bin in "${bins[@]}"; do args+=(--bin "$bin"); done
+    args+=(--example ssikssik_media) ;;
   all|verify|runtime)
     mapfile -t args < <(python3 -c 'import json; args=json.load(open("rust/ci/runtime/build-args.json")); print(*args[args.index("-p"):],sep="\n")')
     [[ ${args[0]} == -p ]] ;;
@@ -205,8 +219,22 @@ if [[ $mode == verify || $mode == runtime ]]; then
   ssikssik_cargo test "${packages[@]}" --lib curve_settings -- --ignored
   exit 0
 fi
+if [[ $mode == offline-test ]]; then
+  ssikssik_cargo test "${args[@]}" --lib
+  scratch=$(mktemp -d)
+  ipc=$(mktemp -d /dev/shm/msgq_rust-probe-video-XXXXXXXX)
+  trap 'rm -r -- "$scratch" "$ipc"' EXIT
+  export OPENPILOT_PREFIX="${ipc##*/msgq_}" PARAMS_ROOT="$scratch/params" SSIKSSIK_TEST_CLIP="$scratch/camera.mp4"
+  "$sdk/ffmpeg/bin/ffmpeg" -loglevel error -f lavfi -i color=c=blue:s=320x240:r=20 -frames:v 5 -c:v libx264 -threads 1 "$SSIKSSIK_TEST_CLIP"
+  ssikssik_cargo test "${args[@]}" --test ssikssik_capture -- --ignored
+  exit 0
+fi
 ssikssik_cargo "$command" "${args[@]}"
 if [[ $mode == test || $mode == modeld-test || $mode == peripherals-test ]]; then exit 0; fi
+if [[ $mode == offline ]]; then
+  export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+  exec python3 -B rust/tools/ssikssik_offline.py "$dest"
+fi
 if [[ $mode == peripherals ]]; then
   printf '%s\n' "$dest/ssikssik-bt2" "$dest/ssikssik-ccnc-lane-type" "$dest/ssikssik-obdd"
   exit 0

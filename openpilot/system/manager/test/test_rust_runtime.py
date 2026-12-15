@@ -221,7 +221,7 @@ class TestRustDiagnostics(unittest.TestCase):
       (self.root / paths["soundd"]).symlink_to(self.exe)
       self.assertEqual(runtime.runtime_binaries(self.root), previous)
 
-  def make_bundle(self, folder, services, assets=()):
+  def make_bundle(self, folder, services, assets=(), libraries=()):
     directory = f"rust/bin/{folder}"
     commands = {name: f"{directory}/{exe}" for name, exe in services.items()}
     files = list(commands.values())
@@ -232,8 +232,8 @@ class TestRustDiagnostics(unittest.TestCase):
       path.parent.mkdir(parents=True, exist_ok=True)
       path.write_bytes(self.exe.read_bytes())
       path.chmod(0o755)
-    if assets:
-      for name in (*assets, *(f"{directory}/lib/{lib}" for lib in runtime.OPENCV)):
+    if assets or libraries:
+      for name in (*assets, *(f"{directory}/lib/{lib}" for lib in (libraries or runtime.OPENCV))):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(name)
@@ -262,6 +262,11 @@ class TestRustDiagnostics(unittest.TestCase):
     for name, binary in added.items():
       args = ["--root", "."] if name == "xiaoge_data" else []
       self.assertEqual(runtime.runtime_command(name, binary), [binary, *args])
+    offline, extra = {}, {}
+    for folder, bundle in runtime.OFFLINE.items():
+      paths, pin = self.make_bundle(folder, bundle.services, libraries=bundle.libraries)
+      extra.update(paths)
+      offline[folder] = bundle._replace(pin=pin)
     with patch.multiple(runtime, UBLOX_DECODER_SHA256=hashlib.sha256(decoder.read_bytes()).hexdigest(),
                         UBLOX_SCHEMA_HASHES={hashlib.sha256(schema.encode()).hexdigest()},
                         SUPPORT_MANIFEST_SHA256=support_pin, GUIDANCE_MANIFEST_SHA256=guidance_pin):
@@ -269,6 +274,15 @@ class TestRustDiagnostics(unittest.TestCase):
       with patch.object(runtime, "PERIPHERALS", candidates):
         all_paths = previous | added
         self.assertEqual(len(all_paths), 22)
+        with patch.object(runtime, "OFFLINE", offline):
+          self.assertEqual(len(all_paths | extra), 29)
+          self.assertEqual(runtime.runtime_binaries(self.root), all_paths | extra)
+          with patch.object(runtime, "PERIPHERALS", {}):
+            self.assertEqual(runtime.runtime_binaries(self.root), previous | extra)
+          with patch.object(runtime, "GUIDANCE_MANIFEST_SHA256", "0" * 64):
+            self.assertEqual(runtime.runtime_binaries(self.root), base | support)
+          (self.root / extra["loggerd"]).chmod(0o644)
+          self.assertEqual(runtime.runtime_binaries(self.root), {k: v for k, v in (all_paths | extra).items() if k != "loggerd"})
         self.assertEqual(runtime.runtime_binaries(self.root), all_paths)
         with patch.object(runtime, "GUIDANCE_MANIFEST_SHA256", "0" * 64):
           self.assertEqual(runtime.runtime_binaries(self.root), base | support)
@@ -299,6 +313,26 @@ class TestRustDiagnostics(unittest.TestCase):
           self.assertEqual(runtime.runtime_binaries(self.root), expected)
           self.make_bundle(folder, services, assets)
         self.assertEqual(runtime.runtime_binaries(self.root), all_paths)
+
+  def test_offline_receipts_and_loader_paths(self):
+    names = set()
+    for folder, bundle in runtime.OFFLINE.items():
+      names.update(bundle.services)
+      paths, pin = self.make_bundle(folder, bundle.services, libraries=bundle.libraries)
+      directory = f"rust/bin/{folder}"
+      with self.subTest(folder=folder):
+        self.assertIsNone(runtime._verified_bundle(self.root, directory, bundle.services, bundle.pin, libraries=bundle.libraries))
+        valid = runtime._verified_bundle(self.root, directory, bundle.services, pin, libraries=bundle.libraries)
+        self.assertIsNotNone(valid)
+        self.assertEqual(valid[0], paths)
+        for name, binary in paths.items():
+          path = Path(runtime.BASEDIR) / binary
+          loader = ["/usr/bin/env", f"LD_LIBRARY_PATH={path.parent / 'lib'}"] if bundle.libraries else []
+          self.assertEqual(runtime.runtime_command(name, binary), [*loader, str(path)])
+        if bundle.libraries:
+          (self.root / directory / "lib" / bundle.libraries[0]).unlink()
+          self.assertIsNone(runtime._verified_bundle(self.root, directory, bundle.services, pin, libraries=bundle.libraries))
+    self.assertEqual(names, {"loggerd", "bridge", "ssikssik_navi", "ssikssik_bluetooth", "webcamerad", "ssikssik_webrtcd", "webrtcd"})
 
   def test_extended_profile_is_separate_and_atomic(self):
     paths, child = self.build_profile("sensors", runtime.SENSORS)

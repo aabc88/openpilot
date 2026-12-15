@@ -17,9 +17,15 @@ struct Pair<'a> {
 pub fn run(services: &[&Service], stop: &AtomicBool) -> Result<(), Error> {
     let context = zmq::Context::new();
     let mut pairs = Vec::with_capacity(services.len());
+    // Keep the isolated host probe's synthetic streams on loopback.
+    let host = if std::env::var("OPENPILOT_PREFIX").is_ok_and(|v| v.starts_with("rust-probe-")) {
+        "127.0.0.1"
+    } else {
+        "*"
+    };
     for (index, service) in services.iter().enumerate() {
         let publisher = context.socket(zmq::PUB)?;
-        publisher.bind(&format!("tcp://*:{}", port(service.name)))?;
+        publisher.bind(&format!("tcp://{host}:{}", port(service.name)))?;
         let address = format!("inproc://op-bridge-monitor-{index}");
         publisher.monitor(
             &address,
