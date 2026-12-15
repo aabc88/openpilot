@@ -138,13 +138,19 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
         } else if self.reject_farther(matched.as_ref(), vision, &path, time) {
             matched = None;
         }
+        let mut forced_front_body = false;
         if matched.is_none() && self.enable_radar_tracks == 3 {
             matched = source::unconditional_scc(&points);
             if matched.as_ref().is_some_and(|m| {
                 self.reject_forced_scc(&m.point, &points, &path, vision, model, time)
             }) {
                 matched = None;
-            } else if matched.is_none() {
+            } else if let Some(scc) = &matched {
+                if let Some(body) = super::forced_scc::front_body(scc, &points, &path, vision) {
+                    matched = Some(body);
+                    forced_front_body = true;
+                }
+            } else {
                 self.forced_scc_rejected_s = None;
                 self._forced_scc_previous = None;
             }
@@ -183,6 +189,11 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
             &path,
             time,
         );
+        if forced_front_body {
+            // The original selection was still SCC. Do not prolong it when
+            // the next frame has only vision.
+            self._vision_transition_radar = None;
+        }
         let mut lead_one = if let Some(matched) = &matched {
             Some(self.radar_lead(
                 &matched.point,

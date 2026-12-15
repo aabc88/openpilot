@@ -3,6 +3,8 @@
 //! The car and model anchors must match exactly. radarState does not stamp
 //! liveTracks or livePose, so select the latest samples at the later anchor.
 //! Differences are diagnostic, not a claim about the original receive order.
+//! Prefix the arguments with --trace to stream the actual input timestamps
+//! and selections to rust.tools.ssikssik_radar_compare instead of a summary.
 use capnp::{
     message::{Builder, ReaderOptions},
     serialize,
@@ -17,7 +19,12 @@ use openpilot_radard::{
     wire,
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, env, fs::File, io::Read};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::File,
+    io::{self, Read, Write},
+};
 
 #[derive(Default, Serialize)]
 struct Comparison {
@@ -75,8 +82,20 @@ fn latest(samples: &Samples, cutoff: u64) -> Option<&Vec<u8>> {
     samples.range(..=cutoff).next_back().map(|(_, v)| v)
 }
 
+fn signature(lead: lead_data::Reader<'_>) -> (bool, bool, i32, f32, f32) {
+    (
+        lead.get_status(),
+        lead.get_radar(),
+        lead.get_radar_track_id(),
+        lead.get_d_rel(),
+        lead.get_v_rel(),
+    )
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
+    let trace = args.next_if(|s| s == "--trace").is_some();
+    let mut writer = io::BufWriter::new(io::stdout().lock());
     let mode = args.next().ok_or("missing radar mode")?.parse::<i32>()?;
     let corner = args.next().ok_or("missing corner mode")?.parse::<i32>()?;
     let mut radar = None;
@@ -148,15 +167,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let result = radar
                 .process(&state, stamp)?
                 .ok_or("no radar publication")?;
-            if !e.get_valid() {
-                counts.invalid_reference += 1;
-                continue;
-            }
             let message = serialize::read_message(&result[..], ReaderOptions::new())?;
             let event::RadarState(out) = message.get_root::<event::Reader>()?.which()? else {
                 return Err("unexpected output".into());
             };
             let b = out?;
+            if trace {
+                let inputs = [
+                    stamp,
+                    b.get_md_mono_time(),
+                    b.get_car_state_mono_time(),
+                    state.topic("liveTracks")?.log_mono_time,
+                    state.topic("livePose")?.log_mono_time,
+                ];
+                let leads = [
+                    b.get_lead_one()?,
+                    b.get_lead_two()?,
+                    b.get_lead_left()?,
+                    b.get_lead_right()?,
+                    b.get_lead_cut_in_risk()?,
+                ]
+                .map(signature);
+                serde_json::to_writer(&mut writer, &(inputs, e.get_valid(), leads))?;
+                writeln!(writer)?;
+            }
+            if !e.get_valid() {
+                counts.invalid_reference += 1;
+                continue;
+            }
             counts.frames += 1;
             counts
                 .primary
@@ -182,7 +220,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    println!("{}", serde_json::to_string(&counts)?);
+    if !trace {
+        writeln!(writer, "{}", serde_json::to_string(&counts)?)?;
+    }
+    writer.flush()?;
     if counts.frames == 0 {
         return Err("no aligned valid radar frames".into());
     }
