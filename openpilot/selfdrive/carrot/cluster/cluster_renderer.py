@@ -111,6 +111,7 @@ from cluster_scene import (
     RADAR_STATIC_OBJECT_SPEED_KPH,
     RadarPointMarker,
     SURROUND_DRIVING_CAMERA,
+    StripSide,
     Vec3,
     VehicleBox,
     build_cluster_scene,
@@ -1444,7 +1445,7 @@ class ClusterUiRenderer:
         self._lane_highlight_started_at: float | None = None
         self._triangle_strip_point_cache: OrderedDict[
             tuple[int, int],
-            tuple[tuple[Vec3, ...], tuple[Vec3, ...], object, int],
+            tuple[StripSide, StripSide, object, int],
         ] = OrderedDict()
         self._surround_path_points = None
         self._surround_path_capacity = 0
@@ -4980,8 +4981,14 @@ class ClusterUiRenderer:
                 return points, point_count
 
         point_count = count * 2
-        points = rl.ffi.new("struct Vector3[]", point_count)
-        self._write_strip_points(points, strip, count)
+        packed = strip.packed_vertices
+        if packed is not None and rl.ffi.sizeof("struct Vector3") == 12:
+            # DrawTriangleStrip3D only reads the vertices. The side references
+            # in this cache retain the immutable backing bytes.
+            points = rl.ffi.from_buffer("struct Vector3[]", packed)
+        else:
+            points = rl.ffi.new("struct Vector3[]", point_count)
+            self._write_strip_points(points, strip, count)
         self._triangle_strip_point_cache[key] = (
             strip.left,
             strip.right,

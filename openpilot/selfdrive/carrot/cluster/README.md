@@ -326,6 +326,13 @@ vertices and emits ordered quads using the active raylib context. If the module
 or its versioned symbol is unavailable, the Python renderer draws the sedan.
 The device uses the bundled library and needs no Rust installation.
 
+The ARM64 road helper builds triangle strips for model lane lines and road
+edges in the 3D driving view. Calculations use doubles up to the final pair
+of raylib Vector3 vertices. The renderer reuses the packed buffer across
+frames. Camera overlays retain the Python geometry. Missing libraries,
+unsupported inputs or a full output buffer select the Python path for that
+line. Neither helper changes the driving model or control messages.
+
 To rebuild from the cluster directory with Rust 1.100.1 and rustup
 on a Linux development host, use the following commands.
 
@@ -337,6 +344,9 @@ linker="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
 rustc --target aarch64-unknown-linux-gnu --edition=2021 --crate-type=cdylib \
   -C panic=abort -C opt-level=3 -C linker-flavor=ld.lld -C linker="$linker" \
   -C strip=symbols sedan.rs -o libcluster_sedan_aarch64.so
+rustc --target aarch64-unknown-linux-gnu --edition=2021 --crate-type=cdylib \
+  -C panic=abort -C opt-level=3 -C linker-flavor=ld.lld -C linker="$linker" \
+  -C lto=fat -C codegen-units=1 -C strip=symbols road.rs -o libcluster_road_aarch64.so
 ```
 
 For route replay against a saved device route, run:

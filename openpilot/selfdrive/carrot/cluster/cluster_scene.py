@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import math
+import struct
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from statistics import median
 
+import cluster_road
 from cluster_vehicle_models import K8_DRIVING_EGO_SCALE, K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
 
 from cluster_config import (
@@ -216,11 +218,40 @@ SURROUND_DRIVING_CAMERA = CameraSpec(Vec3(0.0, -9.3, 6.2), Vec3(0.0, 10.0, 0.0),
 
 
 @dataclass(frozen=True, slots=True)
+class PackedSide:
+    """One side of a native triangle strip. Only CPU readers need individual points."""
+    vertices: bytes
+    offset: int
+
+    def __len__(self) -> int:
+        return len(self.vertices) // cluster_road.PAIR_BYTES
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(len(self))))
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return Vec3(*struct.unpack_from("=fff", self.vertices, index * cluster_road.PAIR_BYTES + self.offset))
+
+
+StripSide = tuple[Vec3, ...] | PackedSide
+
+
+@dataclass(frozen=True, slots=True)
 class MeshStrip:
-    left: tuple[Vec3, ...]
-    right: tuple[Vec3, ...]
+    left: StripSide
+    right: StripSide
     color: Color
     x_offset_m: float = 0.0
+
+    @property
+    def packed_vertices(self) -> bytes | None:
+        if (isinstance(self.left, PackedSide) and isinstance(self.right, PackedSide)
+                and self.left.vertices is self.right.vertices and self.left.offset == 0 and self.right.offset == 12):
+            return self.left.vertices
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +321,7 @@ ModelLineStripCacheKey = tuple[
     float,
     str,
     bool,
+    bool,
     ModelLineStripGeometrySpecs,
 ]
 _MODEL_LINE_STRIP_GROUP_CACHE: OrderedDict[ModelLineStripCacheKey, ModelLineStripGroups] = OrderedDict()
@@ -329,10 +361,10 @@ _STYLE_MESH_STRIP_GROUP_CACHE: OrderedDict[
     tuple[MeshStripGroups, MeshStripGroups],
 ] = OrderedDict()
 MergedMeshStripCacheKey = tuple[tuple[int, int], ...]
-MergedMeshStripRefs = tuple[tuple[tuple[Vec3, ...], tuple[Vec3, ...]], ...]
+MergedMeshStripRefs = tuple[tuple[StripSide, StripSide], ...]
 _MERGED_MESH_STRIP_CACHE: OrderedDict[
     MergedMeshStripCacheKey,
-    tuple[MergedMeshStripRefs, tuple[Vec3, ...], tuple[Vec3, ...]],
+    tuple[MergedMeshStripRefs, StripSide, StripSide],
 ] = OrderedDict()
 
 
@@ -1129,6 +1161,34 @@ def cached_or_merged_mesh_strip(strips: tuple[MeshStrip, ...]) -> MeshStrip | No
             )
         _MERGED_MESH_STRIP_CACHE.pop(key, None)
 
+    sides = _merge_strip_sides(strips)
+    if sides is None:
+        return None
+    merged_left, merged_right = sides
+    _MERGED_MESH_STRIP_CACHE[key] = (
+        tuple((strip.left, strip.right) for strip in strips),
+        merged_left,
+        merged_right,
+    )
+    while len(_MERGED_MESH_STRIP_CACHE) > MERGED_MESH_STRIP_CACHE_LIMIT:
+        _MERGED_MESH_STRIP_CACHE.popitem(last=False)
+    return MeshStrip(merged_left, merged_right, first.color, first.x_offset_m)
+
+
+def _merge_strip_sides(strips: tuple[MeshStrip, ...]) -> tuple[StripSide, StripSide] | None:
+    # Copy whole native buffers, with the same two degenerate pairs as below.
+    parts: list[bytes] = []
+    for strip in strips:
+        vertices = strip.packed_vertices
+        if not vertices:
+            break
+        if parts:
+            parts.append(parts[-1][-12:] * 2 + vertices[:12] * 2)
+        parts.append(vertices)
+    else:
+        packed = b"".join(parts)
+        return PackedSide(packed, 0), PackedSide(packed, 12)
+
     left_group: list[Vec3] = []
     right_group: list[Vec3] = []
     for strip in strips:
@@ -1148,22 +1208,7 @@ def cached_or_merged_mesh_strip(strips: tuple[MeshStrip, ...]) -> MeshStrip | No
     if len(left_group) < 2 or len(right_group) < 2:
         return None
 
-    merged_left = tuple(left_group)
-    merged_right = tuple(right_group)
-    _MERGED_MESH_STRIP_CACHE[key] = (
-        tuple((strip.left, strip.right) for strip in strips),
-        merged_left,
-        merged_right,
-    )
-    merged = MeshStrip(
-        left=merged_left,
-        right=merged_right,
-        color=first.color,
-        x_offset_m=first.x_offset_m,
-    )
-    while len(_MERGED_MESH_STRIP_CACHE) > MERGED_MESH_STRIP_CACHE_LIMIT:
-        _MERGED_MESH_STRIP_CACHE.popitem(last=False)
-    return merged
+    return tuple(left_group), tuple(right_group)
 
 
 def merge_mesh_strips_by_style(strips: Iterable[MeshStrip]) -> tuple[MeshStrip, ...]:
@@ -1280,6 +1325,8 @@ def cached_model_line_strip_groups(
     longitudinal_scale: float = 1.0,
     profile_add: ProfileAdd | None = None,
     profile_prefix: str = "scene.model_line",
+    *,
+    packed: bool = False,
 ) -> ModelLineStripGroups:
     scale = max(0.001, float(longitudinal_scale))
     cache_start_m = model_line_cache_start_m(start_m)
@@ -1295,6 +1342,7 @@ def cached_model_line_strip_groups(
         scale,
         style,
         extend_before_model,
+        packed,
         geometry_specs,
     )
     cached = _MODEL_LINE_STRIP_GROUP_CACHE.get(key)
@@ -1305,6 +1353,27 @@ def cached_model_line_strip_groups(
 
     profile_scene_add_elapsed(profile_add, f"{profile_prefix}.miss", 0.0)
     profile_stage = profile_scene_start(profile_add)
+    native = cluster_road.model_strips(
+        render_points, geometry_specs, cache_start_m, cache_end_m, scale, EGO_FORWARD_M,
+        DRIVE_VIEW_REAR_VISIBLE_M, 0. if style == "solid" else LANE_DASH_LENGTH_M, LANE_DASH_GAP_M, extend_before_model,
+    ) if packed else None
+    if native is not None:
+        groups = tuple(
+            (MeshStrip(PackedSide(data, 0), PackedSide(data, 12), MODEL_LINE_STRIP_GROUP_CACHE_COLOR),) if data else ()
+            for data in native
+        )
+        profile_scene_add(profile_add, f"{profile_prefix}.rust", profile_stage)
+    else:
+        groups = _reference_model_line_groups(render_points, cache_start_m, cache_end_m, scale, extend_before_model,
+                                              geometry_specs, style, profile_stage, profile_add, profile_prefix)
+    _MODEL_LINE_STRIP_GROUP_CACHE[key] = groups
+    while len(_MODEL_LINE_STRIP_GROUP_CACHE) > MODEL_LINE_STRIP_GROUP_CACHE_LIMIT:
+        _MODEL_LINE_STRIP_GROUP_CACHE.popitem(last=False)
+    return groups
+
+
+def _reference_model_line_groups(render_points, cache_start_m, cache_end_m, scale, extend_before_model,
+                                 geometry_specs, style, profile_stage, profile_add, profile_prefix) -> ModelLineStripGroups:
     centerline = model_line_centerline(
         render_points,
         cache_start_m,
@@ -1328,9 +1397,6 @@ def cached_model_line_strip_groups(
         )
         profile_scene_add(profile_add, f"{profile_prefix}.strips", profile_stage)
 
-    _MODEL_LINE_STRIP_GROUP_CACHE[key] = groups
-    while len(_MODEL_LINE_STRIP_GROUP_CACHE) > MODEL_LINE_STRIP_GROUP_CACHE_LIMIT:
-        _MODEL_LINE_STRIP_GROUP_CACHE.popitem(last=False)
     return groups
 
 
@@ -1487,6 +1553,8 @@ def model_line_strip_groups(
     longitudinal_scale: float = 1.0,
     profile_add: ProfileAdd | None = None,
     profile_prefix: str = "scene.model_line",
+    *,
+    packed: bool = False,
 ) -> ModelLineStripGroups:
     groups = cached_model_line_strip_groups(
         model_points,
@@ -1498,6 +1566,7 @@ def model_line_strip_groups(
         longitudinal_scale,
         profile_add,
         profile_prefix,
+        packed=packed,
     )
     if groups is None:
         return None
@@ -3587,6 +3656,8 @@ def road_edge_model_strips(
     longitudinal_scale: float = 1.0,
     theme: ClusterTheme = LIGHT_CLUSTER_THEME,
     profile_add: ProfileAdd | None = None,
+    *,
+    packed: bool = False,
 ) -> tuple[MeshStrip, ...]:
     layers = road_edge_3d_layers(color, theme)
     specs = road_edge_layer_specs(layers)
@@ -3604,6 +3675,7 @@ def road_edge_model_strips(
         longitudinal_scale,
         profile_add,
         "scene.road_model",
+        packed=packed,
     )
     if groups is None:
         return ()
@@ -3762,6 +3834,7 @@ def road_edge_strips(
                     longitudinal_scale,
                     theme,
                     profile_add,
+                    packed=not cluster_camera_view_is_road_camera(state.camera_view_mode),
                 )
             )
         elif state.left_road_edge_offset is not None:
@@ -3791,6 +3864,7 @@ def road_edge_strips(
                     longitudinal_scale,
                     theme,
                     profile_add,
+                    packed=not cluster_camera_view_is_road_camera(state.camera_view_mode),
                 )
             )
         elif state.right_road_edge_offset is not None:
@@ -4063,6 +4137,7 @@ def build_cluster_scene(
                 longitudinal_scale,
                 profile_add,
                 "scene.lane_model",
+                packed=not cluster_camera_view_is_road_camera(state.camera_view_mode),
             )
             if profile_add is not None:
                 lane_model_ms += (time.perf_counter() - profile_step) * 1000.0
