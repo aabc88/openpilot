@@ -1,6 +1,8 @@
 //! File-only EV4 replay. No sockets, hardware, transmitters or production parameter store.
 //! Use one ordered sequence of trusted zstd rlog segments per invocation. Report differences from historical
 //! decisions separately from violations of the bounds on the recomputed output.
+//! --require-match additionally rejects unstamped, incomplete or differing comparisons.
+//! --entry-probe isolates the historical LatEntryLead term in memory only.
 //! --recorded-control only substitutes the input to Hyundai::apply, so we can
 //! distinguish controller differences from timing and vehicle interface effects.
 use capnp::{dynamic_value, message::ReaderOptions, serialize};
@@ -37,10 +39,121 @@ fn acceleration(data: &[u8]) -> Result<(u16, u16)> {
     ))
 }
 
+// Python publishes the input timestamps in controlsState immediately before
+// carControl. Never substitute a newer plan that arrived during computation.
+#[derive(Default)]
+struct Stream {
+    pending: std::collections::VecDeque<(u64, Vec<u8>)>,
+    consumed: u64,
+}
+
+impl Stream {
+    fn push(&mut self, ns: u64, packet: Vec<u8>) {
+        if self.pending.len() == 64 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((ns, packet));
+    }
+
+    fn take(&mut self, target: u64) -> Result<Option<Vec<u8>>> {
+        if target == self.consumed {
+            return Ok(None);
+        }
+        if target < self.consumed {
+            return Err("input time reversed".into());
+        }
+        let Some(i) = self.pending.iter().position(|v| v.0 == target) else {
+            return Err("missing referenced input".into());
+        };
+        self.pending.drain(..i);
+        self.consumed = target;
+        Ok(self.pending.pop_front().map(|v| v.1))
+    }
+}
+
+// Keep a short history because a new publication may race with card's
+// subscriber poll. A nonzero receipt never falls back to the newest packet.
+#[derive(Default)]
+struct History<T>(std::collections::VecDeque<(u64, T)>);
+impl<T: Clone> History<T> {
+    fn push(&mut self, ns: u64, value: T) {
+        if self.0.len() == 32 {
+            self.0.pop_front();
+        }
+        self.0.push_back((ns, value));
+    }
+    fn sample(&self, stamp: u64, legacy: bool) -> Option<T> {
+        if legacy {
+            return self.0.back().map(|x| x.1.clone());
+        }
+        self.0
+            .iter()
+            .rev()
+            .find(|x| x.0 == stamp && stamp != 0)
+            .map(|x| x.1.clone())
+    }
+}
+
+// Diagnostic only. The Python EV4 pipeline also has narrow-road damping,
+// high-speed corrections and lane/edge guards. Do not deploy this partial
+// reconstruction or feed it back into the controller's curvature history.
+#[derive(Default)]
+struct EntryProbe {
+    previous: Option<f64>,
+    rate: f64,
+}
+
+impl EntryProbe {
+    fn lead(&mut self, k: f64, speed: f64, active: bool, suppress: bool, seconds: f64) -> f64 {
+        if !active || !k.is_finite() || !speed.is_finite() {
+            *self = Self::default();
+            return 0.;
+        }
+        let rate = (k - self.previous.replace(k).unwrap_or(k)) / 0.01;
+        self.rate += (rate - self.rate) / 16.;
+        if suppress || rate * k <= 0. || self.rate * k <= 0. {
+            return 0.;
+        }
+        let bound = (0.35 * k.abs()).min(0.01);
+        (seconds.clamp(0., 0.5) * self.rate * ((speed - 8.) / 4.).clamp(0., 1.))
+            .clamp(-bound, bound)
+    }
+}
+
 #[derive(Default, serde::Serialize)]
 struct Stats {
     recorded_control: bool,
+    entry_probe: bool,
+    entry_adjustments: usize,
+    warmup: usize,
     steps: usize,
+    applied: usize,
+    stale: usize,
+    reused: usize,
+    superseded: usize,
+    ambiguous: usize,
+    stamped_ticks: usize,
+    unmatched_can: usize,
+    recorded_steering: usize,
+    recorded_accel: usize,
+    accel_missing: usize,
+    accel_extra: usize,
+    steering_extra: usize,
+    other_ticks: usize,
+    aligned: usize,
+    deferred_model: usize,
+    deferred_plan: usize,
+    paddle_ticks: usize,
+    paddle_violations: usize,
+    unanchored: usize,
+    max_control_age_us: u64,
+    max_torque_delta: u8,
+    ambiguous_mode_diff: usize,
+    ambiguous_torque_diff: usize,
+    ambiguous_accel_diff: usize,
+    ambiguous_angle_diff: usize,
+    first_can_mismatch: usize,
+    max_raw_delta_hundredths: u16,
     driver_pressed: usize,
     releases: usize,
     lat_active: usize,
@@ -69,12 +182,45 @@ struct Stats {
     max_tenths: u16,
     max_accel_diff: f32,
     violations: usize,
+    peak_authority: u8,
+}
+
+impl Stats {
+    fn require_match(&self) -> Result<()> {
+        if self.applied == 0
+            || self.stamped_ticks != self.applied
+            || self.steps + self.warmup != self.aligned
+            || self.unanchored > 0
+            || self.stale > 0
+            || self.unmatched_can > 0
+            || self.missing > 0
+            || self.accel_missing > 0
+            || self.steering_extra > 0
+            || self.accel_extra > 0
+        {
+            return Err("incomplete comparison or unstamped card inputs".into());
+        }
+        if self.angle_diff > 0
+            || self.torque_diff > 0
+            || self.active_diff > 0
+            || self.accel_raw_diff > 0
+            || self.accel_value_diff > 0
+        {
+            return Err("EV4 steering or acceleration fields differ".into());
+        }
+        Ok(())
+    }
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let strict = args.first().is_some_and(|a| a == "--require-match");
+    let args = &args[usize::from(strict)..];
     let recorded_control = args.first().is_some_and(|a| a == "--recorded-control");
-    let [root, first, rest @ ..] = &args[usize::from(recorded_control)..] else {
+    let entry_probe = args.first().is_some_and(|a| a == "--entry-probe");
+    let mut probe = EntryProbe::default();
+    let mut seconds = 0.;
+    let [root, first, rest @ ..] = &args[usize::from(recorded_control || entry_probe)..] else {
         return Err("expected standalone package root and rlog.zst".into());
     };
     let root = Path::new(root);
@@ -92,13 +238,23 @@ fn main() -> Result<()> {
 
     let mut stats = Stats {
         recorded_control,
+        entry_probe,
         ..Stats::default()
     };
     // SubMaster delivers at most one update per topic per poll.
     let mut batch = std::collections::BTreeMap::new();
     let mut can = vec![];
-    let mut pending = None;
-    let mut pending_accel = None;
+    let mut commands = History::default();
+    let mut latched = None;
+    let mut model_queue = Stream::default();
+    let mut plan_queue = Stream::default();
+    let mut anchors = None;
+    let mut prior_control = None;
+    let mut card_state = None;
+    let mut model = History::default();
+    let mut radar = History::default();
+    let mut snapshot = None;
+    let mut controls_since_tick = 0usize;
     let mut active = false;
 
     let mut chain = None;
@@ -135,6 +291,8 @@ fn main() -> Result<()> {
                         "AlwaysLateral"
                             | "CustomSR"
                             | "SteerRatioRate"
+                            | "SteerRatioHighSpeedRate"
+                            | "LatEntryLead"
                             | "EV4ShudderDamping"
                             | "SteerActuatorDelay"
                             | "LatSmoothSec"
@@ -168,7 +326,9 @@ fn main() -> Result<()> {
                     builder.set_root(cp?)?;
                     params = serialize::write_message_to_words(&builder);
                 }
-            } else if SERVICES.contains(&name) || matches!(name, "can" | "carControl" | "sendcan") {
+            } else if SERVICES.contains(&name)
+                || matches!(name, "can" | "carControl" | "sendcan" | "controlsState")
+            {
                 events.push((
                     ev.get_log_mono_time(),
                     name,
@@ -208,6 +368,9 @@ fn main() -> Result<()> {
         };
         let current = events.drain(..split);
         for (key, value) in settings {
+            if key == "LatEntryLead" {
+                seconds = std::str::from_utf8(&value)?.parse::<f64>()? * 0.01;
+            }
             p.put(&key, &value)?;
         }
         if chain.is_none() {
@@ -239,6 +402,80 @@ fn main() -> Result<()> {
         for (ns, name, packet_bytes) in current {
             last = Some(ns);
             let mut bytes = packet_bytes.as_slice();
+            // card reads its subscribers before publishing carOutput, then
+            // publishes carState and applies once. carControl is independent:
+            // it may arrive during apply, repeat, or be superseded before the next tick.
+            match name {
+                "modelV2" => {
+                    model.push(ns, packet_bytes.clone());
+                    model_queue.push(ns, packet_bytes);
+                    continue;
+                }
+                "longitudinalPlan" => {
+                    plan_queue.push(ns, packet_bytes);
+                    continue;
+                }
+                "controlsState" => {
+                    let m =
+                        serialize::read_message_from_flat_slice(&mut bytes, ReaderOptions::new())?;
+                    let event::ControlsState(cs) = m.get_root::<event::Reader>()?.which()? else {
+                        unreachable!()
+                    };
+                    let cs = cs?;
+                    anchors = Some((
+                        ns,
+                        cs.get_lateral_plan_mono_time(),
+                        cs.get_longitudinal_plan_mono_time(),
+                    ));
+                    continue;
+                }
+                "radarState" => radar.push(ns, packet_bytes.clone()),
+                "carOutput" => {
+                    let packet =
+                        serialize::read_message_from_flat_slice(&mut bytes, ReaderOptions::new())?;
+                    let event::CarOutput(o) = packet.get_root::<event::Reader>()?.which()? else {
+                        unreachable!()
+                    };
+                    let o = o?;
+                    let command = o.get_car_control_mono_time();
+                    let model_time = o.get_model_mono_time();
+                    let radar_time = o.get_radar_state_mono_time();
+                    let legacy = command == 0 && model_time == 0 && radar_time == 0;
+                    latched = commands.sample(command, legacy);
+                    snapshot = Some((
+                        ns,
+                        model.sample(model_time, legacy),
+                        radar.sample(radar_time, legacy),
+                        legacy,
+                    ));
+                    card_state = None;
+                    stats.superseded += controls_since_tick.saturating_sub(1usize);
+                    controls_since_tick = 0;
+                }
+                "carState" => {
+                    let m =
+                        serialize::read_message_from_flat_slice(&mut bytes, ReaderOptions::new())?;
+                    let event::CarState(cs) = m.get_root::<event::Reader>()?.which()? else {
+                        unreachable!()
+                    };
+                    let r = cs?.get_radar_input()?;
+                    let end = r.get_last_can_mono_time();
+                    let n = can.partition_point(|pkt: &Packet| pkt.mono_time <= end);
+                    let count = r.get_can_packet_count() as usize;
+                    if count != n
+                        || (n != 0
+                            && (can[0].mono_time != r.get_first_can_mono_time()
+                                || can[n - 1].mono_time != end))
+                    {
+                        stats.unmatched_can += 1;
+                        stats.first_can_mismatch += usize::from(stats.aligned == 0);
+                    }
+                    vehicle.update(&can[..n], ns)?;
+                    can.drain(..n);
+                    card_state = Some((ns, packet_bytes.clone()));
+                }
+                _ => {}
+            }
             if SERVICES.contains(&name) {
                 batch.insert(name, packet_bytes);
                 continue;
@@ -260,11 +497,28 @@ fn main() -> Result<()> {
                     });
                 }
                 event::CarControl(original) => {
+                    let Some((stamp, mt, lt)) = anchors.take() else {
+                        stats.unanchored += 1;
+                        continue;
+                    };
+                    if ns - stamp > 100_000_000 || mt > stamp || lt > stamp {
+                        return Err("invalid controller timestamps".into());
+                    }
+                    stats.deferred_model +=
+                        usize::from(model_queue.pending.back().is_some_and(|v| v.0 > mt));
+                    stats.deferred_plan +=
+                        usize::from(plan_queue.pending.back().is_some_and(|v| v.0 > lt));
+                    if let Some(b) = model_queue.take(mt)? {
+                        batch.insert("modelV2", b);
+                    }
+                    if let Some(b) = plan_queue.take(lt)? {
+                        batch.insert("longitudinalPlan", b);
+                    }
+                    stats.aligned += 1;
                     let now = ns as f64 * 1e-9;
                     state.update(now, &batch.values().map(|b| b.to_vec()).collect::<Vec<_>>())?;
                     batch.clear();
-                    vehicle.update(&can, ns)?;
-                    can.clear();
+
                     if ![
                         "carState",
                         "modelV2",
@@ -276,22 +530,44 @@ fn main() -> Result<()> {
                     .iter()
                     .all(|k| state.topic(k).is_ok_and(|t| t.seen))
                     {
+                        stats.warmup += 1;
                         continue;
                     }
                     let event::CarState(cs) = state.topic("carState")?.event()?.which()? else {
                         unreachable!()
                     };
-                    let event::ModelV2(model) = state.topic("modelV2")?.event()?.which()? else {
-                        unreachable!()
-                    };
-                    let event::RadarState(radar) = state.topic("radarState")?.event()?.which()?
-                    else {
-                        unreachable!()
-                    };
                     let cs = cs?;
-                    vehicle.commit_state(cs)?;
+
                     let input = input_decode::decode(state, now)?;
-                    let command = controls.control(&input, &mut p)?;
+                    let mut command = controls.control(&input, &mut p)?;
+                    if entry_probe {
+                        let event::ModelV2(model) = state.topic("modelV2")?.event()?.which()?
+                        else {
+                            unreachable!()
+                        };
+                        let suppress = input.car.steering_pressed
+                            || input.car.blinker
+                            || input.model.lane_change
+                            || model?.get_meta()?.get_desire()
+                                != Ok(openpilot_cereal::log_capnp::Desire::None);
+                        let speed = input.car.speed;
+                        let lead = probe.lead(
+                            controls.desired,
+                            speed,
+                            command.lateral && input.model_checks,
+                            suppress,
+                            seconds,
+                        );
+                        if lead != 0. {
+                            // The linear steering model maps the delta with zero roll/offset.
+                            let delta = controls.vm.steer(-lead, speed, 0.)?.to_degrees();
+                            command.angle += delta as f32;
+                            if !command.angle.is_finite() {
+                                return Err("invalid probe".into());
+                            }
+                            stats.entry_adjustments += 1;
+                        }
+                    }
                     if !command.errors.is_empty() {
                         return Err("control error".into());
                     }
@@ -303,23 +579,16 @@ fn main() -> Result<()> {
                     };
                     let cc = cc?;
                     let reference = original?;
-                    let applied = if recorded_control { reference } else { cc };
-                    let output = vehicle.apply(ApplyInput {
-                        control: applied,
-                        now_ns: ns,
-                        monotonic_ns: ns,
-                        model: Some(model?),
-                        radar: Some(radar?),
-                        subscribers: None,
-                        initialized: true,
-                        lateral_ready: true,
-                        impact_reboot: false,
-                        vision: None,
-                    })?;
-                    vehicle.take_logs();
-                    let act = output
-                        .actuators
-                        .get_root_as_reader::<car_control::actuators::Reader>()?;
+                    if cs.get_paddle_pause() {
+                        stats.paddle_ticks += 1;
+                        stats.paddle_violations += usize::from(
+                            cc.get_actuators()?.get_accel() != 0.
+                                || cc.get_actuators()?.get_long_control_state()?
+                                    != car_control::actuators::LongControlState::Off,
+                        );
+                    }
+                    commands.push(ns, (ns, packet_bytes.clone(), published[1].clone()));
+                    controls_since_tick += 1;
                     stats.steps += 1;
                     if cc.get_lat_active() && !reference.get_lat_active() {
                         stats.rust_only_active += 1;
@@ -338,89 +607,170 @@ fn main() -> Result<()> {
                         usize::from(active != reference.get_lat_active());
                     stats.longitudinal_decision_diff +=
                         usize::from(cc.get_long_active() != reference.get_long_active());
-                    stats.max_accel_diff = stats
-                        .max_accel_diff
-                        .max((act.get_accel() - reference.get_actuators()?.get_accel()).abs());
+                    stats.max_accel_diff = stats.max_accel_diff.max(
+                        (cc.get_actuators()?.get_accel() - reference.get_actuators()?.get_accel())
+                            .abs(),
+                    );
+                }
+                event::Sendcan(list) => {
+                    let frames = list?;
+                    let mut steering = frames
+                        .iter()
+                        .filter(|f| f.get_src() == 0 && f.get_address() == 0xcb);
+                    let mut accel = frames
+                        .iter()
+                        .filter(|f| f.get_src() == 0 && f.get_address() == 0x1a0);
+                    let frame = steering.next();
+                    let scc = accel.next();
+                    stats.recorded_accel += usize::from(scc.is_some());
+                    if steering.next().is_some() || accel.next().is_some() {
+                        return Err("duplicate control frame".into());
+                    }
+                    if frame.is_none() && scc.is_none() {
+                        stats.other_ticks += 1;
+                        if stats.applied == 0 {
+                            continue;
+                        }
+                    }
+                    stats.recorded_steering += usize::from(frame.is_some());
+                    let (
+                        Some((out_ns, Some(m), Some(r), legacy)),
+                        Some((cs_ns, cs)),
+                        Some((control_ns, original, recomputed)),
+                    ) = (snapshot.take(), card_state.take(), latched.take())
+                    else {
+                        stats.stale += 1;
+                        continue;
+                    };
+                    if !(control_ns <= out_ns
+                        && out_ns <= cs_ns
+                        && cs_ns <= ns
+                        && ns - control_ns <= 100_000_000
+                        && ns - cs_ns <= 100_000_000)
+                    {
+                        stats.stale += 1;
+                        continue;
+                    }
+                    stats.max_control_age_us =
+                        stats.max_control_age_us.max((ns - control_ns) / 1000);
+                    stats.reused += usize::from(prior_control == Some(control_ns));
+                    prior_control = Some(control_ns);
+                    macro_rules! read_event {
+                        ($buf:ident, $kind:ident) => {
+                            let $buf = serialize::read_message(&$buf[..], ReaderOptions::new())?;
+                            let event::$kind($buf) = $buf.get_root::<event::Reader>()?.which()?
+                            else {
+                                unreachable!()
+                            };
+                            let $buf = $buf?;
+                        };
+                    }
+                    read_event!(cs, CarState);
+                    read_event!(original, CarControl);
+                    read_event!(recomputed, CarControl);
+                    read_event!(m, ModelV2);
+                    read_event!(r, RadarState);
+                    stats.stamped_ticks += usize::from(!legacy);
+                    let ambiguous =
+                        legacy && control_ns > cs.get_radar_input()?.get_receive_mono_time();
+                    if ambiguous {
+                        stats.ambiguous += 1;
+                    }
+                    vehicle.commit_state(cs)?;
+                    stats.applied += 1;
+                    let cc = recomputed;
+                    let reference = original;
+                    let applied = if recorded_control { reference } else { cc };
+                    let output = vehicle.apply(ApplyInput {
+                        control: applied,
+                        now_ns: cs_ns,
+                        monotonic_ns: cs_ns,
+                        model: Some(m),
+                        radar: Some(r),
+                        subscribers: None,
+                        initialized: true,
+                        lateral_ready: true,
+                        impact_reboot: false,
+                        vision: None,
+                    })?;
+                    vehicle.take_logs();
+                    let act = output
+                        .actuators
+                        .get_root_as_reader::<car_control::actuators::Reader>()?;
                     stats.frames += output.can.len();
                     let degrees = act.get_steering_angle_deg();
                     if !degrees.is_finite() || degrees.abs() > 175. || !act.get_accel().is_finite()
                     {
                         stats.violations += 1;
                     }
-                    if let Some(f) = output.can.iter().find(|f| f.bus == 0 && f.address == 0x1a0) {
-                        stats.accel_frames += 1;
-                        pending_accel = Some((ns, acceleration(&f.data)?));
-                    }
-                    if pending.take().is_some() {
-                        stats.missing += 1;
+                    let generated = output.can.iter().find(|f| f.bus == 0 && f.address == 0x1a0);
+                    stats.accel_frames += usize::from(generated.is_some());
+                    if let (Some(f), Some(g)) = (generated, scc) {
+                        let (raw, value) = acceleration(&f.data)?;
+                        let (rr, v) = acceleration(g.get_dat()?)?;
+                        stats.accel_compared += 1;
+                        stats.accel_delta_over_half += usize::from(v.abs_diff(value) > 50);
+                        stats.accel_raw_diff += usize::from(rr != raw);
+                        stats.accel_value_diff += usize::from(v != value);
+                        stats.ambiguous_accel_diff += usize::from(ambiguous && v != value);
+                        stats.max_raw_delta_hundredths =
+                            stats.max_raw_delta_hundredths.max(rr.abs_diff(raw));
+                        stats.max_accel_delta_hundredths =
+                            stats.max_accel_delta_hundredths.max(v.abs_diff(value));
                     }
                     if let Some(f) = output.can.iter().find(|f| f.bus == 0 && f.address == 0xcb) {
                         let (raw, mode, torque) = angle(&f.data)?;
                         stats.steering += 1;
                         stats.max_tenths = stats.max_tenths.max(raw.unsigned_abs());
-                        if raw.unsigned_abs() > 1750
+                        stats.peak_authority = stats.peak_authority.max(torque);
+                        if torque > 250
+                            || raw.unsigned_abs() > 1750
                             || (!applied.get_lat_active() && (mode == 2 || torque != 0))
                             || (mode == 2 && (f32::from(raw) * 0.1 - degrees).abs() > 0.051)
                         {
                             stats.violations += 1;
                         }
-                        pending = Some((ns, raw, mode, torque, reference.get_lat_active()));
-                    }
-                }
-                event::Sendcan(list) => {
-                    let frames = list?;
-                    if let Some((time, (raw, value))) = pending_accel {
-                        if ns - time > 30_000_000 {
-                            pending_accel = None;
-                        } else if let Some(f) = frames
-                            .iter()
-                            .find(|f| f.get_address() == 0x1a0 && f.get_src() == 0)
-                        {
-                            let (r, v) = acceleration(f.get_dat()?)?;
-                            stats.accel_compared += 1;
-                            stats.accel_delta_over_half += usize::from(v.abs_diff(value) > 50);
-                            stats.accel_raw_diff += usize::from(r != raw);
-                            stats.accel_value_diff += usize::from(v != value);
-                            stats.max_accel_delta_hundredths =
-                                stats.max_accel_delta_hundredths.max(v.abs_diff(value));
-                            pending_accel = None;
-                        }
-                    }
-                    if let Some((time, raw, mode, torque, reference_active)) = pending.take() {
-                        if let Some(frame) = frames.iter().find(|f| {
-                            f.get_address() == 0xcb && f.get_src() == 0 && ns - time <= 20_000_000
-                        }) {
-                            let (r, m, t) = angle(frame.get_dat()?)?;
-                            stats.compared += 1;
-                            stats.max_angle_delta_tenths =
-                                stats.max_angle_delta_tenths.max(raw.abs_diff(r));
-                            stats.angle_diff += usize::from(raw != r);
-                            stats.active_diff += usize::from(mode != m);
-                            stats.active_diff_matches_logged_decision +=
-                                usize::from(mode != m && (mode == 2) == reference_active);
-                            stats.angle_delta_over_one_degree += usize::from(raw.abs_diff(r) > 10);
-                            stats.torque_diff += usize::from(torque != t);
-                        } else {
-                            stats.missing += 1;
-                        }
+                        let Some(frame) = frame else { continue };
+                        let reference_active = reference.get_lat_active();
+                        let (r, m, t) = angle(frame.get_dat()?)?;
+                        stats.compared += 1;
+                        stats.max_angle_delta_tenths =
+                            stats.max_angle_delta_tenths.max(raw.abs_diff(r));
+                        stats.angle_diff += usize::from(raw != r);
+                        stats.ambiguous_angle_diff += usize::from(ambiguous && raw != r);
+                        stats.ambiguous_mode_diff += usize::from(ambiguous && mode != m);
+                        stats.ambiguous_torque_diff += usize::from(ambiguous && torque != t);
+                        stats.active_diff += usize::from(mode != m);
+                        stats.active_diff_matches_logged_decision +=
+                            usize::from(mode != m && (mode == 2) == reference_active);
+                        stats.angle_delta_over_one_degree += usize::from(raw.abs_diff(r) > 10);
+                        stats.max_torque_delta = stats.max_torque_delta.max(t.abs_diff(torque));
+                        stats.torque_diff += usize::from(torque != t);
                     }
                 }
                 _ => {}
             }
         }
     }
-    stats.missing += usize::from(pending.is_some());
+    stats.missing = stats.recorded_steering - stats.compared;
+    stats.accel_missing = stats.recorded_accel - stats.accel_compared;
+    stats.accel_extra = stats.accel_frames - stats.accel_compared;
+    stats.steering_extra = stats.steering - stats.compared;
     println!("{}", serde_json::to_string(&stats)?);
     if stats.lateral_decision_diff != 0 || stats.longitudinal_decision_diff != 0 {
         return Err("activation decisions differ".into());
     }
-    if stats.violations != 0
+    if stats.paddle_violations != 0
+        || stats.violations != 0
         || stats.compared == 0
         || stats.steps == 0
-        || stats.steering != stats.steps
+        || stats.steering == 0
         || stats.accel_compared == 0
     {
         return Err("invalid output or no comparable steering data".into());
+    }
+    if strict {
+        stats.require_match()?;
     }
     Ok(())
 }
@@ -428,6 +778,84 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strict_matching_rejects_unstamped_missing_extra_and_mismatched_fields() {
+        let mut stats = Stats {
+            applied: 1,
+            steps: 1,
+            aligned: 1,
+            ..Stats::default()
+        };
+        assert!(stats.require_match().is_err());
+        stats.stamped_ticks = 1;
+        assert!(stats.require_match().is_ok());
+        assert!(Stats {
+            accel_missing: 1,
+            ..stats
+        }
+        .require_match()
+        .is_err());
+        assert!(Stats {
+            steering_extra: 1,
+            ..stats
+        }
+        .require_match()
+        .is_err());
+        assert!(Stats {
+            torque_diff: 1,
+            ..stats
+        }
+        .require_match()
+        .is_err());
+        assert!(Stats {
+            active_diff: 1,
+            ..stats
+        }
+        .require_match()
+        .is_err());
+        assert!(Stats {
+            accel_raw_diff: 1,
+            ..stats
+        }
+        .require_match()
+        .is_err());
+    }
+
+    #[test]
+    fn probe_suppresses_override_unwind_and_inactive_samples() {
+        let mut probe = EntryProbe::default();
+        assert_eq!(probe.lead(0., 15., true, false, 0.15), 0.);
+        assert!(probe.lead(0.001, 15., true, false, 0.15) > 0.);
+        assert_eq!(probe.lead(0.002, 15., true, true, 0.15), 0.);
+        assert_eq!(probe.lead(0.001, 15., true, false, 0.15), 0.);
+        assert_eq!(probe.lead(0., 15., false, false, 0.15), 0.);
+        assert_eq!(probe.lead(0.01, 15., true, false, 0.15), 0.);
+    }
+
+    #[test]
+    fn never_substitute_a_later_command_for_a_missing_receipt() {
+        let mut history = History::default();
+        history.push(100, 1);
+        history.push(105, 2);
+        assert_eq!(history.sample(100, false), Some(1));
+        assert_eq!(history.sample(101, false), None);
+        assert_eq!(history.sample(0, false), None);
+        assert_eq!(history.sample(0, true), Some(2));
+    }
+
+    #[test]
+    fn recorded_plan_defers_newer_input_and_rejects_missing_or_reversed_time() {
+        let mut stream = Stream::default();
+        stream.push(5, vec![1]);
+        stream.push(10, vec![2]);
+        stream.push(12, vec![3]);
+        assert_eq!(stream.take(10).unwrap(), Some(vec![2]));
+        assert_eq!(stream.take(10).unwrap(), None);
+        assert!(stream.take(9).is_err());
+        assert!(stream.take(11).is_err());
+        assert_eq!(stream.take(12).unwrap(), Some(vec![3]));
+    }
+
     #[test]
     fn reject_short_frames_and_decode_signed_angles_and_both_accelerations() {
         assert!(angle(&[0; 23]).is_err());

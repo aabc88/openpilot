@@ -140,7 +140,9 @@ impl Longitudinal {
         }
         self.pid.low = limits[0];
         self.pid.high = limits[1];
-        self.transition(config, active, input);
+        // Match controlsd.py: retain the engagement decision, but reset the
+        // speed loop while SCC ignores acceleration under a held paddle.
+        self.transition(config, active && !input.car.paddle_pause, input);
         let plan = &input.longitudinal;
         let output = match self.state {
             State::Off => {
@@ -259,6 +261,43 @@ pub fn relief(speed: f64, target: f64, percent: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn paddle_pause_resets_pid_and_stopping_history_until_release() {
+        use openpilot_cereal::car_capnp::car_params;
+        let mut message = capnp::message::Builder::new_default();
+        let mut cp = message.init_root::<car_params::Builder<'_>>();
+        cp.set_brand("hyundai");
+        cp.set_car_fingerprint("KIA_EV4");
+        let config = Config::decode(&capnp::serialize::write_message_to_words(&message)).unwrap();
+        let mut input = Inputs::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut params = openpilot_params::Params::open(tmp.path(), "d").unwrap();
+        let mut control = Longitudinal::new(&config, &mut params).unwrap();
+        input.car.speed = 10.;
+        input.longitudinal.speed = 11.;
+        input.longitudinal.acceleration = 0.5;
+        let mut step = |control: &mut Longitudinal, paused, enabled| {
+            input.car.paddle_pause = paused;
+            control
+                .update(&config, &mut params, enabled, &input, [-3., 2.])
+                .unwrap()[0]
+        };
+        assert!(step(&mut control, false, true) > 0.);
+        control.pid.i = 0.2;
+        control.correction = 0.1;
+        for _ in 0..30 {
+            assert_eq!(step(&mut control, true, true), 0.);
+            assert_eq!(control.state, State::Off);
+            assert_eq!(
+                (control.last, control.pid.i, control.correction),
+                (0., 0., 0.)
+            );
+        }
+        assert_eq!(step(&mut control, false, false), 0.);
+        assert!(step(&mut control, false, true) > 0.);
+    }
 
     #[test]
     fn stopping_history_tracks_the_sanitized_command() {

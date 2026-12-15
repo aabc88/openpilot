@@ -29,7 +29,12 @@ pub(super) fn publish(
     let mut event = message.init_root::<event::Builder>();
     event.set_valid(io.subscribers().all_checks(&["carControl"])?);
     event.set_log_mono_time(time(io)?);
-    event.init_car_output().set_actuators_output(
+    let mut output = event.init_car_output();
+    let subscribers = io.subscribers();
+    output.set_car_control_mono_time(subscribers.topic("carControl")?.log_mono_time);
+    output.set_model_mono_time(subscribers.topic("modelV2")?.log_mono_time);
+    output.set_radar_state_mono_time(subscribers.topic("radarState")?.log_mono_time);
+    output.set_actuators_output(
         card.last_actuators
             .get_root_as_reader::<car_control::actuators::Reader>()?,
     )?;

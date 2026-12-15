@@ -1,0 +1,100 @@
+--- a/opendbc_repo/opendbc/safety/safety/safety_hyundai.h
++++ b/opendbc_repo/opendbc/safety/safety/safety_hyundai.h
+@@ -34,11 +33,0 @@
+-  {593, 2, 8},                              // MDPS12, Bus 2
+-  {1056, 0, 8},                             // SCC11, Bus 0
+-  {1057, 0, 8},                             // SCC12, Bus 0
+-  {1290, 0, 8},                             // SCC13, Bus 0
+-  {905, 0, 8},                              // SCC14, Bus 0
+-  {909, 0, 8},                              // FCA11 Bus 0
+-  {1155, 0, 8},                             // FCA12 Bus 0
+-  {1186, 0, 8},                             // FRT_RADAR11, Bus 0
+-  {1265, 2, 4},               // CLU11, Bus 0, 2
+-  {0x7D0, 0, 8}, // radar UDS TX addr Bus 0 (for radar disable)   // 2000
+-  {0x7b1, 0, 8},
+@@ -366 +355,8 @@
+-      hyundai_common_cruise_state_check(cruise_engaged);
++      if (!hyundai_longitudinal) {
++        if (!cruise_engaged) {
++          controls_allowed = false;
++        } else if (!cruise_engaged_prev && (hyundai_last_button_interaction < HYUNDAI_PREV_BUTTON_SAMPLES)) {
++          controls_allowed = true;
++        }
++        cruise_engaged_prev = cruise_engaged;
++      }
+@@ -444,2 +440,2 @@
+-  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS = HYUNDAI_LIMITS(512, 10, 10);
+-  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT = HYUNDAI_LIMITS(512, 10, 10);
++  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS = HYUNDAI_LIMITS(384, 3, 7);
++  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT = HYUNDAI_LIMITS(270, 2, 3);
+@@ -483 +479 @@
+-  if (false && addr == 0x38D) {
++  if (addr == 0x38D) {
+@@ -495,5 +491 @@
+-    int cruise_engaged = (GET_BYTES(to_send, 0, 4) >> 13) & 0x3U;
+-    if (cruise_engaged) {
+-      if(!controls_allowed) print("auto engage controls_allowed....\n");
+-      controls_allowed = true;
+-    }
++    const LongitudinalLimits classic_limits = {.max_accel = 200, .min_accel = -350};
+@@ -503,2 +495,2 @@
+-    //int aeb_decel_cmd = GET_BYTE(to_send, 2);
+-    //bool aeb_req = GET_BIT(to_send, 54U);
++    int aeb_decel_cmd = GET_BYTE(to_send, 2);
++    bool aeb_req = GET_BIT(to_send, 54U);
+@@ -508,4 +500,6 @@
+-    violation |= longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS);
+-    violation |= longitudinal_accel_checks(desired_accel_val, HYUNDAI_LONG_LIMITS);
+-    //violation |= (aeb_decel_cmd != 0);
+-    //violation |= aeb_req;
++    violation |= (desired_accel_raw != 0) && (!get_longitudinal_allowed() ||
++                 (desired_accel_raw > classic_limits.max_accel) || (desired_accel_raw < classic_limits.min_accel));
++    violation |= (desired_accel_val != 0) && (!get_longitudinal_allowed() ||
++                 (desired_accel_val > classic_limits.max_accel) || (desired_accel_val < classic_limits.min_accel));
++    violation |= (aeb_decel_cmd != 0);
++    violation |= aeb_req;
+@@ -526,2 +520,2 @@
+-    if (steer_torque_cmd_checks(desired_torque, steer_req, limits)) {
+-      //tx = false;
++    if ((!controls_allowed && (desired_torque != 0)) || steer_torque_cmd_checks(desired_torque, steer_req, limits)) {
++      tx = false;
+@@ -542,2 +536 @@
+-    bool allowed_resume = (button == 1);// && controls_allowed;
+-    bool allowed_set_decel = (button == 2) && controls_allowed;
++    bool allowed_resume = (button == 1) && controls_allowed;
+@@ -545,2 +538 @@
+-    bool allowed_gap_dist = (button == 3) && controls_allowed;
+-    if (!(allowed_resume || allowed_set_decel || allowed_cancel || allowed_gap_dist)) {
++    if (!(allowed_resume || allowed_cancel)) {
+@@ -655,9 +647 @@
+-      {593, 2, 8},                              // MDPS12, Bus 2
+-      {1056, 0, 8},                             // SCC11, Bus 0
+-      {1057, 0, 8},                             // SCC12, Bus 0
+-      {1290, 0, 8},                             // SCC13, Bus 0
+-      {905, 0, 8},                              // SCC14, Bus 0
+-      {909, 0, 8},                              // FCA11 Bus 0
+-      {1155, 0, 8},                             // FCA12 Bus 0
+-      {1186, 0, 8},                             // FRT_RADAR11, Bus 0
+-      {0x4F1, 0, 4}, // CLU11 Bus 0
++      {0x420, 0, 8}, {0x421, 0, 8}, {0x50A, 0, 8}, {0x389, 0, 8}, {0x4A2, 0, 2},
+@@ -676 +660,8 @@
+-        if(legacy_car) ret = BUILD_SAFETY_CFG(hyundai_cam_scc_rx_checks_legacy, HYUNDAI_CAMERA_SCC_TX_MSGS);
++        if (!hyundai_longitudinal) {
++          static const CanMsg camera_lateral[] = {{0x340, 0, 8}, {0x4F1, 2, 4}, {0x485, 0, 8}};
++          if (legacy_car) {
++            ret = BUILD_SAFETY_CFG(hyundai_cam_scc_rx_checks_legacy, camera_lateral);
++          } else {
++            ret = BUILD_SAFETY_CFG(hyundai_cam_scc_rx_checks, camera_lateral);
++          }
++        } else if(legacy_car) ret = BUILD_SAFETY_CFG(hyundai_cam_scc_rx_checks_legacy, HYUNDAI_CAMERA_SCC_TX_MSGS);
+@@ -710 +701 @@
+-      static CanMsg test_tx_msgs[(sizeof(HYUNDAI_TX_MSGS) / sizeof(HYUNDAI_TX_MSGS[0])) + 2U];
++      static CanMsg test_tx_msgs[(sizeof(HYUNDAI_LONG_TX_MSGS) / sizeof(HYUNDAI_LONG_TX_MSGS[0])) + 2U];
+--- a/opendbc_repo/opendbc/safety/tests/common.py
++++ b/opendbc_repo/opendbc/safety/tests/common.py
+@@ -799,0 +800,5 @@
++            # Classic Hyundai variants share exactly this non-actuating HUD frame.
++            # Still check other buses, undeclared messages and cross-platform cases.
++            if tc.__module__ == self.__class__.__module__ == 'opendbc.safety.tests.test_hyundai' and [0x485, 0] in self.TX_MSGS:
++              tx = [m for m in tx if m != [0x485, 0]]
++

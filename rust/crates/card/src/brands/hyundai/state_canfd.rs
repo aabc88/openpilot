@@ -333,6 +333,10 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
     let speed = pt(state, ("CRUISE_BUTTONS_ALT", "CLU_SPEED"), now)? / 3.6;
     state_fields::cluster_speed(state, ret.reborrow(), speed)?;
     let events = super::fd_buttons::events(state, previous_main, now)?;
+    // Use the same held-paddle window as SCC. The planner must see Off while
+    // moving under regen, but standstill follows the normal stop/start path.
+    let stopped = ret.reborrow().get_standstill();
+    ret.set_paddle_pause(paddle_pause(flags, state.paddle_hold, stopped));
     let accel_rising = events
         .iter()
         .any(|(pressed, kind)| *pressed && *kind == car_state::button_event::Type::AccelCruise);
@@ -341,4 +345,22 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         .navigation_policy
         .filter_buttons(events, state.navigation_long_press);
     state_fields::button_list(ret, &events)
+}
+
+fn paddle_pause(flags: u32, held: u8, stopped: bool) -> bool {
+    flags & f::CAMERA_SCC != 0 && held > 0 && !stopped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paddle_pause_is_only_for_moving_camera_scc_during_hold() {
+        for held in [0, 1, 30] {
+            assert_eq!(paddle_pause(f::CAMERA_SCC, held, false), held != 0);
+            assert!(!paddle_pause(f::CAMERA_SCC, held, true));
+            assert!(!paddle_pause(0, held, false));
+        }
+    }
 }

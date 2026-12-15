@@ -400,6 +400,9 @@ class Car:
     co_send = messaging.new_message('carOutput')
     co_send.valid = self.sm.all_checks(['carControl'])
     co_send.carOutput.actuatorsOutput = self.last_actuators_output
+    co_send.carOutput.carControlMonoTime = self.sm.logMonoTime['carControl']
+    co_send.carOutput.modelMonoTime = self.sm.logMonoTime['modelV2']
+    co_send.carOutput.radarStateMonoTime = self.sm.logMonoTime['radarState']
     self.pm.send('carOutput', co_send)
 
     now_ns = time.monotonic_ns()

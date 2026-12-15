@@ -116,6 +116,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         steer_rate: f64::from(car.get_steering_rate_deg()),
         steer_torque: f64::from(car.get_steering_torque()),
         steering_pressed: car.get_steering_pressed(),
+        paddle_pause: car.get_paddle_pause(),
         blinker: car.get_left_blinker() || car.get_right_blinker(),
         can_valid: car.get_can_valid(),
         can_timeout: car.get_can_timeout(),

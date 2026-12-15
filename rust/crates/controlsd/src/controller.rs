@@ -23,6 +23,16 @@ use openpilot_control_policy::{
 /// `openpilot_torqued::CONTROLS_LATERAL_SMOOTH_S`.
 pub const LANELESS_SMOOTH_S: f64 = drive::LANELESS_CURVATURE_SMOOTH_TAU;
 
+// Mirror resolve_vehicle_model_steer_ratio, including the manual override.
+// Only the vehicle model changes. The independent vehicle limits still apply.
+fn speed_ratio(base: f64, rate: f64, speed: f64) -> f64 {
+    if !speed.is_finite() || !(50.0..=150.0).contains(&rate) || rate == 100.0 {
+        return base;
+    }
+    let alpha = ((speed.abs() * 3.6 - 40.) / 110.).clamp(0., 1.);
+    maximum(base * (1. + alpha * (rate * 0.01 - 1.)), 0.1)
+}
+
 /// The model's left/right turn and lane change probabilities (desire indices 1..=4).
 fn keeping_lane(desire: &[f64]) -> bool {
     desire.get(1..5).is_some_and(|moves| {
@@ -232,6 +242,7 @@ impl Controls {
             params.float("SteerRatioRate")?,
             params.float("CustomSR")?,
         );
+        let ratio = speed_ratio(ratio, params.float("SteerRatioHighSpeedRate")?, cs.speed);
         self.vm.update_geometry(input.center_to_front_ratio);
         self.vm.update(maximum(live.stiffness, 0.1), ratio);
         let angle = (cs.steer_angle - live.offset).to_radians();
@@ -455,6 +466,27 @@ impl Controls {
 mod tests {
     use super::{curvature_seed, keeping_lane, lane_signals, lane_timing, Inputs};
     use openpilot_control_policy::{drive::clip_curvature, math::smooth};
+
+    #[test]
+    fn high_speed_steer_ratio_matches_custom_and_live_scaling() {
+        for base in [13.7, 15.] {
+            for (kph, scale) in [
+                (0., 1.),
+                (40., 1.),
+                (95., 1.05),
+                (-95., 1.05),
+                (150., 1.1),
+                (200., 1.1),
+            ] {
+                assert!((super::speed_ratio(base, 110., kph / 3.6) - base * scale).abs() < 1e-10);
+            }
+            for rate in [f64::NAN, f64::INFINITY, 0., 49., 100., 151.] {
+                assert_eq!(super::speed_ratio(base, rate, 40.), base);
+            }
+            assert_eq!(super::speed_ratio(base, 50., f64::NAN), base);
+        }
+        assert_eq!(super::speed_ratio(0.1, 50., 50.), 0.1);
+    }
 
     #[test]
     fn invalid_curvature_history_recovers_from_measurement_under_the_rate_limit() {

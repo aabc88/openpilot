@@ -44,16 +44,32 @@ impl Reader for Handle {
     }
 }
 
-fn check(reader: &impl Reader) -> Result<()> {
+fn check(reader: &impl Reader) -> Result<Health> {
     let mut raw = [0; Health::PACKET_SIZE];
     reader.status(0xd2, &mut raw)?;
     let h = Health::from_packet(&raw);
     if h.controls_allowed != 0
         || h.faults != 0
+        || h.fault_status != 0
+        || h.safety_rx_checks_invalid != 0
         || h.safety_param != 0
         || u16::from(h.safety_model) != u16::from(SafetyModel::NoOutput)
     {
         return Err("Panda is not in healthy noOutput mode".into());
+    }
+    Ok(h)
+}
+
+fn continuity(first: &Health, current: &Health) -> Result<()> {
+    if current.uptime < first.uptime
+        || current.harness_status != first.harness_status
+        || current.rx_overflow != first.rx_overflow
+        || current.tx_overflow != first.tx_overflow
+        || current.spi_checksum_errors != first.spi_checksum_errors
+        || current.safety_rx_invalid != first.safety_rx_invalid
+        || current.safety_tx_blocked != first.safety_tx_blocked
+    {
+        return Err("board status changed or traffic was lost during observation".into());
     }
     Ok(())
 }
@@ -65,14 +81,15 @@ fn verify(reader: &impl Reader, signed: &[u8]) -> Result<()> {
     if signed.len() <= signature.len() || signature == [0; 128] || !signed.ends_with(&signature) {
         return Err("Panda firmware mismatch, stopped without flashing".into());
     }
-    check(reader)
+    check(reader).map(|_| ())
 }
 
 fn sample(reader: &impl Reader, decoder: &mut Decoder, counts: &mut [u64; 4]) -> Result<()> {
     let mut bytes = [0; RECEIVE_SIZE];
     let n = reader.frames(&mut bytes)?;
     let mut frames = vec![];
-    if !decoder.push(&bytes[..n], &mut frames)? {
+    let data = bytes.get(..n).ok_or("invalid transfer size")?;
+    if !decoder.push(data, &mut frames)? {
         return Err("invalid CAN checksum".into());
     }
     for frame in frames {
@@ -141,6 +158,10 @@ fn main() -> Result<()> {
     };
     let reader = factory.connect(serial)?;
     verify(&reader, &signed)?;
+    let mut previous_health = check(&reader)?;
+    if !matches!(previous_health.harness_status, 1 | 2) {
+        return Err("no connected vehicle harness".into());
+    }
     let mut decoder = Decoder::new(0);
     let mut counts = [0; 4];
     let start = Instant::now();
@@ -149,12 +170,18 @@ fn main() -> Result<()> {
         sample(&reader, &mut decoder, &mut counts)?;
         if previous.elapsed() >= Duration::from_millis(100) {
             require_idle()?;
-            check(&reader)?;
+            let health = check(&reader)?;
+            continuity(&previous_health, &health)?;
+            previous_health = health;
             previous = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    check(&reader)?;
+    require_idle()?;
+    continuity(&previous_health, &check(&reader)?)?;
+    if !decoder.remaining().is_empty() {
+        return Err("incomplete final CAN packet".into());
+    }
     println!("noOutput, received per bus: {counts:?}");
     if counts == [0; 4] {
         return Err("no CAN traffic observed".into());
@@ -210,6 +237,42 @@ mod tests {
         device.0 = 0;
         device.1 = u16::from(SafetyModel::HyundaiCanfd) as u8;
         assert!(check(&device).is_err());
+    }
+
+    #[test]
+    fn stop_on_restart_disconnect_or_a_new_transport_error() {
+        let start = Health {
+            uptime: 12,
+            harness_status: 2,
+            rx_overflow: 7,
+            ..Health::default()
+        };
+        assert!(continuity(&start, &start).is_ok());
+        for bad in [
+            Health { uptime: 1, ..start },
+            Health {
+                harness_status: 0,
+                ..start
+            },
+            Health {
+                rx_overflow: 8,
+                ..start
+            },
+            Health {
+                spi_checksum_errors: 1,
+                ..start
+            },
+            Health {
+                safety_rx_invalid: 1,
+                ..start
+            },
+            Health {
+                safety_tx_blocked: 1,
+                ..start
+            },
+        ] {
+            assert!(continuity(&start, &bad).is_err());
+        }
     }
 
     #[test]

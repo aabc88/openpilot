@@ -6,6 +6,7 @@ pub struct CarState {
     pub steer_rate: f64,
     pub steer_torque: f64,
     pub steering_pressed: bool,
+    pub paddle_pause: bool,
     /// Either indicator lamp.
     pub blinker: bool,
     pub can_valid: bool,

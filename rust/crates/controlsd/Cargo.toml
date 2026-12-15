@@ -36,3 +36,6 @@ libc = { version = "0.2", optional = true }
 name = "openpilot-controlsd"
 path = "src/main.rs"
 required-features = ["native"]
+
+[dev-dependencies]
+tempfile = "3"

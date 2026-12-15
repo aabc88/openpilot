@@ -701,6 +701,12 @@ struct CarOutput {
   # the CarController are reflected in actuatorsOutput
   # and matches what is sent to the car
   actuatorsOutput @0 :CarControl.Actuators;
+
+  # Subscriber snapshot for the CURRENT card tick, before output guards.
+  # actuatorsOutput above is from the PREVIOUS apply. Zero means unavailable.
+  carControlMonoTime @1 :UInt64;
+  modelMonoTime @2 :UInt64;
+  radarStateMonoTime @3 :UInt64;
 }
 
 # ****** car param ******

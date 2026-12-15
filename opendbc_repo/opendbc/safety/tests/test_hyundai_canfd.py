@@ -81,6 +81,22 @@ class TestHyundaiCanfdBase(HyundaiButtonBase, common.PandaCarSafetyTest, common.
     values = {f"WHEEL_SPEED_{i}": speed * 0.03125 for i in range(1, 5)}
     return self.packer.make_can_msg_panda("WHEEL_SPEEDS", self.PT_BUS, values)
 
+  def _synthetic_regen_sample(self, active):
+    # This is NOT a Hyundai regen decoder. Use an ordinary unpressed brake
+    # packet to run generic RX checks with a simulated independent input.
+    self.safety.set_regen_braking_for_test(bool(active))
+    return self._user_brake_msg(0)
+
+  def test_synthetic_regen_prev(self):
+    self.test_prev_user_brake(self._synthetic_regen_sample, self.safety.get_regen_braking_prev)
+
+  def test_synthetic_regen_stopped(self):
+    self.test_allow_user_brake_at_zero_speed(self._synthetic_regen_sample)
+
+  def test_synthetic_regen_moving(self):
+    self.addCleanup(self.safety.set_regen_braking_for_test, False)
+    self.test_not_allow_user_brake_when_moving(self._synthetic_regen_sample)
+
   def _user_brake_msg(self, brake):
     values = {"DriverBraking": brake}
     return self.packer.make_can_msg_panda("TCS", self.PT_BUS, values)
