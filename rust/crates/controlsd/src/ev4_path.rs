@@ -86,12 +86,15 @@ impl Path {
     pub fn lead(&mut self, input: &Inputs, desired: f64, seconds: f64) -> f64 {
         let cs = &input.car;
         let m = &input.model;
+        // The caller already requires active lateral control. With
+        // AlwaysLateral, ACC may cancel while the same curve continues.
+        // As in controlsd.py, steering input inhibits anticipation here.
+        // Narrow-road damping checks the pedals separately.
         let suppress = cs.blinker
             || cs.steering_pressed
             || m.maneuver
             || m.lane_change
             || !cs.drive
-            || cs.brake
             || cs.can_timeout
             || !cs.can_valid;
         let lead = self.entry.update(desired, cs.speed, seconds, suppress);
@@ -272,5 +275,26 @@ mod limit_tests {
             let low = clip_curvature_with_limits(1., side, side, 0., [100.; 3]).unwrap();
             assert_eq!(low, (side * 0.2, true));
         }
+    }
+}
+
+#[cfg(test)]
+mod lead_tests {
+    use super::*;
+    #[test]
+    fn active_lateral_lead_remains_continuous_across_acc_cancellation() {
+        let mut p = Path::default();
+        let mut s = Inputs::default();
+        s.car.can_valid = true;
+        s.car.drive = true;
+        s.car.speed = 13.;
+        assert_eq!(p.lead(&s, 0.001, 0.15), 0.);
+        s.car.brake = true;
+        assert!(p.lead(&s, 0.002, 0.15) > 0.);
+        s.car.steering_pressed = true;
+        assert_eq!(p.lead(&s, 0.003, 0.15), 0.);
+        p.reset();
+        s.car.steering_pressed = false;
+        assert_eq!(p.lead(&s, 0.004, 0.15), 0.);
     }
 }
