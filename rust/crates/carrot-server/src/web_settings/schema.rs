@@ -1,6 +1,5 @@
 use super::{coercion, Catalog};
 use crate::{Error, Value};
-use openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL;
 
 pub(crate) enum Kind {
     Bool,
@@ -67,7 +66,9 @@ impl Field {
             Kind::Volume => coercion::volume(value),
             Kind::Ratio(fallback) => coercion::ratio(value, fallback),
             Kind::KmapUrl => coercion::kmap_url(value),
-            Kind::UploadUrl => coercion::upload_url(value),
+            // The Python settings API exposes the fixed NAS even for old files
+            // and direct requests that supply a different address.
+            Kind::UploadUrl => Ok(self.default()),
         }
     }
 }
@@ -127,7 +128,7 @@ pub(crate) const FIELDS: &[Field] = &[
         Kind::Enum(&["hybrid", "roadmap", "satellite"]),
         "roadmap",
     ),
-    Field::text("web_upload_url", Kind::UploadUrl, DEFAULT_WEB_UPLOAD_URL),
+    Field::text("web_upload_url", Kind::UploadUrl, crate::nas::BASE),
     Field::text(
         "support_permission_mode",
         Kind::Enum(&["allow_all", "approve_each"]),

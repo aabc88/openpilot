@@ -1,30 +1,18 @@
 //! Original params.py preview and validated restore paths, excluding backup codecs.
 mod kind;
+#[cfg(test)]
+mod tests;
 use crate::{
     param_changes::{text, Change, History},
-    params::Backend,
+    params::{canonical_backup, Backend, LEGACY_USB},
     settings::Catalog,
     Error, Value,
 };
 use kind::Kind;
-use num_traits::ToPrimitive;
+use std::borrow::Cow;
 
 pub fn read_setting_value(backend: &Backend, name: &str, default: &Value) -> Value {
-    let value = backend.get(name, default);
-    if name != "CruiseGapLevels" || !backend.has_params() {
-        return value;
-    }
-    let maximum = backend.maximum_gap_levels();
-    let requested = value
-        .int()
-        .ok()
-        .and_then(|number| number.to_i64())
-        .unwrap_or(0);
-    Value::integer(if requested > 0 {
-        requested.max(2).min(maximum)
-    } else {
-        maximum
-    })
+    backend.get(name, default)
 }
 
 pub fn selected_keys(selected: &Value) -> Result<&[Value], Error> {
@@ -101,7 +89,8 @@ impl<'a> Restore<'a> {
             return Err(Error::Source("Params/ParamKeyType not available".into()));
         }
         let selected = selected_keys(selected)?;
-        let mut fields = crate::json_fields::fields(values)?
+        let values = canonical_backup(Cow::Borrowed(values));
+        let mut fields = crate::json_fields::fields(&values)?
             .iter()
             .collect::<Vec<_>>();
         fields.sort_by(|left, right| left.0.cmp(&right.0));
@@ -169,9 +158,11 @@ impl<'a> Restore<'a> {
             }
             let apply = can_apply
                 && (selected.is_empty()
-                    || selected
-                        .iter()
-                        .any(|candidate| text::equal(candidate, &key_value)));
+                    || selected.iter().any(|candidate| {
+                        text::equal(candidate, &key_value)
+                            || (candidate.text_eq(LEGACY_USB)
+                                && key_value.text_eq(openpilot_ssikssik::USB))
+                    }));
             if apply {
                 selected_count += 1;
             }
@@ -234,7 +225,8 @@ impl<'a> Restore<'a> {
         }
         let mut ok_count = 0usize;
         let mut failures = Vec::new();
-        for (key, value) in crate::json_fields::fields(values)? {
+        let values = canonical_backup(Cow::Borrowed(values));
+        for (key, value) in crate::json_fields::fields(&values)? {
             let key_value = Value::Text(key.clone());
             let name = key_value.string()?;
             if crate::params::internal_session(&name)

@@ -29,9 +29,9 @@ impl Schema {
         self.names.iter().map(String::as_str).collect()
     }
 
-    pub(crate) fn codes(&self, size: usize) -> BTreeMap<Vec<u8>, String> {
+    fn codes(names: BTreeSet<&str>, size: usize) -> BTreeMap<Vec<u8>, String> {
         let mut buckets: BTreeMap<Vec<u8>, Vec<&str>> = BTreeMap::new();
-        for name in self.sorted() {
+        for name in names {
             buckets
                 .entry(Sha256::digest(name.as_bytes())[..size].to_vec())
                 .or_default()
@@ -44,14 +44,24 @@ impl Schema {
     }
 
     pub(crate) fn key_codes(&self, size: usize) -> BTreeMap<String, Vec<u8>> {
-        self.codes(size)
+        Self::codes(self.sorted(), size)
             .into_iter()
             .map(|(code, key)| (key, code))
             .collect()
     }
 
+    pub(crate) fn decode_codes(&self, size: usize) -> BTreeMap<Vec<u8>, String> {
+        // Older codes hash the former spelling. Do not add it to new backups
+        // or change their schema fingerprint.
+        let mut names = self.sorted();
+        if names.contains(openpilot_ssikssik::USB) {
+            names.insert(crate::params::LEGACY_USB);
+        }
+        Self::codes(names, size)
+    }
+
     pub(crate) fn string_codes(&self) -> BTreeMap<String, String> {
-        self.codes(3)
+        self.decode_codes(3)
             .into_iter()
             .map(|(code, key)| (base::b64_encode(&code), key))
             .collect()

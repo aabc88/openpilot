@@ -48,7 +48,8 @@ impl Codec {
     }
 
     pub fn parse(&self, data: &Value) -> Result<Value, Error> {
-        parse::payload(self, data)
+        let values = parse::payload(self, data)?;
+        Ok(crate::params::canonical_backup(std::borrow::Cow::Owned(values)).into_owned())
     }
 
     pub fn build(&self, values: &Value) -> Result<Value, Error> {

@@ -65,7 +65,7 @@ pub(crate) fn parse(codec: &Codec, raw: &[u8]) -> Result<Value, Error> {
     if !(1..=8).contains(&code_size) {
         return Err(error("bad QR backup code size"));
     }
-    let codes = codec.required_schema()?.codes(code_size);
+    let codes = codec.required_schema()?.decode_codes(code_size);
     let mut pos = 6;
     let mut output = Vec::new();
     let count = values::size(raw, &mut pos)?;
