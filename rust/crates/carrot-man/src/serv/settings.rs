@@ -12,6 +12,8 @@ const fn default_three() -> f64 {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Settings {
+    #[serde(default, skip_serializing)]
+    pub gps_speed_ratio: f64,
     pub bump_speed: f64,
     pub bump_time: f64,
     pub bump_end_distance: f64,
@@ -114,6 +116,12 @@ impl Settings {
             .parse::<i64>()
             .map_err(|_| crate::Error::Contract("invalid curve lower limit"))?;
         Ok(Self {
+            gps_speed_ratio: if params.get_bool("GpsSpeedCalib")? {
+                let bytes = params.get("GpsSpeedRatio")?.unwrap_or_default();
+                openpilot_calibrationd::parameters::parse_float(&bytes).unwrap_or_default()
+            } else {
+                0.
+            },
             bump_speed: value("AutoNaviSpeedBumpSpeed")?,
             bump_time: value("AutoNaviSpeedBumpTime")?,
             bump_end_distance: value("AutoNaviSpeedBumpEndDistance")?.clamp(0., 5000.) * 0.01,

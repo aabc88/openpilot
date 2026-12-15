@@ -243,3 +243,70 @@ def test_standalone_contract_rejects_wrong_process_modes(tmp_path):
   entry = {"name": "encoderd", "cwd": str(tmp_path), "pid_key": None}
   with pytest.raises(ValueError, match="working directory"):
     manager.check_full_entry(entry, commands["encoderd"], commands["encoderd"], tmp_path)
+
+
+def test_optional_assets_keep_selected_model_and_validate_even_when_not_selected(tmp_path, monkeypatch):
+  monkeypatch.delenv("SSIKSSIK_SPRINGBOCK_DIR", raising=False)
+  monkeypatch.delenv("SSIKSSIK_FONT_ATLAS_DIR", raising=False)
+  root = tmp_path / "runtime"
+  seen = []
+  monkeypatch.setattr(runtime, "springbock", lambda target, src: seen.append((target, src)))
+  runtime.optional_assets(root, tmp_path, "cd210")
+  assert not seen
+  (tmp_path / "springbock").mkdir()
+  runtime.optional_assets(root, tmp_path, "cd210")
+  assert seen == [(root / "rust/bin", tmp_path / "springbock")]
+  assert not (root / "rust/bin/ssikssik-internal-model.json").exists()
+  monkeypatch.setenv("SSIKSSIK_FONT_ATLAS_DIR", str(tmp_path / "absent"))
+  with pytest.raises(ValueError, match="invalid font"):
+    runtime.optional_assets(root, tmp_path, "cd210")
+
+
+def test_precompiled_fonts_reject_corruption_links_and_partial_sets(tmp_path, monkeypatch):
+  pins = runtime.PINS / "ssikssik-fonts.sha256"
+  names = [line.split()[1] for line in pins.read_text().splitlines()]
+  assert len(names) == 12
+  for name in names:
+    (tmp_path / name).write_text(name)
+  fake = tmp_path / pins.name
+  fake.write_text("".join(f"{runtime.digest(tmp_path / name)}  {name}\n" for name in names))
+  monkeypatch.setattr(runtime, "PINS", tmp_path)
+  root = tmp_path / "runtime"
+  runtime.font_atlases(root, tmp_path)
+  dest = root / "openpilot/selfdrive/assets/fonts"
+  assert sorted(p.name for p in dest.iterdir()) == sorted(names)
+  broken = tmp_path / names[-1]
+  broken.write_bytes(b"corrupt")
+  with pytest.raises(ValueError, match="SHA-256"):
+    runtime.font_atlases(tmp_path / "bad", tmp_path)
+  assert not (tmp_path / "bad").exists()
+  broken.unlink()
+  broken.symlink_to(dest / broken.name)
+  with pytest.raises(ValueError, match="invalid font"):
+    runtime.font_atlases(tmp_path / "bad", tmp_path)
+  fake.write_text(fake.read_text().splitlines()[0])
+  with pytest.raises(ValueError, match="incomplete"):
+    runtime.font_atlases(tmp_path / "bad", tmp_path)
+
+
+def test_panel_keeps_requested_level_separate_from_zero_readback(tmp_path):
+  from rust.tools.ssikssik_panel import describe, sample
+  panel = tmp_path / "class/backlight/panel0-backlight"
+  panel.mkdir(parents=True)
+  assert describe(sample(tmp_path))["power_state"] == "unknown"
+  for name, value in (("bl_power", 0), ("brightness", 165), ("actual_brightness", 0), ("max_brightness", 255)):
+    (panel / name).write_text(str(value))
+  status = tmp_path / "kernel/debug/dri/0/crtc109/status"
+  status.parent.mkdir(parents=True)
+  status.write_text("total_framecount: 620\n")
+  current = sample(tmp_path)
+  older = dict(current, uptime_s=current["uptime_s"] - 1, frames={"crtc109": 600})
+  result = describe(current, older)
+  assert result["power_state"] == "unblank" and result["zero_readback_with_request"]
+  assert result["brightness"] == 165 and result["actual_brightness"] == 0
+  assert result["frames_per_second"] == {"crtc109": 20}
+  (panel / "bl_power").write_text("4")
+  status.write_text("total_framecount:1")
+  result = describe(sample(tmp_path), current)
+  assert result["power_state"] == "powerdown" and not result["zero_readback_with_request"]
+  assert result["frames_per_second"] == {}

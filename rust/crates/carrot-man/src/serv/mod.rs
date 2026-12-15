@@ -50,6 +50,10 @@ pub struct CarrotServ {
     pub turn_floor_until: f64,
     /// Largest wheel angle of the corner being driven (0 on the straight).
     pub corner_peak: f64,
+    #[serde(skip)]
+    bump_hold: Option<speed::BumpHold>,
+    #[serde(skip)]
+    last_bump_cruise: f64,
     /// AtcGapSeek state (gap.rs).
     #[serde(skip)]
     pub gap: gap::GapSeek,
@@ -67,6 +71,8 @@ impl CarrotServ {
     pub fn new(settings: settings::Settings) -> Self {
         Self {
             corner_peak: 0.,
+            bump_hold: None,
+            last_bump_cruise: 0.,
             gap: gap::GapSeek::default(),
             merge: merge::Merge::default(),
             nav: NavigationState::default(),

@@ -30,7 +30,69 @@ pub fn countdown(distance: f64, previous: (f64, i64), v_ego: f64) -> (i64, f64, 
     (if rearmed { 100 } else { left }, distance, rearmed)
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct BumpHold {
+    distance: f64,
+    expires: f64,
+    last: f64,
+}
+
 impl CarrotServ {
+    // The stored GPS/ego ratio converts enforcement targets to cluster km/h.
+    // A disabled or unlearned ratio and the 250 sentinel pass through.
+    pub(super) fn camera_target(&self, target: f64, car: Option<&CarState>) -> f64 {
+        let k = self.settings.gps_speed_ratio;
+        let ratio = car.map_or(0., |c| c.v_clu_ratio);
+        if (0.90..=1.05).contains(&k) && ratio.is_finite() && ratio > 0.5 && target < 250. {
+            target / (k * ratio)
+        } else {
+            target
+        }
+    }
+
+    // As in ssikssik_serv._effective_vehicle_bump_distance, take the hold
+    // first so every rejection drops it, including loss of the car stream.
+    pub(super) fn bump_distance(&mut self, car: Option<&CarState>, delta: f64, now: f64) -> f64 {
+        let old = self.bump_hold.take();
+        let Some(car) = car else { return 0. };
+        if self.speed.external_active
+            || self.settings.vehicle_can_control == 0
+            || self.settings.control_mode < 2
+        {
+            return 0.;
+        }
+        let raised = self.last_bump_cruise > 0. && car.v_cruise > self.last_bump_cruise + 0.5;
+        self.last_bump_cruise = car.v_cruise;
+        let moving = car.v_ego > 2. && !car.gas_pressed && !car.brake_pressed;
+        let raw = car.speed_bump_distance;
+        if !raw.is_finite() || !now.is_finite() {
+            return 0.;
+        }
+        if raw > 0. {
+            if moving && raw <= 80. && self.vehicle_bump(car) {
+                self.bump_hold = Some(BumpHold {
+                    distance: raw,
+                    expires: now + 1.8,
+                    last: now,
+                });
+            }
+            return raw;
+        }
+        if let Some(mut hold) = old {
+            if moving && !raised && car.steering_angle_deg.abs() < 45. && now >= hold.last {
+                // A stalled process must not extend the hold past its deadline.
+                hold.distance -= delta.max(0.);
+                hold.last = now;
+                if now < hold.expires && self.bump_active(hold.distance) {
+                    let distance = hold.distance;
+                    self.bump_hold = Some(hold);
+                    return distance;
+                }
+            }
+        }
+        0.
+    }
+
     pub fn external_safety(&self) -> bool {
         if !self.speed.external_active || self.settings.control_mode <= 0 || self.off_route {
             return false;
@@ -53,7 +115,7 @@ impl CarrotServ {
         distance > self.settings.bump_end_distance
     }
     pub fn vehicle_camera(&self, car: &CarState) -> bool {
-        !self.external_safety()
+        !self.speed.external_active
             && self.settings.camera_control_mode > 0
             && car.speed_limit > 0.
             && car.speed_limit_distance > 0.
@@ -61,7 +123,7 @@ impl CarrotServ {
             && !(self.settings.camera_control_mode == 3 && car.gas_pressed)
     }
     pub fn vehicle_bump(&self, car: &CarState) -> bool {
-        !self.external_safety()
+        !self.speed.external_active
             && self.settings.vehicle_can_control != 0
             && self.settings.control_mode >= 2
             && self.bump_active(car.speed_bump_distance)
@@ -72,14 +134,14 @@ impl CarrotServ {
             self.speed.school_suppressed = false;
             return false;
         }
-        !self.external_safety()
+        !self.speed.external_active
             && self.settings.school_control
             && self.settings.camera_control_mode > 0
             && !self.speed.school_suppressed
             && !(self.settings.camera_control_mode == 3 && car.gas_pressed)
     }
     pub fn vehicle_section(&self, car: &CarState) -> bool {
-        !self.external_safety()
+        !self.speed.external_active
             && self.settings.vehicle_can_control != 0
             && self.settings.camera_control_mode > 0
             && car.vehicle_navi_section_active
@@ -161,7 +223,7 @@ impl CarrotServ {
         let Some(car) = car else {
             return (false, 0, false);
         };
-        if self.external_safety()
+        if self.speed.external_active
             || self.settings.vehicle_can_control == 0
             || !car.vehicle_navi_active
         {
@@ -186,6 +248,7 @@ impl CarrotServ {
         self.speed.external_active = active;
         if changed {
             self.speed.rear_events.clear();
+            self.bump_hold = None;
             self.speed.speed_countdown_distance = 0.;
             self.speed.turn_countdown_distance = 0.;
             self.speed.left_speed_seconds = 100;
@@ -252,7 +315,7 @@ impl CarrotServ {
             distance = self.nav.speed_distance;
         }
         if let Some(car) = car.filter(|c| {
-            !self.external_safety()
+            !self.speed.external_active
                 && self.settings.vehicle_can_control != 0
                 && c.vehicle_navi_active
         }) {
@@ -315,6 +378,191 @@ mod vehicle_curve_tests {
         settings.vehicle_curve_mpp_control = mpp;
         settings.vehicle_ramp_curve_control = ramp;
         CarrotServ::new(settings)
+    }
+
+    fn navigation() -> CarrotServ {
+        let mut s = serv(true, true, true);
+        s.settings.vehicle_can_control = 1;
+        s.settings.control_mode = 2;
+        s.settings.camera_control_mode = 1;
+        s.settings.countdown_mode = 2;
+        s.settings.bump_end_distance = 2.;
+        s.settings.school_control = true;
+        s
+    }
+
+    #[test]
+    fn a_connected_source_owns_even_an_empty_or_off_route_interval() {
+        let car = CarState {
+            speed_limit: 50.,
+            speed_limit_distance: 90.,
+            speed_bump_distance: 30.,
+            vehicle_navi_active: true,
+            vehicle_navi_section_active: true,
+            vehicle_navi_speed: 50.,
+            school_zone_active: true,
+            ..CarState::default()
+        };
+        for source in 0..3 {
+            let mut s = navigation();
+            assert!(s.vehicle_camera(&car) && s.vehicle_bump(&car));
+            assert!(s.vehicle_section(&car) && s.vehicle_school(&car));
+            assert_eq!(s.countdown_distance(Some(&car)), 30.);
+            s.navi_active = source == 0;
+            s.nav.active_count = i64::from(source == 1);
+            s.nav.active_kisa_count = i64::from(source == 2);
+            assert!(s.update_external());
+            for lost in [false, true] {
+                s.off_route = lost;
+                assert!(!s.vehicle_camera(&car) && !s.vehicle_bump(&car));
+                assert!(!s.vehicle_section(&car) && !s.vehicle_school(&car));
+                assert_eq!(s.vehicle_display(Some(&car)), (false, 0, false));
+                assert_eq!(s.countdown_distance(Some(&car)), 0.);
+            }
+            s.navi_active = false;
+            s.nav.active_count = 0;
+            s.nav.active_kisa_count = 0;
+            assert!(s.update_external());
+            assert!(s.vehicle_camera(&car) && s.vehicle_bump(&car));
+        }
+    }
+
+    #[test]
+    fn enforcement_uses_only_a_valid_learned_scale_and_a_cluster_ratio() {
+        let mut s = navigation();
+        let mut car = CarState {
+            v_clu_ratio: 0.96,
+            ..CarState::default()
+        };
+        for k in [0., 0.89, 1.06, f64::NAN] {
+            s.settings.gps_speed_ratio = k;
+            assert_eq!(s.camera_target(60., Some(&car)), 60.);
+        }
+        for k in [0.90, 0.98, 1.05] {
+            s.settings.gps_speed_ratio = k;
+            assert_eq!(s.camera_target(60., Some(&car)), 60. / (k * 0.96));
+            assert_eq!(s.camera_target(250., Some(&car)), 250.);
+            assert_eq!(s.camera_target(60., None), 60.);
+        }
+        for ratio in [0., 0.5, f64::INFINITY, f64::NAN] {
+            car.v_clu_ratio = ratio;
+            assert_eq!(s.camera_target(60., Some(&car)), 60.);
+        }
+    }
+
+    #[test]
+    fn only_a_nearby_bump_bridges_a_short_dropout() {
+        let mut s = navigation();
+        let mut car = CarState {
+            v_ego: 10.,
+            speed_bump_distance: 80.,
+            v_cruise: 60.,
+            ..CarState::default()
+        };
+        assert_eq!(s.bump_distance(Some(&car), 0., 1.), 80.);
+        car.speed_bump_distance = 0.;
+        for i in 1..=17 {
+            let moved = f64::from(i);
+            assert_eq!(
+                s.bump_distance(Some(&car), 1., 1. + moved * 0.1),
+                80. - moved
+            );
+        }
+        assert_eq!(s.bump_distance(Some(&car), 1., 2.81), 0.);
+        car.speed_bump_distance = 35.;
+        s.bump_distance(Some(&car), 0., 2.9);
+        car.speed_bump_distance = 0.;
+        assert_eq!(s.bump_distance(Some(&car), 0., 5.), 0.);
+        car.speed_bump_distance = 81.;
+        assert_eq!(s.bump_distance(Some(&car), 1., 3.), 81.);
+        car.speed_bump_distance = 0.;
+        assert_eq!(s.bump_distance(Some(&car), 1., 3.1), 0.);
+        car.speed_bump_distance = 4.;
+        s.bump_distance(Some(&car), 0., 4.);
+        car.speed_bump_distance = 0.;
+        assert_eq!(s.bump_distance(Some(&car), 2., 4.1), 0.);
+    }
+
+    #[test]
+    fn a_cancelled_bump_cannot_reappear_without_a_new_observation() {
+        for cancel in 0..9 {
+            let mut s = navigation();
+            let mut car = CarState {
+                v_ego: 10.,
+                v_cruise: 60.,
+                speed_bump_distance: 25.,
+                ..CarState::default()
+            };
+            s.bump_distance(Some(&car), 0., 1.);
+            car.speed_bump_distance = 0.;
+            let mut lost = car.clone();
+            match cancel {
+                0 => lost.gas_pressed = true,
+                1 => lost.brake_pressed = true,
+                2 => lost.steering_angle_deg = -45.,
+                3 => lost.v_cruise = 61.,
+                4 => lost.v_ego = 2.,
+                5 => s.settings.control_mode = 1,
+                6 => s.settings.vehicle_can_control = 0,
+                7 => {
+                    s.navi_active = true;
+                    s.update_external();
+                }
+                _ => (),
+            }
+            assert_eq!(s.bump_distance((cancel != 8).then_some(&lost), 0., 1.1), 0.);
+            s.settings.control_mode = 2;
+            s.settings.vehicle_can_control = 1;
+            s.navi_active = false;
+            s.update_external();
+            assert_eq!(s.bump_distance(Some(&car), 0., 1.2), 0.);
+        }
+    }
+
+    #[test]
+    fn switching_sources_discards_the_bump_and_calibrates_only_enforcement() {
+        let mut s = navigation();
+        s.settings.gps_speed_ratio = 0.95;
+        s.settings.bump_speed = 25.;
+        s.settings.bump_time = 5.;
+        s.settings.control_end = 4.;
+        let mut car = CarState {
+            v_ego: 10.,
+            v_cruise: 60.,
+            speed_bump_distance: 20.,
+            speed_limit_distance: 35.,
+            speed_limit: 50.,
+            v_clu_ratio: 0.96,
+            ..CarState::default()
+        };
+        let input = |cs: &CarState, now| crate::serv::TickInput {
+            now,
+            car: Some(cs.clone()),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+        };
+        let first = s.tick(input(&car, 1.));
+        assert_eq!(
+            (first.source.as_str(), first.desired_speed),
+            ("hda_bump", 25.)
+        );
+        car.speed_bump_distance = 0.;
+        assert_eq!(s.tick(input(&car, 1.05)).source, "hda_bump");
+        s.navi_active = true;
+        let connected = s.tick(input(&car, 1.10));
+        assert_eq!(
+            (connected.source.as_str(), connected.desired_speed),
+            ("road", 200.)
+        );
+        s.navi_active = false;
+        let stock = s.tick(input(&car, 1.15));
+        assert_eq!(stock.source, "hda");
+        assert!((stock.desired_speed - 50. / (0.95 * 0.96)).abs() < 1e-6);
     }
 
     fn curve_car(route_active: bool, route_state: u8, is_ramp: bool) -> CarState {

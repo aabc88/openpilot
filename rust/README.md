@@ -134,7 +134,22 @@ SSIKSSIK_SPRINGBOCK_DIR=/path/to/springbock rust/tools/ssikssik_build.sh runtime
 
 [입력 파일 13개](ci/runtime/ssikssik-assets.sha256)는 `device-inputs` 또는 `SSIKSSIK_RUNTIME_INPUTS` 경로에서 찾고, 없으면 고정된 커밋에서 받아 캐시에 보관합니다. 미리 만든 `driver-models`와 `driving-models-dtr6`도 같은 입력 폴더에 둘 수 있습니다. 지정한 인덱스 해시와 저장소의 ONNX가 일치해야 합니다. [빌드 도구](tools/ssikssik_runtime.py)는 검사에 실패한 묶음을 결과 폴더로 옮기지 않습니다.
 
-독립 Rust 매니저는 이 묶음에만 있는 `ssikssik-internal-model.json`을 처음 선택할 때 사용합니다. 같은 부팅에서 이미 확정한 모델, 다음 부팅에 사용하도록 저장한 모델, 빌드할 때 지정한 모델 순으로 확인합니다. 손상된 선택 파일이나 제공되지 않는 모델을 만나면 시작을 중단합니다. Springbock을 쓸 때는 [콤마 4 전용 변환 도구](tools/ssikssik_springbock.py)로 만든 디렉터리를 지정합니다. 기본값은 입력 폴더 아래의 `springbock`입니다. `SSIKSSIK_SPRINGBOCK_DIR`을 지정하면 다른 모델을 기본값으로 빌드해도 같이 들어갑니다. 패키지에는 해시가 일치하는 그래프와 가중치, 커널 87개만 복사합니다. 공통 변환본은 허용하지 않습니다.
+독립 Rust 매니저는 이 묶음에만 있는 `ssikssik-internal-model.json`을 처음 선택할 때 사용합니다. 같은 부팅에서 이미 확정한 모델, 다음 부팅에 사용하도록 저장한 모델, 빌드할 때 지정한 모델 순으로 확인합니다. 손상된 선택 파일이나 제공되지 않는 모델을 만나면 시작을 중단합니다. Springbock을 쓸 때는 [콤마 4 전용 변환 도구](tools/ssikssik_springbock.py)로 만든 디렉터리를 지정합니다. 기본값은 입력 폴더 아래의 `springbock`입니다. `SSIKSSIK_SPRINGBOCK_DIR`을 지정하거나 입력 폴더에 `springbock` 디렉터리가 있으면 다른 모델을 기본값으로 빌드해도 같이 들어갑니다. 패키지에는 해시가 일치하는 그래프와 가중치, 커널 87개만 복사합니다. 공통 변환본은 허용하지 않습니다.
+
+### 콤마 4 글꼴과 화면 진단
+
+빌드용 Python에서 `comma-deps-raylib==6.0.0.1.post103`, `fonttools==4.65.0`, `Pillow==12.3.0`으로 아래처럼 생성합니다. 그림 글자는 단색으로 표시합니다. 입력 폴더로 옮길 때는 생성한 파일 12개를 함께 옮깁니다.
+
+```bash
+python3 rust/tools/ssikssik_fonts.py /tmp/ssikssik-font-atlas
+SSIKSSIK_FONT_ATLAS_DIR=/tmp/ssikssik-font-atlas rust/tools/ssikssik_build.sh runtime cd210
+```
+
+입력 폴더의 `font-atlas`도 자동으로 인식합니다. [저장소 해시](ci/runtime/ssikssik-fonts.sha256)와 다르거나 일부 파일만 있으면 빌드를 중단합니다. 글꼴 묶음을 지정하지 않았고 기본 디렉터리도 없을 때만 원본 글꼴을 그대로 씁니다. 번역이나 원본 글꼴을 바꾸면 다시 생성한 뒤 글리프와 실제 표시를 점검하고 해시를 갱신합니다.
+
+[화면 진단 도구](tools/ssikssik_panel.py)는 콤마에서 읽기 전용으로 동작합니다. `bl_power`는 패널 전원, `brightness`는 요청값, `actual_brightness`는 드라이버가 반환한 값입니다. 요청값이 양수여도 반환값이 0일 수 있습니다. 디버그 파일을 읽을 수 있을 때만 프레임 증가량을 계산합니다. `leprop` 연결 경고와 화면 출력 실패는 따로 확인합니다.
+
+[단독전원 시험 결과와 실차 확인 범위](c4-bench-20261215.md)
 
 [독립 실행기의 젯링크 비교 절차](crates/drivingd/README.md)는 모델 전환과 N16 전송 데이터를 Python과 대조합니다. 기존 Python 매니저에 연결된 전용 실행기와 독립 실행기는 각각 별도로 검증해야 합니다.
 

@@ -152,6 +152,8 @@ impl CarrotServ {
             }
         }
         let (rear_speed, rear_remaining) = self.rear_camera(car, delta);
+        let rear_speed = self.camera_target(rear_speed, car);
+        let bump_distance = self.bump_distance(car, delta, input.now);
         if self.nav.speed_type < 0
             || (!matches!(self.nav.speed_type, 100 | 101) && self.nav.speed_distance <= 0.)
             || (matches!(self.nav.speed_type, 100 | 101) && self.nav.speed_distance < -250.)
@@ -175,21 +177,24 @@ impl CarrotServ {
             && self.nav.active_carrot > 0
             && (self.nav.speed_type != 22 || self.bump_active(self.nav.speed_distance));
         if legacy {
-            let safe_sec = if self.nav.speed_type == 22 {
-                self.settings.bump_time
+            let (limit, safe_sec) = if self.nav.speed_type == 22 {
+                (self.nav.speed_limit, self.settings.bump_time)
             } else {
-                self.settings.control_end
+                (
+                    self.camera_target(self.nav.speed_limit, car),
+                    self.settings.control_end,
+                )
             };
             sdi_speed = 250_f64.min(current_speed(
                 self.nav.speed_distance,
-                (self.nav.speed_limit, safe_sec),
+                (limit, safe_sec),
                 self.settings.deceleration,
             ));
             self.nav.active_carrot = if self.nav.speed_type == 22 { 5 } else { 3 };
             if self.nav.speed_type == 4
                 || (matches!(self.nav.speed_type, 100 | 101) && self.nav.speed_distance <= 0.)
             {
-                sdi_speed = self.nav.speed_limit;
+                sdi_speed = limit;
                 self.nav.active_carrot = 4;
             }
         }
@@ -204,15 +209,18 @@ impl CarrotServ {
                 vehicle_camera = current_speed(
                     car.speed_limit_distance,
                     (
-                        car.speed_limit * self.settings.safety_factor,
+                        self.camera_target(
+                            car.speed_limit * self.settings.safety_factor,
+                            Some(car),
+                        ),
                         self.settings.control_end,
                     ),
                     self.settings.deceleration,
                 );
             }
-            if self.vehicle_bump(car) {
+            if self.bump_active(bump_distance) {
                 vehicle_bump = current_speed(
-                    car.speed_bump_distance,
+                    bump_distance,
                     (self.settings.bump_speed, self.settings.bump_time),
                     self.settings.deceleration,
                 );
@@ -228,7 +236,10 @@ impl CarrotServ {
                 self.nav.active_carrot = 6;
             }
             if self.vehicle_section(car) {
-                section = car.vehicle_navi_speed * self.settings.safety_factor;
+                section = self.camera_target(
+                    car.vehicle_navi_speed * self.settings.safety_factor,
+                    Some(car),
+                );
                 self.nav.active_carrot = 4;
             }
         }

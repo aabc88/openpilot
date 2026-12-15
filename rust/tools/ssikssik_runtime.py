@@ -17,8 +17,9 @@ from contextlib import closing
 from pathlib import Path
 
 if __package__:
-  from . import ssikssik_manager as manager
+  from . import ssikssik_fonts, ssikssik_manager as manager
 else:
+  import ssikssik_fonts
   import ssikssik_manager as manager
 
 ROOT = manager.ROOT
@@ -226,6 +227,37 @@ def git(*args):
   return subprocess.check_output(["git", *args], cwd=ROOT, text=True).rstrip("\n")
 
 
+def font_atlases(root, source):
+  # Only accept the complete, reviewed set. BMFont descriptors contain image
+  # paths, so never trust an index shipped alongside the generated cache.
+  pins = (PINS / "ssikssik-fonts.sha256").read_text().splitlines()
+  entries = {name: sha for sha, name in (line.split() for line in pins)}
+  expected = {f"{face}.{ext}" for face in ssikssik_fonts.NAMES for ext in ("fnt", "png")}
+  if entries.keys() != expected or len(pins) != len(expected):
+    raise ValueError("incomplete font pins")
+  dest = root / "openpilot/selfdrive/assets/fonts"
+  files = []
+  for name, sha in entries.items():
+    path = source / name
+    if source.is_symlink() or path.is_symlink() or not path.is_file():
+      raise ValueError(f"invalid font atlas: {path}")
+    files.append((checked(path, sha), dest / name, sha))
+  dest.mkdir(parents=True, exist_ok=True)
+  for path, target, sha in files:
+    with path.open("rb") as src, target.open("xb") as out:
+      shutil.copyfileobj(src, out)
+    checked(target, sha)
+
+
+def optional_assets(root, local, model):
+  fonts = Path(os.environ.get("SSIKSSIK_FONT_ATLAS_DIR") or local / "font-atlas")
+  if os.environ.get("SSIKSSIK_FONT_ATLAS_DIR") or fonts.exists():
+    font_atlases(root, fonts)
+  spring = Path(os.environ.get("SSIKSSIK_SPRINGBOCK_DIR") or local / "springbock")
+  if model == "springbock" or os.environ.get("SSIKSSIK_SPRINGBOCK_DIR") or spring.exists():
+    springbock(root / "rust/bin", spring)
+
+
 def copy_source(root):
   for name in CWD:
     (root / name).mkdir(parents=True, exist_ok=True)
@@ -334,8 +366,7 @@ def build(release, model, base):
     bin_dir = root / "rust/bin"
     package_x264(bin_dir)
     local_models(bin_dir, release, local, store / "ssikssik-models")
-    if model == "springbock" or os.environ.get("SSIKSSIK_SPRINGBOCK_DIR"):
-      springbock(bin_dir, Path(os.environ.get("SSIKSSIK_SPRINGBOCK_DIR") or local / "springbock"))
+    optional_assets(root, local, model)
     for line in (PINS / "egpu-test.sha256").read_text().splitlines():
       expected, name = line.split()
       dest = bin_dir / "usbgpu-assets/models" / name

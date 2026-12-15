@@ -54,7 +54,6 @@ fn options() -> Result<Option<(Installation, Mode)>, Error> {
 }
 
 fn main() -> ExitCode {
-    use std::os::unix::process::ExitStatusExt;
     let result = options().and_then(|options| match options {
         None => Ok(None),
         Some((installation, Mode::CheckServices)) => {
@@ -88,13 +87,48 @@ fn main() -> ExitCode {
             openpilot_manager::output::run(&request).map(Some)
         }
     });
+    exit_code(result)
+}
+
+fn exit_code(result: Result<Option<std::process::ExitStatus>, Error>) -> ExitCode {
     match result {
-        Ok(None) => ExitCode::SUCCESS,
-        Ok(Some(status)) => ExitCode::from(u8::try_from(status.into_raw() >> 8).unwrap_or(1)),
-        Err(Error::Interrupted) => ExitCode::FAILURE,
+        // lifecycle::run propagates the cooperative interruption only after
+        // both stop passes and cleanup. A killed child never reached that point.
+        Ok(None) | Err(Error::Interrupted) => ExitCode::SUCCESS,
+        Ok(Some(status)) => status
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .map_or(ExitCode::FAILURE, ExitCode::from),
         Err(error) => {
             eprintln!("Manager failed to start: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+    #[test]
+    fn only_clean_interruptions_succeed() {
+        assert_eq!(exit_code(Err(Error::Interrupted)), ExitCode::SUCCESS);
+        assert_eq!(
+            exit_code(Ok(Some(ExitStatus::from_raw(0)))),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            exit_code(Ok(Some(ExitStatus::from_raw(9)))),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            exit_code(Ok(Some(ExitStatus::from_raw(3 << 8)))),
+            ExitCode::from(3)
+        );
+        assert_eq!(
+            exit_code(Err(Error::Contract("cleanup failed"))),
+            ExitCode::FAILURE
+        );
     }
 }
