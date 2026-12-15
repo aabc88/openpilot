@@ -10,6 +10,7 @@ pub mod canfd_cluster;
 pub mod canfd_maintenance;
 pub mod canfd_signals;
 pub mod canfd_steering;
+mod casper_scc;
 pub mod ccnc_display;
 pub mod cgw_kick;
 pub mod cluster_extras;

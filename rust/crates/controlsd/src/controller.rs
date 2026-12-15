@@ -301,18 +301,15 @@ impl Controls {
             && !cs.fault_temporary
             && !cs.fault_permanent
             && ((cs.standstill && standstill) || (!cs.standstill && !below));
-        // AlwaysLateral must also stop while manager drains workers for an impact reboot.
+        // A confirmed controller fault also inhibits AlwaysLateral, even if
+        // the last selfdriveState still reports enabled.
         let impact_reboot = params.boolean("ImpactDashcamReboot")?;
-        let lateral = self.suspend.update(cs, lateral, params)?
-            && lateral_ready
-            && !input.vehicle_fault
-            && !impact_reboot;
+        let controls_allowed = !input.vehicle_fault && !impact_reboot;
+        let enabled = input.selfdrive.enabled && controls_allowed;
+        let lateral =
+            self.suspend.update(cs, lateral, params)? && lateral_ready && controls_allowed;
         self.lat_active_last = lateral;
-        let longitudinal = input.selfdrive.enabled
-            && !input.override_long
-            && !input.vehicle_fault
-            && !impact_reboot
-            && self.config.openpilot_long;
+        let longitudinal = enabled && !input.override_long && self.config.openpilot_long;
         if !lateral {
             self.lateral.reset();
         }
@@ -519,7 +516,7 @@ impl Controls {
         )?;
         let (left, right, assistant_id) = lane_signals(input, lateral, impact_reboot);
         let mut command = Command {
-            enabled: input.selfdrive.enabled && !impact_reboot,
+            enabled,
             lateral,
             longitudinal,
             left,

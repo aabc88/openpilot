@@ -16,6 +16,14 @@ macro_rules! service {
         }
     };
 }
+fn inhibits_controls(event: log_capnp::onroad_event::Reader<'_>) -> bool {
+    use log_capnp::onroad_event::EventName;
+    matches!(
+        event.get_name(),
+        Ok(EventName::PandaCanFault | EventName::StockSccFault)
+    )
+}
+
 fn floats(values: capnp::primitive_list::Reader<'_, f32>) -> Vec<f64> {
     values.iter().map(f64::from).collect()
 }
@@ -410,12 +418,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
             .any(|event| event.get_override_longitudinal()),
         vehicle_fault: service!(state, "onroadEvents", OnroadEvents)
             .iter()
-            .any(|event| {
-                matches!(
-                    event.get_name(),
-                    Ok(log_capnp::onroad_event::EventName::PandaCanFault)
-                )
-            }),
+            .any(inhibits_controls),
         monitoring_disabled: service!(state, "driverMonitoringState", DriverMonitoringState)
             .get_dm2_disabled(),
         distracted: service!(state, "driverMonitoringState", DriverMonitoringState)
@@ -494,6 +497,21 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_controller_faults_inhibit_controls() {
+        use log_capnp::onroad_event::{Builder, EventName};
+        for (name, inhibit) in [
+            (EventName::PandaCanFault, true),
+            (EventName::StockSccFault, true),
+            (EventName::GasPressedOverride, false),
+        ] {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut event = msg.init_root::<Builder<'_>>();
+            event.set_name(name);
+            assert_eq!(inhibits_controls(event.into_reader()), inhibit);
+        }
+    }
 
     #[test]
     fn transition_checks_both_message_ages_and_the_planners_original_sensor_times() {

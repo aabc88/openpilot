@@ -8,6 +8,9 @@ const CAN_SAMPLE_GAP_S: f64 = 0.5;
 const RECOVERY_S: f64 = 2.0;
 const SCC_WINDOW_S: f64 = 1.0;
 const SCC_CONFIRM_S: f64 = 0.10;
+const SCC_MAX_FAULT_S: f64 = 0.20;
+const SCC_SAMPLE_GAP_S: f64 = 0.05;
+const SCC_TRANSIENT_RECOVERY_S: f64 = 0.4;
 
 /// One CAN controller as reported by `pandaStates`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -34,6 +37,9 @@ pub struct VehicleFaultMonitor {
     can_fault: bool,
     scc_samples: VecDeque<(f64, f64)>,
     scc_last_time: Option<f64>,
+    scc_recovered_until: Option<f64>,
+    scc_pair_active: bool,
+    scc_recovery_since: Option<f64>,
     scc_good_since: Option<f64>,
     scc_fault: bool,
 }
@@ -114,10 +120,39 @@ impl VehicleFaultMonitor {
         self.can_fault
     }
 
+    fn pending_scc_duration(&self) -> f64 {
+        self.scc_samples
+            .iter()
+            .filter(|(time, _)| self.scc_recovered_until.is_none_or(|end| *time > end))
+            .map(|(_, duration)| duration)
+            .sum()
+    }
+
+    fn reset_scc_evidence(&mut self) {
+        // Losing a provisional pair cannot erase a fault already over threshold.
+        if self.scc_pair_active && self.pending_scc_duration() >= SCC_CONFIRM_S - 1e-9 {
+            self.scc_fault = true;
+        }
+        self.scc_pair_active = false;
+        self.scc_recovery_since = None;
+        self.scc_good_since = None;
+        self.scc_samples.clear();
+    }
+
     pub fn update_scc(&mut self, fault: bool, time: f64, valid: bool) -> bool {
+        self.update_scc_with_evidence(fault, time, valid, false, false)
+    }
+
+    pub fn update_scc_with_evidence(
+        &mut self,
+        fault: bool,
+        time: f64,
+        valid: bool,
+        no_lead_recovery: bool,
+        no_lead_interruption: bool,
+    ) -> bool {
         if !valid || !time.is_finite() {
-            self.scc_good_since = None;
-            self.scc_samples.clear();
+            self.reset_scc_evidence();
             return self.scc_fault;
         }
         let previous = self.scc_last_time;
@@ -127,17 +162,9 @@ impl VehicleFaultMonitor {
         self.scc_last_time = Some(time);
         let mut dt = previous.map_or(0.0, |last| time - last);
         if dt > CAN_SAMPLE_GAP_S {
-            self.scc_samples.clear();
-            self.scc_good_since = None;
+            self.reset_scc_evidence();
             dt = 0.0;
         }
-        if fault {
-            self.scc_good_since = None;
-        } else if self.scc_good_since.is_none() {
-            self.scc_good_since = Some(time);
-        }
-        self.scc_samples
-            .push_back((time, if fault { dt.min(0.05) } else { 0.0 }));
         while self
             .scc_samples
             .front()
@@ -145,7 +172,37 @@ impl VehicleFaultMonitor {
         {
             self.scc_samples.pop_front();
         }
-        if self.scc_samples.iter().map(|sample| sample.1).sum::<f64>() >= SCC_CONFIRM_S - 1e-9 {
+        let pending = self
+            .scc_samples
+            .back()
+            .is_some_and(|(t, _)| self.scc_recovered_until.is_none_or(|end| *t > end));
+        let fresh = dt > 0. && dt <= SCC_SAMPLE_GAP_S;
+        if fault {
+            // A second fault before recovery is not an isolated interruption.
+            let continuous = self.scc_pair_active && self.scc_good_since.is_none();
+            self.scc_pair_active = no_lead_interruption && fresh && (!pending || continuous);
+            self.scc_samples.push_back((time, dt.min(SCC_SAMPLE_GAP_S)));
+            self.scc_good_since = None;
+        } else {
+            self.scc_pair_active &= no_lead_recovery && fresh;
+            self.scc_good_since.get_or_insert(time);
+        }
+        if fault || !no_lead_recovery || self.scc_fault || !pending {
+            self.scc_recovery_since = None;
+        } else if !fresh || self.scc_recovery_since.is_none() {
+            self.scc_recovery_since = Some(time);
+        } else if self
+            .scc_recovery_since
+            .is_some_and(|start| time - start >= SCC_TRANSIENT_RECOVERY_S)
+        {
+            // Separate recovered bursts, retaining them in the hard rolling limit.
+            self.scc_recovered_until = Some(time);
+            self.scc_pair_active = false;
+        }
+        let total: f64 = self.scc_samples.iter().map(|sample| sample.1).sum();
+        if total >= SCC_MAX_FAULT_S - 1e-9
+            || (!self.scc_pair_active && self.pending_scc_duration() >= SCC_CONFIRM_S - 1e-9)
+        {
             self.scc_fault = true;
         } else if self.scc_fault
             && self
@@ -242,5 +299,110 @@ mod tests {
             monitor.update_scc(false, time, true);
         }
         assert!(!monitor.update_scc(false, time + 0.05, true));
+    }
+
+    #[test]
+    fn only_continuous_verified_recovery_separates_short_bursts() {
+        for case in ["verified", "unverified", "short", "lost", "missing"] {
+            let mut m = VehicleFaultMonitor::default();
+            let second = if case == "short" { 44 } else { 68 };
+            for i in 0..second + 8 {
+                if case == "missing" && (24..=34).contains(&i) {
+                    continue;
+                }
+                let recovered = case != "unverified" && !(case == "lost" && i == 30);
+                m.update_scc_with_evidence(
+                    i < 6 || i >= second,
+                    1. + f64::from(i) * 0.01,
+                    true,
+                    recovered,
+                    false,
+                );
+            }
+            assert_eq!(m.scc_fault, case != "verified", "{case}");
+        }
+    }
+
+    #[test]
+    fn loss_of_provisional_pair_restores_normal_confirmation() {
+        for case in [
+            "stale",
+            "invalid",
+            "gap",
+            "recurrence",
+            "lost_recovery",
+            "nonfinite",
+        ] {
+            let mut m = VehicleFaultMonitor::default();
+            for i in 0..=12 {
+                assert!(!m.update_scc_with_evidence(
+                    i > 0,
+                    1. + f64::from(i) * 0.01,
+                    true,
+                    false,
+                    true
+                ));
+            }
+            // Duplicate delivery is not another fault or a recovery.
+            assert!(!m.update_scc(false, 1.12, true));
+            let confirmed = match case {
+                "recurrence" => {
+                    assert!(!m.update_scc_with_evidence(false, 1.13, true, true, false));
+                    m.update_scc_with_evidence(true, 1.14, true, false, true)
+                }
+                "nonfinite" => m.update_scc(false, f64::NAN, true),
+                "gap" => m.update_scc(false, 2., true),
+                _ => m.update_scc(case == "stale", 1.13, case != "invalid"),
+            };
+            assert!(confirmed, "{case}");
+        }
+    }
+
+    #[test]
+    fn recovered_pairs_still_count_towards_one_second_limit() {
+        for (start, end, expected) in [
+            (61, 68, Some(68)),
+            (13, 20, Some(20)),
+            (61, 67, None),
+            (125, 136, None),
+        ] {
+            let mut m = VehicleFaultMonitor::default();
+            for i in 0..150 {
+                let fault = (1..=12).contains(&i) || (start..=end).contains(&i);
+                let latched = m.update_scc_with_evidence(
+                    fault,
+                    1. + f64::from(i) * 0.01,
+                    true,
+                    !fault,
+                    fault,
+                );
+                assert_eq!(
+                    latched,
+                    expected.is_some_and(|at| i >= at),
+                    "{start} {end} {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_evidence_never_shortens_a_confirmed_fault() {
+        let mut m = VehicleFaultMonitor::default();
+        for i in 0..=10 {
+            assert_eq!(
+                m.update_scc_with_evidence(true, 1. + f64::from(i) * 0.01, true, true, false),
+                i == 10
+            );
+        }
+        for i in 0..200 {
+            assert!(m.update_scc_with_evidence(
+                false,
+                1.11 + f64::from(i) * 0.01,
+                true,
+                true,
+                false
+            ));
+        }
+        assert!(!m.update_scc_with_evidence(false, 3.12, true, true, false));
     }
 }

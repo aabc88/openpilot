@@ -83,6 +83,7 @@ pub struct State {
     pub avh_latched: bool,
     pub avh_grace: u32,
     pub scc_hold: bool,
+    pub(super) casper_scc: super::casper_scc::Recovery,
     /// Comma Pedal sensor state and OEM cruise blocking (Ray EV adapter).
     pub pedal: super::pedal::State,
     pub pedal_cruise_blocked: bool,
@@ -194,6 +195,7 @@ impl State {
             avh_latched: false,
             avh_grace: 0,
             scc_hold: false,
+            casper_scc: Default::default(),
             pedal: super::pedal::State::default(),
             pedal_cruise_blocked: true,
             gear_values,

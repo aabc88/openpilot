@@ -227,3 +227,36 @@ impl Events {
         Ok(alerts)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{State, StateMachine};
+
+    #[test]
+    fn stock_scc_fault_disables_and_prevents_reentry_on_both_devices() {
+        for mici in [false, true] {
+            let mut events = Events::new(Catalog::load(mici).unwrap());
+            events.add(EventName::StockSccFault, false);
+            for category in [
+                EventType::Permanent,
+                EventType::ImmediateDisable,
+                EventType::NoEntry,
+            ] {
+                assert!(events.contains(category));
+            }
+            let mut machine = StateMachine {
+                state: State::Enabled,
+                ..Default::default()
+            };
+            let mut types: Vec<_> = events
+                .categories(EventName::StockSccFault)
+                .map(|c| c.category)
+                .collect();
+            let flags = machine.update(&types);
+            assert!(!flags.enabled && !flags.active);
+            types.push(EventType::Enable);
+            assert!(!machine.update(&types).enabled);
+        }
+    }
+}
