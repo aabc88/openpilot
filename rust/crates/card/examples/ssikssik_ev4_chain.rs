@@ -1,3 +1,4 @@
+//! For hash-checked input use rust/tools/ssikssik_verified_replay.py.
 //! File-only EV4 replay. No sockets, hardware, transmitters or production parameter store.
 //! Use one ordered sequence of trusted zstd rlog segments per invocation. Report differences from historical
 //! decisions separately from violations of the bounds on the recomputed output.
@@ -220,6 +221,12 @@ struct Stats {
     accel_compared: usize,
     accel_raw_diff: usize,
     accel_value_diff: usize,
+    accel_diff_same_request: usize,
+    accel_diff_same_request_and_raw: usize,
+    accel_diff_same_request_after_value_diff: usize,
+    accel_diff_reused: usize,
+    angle_diff_reused: usize,
+    large_angle_diff_same_command: usize,
     max_accel_delta_hundredths: u16,
     max_tenths: u16,
     max_accel_diff: f32,
@@ -495,6 +502,7 @@ fn main() -> Result<()> {
     let mut plan_queue = Stream::default();
     let mut anchors = None;
     let mut prior_control = None;
+    let mut previous_accel_diff = false;
     let mut card_state = None;
     let mut model = History::default();
     let mut radar = History::default();
@@ -1243,6 +1251,18 @@ fn main() -> Result<()> {
                         stats.accel_delta_over_half += usize::from(v.abs_diff(value) > 50);
                         stats.accel_raw_diff += usize::from(rr != raw);
                         stats.accel_value_diff += usize::from(v != value);
+                        if v != value {
+                            let same = applied.get_long_active() == reference.get_long_active()
+                                && applied.get_actuators()?.get_accel()
+                                    == reference.get_actuators()?.get_accel();
+                            stats.accel_diff_same_request += usize::from(same);
+                            stats.accel_diff_same_request_and_raw += usize::from(same && rr == raw);
+                            stats.accel_diff_same_request_after_value_diff +=
+                                usize::from(same && previous_accel_diff);
+                            stats.accel_diff_reused += usize::from(reused);
+                        }
+                        // The jerk limiter can carry a difference across SCC publications.
+                        previous_accel_diff = v != value;
                         stats.ambiguous_accel_diff += usize::from(ambiguous && v != value);
                         stats.max_raw_delta_hundredths =
                             stats.max_raw_delta_hundredths.max(rr.abs_diff(raw));
@@ -1292,6 +1312,9 @@ fn main() -> Result<()> {
                                 );
                             }
                         }
+                        stats.angle_diff_reused += usize::from(reused && raw != r);
+                        stats.large_angle_diff_same_command +=
+                            usize::from(same_command && raw.abs_diff(r) > 10);
                         stats.angle_diff += usize::from(raw != r);
                         stats.ambiguous_angle_diff += usize::from(ambiguous && raw != r);
                         stats.ambiguous_mode_diff += usize::from(ambiguous && mode != m);

@@ -7,7 +7,7 @@ use openpilot_runtime_core::procfs::{Collector, SamplingClock};
 use std::{
     env,
     error::Error,
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Write},
     num::NonZeroU64,
     path::PathBuf,
@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "openpilot-proclogd 0.1.0\nBounded experimental procLog producer; production selection is unchanged.\n\nModes (choose one):\n  --stdout                 Write concatenated canonical Event messages\n  --output-dir DIR         Create procLog-NNNN.capnp files without overwriting\n  --publish                Publish to procLog in an isolated namespace\n  --self-test              Check isolated msgq and temporary Params storage\n\nOptions:\n  --frames N               1..300 messages (default 10)\n  --interval-ms N          0..60000 milliseconds (default 2000 = 0.5 Hz)\n  --proc-root DIR          procfs root (default /proc)\n  --help                   Show this help\n  --version                Show version\n\nIPC requires OPENPILOT_PREFIX=rust-probe-NAME and an existing\n/dev/shm/msgq_rust-probe-NAME directory. Never use a production namespace.\n";
+const HELP: &str = "openpilot-proclogd 0.1.0\nBounded experimental procLog producer; production selection is unchanged.\n\nModes (choose one):\n  --stdout                 Write concatenated canonical Event messages\n  --output-dir DIR         Publish procLog-NNNN.capnp files after capture, without overwriting\n  --publish                Publish to procLog in an isolated namespace\n  --self-test              Check isolated msgq and temporary Params storage\n\nOptions:\n  --frames N               1..300 messages (default 10)\n  --interval-ms N          0..60000 milliseconds (default 2000 = 0.5 Hz)\n  --proc-root DIR          procfs root (default /proc)\n  --help                   Show this help\n  --version                Show version\n\nIPC requires OPENPILOT_PREFIX=rust-probe-NAME and an existing\n/dev/shm/msgq_rust-probe-NAME directory. Never use a production namespace.\n";
 
 enum Mode {
     Stdout,
@@ -137,6 +137,36 @@ fn self_test(root: &std::path::Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// Keep incomplete captures out of the numbered namespace. Dropping the batch
+// on write/sync failure also makes retrying the same directory possible.
+#[derive(Default)]
+struct Capture {
+    pending: Vec<(tempfile::TempPath, PathBuf)>,
+}
+
+impl Capture {
+    fn stage(&mut self, destination: PathBuf, bytes: &[u8]) -> io::Result<()> {
+        if fs::symlink_metadata(&destination).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        self.pending.push((file.into_temp_path(), destination));
+        Ok(())
+    }
+
+    fn publish(self) -> io::Result<()> {
+        // Each rename is atomic. A concurrent writer may still win a name
+        // during publication. Never replace or unlink another writer's file.
+        for (temp, destination) in self.pending {
+            temp.persist_noclobber(destination).map_err(|e| e.error)?;
+        }
+        Ok(())
+    }
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let Some(options) = options()? else {
         return Ok(());
@@ -163,6 +193,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let mut collector = collector(&options.root)?;
     let mut output = io::stdout().lock();
+    let mut capture = Capture::default();
     let mut deadline = Instant::now();
     for frame in 0..options.frames {
         while Instant::now() < deadline {
@@ -191,12 +222,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 output.flush()?;
             }
             Mode::Files(directory) => {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(directory.join(format!("procLog-{frame:04}.capnp")))?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
+                capture.stage(directory.join(format!("procLog-{frame:04}.capnp")), &bytes)?;
             }
             Mode::Publish => publisher
                 .as_mut()
@@ -206,6 +232,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         deadline = publication_started + options.interval;
     }
+    capture.publish()?;
     Ok(())
 }
 
@@ -223,5 +250,49 @@ fn main() -> std::process::ExitCode {
             eprintln!("openpilot-proclogd: {error}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_capture_keeps_previous_files_and_can_retry() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("procLog-0000.capnp");
+        let second = dir.path().join("procLog-0001.capnp");
+        fs::write(&second, b"existing")?;
+        let mut batch = Capture::default();
+        batch.stage(first.clone(), b"partial")?;
+        assert_eq!(
+            batch.stage(second.clone(), b"bad").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(batch);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert_eq!(fs::read(second)?, b"existing");
+        let mut retry = Capture::default();
+        retry.stage(first.clone(), b"complete")?;
+        assert!(!first.exists());
+        retry.publish()?;
+        assert_eq!(fs::read(first)?, b"complete");
+        Ok(())
+    }
+
+    #[test]
+    fn competing_writer_cannot_be_overwritten() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("procLog-0000.capnp");
+        let mut batch = Capture::default();
+        batch.stage(target.clone(), b"mine")?;
+        fs::write(&target, b"theirs")?;
+        assert_eq!(
+            batch.publish().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(target)?, b"theirs");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
     }
 }
