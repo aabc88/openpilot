@@ -610,11 +610,12 @@ static void hyundai_canfd_reset_steering(void) {
   ts_steer_req_mismatch_last = ts_torque_check_last;
 }
 
-static void hyundai_canfd_reset_commands(void) {
+static void hyundai_canfd_reset_commands(bool keep_angle) {
   hyundai_canfd_reset_steering();
   hyundai_canfd_mirror_pending = false;
   for (int i = 0; canfd_bfwd[i].addr > 0; i++) {
-    if ((canfd_bfwd[i].addr == 0x12A) || (canfd_bfwd[i].addr == 0xCB) || (canfd_bfwd[i].addr == 0x1A0)) {
+    if ((canfd_bfwd[i].addr == 0x12A) || (canfd_bfwd[i].addr == 0x1A0) ||
+        ((canfd_bfwd[i].addr == 0xCB) && !keep_angle)) {
       canfd_bfwd_reset(&canfd_bfwd[i]);
     }
   }
@@ -731,9 +732,11 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
     }
   }
   if (was_allowed != controls_allowed) {
-    // No queued actuation or torque history may cross an engagement edge,
-    // even if there was no stock frame during the disabled interval.
-    hyundai_canfd_reset_commands();
+    // Brake ends SCC, but an independently permitted EV4 angle stream
+    // must not lose its next camera frame while the SCC queue is cleared.
+    const bool keep_angle = hyundai_ev4.enabled && brake_pressed && !controls_allowed && hyundai_ev4_angle_allowed();
+    hyundai_ev4.angle_pending = keep_angle;
+    hyundai_canfd_reset_commands(keep_angle);
   }
 }
 

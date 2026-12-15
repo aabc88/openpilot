@@ -54,16 +54,27 @@ fn current_model(input: &Inputs) -> bool {
     input.model_checks && !model.jetlink_latched && model.desired_curvature.is_finite()
 }
 
-fn always_lateral_allowed(config: &Config, cs: &crate::inputs::CarState) -> bool {
-    config.ev4_always_lateral.as_ref().is_none_or(|mode| {
-        mode.permitted
+fn lateral_requested(
+    config: &Config,
+    cs: &crate::inputs::CarState,
+    active: bool,
+    always: bool,
+    lat_active_last: bool,
+) -> bool {
+    let Some(mode) = config.ev4_always_lateral.as_ref() else {
+        return active || always;
+    };
+    // Brake overrides a delayed cruise disengagement. It can only continue
+    // steering that survived all lateral checks in the previous cycle.
+    (active && !cs.brake)
+        || (always
+            && mode.permitted
+            && (!cs.brake || lat_active_last)
             && cs.drive
             && cs.can_valid
             && !cs.can_timeout
-            && !cs.brake
             && !cs.regen_braking
-            && (mode.keep_on_gas || !cs.gas)
-    })
+            && (mode.keep_on_gas || !cs.gas))
 }
 
 // Both the indicator and the optional steering boost consume the cached
@@ -157,6 +168,7 @@ pub struct Controls {
     pub safety_limited: bool,
     pub lateral_startup: openpilot_control_policy::lateral_readiness::Gate,
     pub lateral_started: bool,
+    lat_active_last: bool,
     pub lane_lines: bool,
     /// carrot PR580 `lat_err_frames`: angle error above 3 deg in a row.
     pub lat_err_frames: u32,
@@ -221,6 +233,7 @@ impl Controls {
             safety_limited: false,
             lateral_startup: Default::default(),
             lateral_started: false,
+            lat_active_last: false,
             lane_lines: false,
             lat_err_frames: 0,
             centering: Centering::default(),
@@ -273,14 +286,17 @@ impl Controls {
         self.lateral.live(input);
         let jetlink_lost =
             input.model.jetlink_latched || (input.model.jetlink && !input.model_checks);
-        let always = cs.driving_gear
-            && params.boolean("AlwaysLateral")?
-            && !jetlink_lost
-            && always_lateral_allowed(&self.config, cs);
+        let always = cs.driving_gear && params.boolean("AlwaysLateral")? && !jetlink_lost;
         let below = cs.speed.abs() <= maximum(self.config.min_steer_speed, 0.3);
         let standstill = self.config.brand == "tesla" && self.config.standstill_steering;
         let lateral = input.selfdrive.current
-            && (input.selfdrive.active || always)
+            && lateral_requested(
+                &self.config,
+                cs,
+                input.selfdrive.active,
+                always,
+                self.lat_active_last,
+            )
             && cs.lat_enabled
             && !cs.fault_temporary
             && !cs.fault_permanent
@@ -291,6 +307,7 @@ impl Controls {
             && lateral_ready
             && !input.vehicle_fault
             && !impact_reboot;
+        self.lat_active_last = lateral;
         let longitudinal = input.selfdrive.enabled
             && !input.override_long
             && !input.vehicle_fault
@@ -529,10 +546,12 @@ mod tests {
 
     #[test]
     fn ev4_always_lateral_checks_startup_permission_and_driver_inputs() {
-        use super::{always_lateral_allowed, Config};
+        use super::{lateral_requested, Config};
         use crate::inputs::CarState;
         use openpilot_cereal::car_capnp::car_params;
 
+        let always_lateral_allowed =
+            |cfg: &Config, cs: &CarState| lateral_requested(cfg, cs, false, true, false);
         let config = |mode: u16, alternative| {
             let mut message = capnp::message::Builder::new_default();
             let mut cp = message.init_root::<car_params::Builder<'_>>();
@@ -557,8 +576,18 @@ mod tests {
         cs.gas = true;
         assert!(always_lateral_allowed(&enabled, &cs));
         assert!(!always_lateral_allowed(&config(mode, 0), &cs));
+        cs.gas = false;
         cs.brake = true;
-        assert!(!always_lateral_allowed(&enabled, &cs));
+        let disabled = config(8192, 1);
+        for active in [false, true] {
+            assert!(lateral_requested(&enabled, &cs, active, true, true));
+            assert!(!lateral_requested(&enabled, &cs, active, true, false));
+            assert!(!lateral_requested(&enabled, &cs, active, false, true));
+            assert!(!lateral_requested(&disabled, &cs, active, true, true));
+            cs.can_timeout = true;
+            assert!(!lateral_requested(&enabled, &cs, active, true, true));
+            cs.can_timeout = false;
+        }
         cs.brake = false;
         cs.regen_braking = true;
         assert!(!always_lateral_allowed(&enabled, &cs));

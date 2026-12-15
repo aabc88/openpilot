@@ -163,7 +163,7 @@ def test_no_grant_outside_drive(gear):
     assert not tx_angle() and not tx_scc() and not panda.get_controls_allowed()
 
 
-def test_inactive_packet_and_brake_clear_pending_angles():
+def test_inactive_packet_clears_pending_angles_and_brake_prevents_new_grant():
   stream = Inputs()
   stream.tick()
   assert tx_angle() and tx_angle() and tx_angle(active=1)
@@ -176,6 +176,70 @@ def test_inactive_packet_and_brake_clear_pending_angles():
   assert not tx_scc() and tx_angle()
   stream.tick(moving=False)
   assert not tx_angle() and not forwarded_active()
+
+
+@pytest.mark.parametrize("always", [0, ALWAYS])
+@pytest.mark.parametrize("with_cruise", [False, True])
+def test_brake_continues_only_existing_always_lateral(always, with_cruise):
+  stream = Inputs(EV4 | always)
+  stream.tick()
+  if with_cruise:
+    stream.tick(1)
+    stream.tick()
+    assert tx_scc() and tx_scc()
+  if always or with_cruise:
+    assert tx_angle() and tx_angle() and forwarded_active()
+  stream.rx(0x175, brake=True)
+  assert not panda.get_controls_allowed() and not tx_scc()
+  # The first camera frame precedes the next host command.
+  assert forwarded_active() == bool(always)
+  camera = make_CANPacket(0x1A0, 2, bytes(32))
+  assert panda.safety_fwd_hook_packet(camera) == 0
+  assert not camera[0].data[8] and not any(camera[0].data[16:19])
+  for button in [0, 1, 0, 2, 0]:
+    stream.tick(button, brake=True)
+    assert not panda.get_controls_allowed() and not tx_scc()
+    assert tx_angle() == bool(always)
+    assert not tx_angle(1751) and not tx_angle(-1751)
+  stream.tick()
+  assert not panda.get_controls_allowed() and not tx_scc()
+  assert tx_angle() == bool(always)
+
+
+@pytest.mark.parametrize("stop", ["inactive", "standstill", "gear", "cancel", "main", "timeout", "relay", "crc", "stale_tx"])
+def test_braking_cannot_start_or_restart_steering(stop):
+  stream = Inputs()
+  stream.tick(brake=True)
+  assert not tx_angle()
+  stream.tick()
+  assert tx_angle() and tx_angle() and forwarded_active()
+  stream.tick(brake=True, dt=10000)
+  assert tx_angle()
+  if stop == "inactive":
+    assert tx_angle(active=1)
+  elif stop == "standstill":
+    stream.tick(brake=True, moving=False)
+  elif stop == "gear":
+    stream.tick(brake=True, gear=6)
+  elif stop in ("cancel", "main"):
+    stream.tick(4 if stop == "cancel" else 8, brake=True)
+  elif stop == "timeout":
+    for _ in range(4):
+      stream.tick(brake=True, omit=0xEA)
+  elif stop == "relay":
+    panda.set_relay_malfunction(True)
+  elif stop == "crc":
+    assert not stream.rx(0x175, brake=True, corrupt=True)
+  else:
+    for _ in range(4):
+      stream.tick(brake=True)
+  assert not tx_angle() and not tx_scc()
+  if stop == "relay":
+    assert panda.safety_fwd_hook_packet(make_CANPacket(0xCB, 2, bytes(24))) == -1
+    return
+  assert not forwarded_active()
+  stream.tick(brake=True)
+  assert not tx_angle() and not tx_scc() and not forwarded_active()
 
 
 def test_gas_policy_relay_fault_and_bounds_apply_without_cruise():

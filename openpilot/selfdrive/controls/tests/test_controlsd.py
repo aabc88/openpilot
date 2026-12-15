@@ -13,7 +13,7 @@ from opendbc.safety import ALTERNATIVE_EXPERIENCE
 
 def run_lateral_gate(*, brand="tesla", supported=True, speed=0.0, stopped=True, min_speed=0.0,
                      active=True, always_lateral=False, lat_enabled=True, temporary_fault=False,
-                     permanent_fault=False, gear="drive", params=None, ev4_param=None, alternative=1, **car_state):
+                     permanent_fault=False, gear="drive", params=None, ev4_param=None, alternative=1, lat_active_last=False, **car_state):
   # Execute the production state_control path through its lateral gating call,
   # without starting hardware, IPC, model inference, or actuator controllers.
   path = Path(__file__).parents[1] / "controlsd.py"
@@ -34,6 +34,7 @@ def run_lateral_gate(*, brand="tesla", supported=True, speed=0.0, stopped=True, 
                                    safetyConfigs=[dict(safetyModel="hyundaiCanfd", safetyParam=ev4_param)])
     controls.ev4_always_lateral = namespace["ev4_always_lateral_config"](cp.as_reader())
   controls.params = params or SimpleNamespace(get_float=lambda _key: 0.0, get_bool=lambda _key: always_lateral)
+  controls.lat_active_last = lat_active_last
   controls.is_vw_meb = False
   controls.lateral_startup = SimpleNamespace(ready=True, update=lambda *_args: True)
   controls.VM = SimpleNamespace(update_geometry=lambda *_args: None, update_params=lambda *_args: None,
@@ -122,4 +123,18 @@ def test_always_lateral_toggle_bypasses_the_settings_cache():
 def test_ev4_always_lateral_requires_startup_and_live_permission(overrides, expected):
   options = dict(brand="hyundai", stopped=False, speed=14., active=False, always_lateral=True, canValid=True,
                  ev4_param=189 | 8192 | 16384)
+  assert run_lateral_gate(**(options | overrides)) == expected
+
+
+@pytest.mark.parametrize("overrides,expected", [
+  ({}, True), ({"active": True}, True), ({"lat_active_last": False}, False),
+  ({"active": True, "always_lateral": False}, False), ({"ev4_param": 189 | 8192}, False),
+  ({"active": True, "regenBraking": True}, False), ({"gasPressed": True, "alternative": 0}, False),
+  ({"active": True, "canTimeout": True}, False), ({"canValid": False}, False),
+  ({"lat_enabled": False}, False), ({"gear": "neutral"}, False), ({"permanent_fault": True}, False),
+  ({"speed": 0.2}, False), ({"stopped": True}, False),
+])
+def test_ev4_brake_only_continues_active_always_lateral(overrides, expected):
+  options = {"brand": "hyundai", "stopped": False, "speed": 14., "active": False, "always_lateral": True, "canValid": True,
+             "ev4_param": 189 | 8192 | 16384, "brakePressed": True, "lat_active_last": True}
   assert run_lateral_gate(**(options | overrides)) == expected

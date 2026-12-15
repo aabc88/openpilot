@@ -56,13 +56,13 @@ static bool hyundai_ev4_inputs_fresh(void) {
   return true;
 }
 
-static bool hyundai_ev4_inhibited(void) {
-  return !hyundai_ev4.drive || brake_pressed || regen_braking ||
+static bool hyundai_ev4_motion_inhibited(void) {
+  return !hyundai_ev4.drive || regen_braking ||
          (gas_pressed && !GET_FLAG(alternative_experience, ALT_EXP_DISABLE_DISENGAGE_ON_GAS));
 }
 
 static bool hyundai_ev4_ready(void) {
-  return hyundai_ev4.neutral_seen && !hyundai_ev4_inhibited() && hyundai_ev4_inputs_fresh();
+  return hyundai_ev4.neutral_seen && !brake_pressed && !hyundai_ev4_motion_inhibited() && hyundai_ev4_inputs_fresh();
 }
 
 // An inactive packet or loss of permission must also retire the last-packet
@@ -83,7 +83,7 @@ static void hyundai_ev4_revoke(void) {
     hyundai_ev4.neutral_seen = false;
     hyundai_ev4.angle_pending = false;
     hyundai_ev4.pressed = 0U;
-    hyundai_canfd_reset_commands();
+    hyundai_canfd_reset_commands(false);
   }
 }
 
@@ -123,21 +123,33 @@ static void hyundai_ev4_buttons(const CANPacket_t *pkt) {
   }
 }
 
+// A brake press may continue an existing stream, never start one or
+// resurrect it after an inactive packet, a stop or a host timeout.
+static bool hyundai_ev4_brake_continuation(void) {
+  if (!hyundai_ev4.always_lateral || hyundai_ev4.lateral_cancelled || !hyundai_ev4.angle_pending) {
+    return false;
+  }
+  const CanfdBufferedFwd *angle = canfd_bfwd_find(0xCB, 0);
+  return (angle != NULL) && (get_ts_elapsed(microsecond_timer_get(), angle->last_push_us) < HYUNDAI_EV4_RX_TIMEOUT_US);
+}
+
+static bool hyundai_ev4_angle_allowed(void) {
+  const bool permitted = brake_pressed ? hyundai_ev4_brake_continuation() :
+                         (controls_allowed || (hyundai_ev4.always_lateral && !hyundai_ev4.lateral_cancelled));
+  return permitted && vehicle_moving && hyundai_ev4.neutral_seen && !hyundai_ev4_motion_inhibited() && hyundai_ev4_inputs_fresh();
+}
+
 static void hyundai_ev4_check_interlocks(void) {
   // A brake or shift lasting less than one button period also invalidates
   // a pending release. Coming to rest does not cancel normal SCC hold.
-  if (hyundai_ev4_inhibited()) {
+  const bool inhibited = hyundai_ev4_motion_inhibited();
+  if (brake_pressed || inhibited) {
     controls_allowed = false;
     if (hyundai_ev4.pressed != 0U) {
       hyundai_ev4.pressed = HYUNDAI_EV4_WAIT_NEUTRAL;
     }
-    hyundai_ev4_drop_angle();
-  } else if (!vehicle_moving) {
+  }
+  if (!vehicle_moving || inhibited || (brake_pressed && !hyundai_ev4_brake_continuation())) {
     hyundai_ev4_drop_angle();
   }
-}
-
-static bool hyundai_ev4_angle_allowed(void) {
-  return (controls_allowed || (hyundai_ev4.always_lateral && !hyundai_ev4.lateral_cancelled)) &&
-         vehicle_moving && hyundai_ev4_ready();
 }

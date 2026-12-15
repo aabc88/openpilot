@@ -104,6 +104,7 @@ class Controls:
     self.desired_curvature_target = 0.0
     self.lateral_startup = LateralStartupGate()
     self.lateral_started = False
+    self.lat_active_last = False
 
     # VW MEB(ID.4/ID.5)에서만 사용. infiniteCable2 LatControlCurvature 정확 복제:
     # EnableCurvatureController=1(기본 ON) 상태의 곡률 폐루프 PID + useCarSteerCurvature 보정
@@ -202,17 +203,23 @@ class Controls:
     # and turning it off must release steering on the next frame.
     lateral_enabled = driving_gear and getattr(self.params, "raw", self.params).get_bool("AlwaysLateral")
     # The live switch can withdraw the startup permission, never add it.
-    if lateral_enabled and getattr(self, "ev4_always_lateral", None) is not None:
+    active = self.sm['selfdriveState'].active
+    if getattr(self, "ev4_always_lateral", None) is not None:
       permitted, keep_on_gas = self.ev4_always_lateral
-      lateral_enabled = (permitted and CS.gearShifter == gear.drive and CS.canValid and not CS.canTimeout and
-                         not CS.brakePressed and not CS.regenBraking and (keep_on_gas or not CS.gasPressed))
+      # Brake cancels cruise even if selfdriveState still reports active for a frame.
+      # Only an existing AlwaysLateral request may continue through braking.
+      if CS.brakePressed:
+        active = False
+        lateral_enabled = lateral_enabled and self.lat_active_last
+      lateral_enabled = (lateral_enabled and permitted and CS.gearShifter == gear.drive and CS.canValid and
+                         not CS.canTimeout and not CS.regenBraking and (keep_on_gas or not CS.gasPressed))
     #self.soft_hold_active = CS.softHoldActive #car.OnroadEvent.EventName.softHold in [e.name for e in self.sm['onroadEvents']]
 
     # Check which actuators can be enabled
     below_min_speed = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, MIN_LATERAL_CONTROL_SPEED)
     # This Tesla engagement change must not relax other brands' speed gates.
     steer_at_standstill = self.CP.brand == "tesla" and self.CP.steerAtStandstill
-    CC.latActive = lateral_control_allowed(self.sm['selfdriveState'].active, lateral_enabled, CS.latEnabled,
+    CC.latActive = lateral_control_allowed(active, lateral_enabled, CS.latEnabled,
                                            CS.steerFaultTemporary, CS.steerFaultPermanent, below_min_speed,
                                            CS.standstill, steer_at_standstill)
     CC.latActive = self.ssikssik_controls.lat_suspend_control(CS, CC.latActive)
@@ -226,6 +233,7 @@ class Controls:
     if getattr(self.params, "raw", self.params).get_bool("ImpactDashcamReboot"):
       CC.enabled = CC.latActive = CC.longActive = False
 
+    self.lat_active_last = CC.latActive
     actuators = CC.actuators
 
     set_lane_change_blinkers(CC, model_v2.meta)
