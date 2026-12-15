@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 from parameterized import parameterized_class
-import numpy as np
 import unittest
 
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
@@ -118,48 +117,37 @@ class TestHyundaiCanfdBase(HyundaiButtonBase, common.PandaCarSafetyTest, common.
     }
     return self.packer.make_can_msg_panda("CRUISE_BUTTONS", bus, values)
 
-  # ssikssik pilot safety_hyundai_canfd.h intentionally does not reject steering TX on torque/rate/req violations
-  # (`//tx = false;` in hyundai_canfd_tx_hook) and omits the 0x1CF button content filter (`#if 0`).
   def test_steer_safety_check(self):
-    for enabled in (0, 1):
+    # A zero torque request with STEER_REQ still set is not an idle packet.
+    for enabled in (False, True):
       self.safety.set_controls_allowed(enabled)
+      for torque in range(-768, 769):
+        self._set_prev_torque(torque)
+        self.assertEqual(self._tx(self._torque_cmd_msg(torque)), enabled and abs(torque) <= self.MAX_TORQUE)
       self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
-      self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
 
-  def test_non_realtime_limit_up(self):
+  def test_rejected_steering_cannot_prime_next_torque_step(self):
     self.safety.set_controls_allowed(True)
-    self.assertTrue(self._tx(self._torque_cmd_msg(0)))
-    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    for fault in ("bus", "length", "extended", "relay"):
+      with self.subTest(fault=fault):
+        self._set_prev_torque(0)
+        invalid = self._torque_cmd_msg(self.MAX_RATE_UP)
+        if fault == "bus":
+          invalid.bus = 2
+        elif fault == "length":
+          invalid.data_len_code = 9
+        elif fault == "extended":
+          invalid.extended = 1
+        self.safety.set_relay_malfunction(fault == "relay")
+        self.assertFalse(self._tx(invalid))
+        self.safety.set_relay_malfunction(False)
+        self.assertFalse(self._tx(self._torque_cmd_msg(2 * self.MAX_RATE_UP)))
 
-  def test_realtime_limits(self):
-    self.safety.set_controls_allowed(True)
-    self.assertTrue(self._tx(self._torque_cmd_msg(0)))
-    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RT_DELTA)))
-
-  def test_against_torque_driver(self):
-    self.safety.set_controls_allowed(True)
-    self._rx(self._torque_driver_msg(self.DRIVER_TORQUE_ALLOWANCE))
-    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE)))
-
-  def test_steer_req_bit(self):
-    self.safety.set_controls_allowed(True)
-    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
-    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
-
-  def test_steer_req_bit_frames(self):
-    self.safety.set_controls_allowed(True)
-    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
-    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
-
-  def test_steer_req_bit_multi_invalid(self):
-    self.safety.set_controls_allowed(True)
-    for _ in range(self.MAX_INVALID_STEERING_FRAMES + 1):
-      self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
-
-  def test_steer_req_bit_realtime(self):
-    self.safety.set_controls_allowed(True)
-    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
-    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
+  def test_paddle_input_is_not_a_verified_regen_signal(self):
+    for source in ("CRUISE_BUTTONS", "GEAR"):
+      for side in ("LEFT_PADDLE", "RIGHT_PADDLE"):
+        self.assertTrue(self._rx(self.packer.make_can_msg_panda(source, self.PT_BUS, {side: 1})))
+        self.assertFalse(self.safety.get_regen_braking_prev())
 
   def test_button_sends(self):
     # ssikssik pilot safety_hyundai_canfd.h disables the 0x1CF button content filter (#if 0).
@@ -329,18 +317,58 @@ class TestHyundaiCanfdLKASteeringAltEV(TestHyundaiCanfdBase):
 
 
 class HyundaiCanfdLongitudinalMixin:
-  # ssikssik pilot HYUNDAI_LONG_LIMITS: [-4.0, 2.5] m/s^2, and longitudinal_accel_checks auto-enables
-  # controls_allowed on nonzero desired_accel while enforcing [MIN_ACCEL, MAX_ACCEL].
   MIN_ACCEL = -4.0
   MAX_ACCEL = 2.5
 
-  def test_accel_actuation_limits(self):
-    for accel in np.concatenate((np.arange(self.MIN_ACCEL - 1, self.MAX_ACCEL + 1, 0.05), [0, self.INACTIVE_ACCEL])):
-      accel = round(accel, 2)
-      for controls_allowed in (True, False):
-        self.safety.set_controls_allowed(controls_allowed)
-        should_tx = (self.MIN_ACCEL <= accel <= self.MAX_ACCEL) or accel == self.INACTIVE_ACCEL
-        self.assertEqual(should_tx, self._tx(self._accel_msg(accel)), f"{accel=} {controls_allowed=}")
+  def test_scc_tx_never_grants_authority(self):
+    for mode in (0, 1, 2, 4):
+      for field in ("aReqRaw", "aReqValue"):
+        for accel in (0, -4.01, -4, -0.01, 0.01, 2.5, 2.51):
+          with self.subTest(mode=mode, field=field, accel=accel):
+            values = {"ACCMode": mode, "aReqRaw": 0, "aReqValue": 0}
+            values[field] = accel
+            cmd = self.packer.make_can_msg_panda("SCC_CONTROL", self.STEER_BUS, values)
+            self.safety.set_controls_allowed(False)
+            self.assertEqual(self._tx(cmd), accel == 0 and mode in (0, 4))
+            self.assertFalse(self.safety.get_controls_allowed())
+            self.safety.set_controls_allowed(True)
+            self.assertEqual(self._tx(cmd), self.MIN_ACCEL <= accel <= self.MAX_ACCEL)
+
+  def test_rejected_scc_cannot_engage(self):
+    for fault in ("bus", "length", "extended", "relay", "limit"):
+      with self.subTest(fault=fault):
+        self.safety.set_controls_allowed(False)
+        cmd = self._accel_msg(3.0 if fault == "limit" else 1.0)
+        if fault == "bus":
+          cmd.bus = 2
+        elif fault == "length":
+          cmd.data_len_code = 12
+        elif fault == "extended":
+          cmd.extended = 1
+        self.safety.set_relay_malfunction(fault == "relay")
+        self.assertFalse(self._tx(cmd))
+        self.safety.set_relay_malfunction(False)
+        self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_invalid_button_release_cannot_enable(self):
+    self.assertTrue(self._rx(self._button_msg(Buttons.SET)))
+    for fault in ("length", "extended"):
+      release = self._button_msg(Buttons.NONE)
+      if fault == "length":
+        release.data_len_code = 3
+      else:
+        release.extended = 1
+      self._rx(release)
+      self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self._rx(self._button_msg(Buttons.NONE)))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_gas_pressed_cannot_authorize_accel(self):
+    self.assertTrue(self._rx(self._user_gas_msg(1)))
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._accel_msg(0.1)))
+    self.assertFalse(self._tx(self._accel_msg(-0.1)))
+    self.assertTrue(self._tx(self._accel_msg(0)))
 
 
 class TestHyundaiCanfdLKASteeringLongEV(HyundaiCanfdLongitudinalMixin, HyundaiLongitudinalBase, TestHyundaiCanfdLKASteeringEV):
@@ -362,6 +390,23 @@ class TestHyundaiCanfdLKASteeringLongEV(HyundaiCanfdLongitudinalMixin, HyundaiLo
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, HyundaiSafetyFlags.CANFD_LKA_STEERING |
                                  HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.EV_GAS)
     self.safety.init_tests()
+
+  def test_secondary_steering_requires_matching_primary_once(self):
+    self.safety.set_controls_allowed(True)
+    def mirror(torque):
+      return self.packer.make_can_msg_panda("LKAS", 0, {"TORQUE_REQUEST": torque, "STEER_REQ": 1})
+    self.assertFalse(self._tx(mirror(10)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(10)))
+    self.assertFalse(self._tx(mirror(20)))
+    self.assertTrue(self._tx(mirror(10)))
+    self.assertFalse(self._tx(mirror(10)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(20)))
+    self.assertTrue(self._rx(self._button_msg(Buttons.CANCEL)))
+    self.assertTrue(self._rx(self._button_msg(Buttons.SET)))
+    self.assertTrue(self._rx(self._button_msg(Buttons.NONE)))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(mirror(20)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(30)))
 
   def _accel_msg(self, accel, aeb_req=False, aeb_decel=0):
     values = {
@@ -429,6 +474,42 @@ class TestHyundaiCanfdEv4ParkedClearDtc(unittest.TestCase):
   def _set_speed(self, raw_speed):
     msg = self.packer.make_can_msg_panda("WHEEL_SPEEDS", 0, {f"WHEEL_SPEED_{i}": raw_speed * 0.03125 for i in range(1, 5)})
     self.safety.safety_rx_hook(msg)
+
+  def test_ev4_active_angle_requires_authority_and_respects_limit(self):
+    for enabled in (False, True):
+      self.safety.set_controls_allowed(enabled)
+      for angle in (-175.1, -175, 0, 175, 175.1):
+        values = {"LKAS_ANGLE_ACTIVE": 2, "LKAS_ANGLE_CMD": angle, "LKAS_ANGLE_MAX_TORQUE": 40}
+        msg = self.packer.make_can_msg_panda("LFA_ALT", 0, values)
+        self.assertEqual(self.safety.safety_tx_hook(msg), enabled and abs(angle) <= 175)
+        self.assertEqual(self.safety.get_controls_allowed(), enabled)
+    self.safety.set_controls_allowed(False)
+    for active, limit, allowed in ((1, 0, True), (1, 1, False), (3, 0, False), (2, 0, False)):
+      values = {"LKAS_ANGLE_ACTIVE": active, "LKAS_ANGLE_CMD": 181, "LKAS_ANGLE_MAX_TORQUE": limit}
+      msg = self.packer.make_can_msg_panda("LFA_ALT", 0, values)
+      self.assertEqual(self.safety.safety_tx_hook(msg), allowed)
+
+  def test_ev4_angle_companion_is_not_a_torque_request(self):
+    marker = {"TORQUE_REQUEST": -1024, "STEER_REQ": 0, "LKAS_ANGLE_CMD": -25.6, "NEW_SIGNAL_1": 10}
+    for enabled in (False, True):
+      self.safety.set_controls_allowed(enabled)
+      marker["LKA_ACTIVE"] = 3 if enabled else 0
+      self.assertTrue(self.safety.safety_tx_hook(self.packer.make_can_msg_panda("LFA", 0, marker)))
+      for field, value in (("STEER_REQ", 1), ("LKAS_ANGLE_ACTIVE", 2), ("LKAS_ANGLE_MAX_TORQUE", 1),
+                           ("TORQUE_REQUEST", -1023), ("LKA_MODE", 2), ("LKAS_ANGLE_CMD", 0), ("NEW_SIGNAL_1", 0)):
+        msg = self.packer.make_can_msg_panda("LFA", 0, {**marker, field: value})
+        self.assertFalse(self.safety.safety_tx_hook(msg), field)
+
+  def test_ev4_stop_or_other_steering_stream_cannot_bypass_authority(self):
+    self.safety.set_controls_allowed(False)
+    for name in ("LKAS", "LKAS_ALT", "LFA"):
+      for bus in (0, 1):
+        msg = self.packer.make_can_msg_panda(name, bus, {"TORQUE_REQUEST": 1, "STEER_REQ": 1})
+        self.assertFalse(self.safety.safety_tx_hook(msg))
+    for stop in (1, 2, 3):
+      values = {"ACCMode": 0, "aReqRaw": 0, "aReqValue": 0, "StopReq": stop}
+      self.assertFalse(self.safety.safety_tx_hook(self.packer.make_can_msg_panda("SCC_CONTROL", 0, values)))
+      self.assertFalse(self.safety.get_controls_allowed())
 
   def test_parked_clear_dtc_allowlist_and_interlocks(self):
     allowed_payloads = (

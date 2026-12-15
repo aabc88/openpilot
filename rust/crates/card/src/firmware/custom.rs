@@ -5,7 +5,8 @@ fn coded(model: &Model, live: &Live) -> bool {
     if !model.fuzzy_allowed {
         return false;
     }
-    model.firmware.iter().all(|expected| {
+    let mut checked_any = false;
+    let compatible = model.firmware.iter().all(|expected| {
         let checked = match model.brand {
             Brand::Ford => matches!(
                 expected.ecu,
@@ -30,6 +31,7 @@ fn coded(model: &Model, live: &Live) -> bool {
         if !checked {
             return true;
         }
+        checked_any = true;
         let expected_codes = codes::extract(model.brand, expected.versions.iter());
         let found_codes = codes::extract(
             model.brand,
@@ -57,7 +59,8 @@ fn coded(model: &Model, live: &Live) -> bool {
                 .any(|date| first <= &date && &date <= last);
         }
         true
-    })
+    });
+    compatible && checked_any
 }
 
 fn volkswagen(catalog: &Catalog, model: &Model, live: &Live, vin: &str) -> bool {

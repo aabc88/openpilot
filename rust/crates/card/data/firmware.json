@@ -26144,14 +26144,6 @@
               32,
               32,
               32
-            ],
-            [
-              241,
-              139,
-              32,
-              35,
-              17,
-              21
             ]
           ]
         },
@@ -26211,14 +26203,6 @@
               51,
               50,
               50
-            ],
-            [
-              241,
-              139,
-              32,
-              35,
-              17,
-              22
             ]
           ]
         }
@@ -55146,29 +55130,6 @@
       "fuzzy_allowed": true
     },
     {
-      "name": "KIA_EV5",
-      "brand": "hyundai",
-      "firmware": [
-        {
-          "ecu": "fwdRadar",
-          "address": 2000,
-          "subaddress": null,
-          "versions": []
-        },
-        {
-          "ecu": "fwdCamera",
-          "address": 1988,
-          "subaddress": null,
-          "versions": []
-        }
-      ],
-      "wmis": [],
-      "chassis": [],
-      "lines": [],
-      "years": [],
-      "fuzzy_allowed": true
-    },
-    {
       "name": "HYUNDAI_IONIQ_5",
       "brand": "hyundai",
       "firmware": [
@@ -62827,98 +62788,6 @@
       "lines": [],
       "years": [],
       "fuzzy_allowed": true
-    },
-    {
-      "name": "KIA_EV3",
-      "brand": "hyundai",
-      "firmware": [
-        {
-          "ecu": "fwdRadar",
-          "address": 2000,
-          "subaddress": null,
-          "versions": []
-        },
-        {
-          "ecu": "fwdCamera",
-          "address": 1988,
-          "subaddress": null,
-          "versions": []
-        }
-      ],
-      "wmis": [],
-      "chassis": [],
-      "lines": [],
-      "years": [],
-      "fuzzy_allowed": true
-    },
-    {
-      "name": "KIA_PV5",
-      "brand": "hyundai",
-      "firmware": [
-        {
-          "ecu": "fwdRadar",
-          "address": 2000,
-          "subaddress": null,
-          "versions": []
-        },
-        {
-          "ecu": "fwdCamera",
-          "address": 1988,
-          "subaddress": null,
-          "versions": []
-        }
-      ],
-      "wmis": [],
-      "chassis": [],
-      "lines": [],
-      "years": [],
-      "fuzzy_allowed": true
-    },
-    {
-      "name": "HYUNDAI_SANTAFE_MX5",
-      "brand": "hyundai",
-      "firmware": [
-        {
-          "ecu": "fwdRadar",
-          "address": 2000,
-          "subaddress": null,
-          "versions": []
-        },
-        {
-          "ecu": "fwdCamera",
-          "address": 1988,
-          "subaddress": null,
-          "versions": []
-        }
-      ],
-      "wmis": [],
-      "chassis": [],
-      "lines": [],
-      "years": [],
-      "fuzzy_allowed": false
-    },
-    {
-      "name": "HYUNDAI_SANTAFE_MX5_HEV",
-      "brand": "hyundai",
-      "firmware": [
-        {
-          "ecu": "fwdRadar",
-          "address": 2000,
-          "subaddress": null,
-          "versions": []
-        },
-        {
-          "ecu": "fwdCamera",
-          "address": 1988,
-          "subaddress": null,
-          "versions": []
-        }
-      ],
-      "wmis": [],
-      "chassis": [],
-      "lines": [],
-      "years": [],
-      "fuzzy_allowed": false
     },
     {
       "name": "MAZDA_CX5_2022",

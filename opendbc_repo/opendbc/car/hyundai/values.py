@@ -955,7 +955,7 @@ def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str
       valid_found_ecus.add(addr)
 
     # If all live ECUs pass all checks for candidate, add it as a match
-    if valid_expected_ecus.issubset(valid_found_ecus):
+    if valid_expected_ecus and valid_expected_ecus.issubset(valid_found_ecus):
       candidates.add(candidate)
 
   return candidates - fuzzy_platform_blacklist

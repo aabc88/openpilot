@@ -2,6 +2,8 @@
 //! consecutive rlog.zst segments from one drive, starting with carParams.
 //! The car and model anchors must match exactly. radarState does not stamp
 //! liveTracks or livePose, so select the latest samples at the later anchor.
+//! With --publication (after optional --trace), use the latest tracks and pose
+//! as of radarState publication on the same set of eligible rows.
 //! Differences are diagnostic, not a claim about the original receive order.
 //! Prefix the arguments with --trace to stream the actual input timestamps
 //! and selections to rust.tools.ssikssik_radar_compare instead of a summary.
@@ -82,6 +84,38 @@ fn latest(samples: &Samples, cutoff: u64) -> Option<&Vec<u8>> {
     samples.range(..=cutoff).next_back().map(|(_, v)| v)
 }
 
+fn select_inputs(
+    history: &[Samples; 4],
+    model: u64,
+    car: u64,
+    stamp: u64,
+    publication: bool,
+) -> Result<Option<[Vec<u8>; 4]>, &'static str> {
+    let anchor = car.max(model);
+    if anchor > stamp {
+        return Err("radarState input anchor is later than publication");
+    }
+    // Never fill a hole in the baseline using a later sample. Otherwise the
+    // two detector histories would advance by a different number of frames.
+    let (Some(m), Some(c), Some(t), Some(p)) = (
+        history[0].get(&model),
+        history[1].get(&car),
+        latest(&history[2], anchor),
+        latest(&history[3], anchor),
+    ) else {
+        return Ok(None);
+    };
+    let (t, p) = if publication {
+        (
+            latest(&history[2], stamp).unwrap_or(t),
+            latest(&history[3], stamp).unwrap_or(p),
+        )
+    } else {
+        (t, p)
+    };
+    Ok(Some([m.clone(), c.clone(), t.clone(), p.clone()]))
+}
+
 fn signature(lead: lead_data::Reader<'_>) -> (bool, bool, i32, f32, f32) {
     (
         lead.get_status(),
@@ -95,6 +129,7 @@ fn signature(lead: lead_data::Reader<'_>) -> (bool, bool, i32, f32, f32) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1).peekable();
     let trace = args.next_if(|s| s == "--trace").is_some();
+    let publication = args.next_if(|s| s == "--publication").is_some();
     let mut writer = io::BufWriter::new(io::stdout().lock());
     let mode = args.next().ok_or("missing radar mode")?.parse::<i32>()?;
     let corner = args.next().ok_or("missing corner mode")?.parse::<i32>()?;
@@ -150,20 +185,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let a = expected?;
             let car = a.get_car_state_mono_time();
             let model = a.get_md_mono_time();
-            let cutoff = car.max(model);
-            let (Some(m), Some(c), Some(t), Some(p)) = (
-                history[0].get(&model),
-                history[1].get(&car),
-                latest(&history[2], cutoff),
-                latest(&history[3], cutoff),
-            ) else {
+            let Some(inputs) = select_inputs(&history, model, car, stamp, publication)? else {
                 counts.missing_input += 1;
                 continue;
             };
-            state.update(
-                stamp as f64 * 1e-9,
-                &[m.clone(), c.clone(), t.clone(), p.clone()],
-            )?;
+            state.update(stamp as f64 * 1e-9, &inputs)?;
             let result = radar
                 .process(&state, stamp)?
                 .ok_or("no radar publication")?;
@@ -228,4 +254,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("no aligned valid radar frames".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn samples(times: &[u8]) -> Samples {
+        times.iter().map(|&t| (u64::from(t), vec![t])).collect()
+    }
+
+    #[test]
+    fn publication_only_advances_tracks_and_pose_up_to_stamp() {
+        let history = [
+            samples(&[1, 3]),
+            samples(&[2, 3]),
+            samples(&[1, 3, 5]),
+            samples(&[2, 4, 5]),
+        ];
+        for (publication, expected) in [(false, [1, 2, 1, 2]), (true, [1, 2, 3, 4])] {
+            let row = select_inputs(&history, 1, 2, 4, publication)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.map(|v| v[0]), expected);
+        }
+    }
+
+    #[test]
+    fn both_modes_reject_future_anchors_and_skip_missing_baseline_samples() {
+        for publication in [false, true] {
+            for i in 0..4 {
+                let mut history: [Samples; 4] = std::array::from_fn(|_| samples(&[1, 3]));
+                history[i].remove(&1);
+                assert!(select_inputs(&history, 1, 1, 3, publication)
+                    .unwrap()
+                    .is_none());
+                assert!(select_inputs(&history, 1, 3, 2, publication).is_err());
+                assert!(select_inputs(&history, 3, 1, 2, publication).is_err());
+            }
+        }
+    }
 }

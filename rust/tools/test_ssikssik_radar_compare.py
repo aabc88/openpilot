@@ -51,3 +51,29 @@ class TestRadarCompare:
     for rows, trace in [([], []), (invalid, []), ([], lines), (invalid, lines)]:
       with pytest.raises(ValueError):
         compare(rows, trace)
+
+
+def test_window_never_reads_after_cutoff_or_wraps_to_last_sample():
+  from rust.tools.ssikssik_radar_compare import select_auxiliary
+  ordered = {"liveTracks": [95, 100, 105], "livePose": [80, 110]}
+  assert select_auxiliary(ordered, 90) == {"liveTracks": None, "livePose": 80}
+  assert select_auxiliary(ordered, 100) == {"liveTracks": 100, "livePose": 80}
+
+
+def test_window_reports_new_mismatches_and_history_separately():
+  from collections import Counter
+  from rust.tools.ssikssik_radar_compare import record_window
+  counts = Counter()
+  a, b = selection(LEAD), selection(EMPTY)
+  record_window(counts, True, True, a, b, b)
+  record_window(counts, True, False, a, b, a)
+  record_window(counts, True, False, a, a, b)
+  record_window(counts, False, False, a, b, b)
+  assert counts == Counter(frames=3, invalid=1, early_different=2, late_different=2, introduced=1, resolved=1,
+                           both_different=1, history_only=1, early_different_without_intervening=1)
+
+
+def test_window_rejects_anchors_after_publication():
+  from rust.tools.ssikssik_radar_compare import auxiliary_window
+  with pytest.raises(ValueError, match="later than publication"):
+    auxiliary_window({}, 101, 100)

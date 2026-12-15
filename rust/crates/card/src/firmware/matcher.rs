@@ -28,6 +28,9 @@ pub(super) fn exact(
         .ok_or(Error::Brand)?;
     let mut candidates = BTreeSet::new();
     for model in catalog.models.iter().filter(|model| model.brand == brand) {
+        if model.firmware.is_empty() {
+            continue;
+        }
         let compatible = model.firmware.iter().all(|expected| {
             let found = live.get(&expected.target());
             if found.is_none_or(BTreeSet::is_empty) {

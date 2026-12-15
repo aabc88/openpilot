@@ -103,3 +103,14 @@ def test_fresh_tx_renews_only_its_own_deadline(hooks, address, bus, size, timeou
   # The same address on the other source bus remains independent.
   assert hooks.rx(address, stock, timeout + 100, bus=bus) == (2 - bus, stock)
   assert hooks.rx(address, stock, 2 * timeout, bus=2 - bus) == (bus, stock)
+
+
+@pytest.mark.parametrize("fault", ["length", "relay", "extended"])
+def test_rejected_replacement_cannot_change_existing_deadline(hooks, fault):
+  address, bus, length, timeout = DIRECT_MESSAGES[0]
+  stock = bytes(length)
+  assert hooks.tx(address, stock, 100, bus=bus) == 1
+  invalid = stock[:12] if fault == "length" else stock
+  assert hooks.tx(address, invalid, 200, bus=bus, relay=fault == "relay", extended=fault == "extended") == 0
+  assert hooks.rx(address, stock, timeout + 99, bus=2 - bus)[0] == -1
+  assert hooks.rx(address, stock, timeout + 100, bus=2 - bus) == (bus, stock)

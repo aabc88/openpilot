@@ -4,6 +4,8 @@ ssikssik_leads --trace 3 2 RLOG... | python -m rust.tools.ssikssik_radar_compare
 
 The recorded radarState only fixes the model and car timestamps. Both replays
 independently choose the last liveTracks and livePose at the later anchor.
+Use --publication on both sides to test the publication-time cutoff, or
+--audit-window on Python alone to compare the two independent histories.
 Recorded differences are counted separately and never tune the alignment.
 """
 import argparse
@@ -34,7 +36,46 @@ def signatures(radar):
   return [(v.status, v.radar, v.radarTrackId, v.dRel, v.vRel) for v in (getattr(radar, key) for key in LEADS)]
 
 
-def reference(paths, mode, corner):
+def select_auxiliary(ordered, cutoff):
+  times = {}
+  for name in INPUTS[2:]:
+    stamps = ordered[name]
+    i = bisect.bisect_right(stamps, cutoff)
+    times[name] = stamps[i - 1] if i else None
+  return times
+
+
+def step(detector, history, anchors):
+  sample = Sample({k: getattr(history[k][t], k) for k, t in anchors.items()})
+  sample.logMonoTime = anchors
+  detector.update(sample, sample["liveTracks"])
+  return signatures(detector.radar_state)
+
+
+def record_window(counts, valid, changed_inputs, early, late, recorded):
+  if not valid:
+    counts["invalid"] += 1
+    return
+  counts["frames"] += 1
+  before = any(differences(early, recorded))
+  after = any(differences(late, recorded))
+  counts["early_different"] += before
+  counts["late_different"] += after
+  counts["resolved"] += before and not after
+  counts["introduced"] += after and not before
+  counts["both_different"] += before and after
+  if not changed_inputs:
+    counts["history_only"] += any(differences(early, late))
+    counts["early_different_without_intervening"] += before
+
+
+def auxiliary_window(ordered, cutoff, stamp):
+  if cutoff > stamp:
+    raise ValueError("radarState input anchor is later than publication")
+  return select_auxiliary(ordered, cutoff), select_auxiliary(ordered, stamp)
+
+
+def reference(paths, mode, corner, window=None, publication=False):
   import zstandard
   from openpilot.cereal import log
   os.environ["CARROT_NATIVE_CPU"] = "0"
@@ -54,6 +95,8 @@ def reference(paths, mode, corner):
       if service == "carParams" and detector is None:
         with patch.object(radard_dpath, "Params", return_value=SimpleNamespace(get_int=settings.__getitem__)):
           detector = radard_dpath.DPathRadarD(event.carParams)
+          if window is not None:
+            late_detector = radard_dpath.DPathRadarD(event.carParams)
       if service in history:
         history[service][event.logMonoTime] = event
       elif service == "radarState":
@@ -65,19 +108,22 @@ def reference(paths, mode, corner):
       expected = event.radarState
       times = [expected.mdMonoTime, expected.carStateMonoTime]
       cutoff = max(times)
-      intervening = False
-      for name in INPUTS[2:]:
-        stamps = ordered[name]
-        i = bisect.bisect_right(stamps, cutoff)
-        times.append(stamps[i - 1] if i else None)
-        intervening |= i < len(stamps) and stamps[i] <= stamp
-      anchors = dict(zip(INPUTS, times, strict=True))
+      early, late = auxiliary_window(ordered, cutoff, stamp)
+      anchors = dict(zip(INPUTS[:2], times, strict=True)) | early
       if not all(t in history[k] for k, t in anchors.items()):
+        if window is not None:
+          window["missing"] += 1
         continue
-      sample = Sample({k: getattr(history[k][t], k) for k, t in anchors.items()})
-      sample.logMonoTime = anchors
-      detector.update(sample, sample["liveTracks"])
-      yield [stamp, *times], event.valid, signatures(detector.radar_state), signatures(expected), intervening
+      if publication:
+        anchors.update(late)
+      baseline = step(detector, history, anchors)
+      original = signatures(expected)
+      if window is not None:
+        # Independent state, including invalid rows. Never select the best
+        # answer per frame or feed the publication-time view into live code.
+        alternate = step(late_detector, history, anchors | late)
+        record_window(window, event.valid, early != late, baseline, alternate, original)
+      yield [stamp, *anchors.values()], event.valid, baseline, original, early != late
     for name, samples in history.items():
       limit = max(samples, default=0) - 1_000_000_000
       history[name] = {t: e for t, e in samples.items() if t >= limit}
@@ -131,8 +177,20 @@ def main():
   parser.add_argument("mode", type=int)
   parser.add_argument("corner", type=int)
   parser.add_argument("segments", nargs="+", type=Path)
+  options = parser.add_mutually_exclusive_group()
+  options.add_argument("--publication", action="store_true", help="match a Rust --trace --publication replay")
+  options.add_argument("--audit-window", action="store_true",
+                       help="compare two fixed Python input cutoffs without a Rust trace, for timing sensitivity only")
   args = parser.parse_args()
-  result = compare(reference(args.segments, args.mode, args.corner), sys.stdin)
+  if args.audit_window:
+    window = Counter()
+    for _ in reference(args.segments, args.mode, args.corner, window):
+      pass
+    if not window["frames"]:
+      raise ValueError("empty or invalid replay")
+    print(json.dumps(window, sort_keys=True))
+    return 0
+  result = compare(reference(args.segments, args.mode, args.corner, publication=args.publication), sys.stdin)
   print(json.dumps(result, sort_keys=True))
   return int(result["different"] != 0)
 

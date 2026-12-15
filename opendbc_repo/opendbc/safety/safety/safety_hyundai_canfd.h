@@ -342,11 +342,11 @@ static void canfd_apply_counter_and_update_checksum(CANPacket_t* dst, uint8_t co
   hyundai_canfd_set_counter(dst, counter);
   hyundai_canfd_update_checksum(dst);
 }
-static void canfd_record_tx_time(int bus, int addr, bool tx) {
+static void canfd_record_tx_time(int bus, int addr) {
   CanfdTxState* st = find_canfd_tx_state(bus, addr);
   if (st != NULL) {
-    st->tx_active = tx;
-    st->last_tx_us = tx ? microsecond_timer_get() : 0U;
+    st->tx_active = true;
+    st->last_tx_us = microsecond_timer_get();
     st->last_tx_tick = safety_mode_cnt;
   }
 }
@@ -593,7 +593,23 @@ static bool canfd_bfwd_reuse_last(CanfdBufferedFwd* st, CANPacket_t* pkt) {
 
 
 
+// HDA2 non-camera longitudinal sends the same steering fields to both
+// ECUs. Only the first packet advances the rate and request counters.
+static bool hyundai_canfd_mirror_pending;
+static uint32_t hyundai_canfd_mirror_torque;
+static uint32_t hyundai_canfd_mirror_angle;
+
+static void hyundai_canfd_reset_steering(void) {
+  desired_torque_last = 0;
+  rt_torque_last = 0;
+  valid_steer_req_count = 0;
+  invalid_steer_req_count = 0;
+  ts_torque_check_last = microsecond_timer_get();
+  ts_steer_req_mismatch_last = ts_torque_check_last;
+}
+
 static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
+  const bool was_allowed = controls_allowed;
   int bus = GET_BUS(to_push);
   int addr = GET_ADDR(to_push);
 
@@ -612,7 +628,7 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
 
     // cruise buttons
     const int button_addr = hyundai_canfd_alt_buttons ? 0x1aa : 0x1cf;
-    if (addr == button_addr) {
+    if ((addr == button_addr) && !to_push->extended && (GET_LEN(to_push) == (hyundai_canfd_alt_buttons ? 16U : 8U))) {
       bool main_button = false;
       int cruise_button = 0;
       if (addr == 0x1cf) {
@@ -656,7 +672,7 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
 
   if (bus == scc_bus) {
     // cruise state
-    if ((addr == 0x1a0) && !hyundai_longitudinal) {
+    if ((addr == 0x1a0) && !hyundai_longitudinal && !to_push->extended && (GET_LEN(to_push) == 32U)) {
       // 1=enabled, 2=driver override
       int cruise_status = ((GET_BYTE(to_push, 8) >> 4) & 0x7U);
       bool cruise_engaged = (cruise_status == 1) || (cruise_status == 2);
@@ -673,7 +689,71 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
     stock_ecu_detected = stock_ecu_detected || ((addr == 0x1a0) && (bus == stock_scc_bus));
   }
   generic_rx_checks(stock_ecu_detected);
+  if (was_allowed != controls_allowed) {
+    // No queued actuation or torque history may cross an engagement edge,
+    // even if there was no stock frame during the disabled interval.
+    hyundai_canfd_reset_steering();
+    hyundai_canfd_mirror_pending = false;
+    for (int i = 0; canfd_bfwd[i].addr > 0; i++) {
+      if ((canfd_bfwd[i].addr == 0x12A) || (canfd_bfwd[i].addr == 0xCB) || (canfd_bfwd[i].addr == 0x1A0)) {
+        canfd_bfwd_reset(&canfd_bfwd[i]);
+      }
+    }
+  }
+}
 
+// Output packets never grant authority. Also check queued commands when they
+// leave the camera-SCC FIFO: the driver may have cancelled since admission.
+static bool hyundai_canfd_scc_allowed(const CANPacket_t *pkt) {
+  const int value = (int)(GET_BYTES(pkt, 16, 2) & 0x7FFU) - 1023;
+  const int raw = (int)((GET_BYTES(pkt, 17, 2) >> 4U) & 0x7FFU) - 1023;
+  const uint32_t mode = (GET_BYTE(pkt, 8) >> 4U) & 7U;
+  const bool idle = (value == 0) && (raw == 0) && ((GET_BYTE(pkt, 23) & 3U) == 0U);
+  if (idle && ((mode == 0U) || (mode == 4U))) {
+    return true;
+  }
+  if (!hyundai_longitudinal || !controls_allowed) {
+    return false;
+  }
+  // A driver override can report zero demand while the gas pedal is pressed.
+  return (idle && (mode == 2U)) ||
+         (get_longitudinal_allowed() &&
+          (raw >= HYUNDAI_LONG_LIMITS.min_accel) && (raw <= HYUNDAI_LONG_LIMITS.max_accel) &&
+          (value >= HYUNDAI_LONG_LIMITS.min_accel) && (value <= HYUNDAI_LONG_LIMITS.max_accel));
+}
+
+static bool hyundai_canfd_angle_allowed(const CANPacket_t *pkt) {
+  const bool alt = GET_ADDR(pkt) == 0xCB;
+  const uint32_t active = (GET_BYTE(pkt, alt ? 3 : 9) >> 4U) & 3U;
+  const uint32_t limit = GET_BYTE(pkt, alt ? 6 : 12);
+  const int angle = to_signed((int)((alt ? GET_BYTES(pkt, 4, 2) : (GET_BYTES(pkt, 10, 2) >> 2U)) & 0x3FFFU), 14);
+  // Inactive packets can track the measured wheel angle, without torque.
+  return ((active <= 1U) && (limit == 0U)) ||
+         ((active == 2U) && controls_allowed && (angle >= -1750) && (angle <= 1750));
+}
+
+// On the angle-control camera harness the companion LFA carries a reserved
+// torque code. Only the neutral shape emitted by camera_steering is valid.
+static bool hyundai_canfd_lfa_marker(const CANPacket_t *pkt) {
+  return hyundai_camera_scc && (GET_ADDR(pkt) == 0x12A) && (GET_BUS(pkt) == 0) &&
+         (canfd_bfwd_lfa_torque(pkt) == -1024) && !GET_BIT(pkt, 52U) &&
+         ((GET_BYTE(pkt, 3) & 7U) == 0U) && ((GET_BYTE(pkt, 9) & 0x3FU) == 10U) &&
+         ((GET_BYTES(pkt, 10, 2) >> 2U) == 256U) && (GET_BYTE(pkt, 12) == 0U);
+}
+
+static bool hyundai_canfd_steering_allowed(const CANPacket_t *pkt) {
+  if (!hyundai_canfd_angle_allowed(pkt)) {
+    return false;
+  }
+  if (GET_ADDR(pkt) == 0xCB) {
+    return hyundai_camera_scc;
+  }
+  if (hyundai_canfd_lfa_marker(pkt)) {
+    return true;
+  }
+  const bool angle_active = ((GET_BYTE(pkt, 9) >> 4U) & 3U) == 2U;
+  const bool torque_active = GET_BIT(pkt, 52U) || (canfd_bfwd_lfa_torque(pkt) != 0);
+  return !torque_active || (controls_allowed && !angle_active);
 }
 
 static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
@@ -699,7 +779,12 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
 
   bool tx = true;
   int addr = GET_ADDR(to_send);
-  bool violation = false;
+  // The dispatcher calls the hook even on a failed outer check. Reject
+  // before touching button intent, steering history, timers or pending frames.
+  if (relay_malfunction || to_send->extended ||
+      !tx_msg_safety_check(to_send, current_safety_config.tx_msgs, current_safety_config.tx_msgs_len)) {
+    return false;
+  }
 
   // The retired host SPAS/parked-stalk path (flag 4096) has no TX admission; Kick/MenuTest 0x7B1/0x165/0x16A and
   // BlinkerStalkTest 0x3C1 take the checks below.
@@ -718,9 +803,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     if (cluster != NULL) {
       // Reject before caching: the outer hook's whitelist alone cannot undo
       // a cached packet later used by forwarding.
-      bool accepted = !relay_malfunction &&
-                      tx_msg_safety_check(to_send, current_safety_config.tx_msgs, current_safety_config.tx_msgs_len) &&
-                      hyundai_canfd_cluster_store(cluster, to_send, microsecond_timer_get());
+      bool accepted = hyundai_canfd_cluster_store(cluster, to_send, microsecond_timer_get());
       if (accepted) {
         extern bool safety_tx_buffered_for_fwd;
         safety_tx_buffered_for_fwd = true;
@@ -729,14 +812,40 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     }
   }
 
-  // steering
-  const int steer_addr = (hyundai_canfd_hda2 && !hyundai_longitudinal) ? hyundai_canfd_hda2_get_lkas_addr() : 0x12a;
-  if (addr == steer_addr) {
-    int desired_torque = (((GET_BYTE(to_send, 6) & 0xFU) << 7U) | (GET_BYTE(to_send, 5) >> 1U)) - 1024U;
-    bool steer_req = GET_BIT(to_send, 52U);
-
-    if (steer_torque_cmd_checks(desired_torque, steer_req, HYUNDAI_CANFD_STEERING_LIMITS)) {
-      //tx = false;
+  const int ecan = (hyundai_canfd_hda2 && !hyundai_camera_scc) ? 1 : 0;
+  if ((addr == 0x12A) || (addr == 0x50) || (addr == 0x110) || (addr == 0xCB)) {
+    const bool lkas = (addr == 0x50) || (addr == 0x110);
+    if (((addr == 0x12A) && hyundai_canfd_hda2 && !hyundai_camera_scc && !hyundai_longitudinal) ||
+        (lkas && (!hyundai_canfd_hda2 || hyundai_camera_scc || (addr != hyundai_canfd_hda2_get_lkas_addr()))) ||
+        (GET_BUS(to_send) != (lkas ? 0 : ecan)) || !hyundai_canfd_steering_allowed(to_send)) {
+      return false;
+    }
+    if (!controls_allowed) {
+      hyundai_canfd_mirror_pending = false;
+      hyundai_canfd_reset_steering();
+    } else if ((addr != 0xCB) && !hyundai_canfd_lfa_marker(to_send)) {
+      const int torque = canfd_bfwd_lfa_torque(to_send);
+      const bool req = GET_BIT(to_send, 52U);
+      const uint32_t torque_fields = GET_BYTES(to_send, 5, 2) & 0x1FFEU;
+      const uint32_t angle_fields = GET_BYTES(to_send, 9, 4) & 0xFFFFFC30U;
+      if (lkas && hyundai_longitudinal) {
+        // HDA2 emits LFA first, followed by its A-CAN copy. A second
+        // independent torque step must not be admitted on that copy.
+        if (!hyundai_canfd_mirror_pending || (torque_fields != hyundai_canfd_mirror_torque) ||
+            (angle_fields != hyundai_canfd_mirror_angle)) {
+          return false;
+        }
+        hyundai_canfd_mirror_pending = false;
+      } else {
+        const bool main_before = acc_main_on;
+        tx = !steer_torque_cmd_checks(torque, req, HYUNDAI_CANFD_STEERING_LIMITS);
+        acc_main_on = main_before;
+        hyundai_canfd_mirror_pending = tx && hyundai_canfd_hda2 && hyundai_longitudinal && !hyundai_camera_scc;
+        if (hyundai_canfd_mirror_pending) {
+          hyundai_canfd_mirror_torque = torque_fields;
+          hyundai_canfd_mirror_angle = angle_fields;
+        }
+      }
     }
   }
 
@@ -855,43 +964,10 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     }
   }
 
-  // ACCEL: safety check
-  if (addr == 0x1a0) {
-    int desired_accel_raw = (((GET_BYTE(to_send, 17) & 0x7U) << 8) | GET_BYTE(to_send, 16)) - 1023U;
-    int desired_accel_val = ((GET_BYTE(to_send, 18) << 4) | (GET_BYTE(to_send, 17) >> 4)) - 1023U;
-
-
-    if (hyundai_longitudinal) {
-      int cruise_status = ((GET_BYTE(to_send, 8) >> 4) & 0x7U);
-      bool cruise_engaged = (cruise_status == 1) || (cruise_status == 2) || (cruise_status == 4);
-      if (cruise_engaged) {
-        if (!controls_allowed) print("automatic controls_allowed enabled....\n");
-        controls_allowed = true;
-      }
-      violation |= longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS);
-      violation |= longitudinal_accel_checks(desired_accel_val, HYUNDAI_LONG_LIMITS);
-      if (violation) {
-        print("long violation"); putui((uint32_t)desired_accel_raw); print(","); putui((uint32_t)desired_accel_val); print("\n");
-      }
-
-    }
-    else {
-      // only used to cancel on here
-      if ((desired_accel_raw != 0) || (desired_accel_val != 0)) {
-        violation = true;
-        print("no long violation\n");
-      }
-    }
+  if (!tx || ((addr == 0x1A0) && ((GET_BUS(to_send) != ecan) || !hyundai_canfd_scc_allowed(to_send)))) {
+    return false;
   }
-
-  if (violation) {
-    tx = false;
-  }
-  // The outer hook still calls us for a rejected DLC/relay state. Such a packet
-  // must not enter a FIFO and be emitted later through stock forwarding.
-  const bool accepted = tx && !relay_malfunction &&
-                        tx_msg_safety_check(to_send, current_safety_config.tx_msgs, current_safety_config.tx_msgs_len);
-  if (accepted && hyundai_canfd_buffered_fwd) {
+  if (hyundai_canfd_buffered_fwd) {
     CanfdBufferedFwd* bfwd = canfd_bfwd_find(addr, GET_BUS(to_send));
     if (bfwd != NULL) {
       canfd_bfwd_push(bfwd, to_send);
@@ -902,7 +978,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     }
   }
 
-  if (tx && !hyundai_spas_direct && ((addr == 0x165) || (addr == 0x16A)) && (GET_BUS(to_send) == 0)) {
+  if (!hyundai_spas_direct && ((addr == 0x165) || (addr == 0x16A)) && (GET_BUS(to_send) == 0)) {
     HyundaiSpasPiggyback *pb = &hyundai_spas_pb[(addr == 0x165) ? 0 : 1];
     uint32_t now = microsecond_timer_get();
     if (get_ts_elapsed(now, pb->stock_us) < HYUNDAI_SPAS_PB_STOCK_US) {
@@ -914,11 +990,8 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     }
   }
 
-  // Only an accepted replacement may suppress stock forwarding. The outer
-  // hook's allowlist/relay rejection happens after this hook returns.
-  canfd_record_tx_time(GET_BUS(to_send), addr, accepted);
-
-  return tx;
+  canfd_record_tx_time(GET_BUS(to_send), addr);
+  return true;
 }
 
 static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *to_push, CANPacket_t *to_send) {
@@ -1042,6 +1115,11 @@ static int hyundai_canfd_fwd_hook(CANPacket_t* to_send) {
         }
       }
 
+      if (use_buffered && (((addr == 0x1A0) && !hyundai_canfd_scc_allowed(&buffered_pkt)) ||
+                           (((addr == 0x12A) || (addr == 0xCB)) && !hyundai_canfd_steering_allowed(&buffered_pkt)))) {
+        canfd_bfwd_reset(bfwd);
+        use_buffered = false;
+      }
       if (use_buffered) {
         uint8_t counter = hyundai_canfd_get_counter(to_send);
 
@@ -1069,6 +1147,7 @@ static int hyundai_canfd_fwd_hook(CANPacket_t* to_send) {
 }
 
 static safety_config hyundai_canfd_init(uint16_t param) {
+  hyundai_canfd_mirror_pending = false;
   hyundai_alt2_reset();
   hyundai_canfd_cluster_reset();
 

@@ -2,7 +2,7 @@ use super::{Card, Error, StepIo};
 use capnp::message::Builder;
 use num_traits::ToPrimitive;
 use openpilot_cereal::{
-    car_capnp::{car_control, car_params, car_state},
+    car_capnp::{car_control, car_output, car_params, car_state},
     log_capnp::event,
 };
 
@@ -30,11 +30,11 @@ pub(super) fn publish(
     event.set_valid(io.subscribers().all_checks(&["carControl"])?);
     event.set_log_mono_time(time(io)?);
     let mut output = event.init_car_output();
-    let subscribers = io.subscribers();
-    output.set_car_control_mono_time(subscribers.topic("carControl")?.log_mono_time);
-    output.set_model_mono_time(subscribers.topic("modelV2")?.log_mono_time);
-    output.set_radar_state_mono_time(subscribers.topic("radarState")?.log_mono_time);
-    output.set_previous_apply_mono_time(std::mem::take(&mut card.previous_apply_ns));
+    write_receipts(
+        output.reborrow(),
+        io.subscribers(),
+        &mut card.previous_apply_ns,
+    )?;
     output.set_actuators_output(
         card.last_actuators
             .get_root_as_reader::<car_control::actuators::Reader>()?,
@@ -84,4 +84,72 @@ pub(super) fn publish(
 
 pub(super) fn event_time(io: &mut impl StepIo) -> Result<u64, Error> {
     time(io)
+}
+
+// carOutput precedes this cycle's apply. Never repeat an old apply timestamp
+// on a cycle that did not generate a command.
+fn write_receipts(
+    mut output: car_output::Builder<'_>,
+    subscribers: &openpilot_messaging::state::State,
+    previous_apply_ns: &mut u64,
+) -> Result<(), Error> {
+    output.set_car_control_mono_time(subscribers.topic("carControl")?.log_mono_time);
+    output.set_model_mono_time(subscribers.topic("modelV2")?.log_mono_time);
+    output.set_radar_state_mono_time(subscribers.topic("radarState")?.log_mono_time);
+    output.set_previous_apply_mono_time(std::mem::take(previous_apply_ns));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscriber_receipts_can_repeat_but_previous_apply_is_consumed_once() {
+        use openpilot_messaging::state::State;
+        let mut state = State::new(&super::super::SERVICES, Default::default()).unwrap();
+        let messages = [200, 300, 400].map(|stamp| {
+            let mut message = Builder::new_default();
+            let mut event = message.init_root::<event::Builder>();
+            event.set_log_mono_time(stamp);
+            event.set_valid(true);
+            match stamp {
+                200 => {
+                    event.init_car_control();
+                }
+                300 => {
+                    event.init_model_v2();
+                }
+                _ => {
+                    event.init_radar_state();
+                }
+            }
+            capnp::serialize::write_message_to_words(&message)
+        });
+        state.update(0.000_000_5, &messages).unwrap();
+        let mut previous = 150;
+        for expected in [150, 0] {
+            let mut message = Builder::new_default();
+            let event = message.init_root::<event::Builder>();
+            write_receipts(event.init_car_output(), &state, &mut previous).unwrap();
+            let bytes = capnp::serialize::write_message_to_words(&message);
+            let reader = capnp::serialize::read_message(&bytes[..], Default::default()).unwrap();
+            let event::CarOutput(out) =
+                reader.get_root::<event::Reader>().unwrap().which().unwrap()
+            else {
+                unreachable!()
+            };
+            let out = out.unwrap();
+            assert_eq!(
+                [
+                    out.get_car_control_mono_time(),
+                    out.get_model_mono_time(),
+                    out.get_radar_state_mono_time()
+                ],
+                [200, 300, 400]
+            );
+            assert_eq!(out.get_previous_apply_mono_time(), expected);
+            state.update(0.000_000_6, &[]).unwrap();
+        }
+    }
 }

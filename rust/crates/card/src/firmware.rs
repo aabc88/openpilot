@@ -32,3 +32,32 @@ impl Catalog {
         matcher::match_car(self, versions, vin, options)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyundai_requires_identification_evidence() {
+        let mut catalog = Catalog::load().unwrap();
+        catalog.models.retain(|m| m.name == "HYUNDAI_AZERA_7TH_GEN");
+        assert_eq!(catalog.models.len(), 1);
+        let mut dates = Live::new();
+        for ecu in &catalog.models[0].firmware {
+            let day = if ecu.ecu == Ecu::FwdRadar { 0x15 } else { 0x16 };
+            dates
+                .entry(ecu.target())
+                .or_default()
+                .insert(vec![0xf1, 0x8b, 0x20, 0x23, 0x11, day]);
+        }
+        assert!(matcher::exact(&catalog, &dates, Brand::Hyundai)
+            .unwrap()
+            .is_empty());
+        catalog.models[0].firmware.clear();
+        catalog.models[0].fuzzy_allowed = true;
+        assert!(matcher::exact(&catalog, &Live::new(), Brand::Hyundai)
+            .unwrap()
+            .is_empty());
+        assert!(custom::matches(&catalog, &Live::new(), "", Brand::Hyundai).is_empty());
+    }
+}

@@ -106,22 +106,16 @@ pub fn publish(
         let mut cs = event.init_controls_state();
         cs.set_clamp_steer_active(controls.ev4_path.alert && command.lateral);
         cs.set_curvature(controls.curvature as f32);
-        cs.set_longitudinal_plan_mono_time(input.long_time);
-        cs.set_lateral_plan_mono_time(input.model_time);
-        if controls.config.fingerprint == "KIA_EV4" {
-            let mut times = cs.reborrow().init_ev4_inputs();
-            times.set_car_state(input.times.car);
-            times.set_live_parameters(input.times.live);
-            times.set_carrot_man(input.times.nav);
-            times.set_radar_state(input.times.radar);
-            times.set_lateral_plan(input.times.lateral);
-            times.set_selfdrive_state(input.times.selfdrive);
-            times.set_onroad_events(input.times.events);
-            times.set_evaluation((input.now * 1e9).round() as u64);
-            if let Some(t) = controls.ev4_path.last {
-                times.set_clamp((t * 1e9).round() as u64);
-            }
-        }
+        write_input_times(
+            cs.reborrow(),
+            input,
+            controls.config.fingerprint == "KIA_EV4",
+            if command.lateral {
+                controls.ev4_path.last
+            } else {
+                None
+            },
+        );
         cs.set_desired_curvature(controls.desired as f32);
         cs.set_desired_curvature_target(controls.target as f32);
         cs.set_long_control_state(state(controls.longitudinal.state));
@@ -138,6 +132,29 @@ pub fn publish(
         serialize::write_message_to_words(&message),
         serialize::write_message_to_words(&car),
     ])
+}
+fn write_input_times(
+    mut cs: controls_state::Builder<'_>,
+    input: &Inputs,
+    ev4: bool,
+    clamp: Option<f64>,
+) {
+    cs.set_longitudinal_plan_mono_time(input.long_time);
+    cs.set_lateral_plan_mono_time(input.model_time);
+    if ev4 {
+        let mut times = cs.reborrow().init_ev4_inputs();
+        times.set_car_state(input.times.car);
+        times.set_live_parameters(input.times.live);
+        times.set_carrot_man(input.times.nav);
+        times.set_radar_state(input.times.radar);
+        times.set_lateral_plan(input.times.lateral);
+        times.set_selfdrive_state(input.times.selfdrive);
+        times.set_onroad_events(input.times.events);
+        times.set_evaluation((input.now * 1e9).round() as u64);
+        if let Some(t) = clamp {
+            times.set_clamp((t * 1e9).round() as u64);
+        }
+    }
 }
 fn write_monitoring_decel(input: &Inputs, mut state: controls_state::Builder<'_>) {
     state.set_force_decel(
@@ -186,6 +203,62 @@ fn lateral(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ev4_records_selected_publications_and_distinguishes_evaluation_from_clamp() {
+        let input = Inputs {
+            times: crate::inputs::InputTimes {
+                car: 101,
+                live: 102,
+                nav: 103,
+                radar: 104,
+                lateral: 105,
+                selfdrive: 106,
+                events: 107,
+            },
+            model_time: 108,
+            long_time: 109,
+            now: 1.000_000_021,
+            ..Inputs::default()
+        };
+        for (ev4, clamp) in [(false, None), (true, None), (true, Some(1.000_000_044))] {
+            let mut message = Builder::new_default();
+            let mut event = message.init_root::<event::Builder>();
+            event.set_log_mono_time(1_000_000_099);
+            write_input_times(event.init_controls_state(), &input, ev4, clamp);
+            let bytes = serialize::write_message_to_words(&message);
+            let reader = serialize::read_message(bytes.as_slice(), Default::default()).unwrap();
+            let event::ControlsState(state) =
+                reader.get_root::<event::Reader>().unwrap().which().unwrap()
+            else {
+                unreachable!()
+            };
+            let state = state.unwrap();
+            assert_eq!(state.get_lateral_plan_mono_time(), 108);
+            assert_eq!(state.get_longitudinal_plan_mono_time(), 109);
+            assert_eq!(state.has_ev4_inputs(), ev4);
+            if ev4 {
+                let t = state.get_ev4_inputs().unwrap();
+                assert_eq!(
+                    [
+                        t.get_car_state(),
+                        t.get_live_parameters(),
+                        t.get_carrot_man(),
+                        t.get_radar_state(),
+                        t.get_lateral_plan(),
+                        t.get_selfdrive_state(),
+                        t.get_onroad_events()
+                    ],
+                    [101, 102, 103, 104, 105, 106, 107]
+                );
+                assert_eq!(t.get_evaluation(), 1_000_000_021);
+                assert_eq!(
+                    t.get_clamp(),
+                    if clamp.is_some() { 1_000_000_044 } else { 0 }
+                );
+            }
+        }
+    }
+
     #[test]
     fn monitoring_force_decel_packet_respects_published_disable_and_soft_disabling() {
         for disabled in [false, true] {

@@ -391,6 +391,25 @@ fn matches_cap(cap: f32, byte: u8) -> bool {
     (f64::from(cap) + 0.5).floor() == f64::from(byte)
 }
 
+// The next carOutput describes the previous apply cycle. Capture both
+// values at the poll, while the sorted segment lookahead is still present.
+// sendcan may arrive after the segment's working set has been discarded.
+#[derive(Clone, Copy)]
+struct ApplyReceipt {
+    stamp: Option<u64>,
+    authority: f32,
+}
+
+impl ApplyReceipt {
+    fn from_next(output: openpilot_cereal::car_capnp::car_output::Reader<'_>) -> Result<Self> {
+        let stamp = output.get_previous_apply_mono_time();
+        Ok(Self {
+            stamp: (stamp != 0).then_some(stamp),
+            authority: output.get_actuators_output()?.get_torque_output_can(),
+        })
+    }
+}
+
 fn apply_clock(stamp: Option<u64>, state: u64, send: u64) -> Result<u64> {
     match stamp {
         None => Ok(state),
@@ -646,8 +665,7 @@ fn main() -> Result<()> {
         };
         let mut receipts = std::collections::BTreeMap::new();
         let mut previous_output = None;
-        let mut apply_times = std::collections::BTreeMap::new();
-        let mut authorities = std::collections::BTreeMap::new();
+        let mut apply_receipts = std::collections::BTreeMap::new();
         for (stamp, name, buf, _) in &events {
             if *name != "carOutput" {
                 continue;
@@ -662,11 +680,7 @@ fn main() -> Result<()> {
                     if legacy {
                         receipts.insert(before, signature(o.get_actuators_output()?)?);
                     }
-                    authorities.insert(before, o.get_actuators_output()?.get_torque_output_can());
-                    let t = o.get_previous_apply_mono_time();
-                    if t != 0 {
-                        apply_times.insert(before, t);
-                    }
+                    apply_receipts.insert(before, ApplyReceipt::from_next(o)?);
                 }
             }
             previous_output = Some((*stamp, o.get_car_control_mono_time() == 0));
@@ -821,6 +835,7 @@ fn main() -> Result<()> {
                         radar.sample(radar_time, legacy),
                         inferred.map(|stamp| signatures.back().is_some_and(|e| e.0 != stamp)),
                         legacy,
+                        apply_receipts.remove(&ns),
                     ));
                     card_state = None;
                     stats.superseded += controls_since_tick.saturating_sub(1usize);
@@ -1109,7 +1124,7 @@ fn main() -> Result<()> {
                     }
                     stats.recorded_steering += usize::from(frame.is_some());
                     let (
-                        Some((out_ns, Some(m), Some(r), inferred, legacy)),
+                        Some((out_ns, Some(m), Some(r), inferred, legacy, receipt)),
                         Some((cs_ns, cs)),
                         Some((control_ns, original, recomputed)),
                     ) = (snapshot.take(), card_state.take(), latched.take())
@@ -1158,7 +1173,7 @@ fn main() -> Result<()> {
                     let cc = recomputed;
                     let reference = original;
                     let applied = if recorded_control { reference } else { cc };
-                    let apply_time = apply_times.get(&out_ns).copied();
+                    let apply_time = receipt.and_then(|value| value.stamp);
                     stats.apply_stamps += usize::from(apply_time.is_some());
                     stats.missing_apply_receipts += usize::from(apply_time.is_none());
                     stats.last_apply_unstamped = apply_time.is_none();
@@ -1195,7 +1210,7 @@ fn main() -> Result<()> {
                         &vehicle.state.inputs.pt.dbc,
                     )?;
                     stats.frames += output.can.len();
-                    if let Some(authority) = authorities.get(&out_ns) {
+                    if let Some(ApplyReceipt { authority, .. }) = receipt {
                         stats.control_audit.authority.record(
                             stats.applied,
                             f64::from(act.get_torque_output_can() - authority),
@@ -1256,7 +1271,7 @@ fn main() -> Result<()> {
                         stats.angle_diff_same_command += usize::from(raw != r && same_command);
                         stats.torque_diff_same_command += usize::from(torque != t && same_command);
                         if torque != t {
-                            if let Some(&cap) = authorities.get(&out_ns) {
+                            if let Some(ApplyReceipt { authority: cap, .. }) = receipt {
                                 stats.torque_diff_with_authority += 1;
                                 stats.torque_diff_explained_by_caps += usize::from(
                                     matches_cap(cap, t)
@@ -1314,6 +1329,35 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn apply_receipt_survives_a_segment_split_between_poll_and_send() {
+        use capnp::message::Builder;
+        let mut message = Builder::new_default();
+        let mut output = message.init_root::<event::Builder>().init_car_output();
+        output.set_previous_apply_mono_time(105);
+        output.init_actuators_output().set_torque_output_can(157.25);
+        let bytes = serialize::write_message_to_words(&message);
+        let snapshot = {
+            let msg = serialize::read_message(&bytes[..], ReaderOptions::new()).unwrap();
+            let event::CarOutput(o) = msg.get_root::<event::Reader>().unwrap().which().unwrap()
+            else {
+                unreachable!()
+            };
+            let mut lookahead = std::collections::BTreeMap::new();
+            lookahead.insert(100, ApplyReceipt::from_next(o.unwrap()).unwrap());
+            lookahead.remove(&100)
+        };
+        let receipt = snapshot.unwrap();
+        assert_eq!(apply_clock(receipt.stamp, 103, 106).unwrap(), 105);
+        assert_eq!(receipt.authority, 157.25);
+        assert!(apply_clock(receipt.stamp, 106, 107).is_err());
+        let mut missing = Builder::new_default();
+        let output = missing
+            .init_root::<openpilot_cereal::car_capnp::car_output::Builder>()
+            .into_reader();
+        assert!(ApplyReceipt::from_next(output).unwrap().stamp.is_none());
+    }
+
     #[test]
     fn delayed_camera_log_does_not_shift_earliest_observation() {
         let times: Vec<_> = (0..200).map(|i| i * 10_000_000).collect();

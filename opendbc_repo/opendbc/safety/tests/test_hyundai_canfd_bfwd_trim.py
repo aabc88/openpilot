@@ -36,6 +36,7 @@ def req(out):
 class Stream:
   def __init__(self, native):
     self.h = Hooks(native, PARAM)
+    native.cluster_test_controls(True)
     self.now = 1000
     self.n = 0
 
@@ -159,6 +160,7 @@ def test_trim_preserves_the_valid_request_run_between_fault_avoidance_cuts(nativ
 @pytest.mark.parametrize("fault", ["length", "relay"])
 def test_rejected_host_frame_cannot_enter_the_control_queue(native, fault):
   h = Hooks(native, PARAM)
+  native.cluster_test_controls(True)
   bad = lfa(1)[:12] if fault == "length" else lfa(1)
   assert h.tx(LFA, bad, 1000, bus=0, relay=fault == "relay") == 0
   assert h.tx(LFA, lfa(2), 2000, bus=0) == 3
@@ -171,11 +173,14 @@ def test_rejected_host_frame_cannot_enter_the_control_queue(native, fault):
                                               (0x1AA, 2, 16), (0x175, 2, 24)])
 def test_other_control_fifos_keep_every_command(native, address, bus, length):
   h = Hooks(native, PARAM)
+  native.cluster_test_controls(True)
   def push(n):
     data = bytearray(length)
     # SCC raw/val acceleration = 0; request ON in byte 6 must not enable LFA trimming on another ID.
     if address == 0x1A0:
       data[16:19] = bytes((255, 0xF3, 63))
+    if address == 0xCB:
+      data[3] = 0x20  # byte 6 is an angle torque limit, only valid in active mode
     data[6] = 0x10
     data[10:14] = n.to_bytes(4, 'little')
     assert h.tx(address, bytes(data), n * T, bus=bus) == 3
@@ -201,6 +206,7 @@ def test_low_depth_and_mode_reset_restart_deep_confirmation(native):
   _arm_with(s, [(0, True)] * 3)
   # Disabling the safety mode resets the FIFO and its pending trim confirmation.
   s.h.lib.alt2_test_init(PARAM)
+  native.cluster_test_controls(True)
   s.n = 0
   out = backlog(s, 99, depth=3)
   assert marker(out[-1]) == 99
@@ -221,3 +227,30 @@ def test_rejected_host_frame_cannot_overflow_or_reset_a_pending_trim(native, fau
     bad = lfa(900 + n)[:12] if fault == "length" else lfa(900 + n)
     assert s.h.tx(LFA, bad, s.now, bus=0, relay=fault == "relay") == 0
   assert marker(s.stock()) == 101
+
+
+@pytest.mark.parametrize("address", [0x1A0, 0x12A, 0xCB])
+@pytest.mark.parametrize("reuse", [False, True])
+def test_cancel_revokes_pending_and_reused_commands(native, address, reuse):
+  h = Hooks(native, PARAM)
+  data = bytearray({0x1A0: 32, 0x12A: 16, 0xCB: 24}[address])
+  if address == 0x1A0:
+    data[8] = 0x10
+    data[16:19] = bytes((0, 4, 64))  # +0.01 in both acceleration fields
+  elif address == 0x12A:
+    data[:] = lfa(1, 8)
+  else:
+    data[3] = 0x20
+    data[6] = 32
+  stock = bytes(len(data))
+  assert h.tx(address, data, 500) == 0
+  native.cluster_test_controls(True)
+  for i in range(2):
+    assert h.tx(address, data, 1000 + i) == 3
+  if reuse:
+    for i in range(2):
+      assert h.rx(address, stock, 2000 + i)[1][3:] == data[3:]
+  native.cluster_test_controls(False)
+  assert h.rx(address, stock, 3000) == (0, stock)
+  native.cluster_test_controls(True)
+  assert h.rx(address, stock, 4000) == (0, stock)
