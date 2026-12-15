@@ -333,7 +333,14 @@ frames. Camera overlays retain the Python geometry. Missing libraries,
 unsupported inputs or a full output buffer select the Python path for that
 line. The same library packs the tapered path on screen 8. If the stock
 navigation overlay needs to read its edges, it keeps double precision in
-Python. Neither helper changes the driving model or control messages.
+Python.
+
+Screen 8 uses a separate ARM64 effects library for the ground, soft vehicle
+shadows, K8 lamps and reflected light. Python owns the colors, lamp timing
+and the raylib batch state. Rust transforms cached artwork and emits the
+triangles in the original blend order. The renderer falls back to Python
+if the library or its callbacks are unavailable. These helpers only affect
+display output.
 
 To rebuild from the cluster directory with Rust 1.100.1 and rustup
 on a Linux development host, use the following commands.
@@ -349,6 +356,9 @@ rustc --target aarch64-unknown-linux-gnu --edition=2021 --crate-type=cdylib \
 rustc --target aarch64-unknown-linux-gnu --edition=2021 --crate-type=cdylib \
   -C panic=abort -C opt-level=3 -C linker-flavor=ld.lld -C linker="$linker" \
   -C lto=fat -C codegen-units=1 -C strip=symbols road.rs -o libcluster_road_aarch64.so
+rustc --target aarch64-unknown-linux-gnu --edition=2021 --crate-type=cdylib \
+  -C panic=abort -C opt-level=3 -C linker-flavor=ld.lld -C linker="$linker" \
+  -C lto=fat -C codegen-units=1 -C strip=symbols effects.rs -o libcluster_effects_aarch64.so
 ```
 
 For route replay against a saved device route, run:

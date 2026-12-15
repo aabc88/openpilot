@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import pyray as rl
 
+import cluster_effects
 from cluster_scene import Vec3, VehicleBox
 from cluster_utils import batch_vertex_functions
 
@@ -67,6 +69,8 @@ class K8RearLampAnimation:
 
 def _draw_ground_glow(vehicle: VehicleBox, z: float, center: tuple[float, float],
                       radii: tuple[float, float], color: tuple[int, int, int], alpha: int) -> None:
+    if cluster_effects.draw_radial(rl, vehicle, z, center, radii, _GROUND_GLOW_RIM, _GROUND_GLOW_FALLOFF, color, alpha):
+        return
     center_x, center_y = center
     radius_x, radius_y = radii
     vertex, set_color = batch_vertex_functions(rl)
@@ -127,9 +131,47 @@ def draw_k8_ground_lights(vehicle: VehicleBox, levels: tuple[int, int, bool], ro
         rl.rl_enable_depth_mask()
 
 
+def _lamp_quads(levels: tuple[int, int, bool], surround: bool) -> tuple:
+    """Keep the artwork in model coordinates, independent of the drawing backend."""
+    left, right, braking = levels
+    faces = []
+
+    def draw_strip(points: tuple[tuple[float, float, float], ...], width_x: float, width_z: float,
+                   color: tuple[int, int, int, int], depth: float = 0.0) -> None:
+        for (x1, y1, z1), (x2, y2, z2) in zip(points, points[1:]):
+            quad = ((x1 - width_x, y1 + depth, z1 - width_z), (x2 - width_x, y2 + depth, z2 - width_z),
+                    (x2 + width_x, y2 + depth, z2 + width_z), (x1 + width_x, y1 + depth, z1 + width_z))
+            faces.append((quad, color, color))
+
+    if braking:
+        for strip in _BRAKE_STRIPS:
+            draw_strip(strip, 0.0, .026, (255, 23, 38, 55), .001)
+            draw_strip(strip, 0.0, .014, (255, 40, 49, 242))
+            draw_strip(strip, 0.0, .0065, (255, 114, 118, 255), -.001)
+        for tip in _BRAKE_TIPS:
+            draw_strip(tip, .027, 0.0, (255, 26, 39, 100), .001)
+            draw_strip(tip, .016, 0.0, (255, 75, 78, 247), -.001)
+    for step, indicator, repeaters in zip((left, right), _INDICATORS, _REPEATERS, strict=True):
+        if step:
+            bar = indicator[:step + 1]
+            draw_strip(bar, 0.0, .030, (255, 139, 13, 85), .001)
+            draw_strip(bar, 0.0, .016, (255, 162, 22, 255))
+            draw_strip(bar, 0.0, .007, (255, 223, 124, 255), -.001)
+            if surround:
+                for strip in repeaters:
+                    draw_strip(strip, 0.0, .020, (255, 144, 28, 93), .001)
+                    draw_strip(strip, 0.0, .011, (255, 170, 46, 255))
+                    draw_strip(strip, 0.0, .005, (255, 222, 136, 255), -.001)
+    return tuple(faces)
+
+
+@lru_cache(maxsize=4)
+def _reference_lamp_quads(levels, surround):
+    return _lamp_quads(levels, surround)
+
+
 def draw_k8_rear_lamps(renderer: ClusterUiRenderer, vehicle: VehicleBox, levels: tuple[int, int, bool], *,
                       surround: bool = False) -> None:
-    left, right, braking = levels
     yaw = math.atan2(-vehicle.forward_x, vehicle.forward_y)
     cosine, sine = math.cos(yaw), math.sin(yaw)
 
@@ -139,37 +181,18 @@ def draw_k8_rear_lamps(renderer: ClusterUiRenderer, vehicle: VehicleBox, levels:
                     vehicle.center.y + sine * lateral + cosine * forward,
                     0.035 + z * vehicle.height_m)
 
-    def draw_strip(points: tuple[tuple[float, float, float], ...], width_x: float, width_z: float,
-                   color: tuple[int, int, int, int], depth: float = 0.0) -> None:
-        for (x1, y1, z1), (x2, y2, z2) in zip(points, points[1:]):
-            renderer._draw_quad(
-                world(x1 - width_x, y1 + depth, z1 - width_z), world(x2 - width_x, y2 + depth, z2 - width_z),
-                world(x2 + width_x, y2 + depth, z2 + width_z), world(x1 + width_x, y1 + depth, z1 + width_z), color,
-            )
-
     # The mirrored strips have opposite winding. Flush while culling is disabled.
     rl.rl_draw_render_batch_active()
     rl.rl_disable_backface_culling()
     try:
-        if braking:
-            for strip in _BRAKE_STRIPS:
-                draw_strip(strip, 0.0, .026, (255, 23, 38, 55), .001)
-                draw_strip(strip, 0.0, .014, (255, 40, 49, 242))
-                draw_strip(strip, 0.0, .0065, (255, 114, 118, 255), -.001)
-            for tip in _BRAKE_TIPS:
-                draw_strip(tip, .027, 0.0, (255, 26, 39, 100), .001)
-                draw_strip(tip, .016, 0.0, (255, 75, 78, 247), -.001)
-        for step, indicator, repeaters in zip((left, right), _INDICATORS, _REPEATERS, strict=True):
-            if step:
-                bar = indicator[:step + 1]
-                draw_strip(bar, 0.0, .030, (255, 139, 13, 85), .001)
-                draw_strip(bar, 0.0, .016, (255, 162, 22, 255))
-                draw_strip(bar, 0.0, .007, (255, 223, 124, 255), -.001)
-                if surround:
-                    for strip in repeaters:
-                        draw_strip(strip, 0.0, .020, (255, 144, 28, 93), .001)
-                        draw_strip(strip, 0.0, .011, (255, 170, 46, 255))
-                        draw_strip(strip, 0.0, .005, (255, 222, 136, 255), -.001)
+        if surround and cluster_effects.draw_quads(
+            rl, _lamp_quads, (levels, surround),
+            (vehicle.center.x, vehicle.center.y, cosine, sine, -sine, cosine,
+             vehicle.width_m, vehicle.length_m, 0.035, vehicle.height_m),
+        ):
+            return
+        for points, color, _ in _reference_lamp_quads(levels, surround):
+            renderer._draw_quad(*(world(*p) for p in points), color)
     finally:
         rl.rl_draw_render_batch_active()
         rl.rl_enable_backface_culling()

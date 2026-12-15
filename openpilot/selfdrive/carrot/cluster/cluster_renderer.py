@@ -27,6 +27,7 @@ from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 
 from cluster_gles_dmabuf import DirectNv12DmabufError, create_tici_nv12_dmabuf_pool
 from cluster_gles_readback import DirectNv12ReadbackError, create_tici_direct_readback
+import cluster_effects
 from cluster_sedan import draw_sedan_batch
 from cluster_display import (
     CLUSTER_LANGUAGE_KO,
@@ -544,10 +545,21 @@ SURROUND_SHADOW_RING = tuple(
     (math.cos(angle * math.tau / 12), math.sin(angle * math.tau / 12))
     for angle in range(12)
 )
+SURROUND_SHADOW_RIM = SURROUND_SHADOW_RING + SURROUND_SHADOW_RING[:1]
+SURROUND_SHADOW_FALLOFF = ((0., 1.), (1., 0.))
 OTHER_VEHICLE_PAINT_RGB = (128, 136, 146)  # EV6 HUD patch v4: gunmetal grey body (assets/models/others)
 SIDE_VEHICLE_MODEL_SOURCES = ("liveTracks", "cornerRadar")
 SIDE_VEHICLE_MODEL_MIN_CONFIDENCE = 0.80  # below this the original small marker box is kept
 SIDE_VEHICLE_MODEL_SCALE = 0.94
+
+
+@lru_cache(maxsize=4)
+def _ground_quads(near, far):
+    colors = [tuple(round(n + (f - n) * fade) for n, f in zip(near, far, strict=True)) + (255,)
+              for fade in GROUND_FADE]
+    w, z = GROUND_HALF_WIDTH_M, GROUND_Z_M
+    return tuple((((-w, y0, z), (w, y0, z), (w, y1, z), (-w, y1, z)), colors[i], colors[i + 1])
+                 for i, (y0, y1) in enumerate(zip(GROUND_ROWS_M, GROUND_ROWS_M[1:])))
 
 
 def vehicle_material_color(name: str) -> tuple[int, int, int, int]:
@@ -4725,17 +4737,19 @@ class ClusterUiRenderer:
         theme = surround_theme or self._current_theme()
         near = theme.road if surround_theme is not None else GROUND_DARK_RGB if theme.is_dark else GROUND_LIGHT_RGB
         far = tuple(theme.bg[:3])
-        half_w = GROUND_HALF_WIDTH_M
+        if surround_theme is not None and cluster_effects.draw_quads(
+            rl, _ground_quads, (near, far), (0., 0., 1., 0., 0., 1., 1., 1., 0., 1.),
+        ):
+            return
         rl.rl_begin(rl.RL_TRIANGLES)
-        for index in range(len(GROUND_ROWS_M) - 1):
-            y0, y1 = GROUND_ROWS_M[index], GROUND_ROWS_M[index + 1]
-            c0 = [int(round(n + (f - n) * GROUND_FADE[index])) for n, f in zip(near, far, strict=True)]
-            c1 = [int(round(n + (f - n) * GROUND_FADE[index + 1])) for n, f in zip(near, far, strict=True)]
-            for x, y, c in ((-half_w, y0, c0), (half_w, y0, c0), (half_w, y1, c1),
-                            (-half_w, y0, c0), (half_w, y1, c1), (-half_w, y1, c1)):
-                rl.rl_color4ub(c[0], c[1], c[2], 255)
-                rl.rl_vertex3f(x, y, GROUND_Z_M)
-        rl.rl_end()
+        try:
+            for (a, b, c, d), near_color, far_color in _ground_quads(near, far):
+                for point, color in ((a, near_color), (b, near_color), (c, far_color),
+                                     (a, near_color), (c, far_color), (d, far_color)):
+                    rl.rl_color4ub(*color)
+                    rl.rl_vertex3f(*point)
+        finally:
+            rl.rl_end()
 
     def _world_view_shift_x(self, state: ClusterUiState) -> float:
         screen_mode = self._effective_screen_mode(state)
@@ -5239,10 +5253,13 @@ class ClusterUiRenderer:
             )
 
         if soft:
+            opacity = min(110, alpha * 2)
+            if cluster_effects.draw_radial(rl, vehicle, 0.018, (0., 0.), (half_width * 1.45, half_length * 1.18),
+                                           SURROUND_SHADOW_RIM, SURROUND_SHADOW_FALLOFF, (0, 0, 0), opacity):
+                return
             rim = tuple(corner(x * half_width * 1.45, y * half_length * 1.18, 0.018)
                         for x, y in SURROUND_SHADOW_RING)
             vertex, set_color = batch_vertex_functions(rl)
-            opacity = min(110, alpha * 2)
             rl.rl_begin(rl.RL_TRIANGLES)
             try:
                 for index, point in enumerate(rim):
