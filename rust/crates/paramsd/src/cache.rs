@@ -177,7 +177,10 @@ fn cached(
     if last.fingerprint != car.fingerprint {
         return Err(Error::Contract("Car model mismatch"));
     }
-    let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs());
+    // A finite value and infinity otherwise pass the relative check (inf <= inf).
+    let close = |a: f64, b: f64| {
+        a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
+    };
     let stored_ratio = f64::from(value.get_center_to_front_ratio());
     let previous_ratio = if stored_ratio != 0. {
         stored_ratio
@@ -258,14 +261,86 @@ mod tests {
     use super::*;
     use openpilot_cereal::car_capnp::car_params;
 
-    #[test]
-    fn reject_non_finite_and_wrong_sized_seeds() -> Result<(), Error> {
+    fn car_bytes(wheelbase: f32) -> Vec<u8> {
         let mut cp = capnp::message::Builder::new_default();
         let mut car = cp.init_root::<car_params::Builder<'_>>();
         car.set_steer_ratio(15.);
-        car.set_wheelbase(3.);
+        car.set_wheelbase(wheelbase);
         car.set_center_to_front(1.5);
-        let previous = serialize::write_message_to_words(&cp);
+        serialize::write_message_to_words(&cp)
+    }
+
+    fn learned_bytes(front_ratio: f32) -> Vec<u8> {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut p = msg.init_root::<event::Builder<'_>>().init_live_parameters();
+        p.set_center_to_front_ratio(front_ratio);
+        p.set_steer_ratio(16.);
+        p.set_stiffness_factor(1.25);
+        p.set_angle_offset_average_deg(-0.5);
+        serialize::write_message_to_words(&msg)
+    }
+
+    #[derive(Default)]
+    struct MemoryStore(HashMap<&'static str, Vec<u8>>);
+
+    impl Store for MemoryStore {
+        fn get(&mut self, key: &'static str) -> Option<Vec<u8>> {
+            self.0.get(key).cloned()
+        }
+        fn put(&mut self, key: &'static str, bytes: Vec<u8>) {
+            self.0.insert(key, bytes);
+        }
+        fn remove(&mut self, key: &'static str) {
+            self.0.remove(key);
+        }
+    }
+
+    #[test]
+    fn corrupt_geometry_discards_only_the_learned_cache() -> Result<(), Error> {
+        let car = crate::wire::car(&car_bytes(3.))?;
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for (wheelbase, front, expected) in
+                [(bad, 0.5, 0.5), (3., bad, 0.5), (3., 0.5, f64::from(bad))]
+            {
+                let mut store = MemoryStore::default();
+                let previous = car_bytes(wheelbase);
+                store.put("CarParamsPrevRoute", previous.clone());
+                store.put("LiveParametersV2", learned_bytes(front));
+                let init = retrieve(&mut store, &car, true, false, expected, &mut Vec::new());
+                assert_eq!(init.ratio, car.ratio);
+                assert_eq!(init.stiffness, 1.);
+                assert_eq!(init.offset_degrees, 0.);
+                assert_eq!(store.get("LiveParametersV2"), None);
+                assert_eq!(store.get("CarParamsPrevRoute"), Some(previous));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matching_geometry_preserves_values_across_restarts() -> Result<(), Error> {
+        let previous = car_bytes(3.);
+        let car = crate::wire::car(&previous)?;
+        // Legacy records omit the ratio and use the previous car geometry.
+        for front in [0., 0.5, 0.5000004] {
+            let mut store = MemoryStore::default();
+            let bytes = learned_bytes(front);
+            store.put("CarParamsPrevRoute", previous.clone());
+            store.put("LiveParametersV2", bytes.clone());
+            for replay in [false, true] {
+                let init = retrieve(&mut store, &car, replay, false, 0.5, &mut Vec::new());
+                assert_eq!(init.ratio, 16.);
+                assert_eq!(init.stiffness, if replay { 1.25 } else { 1. });
+                assert_eq!(init.offset_degrees, -0.5);
+            }
+            assert_eq!(store.get("LiveParametersV2"), Some(bytes));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_non_finite_and_wrong_sized_seeds() -> Result<(), Error> {
+        let previous = car_bytes(3.);
         let car = crate::wire::car(&previous)?;
         for (angle, n, valid) in [(0., 9, true), (f32::NAN, 9, false), (0., 10, false)] {
             let mut msg = capnp::message::Builder::new_default();
