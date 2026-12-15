@@ -1711,13 +1711,20 @@ def surround_path_strips(
     if len(points) < 2 or points[-1].y <= points[0].y:
         return ()
     color = theme.path_body if state.lfa_active else (148, 150, 153, 120)
-    strip = strip_from_centerline(points, 1.35, color)
+    width_m, taper_factor = 1.35, 0.78
+    # The route accent reads the center back from the edges. Keep its double
+    # precision, including near the thresholds used to stop at a boundary.
+    if not cluster_camera_view_is_road_camera(state.camera_view_mode) and not state.stock_route_can_follow_path:
+        data = cluster_road.tapered_path(points, width_m, taper_factor)
+        if data is not None:
+            return (MeshStrip(PackedSide(data, 0), PackedSide(data, 12), color),)
+    strip = strip_from_centerline(points, width_m, color)
     span = points[-1].y - points[0].y
 
     def taper(edge: tuple[Vec3, ...]) -> tuple[Vec3, ...]:
         result = []
         for point, center in zip(edge, points, strict=True):
-            width = 1.0 - 0.78 * (center.y - points[0].y) / span
+            width = 1.0 - taper_factor * (center.y - points[0].y) / span
             result.append(Vec3(center.x + (point.x - center.x) * width,
                                center.y + (point.y - center.y) * width, point.z))
         return tuple(result)
@@ -3945,6 +3952,7 @@ def data_geometry_mode_for_state(state: ClusterUiState) -> bool:
 
 SCENE_STATE_FIELDS = (
     "lfa_active",
+    "stock_route_can_follow_path",
     "gear_text",
     "car_fingerprint",
     "speed_kph",

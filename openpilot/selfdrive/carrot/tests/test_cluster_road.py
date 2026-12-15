@@ -1,7 +1,9 @@
 import struct
 import sys
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +13,7 @@ sys.path.insert(0, str(CLUSTER_DIR))
 import cluster_road as road
 import cluster_scene as scene
 from cluster_models import ModelPathPoint
+from cluster_stock_guidance import StockTurn
 
 
 POINTS = tuple(ModelPathPoint(float(i), 1.2 + i * i * 0.004) for i in range(0, 80, 2))
@@ -22,6 +25,7 @@ def test_device_library_is_bundled():
   assert data[:6] == b"\x7fELF\x02\x01"
   assert int.from_bytes(data[18:20], "little") == 183
   assert b"cluster_road_v1\0" in data
+  assert b"cluster_path_v1\0" in data
   assert b"rust_eh_personality" not in data
 
 
@@ -57,7 +61,7 @@ def test_layer_stride_and_lifetime(monkeypatch):
       output[offset:offset + 12] = [base + 20 * i + j for j in range(12)]
     return 2
 
-  monkeypatch.setattr(road, "_binding", lambda: build)
+  monkeypatch.setattr(road, "_binding", lambda: SimpleNamespace(cluster_road_v1=build))
   args = (POINTS, scene.model_line_geometry_specs(SPECS), -10., 60., 1., 2., -1., 3., 4., True)
   saved = road.model_strips(*args)
   fresh = road.model_strips(*args)
@@ -72,7 +76,7 @@ def test_invalid_sizes_and_native_overflow(monkeypatch):
     calls.append(1)
     return -2
 
-  monkeypatch.setattr(road, "_binding", lambda: full)
+  monkeypatch.setattr(road, "_binding", lambda: SimpleNamespace(cluster_road_v1=full))
   params = (-5., 80., 1., 2., -1., 3., 4., False)
   specs = scene.model_line_geometry_specs(SPECS)
   for pts, layers in (((), specs), (POINTS * 7, specs), (POINTS, specs * 5), (POINTS, ())):
@@ -124,10 +128,62 @@ def test_native_rejection_retries_in_python_and_keeps_camera_cache_separate(monk
     calls.append(1)
     return -2
 
-  monkeypatch.setattr(road, "_binding", lambda: fail)
+  monkeypatch.setattr(road, "_binding", lambda: SimpleNamespace(cluster_road_v1=fail))
   args = (POINTS, -10., 60., SPECS, "dashed", True)
   expected = scene.cached_model_line_strip_groups(*args)
   assert calls == []
   assert scene.cached_model_line_strip_groups(*args, packed=True) == expected
   assert scene.cached_model_line_strip_groups(*args, packed=True) == expected
   assert calls == [1]
+
+
+def test_path_matches_python_at_draw_precision(monkeypatch):
+  from cluster_live import standby_state
+  state = replace(standby_state(), model_path=POINTS, camera_view_mode=0, stock_turn=None)
+  args = (state, 3.6, (), scene.LIGHT_CLUSTER_THEME)
+  native = scene.surround_path_strips(*args)
+  if hasattr(road._binding(), "cluster_path_v1"):
+    assert native[0].packed_vertices is not None
+  # An older library might have lane support only.
+  monkeypatch.setattr(road, "_binding", lambda: SimpleNamespace(cluster_road_v1=None))
+  expected = scene.surround_path_strips(*args)
+  assert expected[0].packed_vertices is None
+  assert vertices((native,)) == vertices((expected,))
+
+
+def test_path_does_not_accept_incomplete_or_varying_height_output(monkeypatch):
+  calls = []
+
+  def partial(points, count, output, capacity, width, taper, height):
+    calls.append(count)
+    return count - 1
+
+  monkeypatch.setattr(road, "_binding", lambda: SimpleNamespace(cluster_path_v1=partial))
+  pts = (scene.Vec3(0., 0.), scene.Vec3(0., 5.))
+  assert road.tapered_path(pts, 1.35, 0.78) is None
+  assert road.tapered_path(pts + (scene.Vec3(0., 7., 1.),), 1.35, 0.78) is None
+  assert calls == [2]
+
+
+def test_route_overlay_precision_survives_scene_reuse(monkeypatch):
+  from cluster_config import CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA
+  from cluster_live import standby_state
+  from cluster_renderer import ClusterUiRenderer
+
+  monkeypatch.setattr(road, "tapered_path", lambda pts, *args: bytes(len(pts) * road.PAIR_BYTES))
+  renderer = ClusterUiRenderer(screen_mode=8)
+  state = replace(standby_state(), model_path=POINTS, lanes=(), lane_change_phase="idle", camera_view_mode=0,
+                  stock_turn=None, external_nav_active=False, car_fingerprint="")
+
+  def path(st):
+    return renderer._scene_for_state(st, False, scene.LIGHT_CLUSTER_THEME, surround=True).planned_path[0]
+
+  far = replace(state, stock_turn=StockTurn(2, 45.1, path_fresh=True))
+  near = replace(state, stock_turn=StockTurn(2, 45., path_fresh=True))
+  assert scene.cluster_scene_state_key(far) == scene.cluster_scene_state_key(state)
+  assert scene.cluster_scene_state_key(far) != scene.cluster_scene_state_key(near)
+  assert scene.cluster_scene_state_key(near) == scene.cluster_scene_state_key(replace(near, stock_turn=StockTurn(2, 12., path_fresh=True)))
+  assert path(far).packed_vertices is not None
+  assert path(near).packed_vertices is None
+  assert path(state).packed_vertices is not None
+  assert path(replace(state, camera_view_mode=CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA)).packed_vertices is None

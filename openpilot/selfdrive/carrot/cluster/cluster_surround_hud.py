@@ -203,8 +203,7 @@ def _draw_stock_arrow(renderer: ClusterUiRenderer, turn: StockTurn, cx: float, c
 def stock_route_markings(state: ClusterUiState, path: tuple[MeshStrip, ...], dark: bool) -> tuple[MeshStrip, ...]:
     """Accent a matching bend on the displayed model ribbon. Never infer a destination lane."""
     turn = state.stock_turn
-    if (turn is None or turn.fork is not None or state.external_nav_active or not turn.path_fresh or turn.info not in (1, 2, 3, 4)
-            or not 0 < turn.distance_m <= 45 or state.lane_change_phase != "idle" or not path):
+    if not path or turn is None or not state.stock_route_can_follow_path:
         return ()
     side = -1 if turn.info in (1, 3) else 1
     if (state.left_signal and side > 0) or (state.right_signal and side < 0):

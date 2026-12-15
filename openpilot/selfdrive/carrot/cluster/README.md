@@ -331,7 +331,9 @@ edges in the 3D driving view. Calculations use doubles up to the final pair
 of raylib Vector3 vertices. The renderer reuses the packed buffer across
 frames. Camera overlays retain the Python geometry. Missing libraries,
 unsupported inputs or a full output buffer select the Python path for that
-line. Neither helper changes the driving model or control messages.
+line. The same library packs the tapered path on screen 8. If the stock
+navigation overlay needs to read its edges, it keeps double precision in
+Python. Neither helper changes the driving model or control messages.
 
 To rebuild from the cluster directory with Rust 1.100.1 and rustup
 on a Linux development host, use the following commands.

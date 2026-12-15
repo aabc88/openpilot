@@ -4935,7 +4935,11 @@ class ClusterUiRenderer:
         x_offset_m = strip.x_offset_m
 
         if hasattr(rl, "draw_triangle_strip_3d"):
-            if transient:
+            packed = strip.packed_vertices if transient else None
+            if packed is not None and rl.ffi.sizeof("struct Vector3") == 12:
+                point_count = count * 2
+                points = rl.ffi.from_buffer("struct Vector3[]", packed)
+            elif transient:
                 # The path is rebuilt from the latest measurements. Raylib consumes
                 # these vertices during this call, so keep just one staging buffer.
                 point_count = count * 2

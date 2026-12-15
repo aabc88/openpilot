@@ -218,3 +218,45 @@ pub unsafe extern "C" fn cluster_road_v1(
         Err(()) => -2,
     }
 }
+
+/// Build the tapered surround path from the visible centerline. The caller
+/// already clipped it at the lead vehicle and the display horizon.
+///
+/// # Safety
+/// The aligned input and output arrays must be disjoint, with room for
+/// count points and capacity pairs respectively. Neither pointer is retained.
+#[no_mangle]
+pub unsafe extern "C" fn cluster_path_v1(
+    center: *const Point, count: usize, output: *mut Pair, capacity: usize,
+    width: f64, taper: f64, height: f64,
+) -> i32 {
+    if center.is_null() || output.is_null() || !(2..=256).contains(&count) || count > capacity
+        || !(0. < width && width <= 100.) || !(0.0..=1.0).contains(&taper) || !height.is_finite() {
+        return -1;
+    }
+    let points = unsafe { slice::from_raw_parts(center, count) };
+    let start = points[0][1];
+    let span = points[count - 1][1] - start;
+    if span <= EPS || height.abs() > 10000.
+        || !points.iter().all(|p| p[0].abs() <= 10000. && p[1].abs() <= 10000.) {
+        return -1;
+    }
+    let out = unsafe { slice::from_raw_parts_mut(output, count) };
+    let half = width * 0.5;
+    for (i, &[x, y]) in points.iter().enumerate() {
+        let a = points[i.saturating_sub(1)];
+        let b = points[(i + 1).min(count - 1)];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let norm = length(dx, dy);
+        let (rx, ry) = if norm <= EPS { (1., -0.) } else { (dy / norm, -dx / norm) };
+        let scale = 1. - taper * (y - start) / span;
+        let edge = |signed_half: f64| {
+            let px = x + rx * signed_half;
+            let py = y + ry * signed_half;
+            [(x + (px - x) * scale) as f32, (y + (py - y) * scale) as f32, height as f32]
+        };
+        out[i] = [edge(-half), edge(half)];
+    }
+    count as i32
+}

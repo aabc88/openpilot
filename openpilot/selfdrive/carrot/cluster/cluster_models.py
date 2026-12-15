@@ -537,6 +537,14 @@ class ClusterUiState:
     stock_turn: StockTurn | None = None
     stock_lanes: StockLanes | None = None
 
+    @property
+    def stock_route_can_follow_path(self) -> bool:
+        """Only a change in overlay eligibility needs a different path representation."""
+        turn = self.stock_turn
+        return (turn is not None and turn.fork is None and not self.external_nav_active
+                and turn.path_fresh and turn.info in (1, 2, 3, 4)
+                and 0 < turn.distance_m <= 45 and self.lane_change_phase == "idle")
+
 
 @dataclass(frozen=True, slots=True)
 class SceneCamera:

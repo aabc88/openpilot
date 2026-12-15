@@ -16,13 +16,20 @@ _STRIDE = _MAX_PAIRS * PAIR_BYTES
 
 
 def _bind(path):
-    build = ct.CDLL(str(path)).cluster_road_v1
+    library = ct.CDLL(str(path))
+    build = library.cluster_road_v1
     build.argtypes = [
         ct.POINTER(ct.c_double), ct.c_size_t, ct.POINTER(ct.c_double), ct.c_size_t,
         ct.POINTER(ct.c_float), ct.c_size_t, *([ct.c_double] * 7), ct.c_uint32,
     ]
     build.restype = ct.c_int
-    return build
+    if hasattr(library, "cluster_path_v1"):
+        library.cluster_path_v1.argtypes = [
+            ct.POINTER(ct.c_double), ct.c_size_t, ct.POINTER(ct.c_float), ct.c_size_t,
+            ct.c_double, ct.c_double, ct.c_double,
+        ]
+        library.cluster_path_v1.restype = ct.c_int
+    return library
 
 
 @lru_cache(maxsize=1)
@@ -51,7 +58,7 @@ def _scratch():
 
 def model_strips(model, specs, start, end, scale, ego, rear, dash, gap, extend):
     """Return immutable interleaved vertex bytes per layer, or None for reference geometry."""
-    build = _binding()
+    build = getattr(_binding(), "cluster_road_v1", None)
     if build is None or not 2 <= len(model) <= _MAX_POINTS or not 1 <= len(specs) <= _MAX_LAYERS:
         return None
     scratch = _scratch()
@@ -69,3 +76,22 @@ def model_strips(model, specs, start, end, scale, ego, rear, dash, gap, extend):
     # Copy only the used prefix. Cached scenes must outlive the next scratch write.
     raw = scratch.raw
     return tuple(bytes(raw[i * _STRIDE:i * _STRIDE + pairs * PAIR_BYTES]) for i in range(len(specs)))
+
+
+def tapered_path(center, width, taper):
+    """Pack one flat path for direct 3D drawing. Keep the reference for varying height."""
+    build = getattr(_binding(), "cluster_path_v1", None)
+    if build is None or not 2 <= len(center) <= _MAX_POINTS:
+        return None
+    scratch = _scratch()
+    points = scratch.points
+    height = center[0].z
+    for i, point in enumerate(center):
+        if point.z != height:
+            return None
+        points[2 * i] = point.x
+        points[2 * i + 1] = point.y
+    count = build(points, len(center), scratch.output, _MAX_PAIRS, width, taper, height)
+    if count != len(center):
+        return None
+    return bytes(scratch.raw[:count * PAIR_BYTES])
