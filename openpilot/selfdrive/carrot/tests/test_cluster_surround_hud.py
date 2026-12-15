@@ -107,6 +107,32 @@ def readouts(monkeypatch):
   return render
 
 
+@pytest.mark.parametrize("theme", [DARK_CLUSTER_THEME, LIGHT_CLUSTER_THEME])
+def test_background_stays_centered_with_or_without_guidance(monkeypatch, readouts, theme):
+  monkeypatch.setattr(hud, "_draw_stock_turn", MagicMock())
+  monkeypatch.setattr(hud, "_draw_stock_lanes", MagicMock())
+  hud.rl.Color.side_effect = lambda *rgba: rgba
+  gradient = hud.rl.draw_rectangle_gradient_h
+  state = replace(standby_state(), gear_text="D", external_nav_active=False)
+  original = None
+  for turn in (None, StockTurn(1, 42.)):
+    for lanes in (None, StockLanes(3, 2)):
+      gradient.reset_mock()
+      readouts(replace(state, stock_turn=turn, stock_lanes=lanes), theme)
+      bands = sorted(call.args for call in gradient.call_args_list)
+      if original is None:
+        original = bands
+      else:
+        assert bands == original
+      assert len(bands) == 4
+      assert bands[0][0] == 0
+      assert bands[0][2] == bands[1][0]
+      assert bands[1][0] + bands[1][2] == 610
+      assert bands[0][4][3] > bands[1][4][3] > bands[1][5][3] == 0
+      for x, y, w, h, start, end in bands[:2]:
+        assert (hud.DESIGN_WIDTH - x - w, y, w, h, end, start) in bands[2:]
+
+
 @pytest.mark.parametrize("activity", (None, (True, False), (False, True), (True, True), (False, False)))
 def test_cruise_setting_does_not_imply_activity(readouts, activity):
   state = replace(standby_state(), cruise_kph=95, cruise_display_state="engaged", lfa_active=True,

@@ -94,18 +94,17 @@ def _draw_turn_edge(right: bool, level: float, dark: bool) -> None:
                                       colors[round(br * level)], colors[round(tr * level)])
 
 
-def _draw_side_shading(dark: bool, guidance: bool) -> None:
-    # Fade only behind the readouts. Keep the road, lamps and center warnings clear.
+def _draw_side_shading(dark: bool) -> None:
+    # Mirror the same fade around the car even when the left guidance changes.
     rgb = (12, 20, 30) if dark else (244, 248, 251)
     edge = rl.Color(*rgb, 220)
     inner = rl.Color(*rgb, 160)
     clear = rl.Color(*rgb, 0)
-    fade = 535 if guidance else 310
-    for x, width, start, end in (
-        (0, fade, edge, inner), (fade, 204 if guidance else 300, inner, clear),
-        (DESIGN_WIDTH - 610, 300, clear, inner), (DESIGN_WIDTH - 310, 310, inner, edge),
-    ):
+    # Keep contrast under the guidance labels without a separate left overlay.
+    shoulder, reach = 455, 610
+    for x, width, start, end in ((0, shoulder, edge, inner), (shoulder, reach - shoulder, inner, clear)):
         rl.draw_rectangle_gradient_h(x, 0, width, DESIGN_HEIGHT, start, end)
+        rl.draw_rectangle_gradient_h(DESIGN_WIDTH - x - width, 0, width, DESIGN_HEIGHT, end, start)
 
 
 def _assist_icon(x: float, y: float, steering: bool, color: tuple[int, int, int]) -> None:
@@ -416,7 +415,7 @@ def draw_surround_hud(
     measure = renderer._measure_text
     show_turn = state.stock_turn is not None and not state.external_nav_active
     lanes = state.stock_lanes if not state.external_nav_active and state.gear_text not in ("P", "R", "N") else None
-    _draw_side_shading(dark, show_turn or lanes is not None)
+    _draw_side_shading(dark)
     # Draw behind the readouts so the text, limits and blind-spot warnings stay clear.
     if renderer._surround_cue_frame_time is not None:
         if state.rear_lamps is not None and ego_model_name(state.car_fingerprint) == "k8":
