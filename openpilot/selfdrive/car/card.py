@@ -22,7 +22,8 @@ from opendbc.car.car_helpers import get_car
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.hyundai.ev4_lead_restart import restart_plan
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
-from openpilot.selfdrive.car.alternative_experience import get_alternative_experience
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
+from openpilot.selfdrive.car.alternative_experience import ev4_brake_resume_enabled, get_alternative_experience
 from openpilot.selfdrive.car.card_diagnostics import invalid_can_messages, should_log_card_diagnostics
 from openpilot.selfdrive.car.cruise import VCruiseSsikssik
 from openpilot.selfdrive.car.car_specific import MockCarState
@@ -145,6 +146,8 @@ class Car:
       safety_config = structs.CarParams.SafetyConfig()
       safety_config.safetyModel = structs.CarParams.SafetyModel.noOutput
       self.CP.safetyConfigs = [safety_config]
+    elif self.CP.carFingerprint == "KIA_EV4" and ev4_brake_resume_enabled(self.CP, self.params.get("AutoCruiseControl")):
+      self.CP.alternativeExperience |= ALTERNATIVE_EXPERIENCE.EV4_BRAKE_RESUME
     self.tesla_signals = TeslaTurnSignals.from_car_params(self.CP, enabled=self.params.get_bool("TeslaAutoTurnSignals"))
     if self.CP.brand == "tesla":
       self.tesla_signals.lane_assistance = TeslaLaneSignals(

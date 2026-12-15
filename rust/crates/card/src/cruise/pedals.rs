@@ -2,6 +2,10 @@ use super::{CruiseCarrot, Number};
 use crate::core::Error;
 use openpilot_cereal::car_capnp::car_state;
 
+// Positive like an ordinary request, but identifies the two brake-release
+// paths to selfdrived. This value does not grant longitudinal authority.
+const EV4_BRAKE_RESUME: i16 = 2;
+
 #[derive(Clone, Copy)]
 pub(super) enum CancelTimer {
     Bypass,
@@ -150,6 +154,11 @@ impl CruiseCarrot {
     ) -> Result<Number, Error> {
         let ego = Number::int(self.s.v_ego_kph_set);
         let v = f64::from(cs.get_v_ego());
+        let brake_request = if self.ev4_lateral_lock.is_some() {
+            EV4_BRAKE_RESUME
+        } else {
+            1
+        };
         if !enabled {
             self.s._paddle_resume_kph = 0.;
         }
@@ -157,7 +166,7 @@ impl CruiseCarrot {
             if self.s._brake_pressed_count == -1 && self.s._soft_hold_active > 0 {
                 self.s._soft_hold_active = 2;
                 self.control(
-                    1,
+                    brake_request,
                     CancelTimer::Bypass,
                     "Cruise on (soft hold)",
                     self.s.soft_hold_on_cancel,
@@ -246,7 +255,7 @@ impl CruiseCarrot {
                 if ego.value > self.s.auto_gas_tok_speed {
                     speed = ego;
                     self.control(
-                        1,
+                        brake_request,
                         if self.s.a_target > 0. {
                             CancelTimer::Bypass
                         } else {
@@ -498,7 +507,9 @@ impl CruiseCarrot {
 pub(super) mod tests {
     use super::super::{
         assistant_speed::AssistantSpeed, number::Number, state::CruiseState, CruiseCarrot,
+        Ev4LateralLock,
     };
+    use openpilot_cereal::car_capnp::car_state;
     use openpilot_desire::command::CommandReader;
 
     pub(in crate::cruise) fn cruise() -> CruiseCarrot {
@@ -519,6 +530,70 @@ pub(super) mod tests {
             writes: Vec::new(),
             prints: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_ev4_speed_and_soft_hold_tag_brake_release() {
+        for ev4 in [true, false] {
+            for stopped in [false, true] {
+                let mut c = cruise();
+                c.ev4_lateral_lock = ev4.then(Ev4LateralLock::default);
+                c.s.auto_cruise_control = 1.;
+                c.s._cruise_available = true;
+                c.s.v_ego_kph_set = if stopped { 0. } else { 41. };
+                let mut message = capnp::message::Builder::new_default();
+                let mut cs = message.init_root::<car_state::Builder<'_>>();
+                cs.reborrow().init_cruise_state().set_available(true);
+                cs.set_gear_shifter(car_state::GearShifter::Drive);
+                cs.set_v_ego(if stopped { 0. } else { 11.4 });
+                cs.set_brake_pressed(true);
+                for _ in 0..61 {
+                    c.prepare_brake_gas(cs.reborrow_as_reader()).unwrap();
+                }
+                cs.set_brake_pressed(false);
+                c.prepare_brake_gas(cs.reborrow_as_reader()).unwrap();
+                let speed = c
+                    .update_cruise_state(cs.reborrow_as_reader(), false, Number::int(70.))
+                    .unwrap();
+                c.project(cs.reborrow()).unwrap();
+                let output = cs.reborrow_as_reader();
+                assert_eq!(output.get_activate_cruise(), if ev4 { 2 } else { 1 });
+                assert_eq!(output.get_soft_hold_active(), if stopped { 2 } else { 0 });
+                assert_eq!(speed.value, if stopped { 70. } else { 41. });
+                c.s._activate_cruise = 0;
+                c.prepare_brake_gas(output).unwrap();
+                c.update_cruise_state(output, false, speed).unwrap();
+                assert_eq!(c.s._activate_cruise, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ev4_brake_resume_keeps_interlocks_and_other_request_sources() {
+        let mut message = capnp::message::Builder::new_default();
+        let cs = message.init_root::<car_state::Builder<'_>>();
+        let run = |setup: fn(&mut CruiseState)| {
+            let mut c = cruise();
+            c.ev4_lateral_lock = Some(Ev4LateralLock::default());
+            c.s.auto_cruise_control = 1.;
+            c.s._cruise_available = true;
+            c.s.v_ego_kph_set = 41.;
+            c.s._brake_pressed_count = -1;
+            c.s._gas_pressed_count = -2;
+            setup(&mut c.s);
+            c.update_cruise_state(cs.reborrow_as_reader(), false, Number::int(70.))
+                .unwrap();
+            c.s._activate_cruise
+        };
+        assert_eq!(run(|s| s.auto_cruise_control = 0.), 0);
+        assert_eq!(run(|s| s.auto_cruise_control_cancel_timer = 1), 0);
+        assert_eq!(run(|s| s._cruise_cancel_state = true), 0);
+        assert_eq!(run(|s| s._cancel_timer = 1), 0);
+        assert_eq!(run(|s| s._steering_interlock_active = true), 0);
+        assert_eq!(run(|s| s._hold_interlock_active = true), 0);
+        assert_eq!(run(|s| s._cruise_available = false), 0);
+        assert_eq!(run(|s| s._gas_pressed_count = -1), 1);
+        assert_eq!(run(|s| s._gas_tok = true), 1);
     }
 
     #[test]

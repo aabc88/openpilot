@@ -133,3 +133,55 @@ def test_invalid_can_breaks_button_cycle_and_discards_old_grant():
 def test_latched_rate_flag_is_distinct_from_a_live_bus_fault(changes, allowed):
   cs = car.CarState(gearShifter='drive', buttonEnable=True, buttonEvents=[{'type': 'accelCruise'}])
   assert filter_request(press(gate()), cs, Status(controlsAllowed=False, **changes)) == allowed
+
+
+def resume_frame(policy, t, *, grant=False, enabled=False, request=False, stamp=None, healthy=True, **changes):
+  status = Status(timestamp=t if stamp is None else stamp, controlsAllowed=grant, valid=healthy,
+                  alternativeExperience=policy.experience)
+  cs = car.CarState(**({'gearShifter': 'drive', 'cruiseState': {'available': True}, 'canValid': True, 'vEgo': 10.} | changes))
+  events = [log.OnroadEvent(name='buttonEnable')] if request else []
+  return bool(policy.filter_events(events, cs, status, t, t, enabled))
+
+
+def braking(*, experience=33, active=True, grant=True, **interruption):
+  policy = gate(experience=experience)
+  resume_frame(policy, 1., enabled=active, grant=grant)
+  resume_frame(policy, 1.01, enabled=True, grant=True, brakePressed=True)
+  resume_frame(policy, 1.11, brakePressed=True, **interruption)
+  return policy
+
+
+@pytest.mark.parametrize('stationary', [True, False])
+def test_only_the_original_release_event_can_resume(stationary):
+  policy = braking()
+  state = {'vEgo': 0., 'standstill': True, 'softHoldActive': 2} if stationary else {}
+  assert resume_frame(policy, 1.21, activateCruise=2, request=True, **state)
+  assert not resume_frame(policy, 1.22, activateCruise=2, request=True, grant=True, **state)
+  # A residual grant must not enable unrelated gas/remote requests, even after a host restart.
+  for g in [policy, gate(experience=33)]:
+    assert not resume_frame(g, 1.24, activateCruise=1, grant=True, request=True)
+    resume_frame(g, 1.26, buttonEvents=[{'type': 'accelCruise', 'pressed': True}])
+    assert resume_frame(g, 1.30, buttonEnable=True, buttonEvents=[{'type': 'accelCruise'}], request=True)
+    assert resume_frame(g, 1.35, activateCruise=1, grant=True, request=True)
+
+
+@pytest.mark.parametrize('interruption', [
+  {'experience': 1}, {'active': False}, {'grant': False}, {'gearShifter': 'reverse'}, {'gasPressed': True},
+  {'brakeHoldActive': True}, {'parkingBrake': True}, {'espActive': True}, {'activateCruise': -1},
+  {'activateCruise': 1}, {'doorOpen': True}, {'seatbeltUnlatched': True}, {'regenBraking': True},
+  {'cruiseCancelState': True}, {'buttonEvents': [{'type': 'cancel'}]}, {'buttonEvents': [{'type': 'accelCruise'}]},
+  {'stockAeb': True}, {'healthy': False}, {'canValid': False}, {'canTimeout': True}, {'vEgo': float('nan')},
+])
+def test_brake_history_is_discarded_on_interruption(interruption):
+  assert not resume_frame(braking(**interruption), 1.21, request=True, activateCruise=2)
+
+
+@pytest.mark.parametrize('overrides', [
+  {'enabled': True}, {'grant': True}, {'stamp': 1.01}, {'healthy': False}, {'vEgo': 0.2},
+  {'standstill': True, 'vEgo': 0.}, {'softHoldActive': 2}, {'buttonEnable': True}, {'gasPressed': True},
+  {'activateCruise': 1}, {'brakePressed': True}, {'request': False}, {'t': 1.19}, {'t': 1.23},
+])
+def test_brake_release_never_retries_an_unconfirmed_event(overrides):
+  policy = braking()
+  assert not resume_frame(policy, **({'t': 1.21, 'request': True, 'activateCruise': 2} | overrides))
+  assert not resume_frame(policy, 1.24, request=True, activateCruise=2)

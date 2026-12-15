@@ -5,12 +5,13 @@ import pytest
 
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from opendbc.car.structs import CarParams
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.safety.tests.libsafety.libsafety_py import ffi, libsafety as panda, make_CANPacket
 from opendbc.safety.tests.test_hyundai_canfd_cluster import checksum
 
 # libsafety's legacy forwarding wrapper takes only an address. Use its underlying
 # packet hook to check the contents of the frame forwarded to the vehicle.
-ffi.cdef("int safety_fwd_hook_packet(CANPacket_t *pkt);")
+ffi.cdef("int safety_fwd_hook_packet(CANPacket_t *pkt); extern bool heartbeat_engaged;")
 EV4 = 189 | HyundaiSafetyFlags.CANFD_EV4_ALT2
 ALWAYS = HyundaiSafetyFlags.CANFD_EV4_ALWAYS_LATERAL
 LENGTHS = {0x35: 32, 0x175: 24, 0xA0: 24, 0xEA: 24, 0x1AA: 16, 0x10B: 16}
@@ -24,10 +25,11 @@ def tx_angle(angle=100, active=2):
   return panda.safety_tx_hook(make_CANPacket(0xCB, 0, data))
 
 
-def tx_scc():
+def tx_scc(value=1, raw=1, stop=0):
   data = bytearray(32)
   data[8] = 1 << 4
-  data[16:19] = (1024 | (1024 << 12)).to_bytes(3, "little")
+  data[16:19] = ((1023 + value) | ((1023 + raw) << 12)).to_bytes(3, "little")
+  data[23] = stop
   return panda.safety_tx_hook(make_CANPacket(0x1A0, 0, data))
 
 
@@ -262,3 +264,125 @@ def test_missing_profile_or_config_reset_does_not_retain_grants():
     stream.tick()
     assert tx_angle() == (param == EV4 | ALWAYS)
     assert not panda.get_controls_allowed()
+
+
+RESUME = ALTERNATIVE_EXPERIENCE.EV4_BRAKE_RESUME
+
+
+@pytest.fixture
+def brake_session():
+  panda.heartbeat_engaged = False
+  try:
+    yield
+  finally:
+    panda.heartbeat_engaged = False
+
+
+def begin_brake(alt=RESUME | 1, always=ALWAYS, *, engage=True, heartbeat=True, moving=True, duration=7):
+  stream = Inputs(EV4 | always, alt)
+  stream.tick()
+  if engage:
+    stream.tick(1)
+    stream.tick()
+    assert tx_scc()
+  panda.heartbeat_engaged = heartbeat
+  stream.tick(brake=True, moving=moving)
+  assert not panda.get_controls_allowed() and not tx_scc()
+  panda.heartbeat_engaged = False
+  for _ in range(duration):
+    stream.tick(brake=True, moving=moving)
+    assert not panda.get_controls_allowed() and not tx_scc()
+  return stream
+
+
+@pytest.mark.usefixtures("brake_session")
+@pytest.mark.parametrize("always", [0, ALWAYS])
+@pytest.mark.parametrize("alt", [RESUME, RESUME | 1])
+@pytest.mark.parametrize("moving", [True, False])
+def test_resume_needs_both_release_and_new_host_engagement(always, alt, moving):
+  stream = begin_brake(alt, always, moving=moving, duration=1385 if not moving else 7)
+  stream.tick(moving=moving)
+  assert not panda.get_controls_allowed() and not tx_scc()
+  if always and moving:
+    assert tx_angle() and tx_angle() and forwarded_active()
+  else:
+    assert not tx_angle()
+  panda.heartbeat_engaged = True
+  assert not tx_scc()  # TX cannot grant permission.
+  stream.tick(moving=moving)
+  assert panda.get_controls_allowed()
+  if moving:
+    assert tx_scc() and forwarded_active() == bool(always)
+    if always:
+      assert tx_angle() and tx_angle()
+  else:
+    assert tx_scc(0, 0, 1)
+    assert not tx_scc() and not tx_scc(0, 0, 0) and not tx_scc(0, 1, 1) and not tx_scc(1, 0, 1)
+  panda.heartbeat_engaged = False
+  stream.tick(moving=moving)
+  assert not panda.get_controls_allowed() and not tx_scc()
+  assert forwarded_active() == bool(always and moving)
+  panda.heartbeat_engaged = True
+  stream.tick(moving=moving)
+  assert not panda.get_controls_allowed() and not tx_scc()
+
+
+@pytest.mark.usefixtures("brake_session")
+@pytest.mark.parametrize("condition", [
+  "opt_out", "no_grant", "no_host", "short", "expired", "stale_host", "late_host", "gas", "shift", "stopped",
+  "cancel", "main", "res", "set", "counter", "crc", "rx_timeout", "host_without_brake", "rebrake", "cancel_after",
+])
+def test_ev4_brake_resume_rejects_interrupted_or_unconfirmed_session(condition):
+  stream = begin_brake(alt=1 if condition == "opt_out" else RESUME | 1, engage=condition != "no_grant",
+                       heartbeat=condition != "no_host", duration={"short": 1, "expired": 1500}.get(condition, 7))
+  if condition in ("cancel", "main", "res", "set"):
+    stream.tick({"cancel": 4, "main": 8, "res": 1, "set": 2}[condition], brake=True)
+    stream.tick(brake=True)
+  elif condition == "gas":
+    stream.rx(0x35, gas=True)
+    stream.rx(0x35)
+  elif condition == "shift":
+    stream.rx(0x35, gear=6)
+    stream.rx(0x35)
+  elif condition == "counter":
+    stream.rx(0x175, brake=True, step=2)
+  elif condition == "crc":
+    assert not stream.rx(0x175, brake=True, corrupt=True)
+  elif condition == "rx_timeout":
+    for _ in range(4):
+      stream.tick(brake=True, omit=0xEA)
+  elif condition == "stale_host":
+    panda.heartbeat_engaged = True
+  elif condition == "host_without_brake":
+    stream = Inputs(alt=RESUME | 1)
+  stream.tick()
+  assert not panda.get_controls_allowed() and not tx_scc()
+  if condition == "late_host":
+    for _ in range(4):
+      stream.tick()
+  elif condition == "rebrake":
+    stream.tick(brake=True)
+    stream.tick()
+  elif condition == "cancel_after":
+    stream.tick(4)
+  elif condition == "stopped":
+    stream.rx(0xA0, moving=False)
+  panda.heartbeat_engaged = True
+  for _ in range(8):
+    stream.tick(moving=condition != "stopped")
+    assert not panda.get_controls_allowed() and not tx_scc()
+
+
+@pytest.mark.usefixtures("brake_session")
+def test_hold_cannot_issue_acceleration_or_leave_a_grant_after_a_gas_tap():
+  stream = begin_brake(moving=False, duration=25)
+  stream.tick(moving=False)
+  panda.heartbeat_engaged = True
+  stream.tick(moving=False)
+  assert tx_scc(0, 0, 1) and not tx_scc()
+  stream.tick(moving=False, gas=True)
+  stream.tick(moving=False)
+  assert not panda.get_controls_allowed() and not tx_scc()
+  stream.tick(1)
+  stream.tick()
+  assert tx_scc()

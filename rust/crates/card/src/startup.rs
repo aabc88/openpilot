@@ -9,6 +9,26 @@ pub use git::format_git_source;
 use openpilot_cereal::car_capnp::car_params;
 use openpilot_params::Params;
 
+const ALT_EXP_EV4_BRAKE_RESUME: i16 = 32;
+
+fn alternative_experience(
+    settings: &Params,
+    cp: car_params::Reader<'_>,
+    controller_available: bool,
+) -> Result<i16, Error> {
+    let mut experience = i16::from(!settings.get_bool("DisengageOnAccelerator")?);
+    // Only an explicit, valid startup setting can opt this EV4 into brake resume.
+    if controller_available
+        && crate::cruise::is_ev4_alt2(cp)?
+        && settings
+            .get("AutoCruiseControl")?
+            .is_some_and(|value| matches!(value.trim_ascii(), b"1" | b"2" | b"3"))
+    {
+        experience |= ALT_EXP_EV4_BRAKE_RESUME;
+    }
+    Ok(experience)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -100,10 +120,12 @@ pub fn prepare_logged(
     decorate(identification, message.get_root::<car_params::Builder>()?)?;
     let mut cp = message.get_root::<car_params::Builder>()?;
     settings.put_bool("FirmwareQueryDone", true)?;
-    cp.set_alternative_experience(i16::from(!settings.get_bool("DisengageOnAccelerator")?));
     let controller_available = has_controller
         && settings.get_bool("OpenpilotEnabledToggle")?
         && !cp.reborrow_as_reader().get_dashcam_only();
+    let experience =
+        alternative_experience(settings, cp.reborrow_as_reader(), controller_available)?;
+    cp.set_alternative_experience(experience);
     cp.set_passive(!controller_available || cp.reborrow_as_reader().get_dashcam_only());
     if cp.reborrow_as_reader().get_passive() {
         cp.reborrow()
@@ -184,4 +206,46 @@ fn parse_hex(text: &str) -> Result<Vec<u8>, Error> {
         bytes.push(u8::try_from(high * 16 + low)?);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use car_params::SafetyModel;
+
+    #[test]
+    fn brake_resume_requires_active_ev4_alt2_and_an_explicit_startup_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Params::open(dir.path(), "d").unwrap();
+        let read = |car: &str, model: SafetyModel, param: u16, active: bool| {
+            let mut message = Builder::new_default();
+            let mut cp = message.init_root::<car_params::Builder<'_>>();
+            cp.set_car_fingerprint(car);
+            let mut cfg = cp.reborrow().init_safety_configs(1).get(0);
+            cfg.set_safety_model(model);
+            cfg.set_safety_param(param);
+            alternative_experience(&settings, cp.reborrow_as_reader(), active).unwrap()
+        };
+        let canfd = SafetyModel::HyundaiCanfd;
+        let alt2 = 189 | 8192;
+        let ev4 = || read("KIA_EV4", canfd, alt2, true);
+        assert_eq!(ev4(), 1);
+        for value in ["0", "-1", "4", "1junk", ""] {
+            settings.put("AutoCruiseControl", value.as_bytes()).unwrap();
+            assert_eq!(ev4(), 1);
+        }
+        for value in ["1", "2", "3"] {
+            settings.put("AutoCruiseControl", value.as_bytes()).unwrap();
+            assert_eq!(ev4(), 33);
+            assert_eq!(read("KIA_EV4", canfd, alt2 | 16384, true), 33);
+            assert_eq!(read("KIA_EV4", canfd, alt2, false), 1);
+            assert_eq!(read("KIA_EV4", canfd, 189, true), 1);
+            assert_eq!(read("KIA_EV4", SafetyModel::Hyundai, alt2, true), 1);
+            assert_eq!(read("KIA_EV6", canfd, alt2, true), 1);
+        }
+        settings.put_bool("DisengageOnAccelerator", true).unwrap();
+        assert_eq!(ev4(), 32);
+        settings.put("AutoCruiseControl", b"0").unwrap();
+        assert_eq!(ev4(), 0);
+    }
 }

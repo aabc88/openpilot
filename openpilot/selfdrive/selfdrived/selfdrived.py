@@ -324,7 +324,7 @@ class SelfdriveD:
     if CS.canValid:
       car_events = self.car_events.update(CS, self.CS_prev, self.sm['carControl']).to_msg()
       car_events = self.ev4_cruise.filter_events(car_events, CS, self.sm, self.car_state_time_s,
-                                                 self.car_state_time_s if REPLAY else time.monotonic())
+                                                 self.car_state_time_s if REPLAY else time.monotonic(), self.enabled)
       self.events.add_from_msg(car_events)
 
       if self.CP.notCar:

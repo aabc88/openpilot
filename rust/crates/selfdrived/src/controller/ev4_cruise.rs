@@ -12,6 +12,30 @@ use openpilot_messaging::state::State;
 
 // Same model-specific wire bit as card::brands::hyundai::flags::safety.
 const CANFD_EV4_ALT2: u16 = 8192;
+const EV4_BRAKE_RESUME: i16 = 32;
+const BRAKE_RELEASE_REQUEST: i16 = 2;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct CruiseFrame {
+    pub enabled: bool,
+    pub regen_braking: bool,
+    pub can_timeout: bool,
+    pub cancel_latched: bool,
+    pub car_time: f64,
+    pub now: f64,
+}
+
+struct BrakeHistory {
+    last_ns: u64,
+    // None marks a confirmed engagement on the immediately preceding frame.
+    start_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct PandaStatus {
+    stamp_ns: u64,
+    allowed: bool,
+}
 
 pub(super) struct Ev4CruiseGate {
     index: usize,
@@ -19,6 +43,10 @@ pub(super) struct Ev4CruiseGate {
     experience: i16,
     last_inhibit: f64,
     pressed: Option<ButtonType>,
+    brake_history: Option<BrakeHistory>,
+    // A brake-derived permission cannot authorize an unrelated automatic
+    // request, even after invalidation. Only an accepted physical edge resets it.
+    block_other_auto: bool,
 }
 
 impl Ev4CruiseGate {
@@ -32,27 +60,122 @@ impl Ev4CruiseGate {
             experience: config.alternative_experience,
             last_inhibit: 0.,
             pressed: None,
+            brake_history: None,
+            // Do not inherit a grant from an unobserved resume after restart.
+            block_other_auto: config.alternative_experience & EV4_BRAKE_RESUME != 0,
         })
     }
 
     pub(super) fn invalidate(&mut self, car_time: f64) {
         self.last_inhibit = car_time;
         self.pressed = None;
+        self.brake_history = None;
+    }
+
+    // The app may accept an existing brake-release edge only for the same
+    // driving session. It never queues a request or grants Panda authority.
+    fn brake_release(
+        &mut self,
+        cs: &CarState,
+        frame: CruiseFrame,
+        status: Option<PandaStatus>,
+    ) -> bool {
+        if self.experience & EV4_BRAKE_RESUME == 0 {
+            return false;
+        }
+        if !cs.v_ego.is_finite()
+            || frame.car_time <= 0.
+            || !(0. ..0.12).contains(&(frame.now - frame.car_time))
+        {
+            self.invalidate(frame.car_time);
+            return false;
+        }
+        let previous = self.brake_history.take();
+        let Some(panda) = status else {
+            return false;
+        };
+        if frame.can_timeout
+            || frame.cancel_latched
+            || frame.regen_braking
+            || cs.gear_shifter != GearShifter::Drive
+            || !cs.cruise_state.available
+            || cs.brake_hold_active
+            || cs.parking_brake
+            || cs.gas_pressed
+            || cs.button_enable
+            || !cs.button_events.is_empty()
+            || cs.door_open
+            || cs.seatbelt_unlatched
+            || cs.esp_active
+            || cs.esp_disabled
+            || cs.acc_faulted
+            || cs.vehicle_sensors_invalid
+            || cs.invalid_lkas_setting
+            || cs.steer_fault_temporary
+            || cs.steer_fault_permanent
+            || cs.stock_aeb
+            || cs.stock_fcw
+        {
+            return false;
+        }
+        let last_ns = (frame.car_time * 1e9).round() as u64;
+        if !cs.brake_pressed && cs.activate_cruise == 0 {
+            if frame.enabled && panda.allowed && panda.stamp_ns as f64 * 1e-9 > self.last_inhibit {
+                self.brake_history = Some(BrakeHistory {
+                    last_ns,
+                    start_ns: None,
+                });
+            }
+            return false;
+        }
+        let Some(previous) = previous else {
+            return false;
+        };
+        if !(1..120_000_000).contains(&last_ns.saturating_sub(previous.last_ns)) {
+            return false;
+        }
+        let start = previous.start_ns.unwrap_or(last_ns);
+        let duration = last_ns - start;
+        if cs.brake_pressed {
+            if cs.activate_cruise == 0 && duration < 60_000_000_000 {
+                self.brake_history = Some(BrakeHistory {
+                    last_ns,
+                    start_ns: Some(start),
+                });
+            }
+            return false;
+        }
+        // Consume the first release even when a different event suppresses
+        // ButtonEnable. A later report cannot resurrect it.
+        cs.activate_cruise == BRAKE_RELEASE_REQUEST
+            && !frame.enabled
+            && (200_000_000..60_000_000_000).contains(&duration)
+            && panda.stamp_ns > start
+            && !panda.allowed
+            && ((!cs.standstill && cs.v_ego > 0.3 && cs.soft_hold_active == 0)
+                || (cs.standstill && cs.soft_hold_active == 2))
     }
 
     pub(super) fn filter_events(
         &mut self,
         events: &mut Vec<E>,
         cs: &CarState,
-        regen_braking: bool,
         state: &State,
-        car_time: f64,
-        now: f64,
+        frame: CruiseFrame,
     ) -> Result<(), Error> {
+        let enable = events.contains(&E::ButtonEnable);
+        let observe = self.experience & EV4_BRAKE_RESUME != 0
+            && (frame.enabled || self.brake_history.is_some());
+        let status = if enable || observe {
+            self.panda_status(state, frame.now)?
+        } else {
+            None
+        };
+        let resume = self.brake_release(cs, frame, status);
         let inhibit = cs.gear_shifter != GearShifter::Drive
             || cs.brake_pressed
             || (cs.gas_pressed && self.experience & 1 == 0)
-            || regen_braking
+            || frame.regen_braking
             || cs.activate_cruise < 0
             || cs.button_events.len() > 1
             || cs
@@ -63,7 +186,8 @@ impl Ev4CruiseGate {
         // Discard both the old press and the new, unarmed one.
         let mut manual = false;
         if inhibit {
-            self.invalidate(car_time);
+            self.last_inhibit = frame.car_time;
+            self.pressed = None;
         } else if let Some(button) = cs.button_events.first() {
             manual = cs.button_enable && !button.pressed && self.pressed == Some(button.kind);
             self.pressed = (button.pressed
@@ -73,26 +197,43 @@ impl Ev4CruiseGate {
                 ))
             .then_some(button.kind);
         }
-        if !events.contains(&E::ButtonEnable) {
+        if !enable {
             return Ok(());
         }
-        if inhibit || (cs.button_enable && !manual) || !self.authorized(state, now, manual)? {
+        let granted = if cs.activate_cruise == BRAKE_RELEASE_REQUEST {
+            resume
+        } else {
+            (manual || !self.block_other_auto) && self.authorized(status, manual)
+        };
+        if inhibit || (cs.button_enable && !manual) || !granted {
             // Keep the original CS as history so a later grant cannot replay this edge.
             events.retain(|e| *e != E::ButtonEnable);
+        } else if resume {
+            self.block_other_auto = true;
+        } else if manual {
+            self.block_other_auto = false;
         }
         Ok(())
     }
 
-    fn authorized(&self, state: &State, now: f64, manual: bool) -> Result<bool, Error> {
-        let stamp = state.topic("pandaStates")?.log_mono_time as f64 * 1e-9;
+    fn authorized(&self, status: Option<PandaStatus>, manual: bool) -> bool {
+        // The 10 Hz grant may lag a physical release. Always verify identity and health.
+        status.is_some_and(|panda| {
+            manual || (panda.stamp_ns as f64 * 1e-9 > self.last_inhibit && panda.allowed)
+        })
+    }
+
+    fn panda_status(&self, state: &State, now: f64) -> Result<Option<PandaStatus>, Error> {
+        let stamp_ns = state.topic("pandaStates")?.log_mono_time;
+        let stamp = stamp_ns as f64 * 1e-9;
         if stamp <= 0.
             || !(0. ..=0.2).contains(&(now - stamp))
             || !state.all_checks(&["pandaStates"])?
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(panda) = (Views { state }).pandas()?.iter().nth(self.index) else {
-            return Ok(false);
+            return Ok(None);
         };
         // CAN rate flags can outlive the fault. Check current bus state and
         // leave sustained-fault detection to the existing VehicleFaultMonitor.
@@ -113,16 +254,17 @@ impl Ev4CruiseGate {
             .iter()
             .any(|bus| bus.get_bus_off() || bus.get_error_passive())
         {
-            return Ok(false);
+            return Ok(None);
         }
-        // The 10 Hz grant may lag a physical release. Always verify identity and health.
-        let granted = manual || (stamp > self.last_inhibit && panda.get_controls_allowed());
-        Ok(granted
-            && panda.get_safety_model()? == SafetyModel::HyundaiCanfd
+        let valid = panda.get_safety_model()? == SafetyModel::HyundaiCanfd
             && panda.get_safety_param() == self.parameter
             && panda.get_alternative_experience() == self.experience
             && !panda.get_safety_rx_checks_invalid()
-            && !panda.get_heartbeat_lost())
+            && !panda.get_heartbeat_lost();
+        Ok(valid.then_some(PandaStatus {
+            stamp_ns,
+            allowed: panda.get_controls_allowed(),
+        }))
     }
 }
 
@@ -135,10 +277,30 @@ mod tests {
 
     const PARAM: u16 = 189 | CANFD_EV4_ALT2;
 
+    fn sample(now: f64) -> CruiseFrame {
+        CruiseFrame {
+            car_time: now,
+            now,
+            ..CruiseFrame::default()
+        }
+    }
+
+    fn authorized(gate: &Ev4CruiseGate, state: &State, now: f64, manual: bool) -> bool {
+        gate.authorized(gate.panda_status(state, now).unwrap(), manual)
+    }
+
     fn gate(model: SafetyModel, param: u16) -> Option<Ev4CruiseGate> {
+        gate_with_experience(model, param, 1)
+    }
+
+    fn gate_with_experience(
+        model: SafetyModel,
+        param: u16,
+        experience: i16,
+    ) -> Option<Ev4CruiseGate> {
         let mut cp = capnp::message::Builder::new_default();
         let mut params = cp.init_root::<car_params::Builder>();
-        params.set_alternative_experience(1);
+        params.set_alternative_experience(experience);
         let mut config = params.init_safety_configs(1).get(0);
         config.set_safety_model(model);
         config.set_safety_param(param);
@@ -150,6 +312,16 @@ mod tests {
     }
 
     fn status_with_bus(param: u16, allowed: bool, stamp: u64, passive: Option<bool>) -> State {
+        report(param, allowed, stamp, passive, 1)
+    }
+
+    fn report(
+        param: u16,
+        allowed: bool,
+        stamp: u64,
+        passive: Option<bool>,
+        experience: i16,
+    ) -> State {
         let mut msg = capnp::message::Builder::new_default();
         let mut root = msg.init_root::<event::Builder>();
         root.set_valid(true);
@@ -157,7 +329,7 @@ mod tests {
         let mut panda = root.init_panda_states(1).get(0);
         panda.set_safety_model(SafetyModel::HyundaiCanfd);
         panda.set_safety_param(param);
-        panda.set_alternative_experience(1);
+        panda.set_alternative_experience(experience);
         panda.set_controls_allowed(allowed);
         if let Some(passive) = passive {
             panda.set_fault_status(FaultStatus::FaultTemp);
@@ -189,7 +361,7 @@ mod tests {
         let gate = gate(SafetyModel::HyundaiCanfd, PARAM).unwrap();
         for passive in [false, true] {
             let status = status_with_bus(PARAM, false, 1_000_000_000, Some(passive));
-            assert_eq!(gate.authorized(&status, 1.1, true).unwrap(), !passive);
+            assert_eq!(authorized(&gate, &status, 1.1, true), !passive);
         }
     }
 
@@ -201,21 +373,27 @@ mod tests {
         let mut cs = CarState::read(CarFrame::initial().unwrap().state().unwrap()).unwrap();
         cs.gear_shifter = GearShifter::Drive;
         let valid = status(PARAM, true, 1_000_000_000);
-        assert!(gate.authorized(&valid, 1.1, false).unwrap());
-        assert!(!gate.authorized(&valid, 1.21, false).unwrap());
-        assert!(!gate.authorized(&valid, 0.99, false).unwrap());
-        assert!(!gate
-            .authorized(&status(189, true, 1_000_000_000), 1.1, false)
-            .unwrap());
+        assert!(authorized(&gate, &valid, 1.1, false));
+        assert!(!authorized(&gate, &valid, 1.21, false));
+        assert!(!authorized(&gate, &valid, 0.99, false));
+        assert!(!authorized(
+            &gate,
+            &status(189, true, 1_000_000_000),
+            1.1,
+            false
+        ));
         gate.pressed = Some(ButtonType::AccelCruise);
         gate.invalidate(1.01);
         assert!(gate.pressed.is_none());
-        assert!(!gate.authorized(&valid, 1.1, false).unwrap());
-        assert!(!gate
-            .authorized(&status(189, false, 1_050_000_000), 1.1, true)
-            .unwrap());
+        assert!(!authorized(&gate, &valid, 1.1, false));
+        assert!(!authorized(
+            &gate,
+            &status(189, false, 1_050_000_000),
+            1.1,
+            true
+        ));
         cs.brake_pressed = true;
-        gate.filter_events(&mut vec![], &cs, false, &valid, 1.02, 1.02)
+        gate.filter_events(&mut vec![], &cs, &valid, sample(1.02))
             .unwrap();
         cs.brake_pressed = false;
         cs.activate_cruise = 1;
@@ -225,16 +403,19 @@ mod tests {
             E::PedalPressed,
             E::ControlsMismatch,
         ];
-        gate.filter_events(&mut events, &cs, false, &valid, 1.1, 1.1)
+        gate.filter_events(&mut events, &cs, &valid, sample(1.1))
             .unwrap();
         assert_eq!(
             events,
             [E::ButtonCancel, E::PedalPressed, E::ControlsMismatch]
         );
         assert_eq!(cs.activate_cruise, 1);
-        assert!(gate
-            .authorized(&status(PARAM, true, 1_050_000_000), 1.1, false)
-            .unwrap());
+        assert!(authorized(
+            &gate,
+            &status(PARAM, true, 1_050_000_000),
+            1.1,
+            false
+        ));
     }
 
     #[test]
@@ -255,12 +436,12 @@ mod tests {
                 kind,
                 pressed: true,
             }];
-            gate.filter_events(&mut vec![], &cs, false, &denied, 1.01, 1.01)
+            gate.filter_events(&mut vec![], &cs, &denied, sample(1.01))
                 .unwrap();
             cs.button_events = vec![Button { kind, pressed }];
             cs.button_enable = enabled;
             let mut events = vec![E::ButtonEnable];
-            gate.filter_events(&mut events, &cs, false, &denied, 1.1, 1.1)
+            gate.filter_events(&mut events, &cs, &denied, sample(1.1))
                 .unwrap();
             assert_eq!(events.contains(&E::ButtonEnable), allowed);
         }
@@ -281,9 +462,225 @@ mod tests {
             cs.brake_pressed = brake;
             cs.gas_pressed = gas;
             let mut events = vec![E::ButtonEnable];
-            gate.filter_events(&mut events, &cs, regen, &denied, 1.1, 1.1)
+            let mut frame = sample(1.1);
+            frame.regen_braking = regen;
+            gate.filter_events(&mut events, &cs, &denied, frame)
                 .unwrap();
             assert_eq!(events.contains(&E::ButtonEnable), allowed);
+        }
+    }
+
+    fn drive() -> CarState {
+        let mut cs = CarState::read(CarFrame::initial().unwrap().state().unwrap()).unwrap();
+        cs.gear_shifter = GearShifter::Drive;
+        cs.cruise_state.available = true;
+        cs.v_ego = 8.;
+        cs
+    }
+
+    fn resume_gate() -> Ev4CruiseGate {
+        gate_with_experience(SafetyModel::HyundaiCanfd, PARAM, 1 | EV4_BRAKE_RESUME).unwrap()
+    }
+
+    fn tick(gate: &mut Ev4CruiseGate, cs: &CarState, t: u64, on: bool, allowed: bool) -> bool {
+        let mut frame = sample(t as f64 * 1e-9);
+        frame.enabled = on;
+        let state = report(PARAM, allowed, t, None, gate.experience);
+        let mut events = if cs.activate_cruise > 0 {
+            vec![E::ButtonEnable]
+        } else {
+            vec![]
+        };
+        gate.filter_events(&mut events, cs, &state, frame).unwrap();
+        events.contains(&E::ButtonEnable)
+    }
+
+    #[test]
+    fn brake_release_requires_a_live_confirmed_session_and_is_consumed_once() {
+        for (prior, grant, enabled, standstill, hold, expected) in [
+            (true, true, false, false, 0, true),
+            (true, true, false, true, 2, true),
+            (false, true, false, false, 0, false),
+            (true, false, false, false, 0, false),
+            (true, true, true, false, 0, false),
+            (true, true, false, true, 0, false),
+            (true, true, false, false, 2, false),
+        ] {
+            let mut gate = resume_gate();
+            let mut cs = drive();
+            tick(&mut gate, &cs, 1_000_000_000, prior, grant);
+            cs.brake_pressed = true;
+            tick(&mut gate, &cs, 1_010_000_000, true, true);
+            tick(&mut gate, &cs, 1_110_000_000, false, false);
+            cs.brake_pressed = false;
+            cs.standstill = standstill;
+            if standstill {
+                cs.v_ego = 0.;
+            }
+            cs.soft_hold_active = hold;
+            cs.activate_cruise = BRAKE_RELEASE_REQUEST;
+            assert_eq!(
+                tick(&mut gate, &cs, 1_210_000_000, enabled, false),
+                expected
+            );
+            assert!(!tick(&mut gate, &cs, 1_220_000_000, false, true));
+        }
+    }
+
+    #[test]
+    fn restart_blocks_an_inherited_grant_for_automatic_requests() {
+        let mut gate = resume_gate();
+        let mut cs = drive();
+        cs.activate_cruise = 1;
+        assert!(!tick(&mut gate, &cs, 1_000_000_000, false, true));
+    }
+
+    #[test]
+    fn a_resumed_session_cannot_grant_an_unrelated_automatic_request() {
+        let mut gate = resume_gate();
+        let mut cs = drive();
+        for start in [1_000_000_000, 2_000_000_000] {
+            cs.activate_cruise = 0;
+            tick(&mut gate, &cs, start, true, true);
+            cs.brake_pressed = true;
+            tick(&mut gate, &cs, start + 10_000_000, true, true);
+            tick(&mut gate, &cs, start + 110_000_000, false, false);
+            cs.brake_pressed = false;
+            cs.activate_cruise = BRAKE_RELEASE_REQUEST;
+            assert!(tick(&mut gate, &cs, start + 210_000_000, false, false));
+            assert!(gate.block_other_auto);
+            cs.activate_cruise = 1;
+            assert!(!tick(&mut gate, &cs, start + 220_000_000, false, true));
+        }
+        gate.invalidate(2.23);
+        assert!(!tick(&mut gate, &cs, 2_240_000_000, false, true));
+        cs.activate_cruise = 0;
+        cs.button_events = vec![Button {
+            kind: ButtonType::AccelCruise,
+            pressed: true,
+        }];
+        tick(&mut gate, &cs, 2_250_000_000, false, false);
+        assert!(gate.block_other_auto);
+        cs.button_enable = true;
+        cs.button_events[0].pressed = false;
+        let mut events = vec![E::ButtonEnable];
+        let status = report(PARAM, false, 2_260_000_000, None, gate.experience);
+        gate.filter_events(&mut events, &cs, &status, sample(2.261))
+            .unwrap();
+        assert_eq!(events, [E::ButtonEnable]);
+        assert!(!gate.block_other_auto);
+        cs.button_enable = false;
+        cs.button_events.clear();
+        cs.activate_cruise = 1;
+        assert!(tick(&mut gate, &cs, 2_270_000_000, false, true));
+    }
+
+    #[test]
+    fn brake_release_cannot_fall_back_to_normal_automatic_authority() {
+        for (experience, grant) in [(1, false), (1, true), (1 | EV4_BRAKE_RESUME, true)] {
+            let mut gate =
+                gate_with_experience(SafetyModel::HyundaiCanfd, PARAM, experience).unwrap();
+            let mut cs = drive();
+            tick(&mut gate, &cs, 1_000_000_000, true, true);
+            cs.brake_pressed = true;
+            tick(&mut gate, &cs, 1_010_000_000, false, false);
+            tick(&mut gate, &cs, 1_110_000_000, false, false);
+            cs.brake_pressed = false;
+            cs.activate_cruise = BRAKE_RELEASE_REQUEST;
+            assert!(!tick(&mut gate, &cs, 1_210_000_000, false, grant));
+            cs.activate_cruise = 1;
+            // No physical release was observed since boot. Only the legacy
+            // configuration can use an inherited grant for a generic request.
+            assert_eq!(
+                tick(&mut gate, &cs, 1_220_000_000, false, true),
+                experience & EV4_BRAKE_RESUME == 0
+            );
+        }
+    }
+
+    #[test]
+    fn a_brake_interval_is_lost_on_any_interruption_or_suppressed_edge() {
+        for fault in 0..25 {
+            let mut gate = resume_gate();
+            let mut cs = drive();
+            tick(&mut gate, &cs, 1_000_000_000, true, true);
+            cs.brake_pressed = true;
+            tick(&mut gate, &cs, 1_010_000_000, false, true);
+            let mut mid = cs.clone();
+            let mut frame = sample(1.11);
+            let mut status = report(PARAM, false, 1_100_000_000, None, gate.experience);
+            match fault {
+                0 => mid.gas_pressed = true,
+                1 => mid.parking_brake = true,
+                2 => mid.brake_hold_active = true,
+                3 => mid.activate_cruise = -1,
+                4 => mid.cruise_state.available = false,
+                5 => mid.gear_shifter = GearShifter::Neutral,
+                6 => mid.button_events.push(Button {
+                    kind: ButtonType::AccelCruise,
+                    pressed: true,
+                }),
+                7 => mid.esp_active = true,
+                8 => frame.regen_braking = true,
+                9 => frame.cancel_latched = true,
+                10 => frame.can_timeout = true,
+                11 => gate.invalidate(1.1),
+                12 => frame = sample(1.13), // exactly 120 ms after brake onset
+                13 => status = report(PARAM, false, 1_100_000_000, Some(true), gate.experience),
+                14 => status = report(PARAM, false, 800_000_000, None, gate.experience),
+                15 => status = report(PARAM, false, 1_100_000_000, None, 1),
+                16 => mid.door_open = true,
+                17 => mid.seatbelt_unlatched = true,
+                18 => mid.steer_fault_temporary = true,
+                19 => status = report(189, false, 1_100_000_000, None, gate.experience),
+                20 => mid.activate_cruise = 1,
+                21 => mid.v_ego = f64::NAN,
+                22 => frame.now += 0.13,
+                23 => frame.car_time = 1.01,
+                _ => {
+                    mid.brake_pressed = false;
+                    mid.activate_cruise = BRAKE_RELEASE_REQUEST;
+                }
+            }
+            let mut events = vec![E::WrongGear];
+            gate.filter_events(&mut events, &mid, &status, frame)
+                .unwrap();
+            assert_eq!(events, [E::WrongGear]);
+            cs.brake_pressed = false;
+            cs.activate_cruise = BRAKE_RELEASE_REQUEST;
+            assert!(
+                !tick(&mut gate, &cs, 1_210_000_000, false, false),
+                "case {fault}"
+            );
+        }
+    }
+
+    #[test]
+    fn brake_release_uses_strict_time_speed_and_report_boundaries() {
+        for (duration, speed, report_age, expected) in [
+            (199_999_999, 5., 0, false),
+            (200_000_000, 5., 0, true),
+            (200_000_000, 0.3, 0, false),
+            (200_000_000, 5., 200_000_000, false),
+            (59_999_999_999, 5., 0, true),
+            (60_000_000_000, 5., 0, false),
+        ] {
+            let mut gate = resume_gate();
+            let mut cs = drive();
+            cs.v_ego = speed;
+            cs.activate_cruise = BRAKE_RELEASE_REQUEST;
+            let start_ns = 1_000_000_000;
+            let end = start_ns + duration;
+            gate.brake_history = Some(BrakeHistory {
+                last_ns: end - 10_000_000,
+                start_ns: Some(start_ns),
+            });
+            let frame = sample(end as f64 * 1e-9);
+            let status = PandaStatus {
+                stamp_ns: end - report_age,
+                allowed: false,
+            };
+            assert_eq!(gate.brake_release(&cs, frame, Some(status)), expected);
         }
     }
 }

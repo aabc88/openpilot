@@ -22,6 +22,15 @@ use openpilot_messaging::state::State;
 use openpilot_params::Params;
 use std::path::Path;
 
+/// Startup permission and cruise request tagging must select the same harness.
+pub(crate) fn is_ev4_alt2(cp: car_params::Reader<'_>) -> Result<bool, capnp::Error> {
+    Ok(cp.get_car_fingerprint()?.to_str() == Ok("KIA_EV4")
+        && cp.get_safety_configs()?.iter().any(|cfg| {
+            cfg.get_safety_model() == Ok(car_params::SafetyModel::HyundaiCanfd)
+                && cfg.get_safety_param() & safety::CANFD_EV4_ALT2 != 0
+        }))
+}
+
 /// Mirror physical CANCEL/MAIN. Removing this lock never enables steering by itself.
 #[derive(Default)]
 struct Ev4LateralLock {
@@ -108,11 +117,7 @@ impl CruiseCarrot {
             params.get_bool("DisengageOnAccelerator")?,
             params.get_bool("SoftHoldOnCancel")?,
         );
-        let ev4_alt2 = cp.get_car_fingerprint()?.to_str()? == "KIA_EV4"
-            && cp.get_safety_configs()?.iter().any(|cfg| {
-                cfg.get_safety_model() == Ok(car_params::SafetyModel::HyundaiCanfd)
-                    && cfg.get_safety_param() & safety::CANFD_EV4_ALT2 != 0
-            });
+        let ev4_alt2 = is_ev4_alt2(cp)?;
         Ok(Self {
             s,
             ev4_lateral_lock: ev4_alt2.then_some(Ev4LateralLock {

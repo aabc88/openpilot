@@ -983,9 +983,14 @@ class VCruiseSsikssik:
     else:
       return False, d_final
 
+  def _brake_release_action(self):
+    # Tag only the original brake-release speed/hold decisions. Other automatic
+    # sources and remote buttons cannot claim a preceding brake cycle.
+    return 2 if getattr(self, "ev4_lateral_lock", None) is not None else 1
+
   def _engage_soft_hold(self):
     self._soft_hold_active = 2
-    self._cruise_control(1, -1, "Cruise on (soft hold)", allow_cancel_state=self.soft_hold_on_cancel)
+    self._cruise_control(self._brake_release_action(), -1, "Cruise on (soft hold)", allow_cancel_state=self.soft_hold_on_cancel)
 
   def _update_cruise_state(self, CS, CC, v_cruise_kph):
     if not CC.enabled:
@@ -1035,7 +1040,7 @@ class VCruiseSsikssik:
         pass
       elif self.v_ego_kph_set > GAS_TAP_MIN_KPH:
         v_cruise_kph = self.v_ego_kph_set
-        self._cruise_control(1, -1 if self.aTarget > 0.0 else 0, "Cruise on (speed)")
+        self._cruise_control(self._brake_release_action(), -1 if self.aTarget > 0.0 else 0, "Cruise on (speed)")
       elif abs(CS.steeringAngleDeg) < 20:
         if self.xState in [3, 5]:
           if self.xState == 3:  # 감속중

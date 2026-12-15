@@ -90,10 +90,15 @@ impl Controller {
                 gate.filter_events(
                     &mut car_events,
                     &inputs.current,
-                    cs.get_regen_braking(),
                     state,
-                    self.car_state_time_s,
-                    now,
+                    super::ev4_cruise::CruiseFrame {
+                        enabled: self.enabled,
+                        regen_braking: cs.get_regen_braking(),
+                        can_timeout: cs.get_can_timeout(),
+                        cancel_latched: cs.get_cruise_cancel_state(),
+                        car_time: self.car_state_time_s,
+                        now,
+                    },
                 )?;
             }
             for event in car_events {

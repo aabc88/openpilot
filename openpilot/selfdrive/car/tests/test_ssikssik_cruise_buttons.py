@@ -989,3 +989,25 @@ def test_resume_engage_ignores_a_stale_road_limit(live, expected):
   helper.v_ego_kph_set = 0
   helper.autoRoadSpeedOnEngage, helper.nRoadLimitSpeed, helper._road_limit_live = True, 50, live
   assert helper._update_cruise_buttons(CS, CC, 80) == expected
+
+
+@pytest.mark.parametrize("ev4,expected", [(False, 1), (True, 2)])
+@pytest.mark.parametrize("hold", [False, True])
+def test_ev4_only_tags_accepted_brake_release_actions(ev4, expected, hold):
+  helper, cs, cc = make_paddle_stop_helper(0. if hold else 10.)
+  cc.enabled = False
+  helper.ev4_lateral_lock = object() if ev4 else None
+  helper._brake_pressed_count = -1
+  helper._soft_hold_active = int(hold)
+  helper.soft_hold_on_cancel = False
+  helper.params = SimpleNamespace(get_bool=lambda _: False)
+  helper.v_cruise_kph = 60.
+  helper.aTarget = 0.
+  helper.desiredSpeed = 80.
+  helper._update_cruise_state(cs, cc, 60.)
+  assert helper._activate_cruise == expected
+  assert helper._soft_hold_active == (2 if hold else 0)
+  helper._activate_cruise = 0
+  helper.autoCruiseControl = 0
+  helper._update_cruise_state(cs, cc, 60.)
+  assert not helper._activate_cruise

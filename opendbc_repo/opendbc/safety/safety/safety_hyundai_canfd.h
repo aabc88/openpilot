@@ -625,6 +625,9 @@ static void hyundai_canfd_reset_commands(bool keep_angle) {
 
 static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
   const bool was_allowed = controls_allowed;
+  const bool was_braking = brake_pressed;
+  const bool was_resumed = hyundai_ev4.resume == EV4_RESUME_ACTIVE;
+  bool resumed = false;
   int bus = GET_BUS(to_push);
   int addr = GET_ADDR(to_push);
 
@@ -725,6 +728,9 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
   generic_rx_checks(stock_ecu_detected);
   if (hyundai_ev4.enabled && (bus == pt_bus)) {
     hyundai_ev4_check_interlocks();
+    if (addr == 0x175) {
+      resumed = hyundai_ev4_resume_rx(to_push, was_allowed, was_braking);
+    }
     // Either 100 Hz stream can detect loss of the other. The current
     // frame has already updated its own RxCheck timestamp.
     if (hyundai_ev4.neutral_seen && ((addr == 0xa0) || (addr == 0x35)) && !hyundai_ev4_inputs_fresh()) {
@@ -734,9 +740,14 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
   if (was_allowed != controls_allowed) {
     // Brake ends SCC, but an independently permitted EV4 angle stream
     // must not lose its next camera frame while the SCC queue is cleared.
-    const bool keep_angle = hyundai_ev4.enabled && brake_pressed && !controls_allowed && hyundai_ev4_angle_allowed();
+    const bool resume_edge = resumed || (was_resumed && !controls_allowed);
+    const bool keep_angle = hyundai_ev4.enabled && ((brake_pressed && !controls_allowed) || resume_edge) &&
+                            hyundai_ev4_brake_continuation() && hyundai_ev4_angle_allowed();
+    // Avoid re-priming an inactive camera stream on a hold transition.
+    const bool keep_inactive = resume_edge && hyundai_ev4.always_lateral && !hyundai_ev4.angle_pending &&
+                               !hyundai_ev4.lateral_cancelled && hyundai_ev4_ready();
     hyundai_ev4.angle_pending = keep_angle;
-    hyundai_canfd_reset_commands(keep_angle);
+    hyundai_canfd_reset_commands(keep_angle || keep_inactive);
   }
 }
 
@@ -752,6 +763,11 @@ static bool hyundai_canfd_scc_allowed(const CANPacket_t *pkt) {
   }
   if (!hyundai_longitudinal || !controls_allowed || (hyundai_ev4.enabled && !hyundai_ev4_ready())) {
     return false;
+  }
+  if (hyundai_ev4.enabled && (hyundai_ev4.resume == EV4_RESUME_ACTIVE) && hyundai_ev4.resume_stopped) {
+    // EV4 soft hold is StopReq=1 with zero demand. Only a new physical
+    // RES/SET cycle can turn this independent hold into ordinary SCC.
+    return (mode == 1U) && (value == 0) && (raw == 0) && ((GET_BYTE(pkt, 23) & 3U) == 1U);
   }
   // A driver override can report zero demand while the gas pedal is pressed.
   return (idle && (mode == 2U)) ||
