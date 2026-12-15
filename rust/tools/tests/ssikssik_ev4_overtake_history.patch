@@ -1,0 +1,511 @@
+--- a/rust/crates/desire/src/ev4/keep_right.rs
++++ b/rust/crates/desire/src/ev4/keep_right.rs
+@@ -9,7 +9,7 @@
+ pub(super) struct KeepRight {
+     dwell: f64,
+     clear: f64,
+-    cooldown: f64,
++    pub(super) cooldown: f64,
+     pub active: bool,
+     until: f64,
+ }
+--- /dev/null
++++ b/rust/crates/desire/src/ev4/traffic.rs
+@@ -0,0 +1,308 @@
++//! Offline parity study for Python EV4OvertakeTraffic. No runtime installation.
++use super::{Road, Track};
++use crate::types::Input;
++use std::collections::VecDeque;
++
++#[derive(Default)]
++struct Motion {
++    samples: VecDeque<(f64, f64, f64)>,
++    id: Option<i32>,
++}
++impl Motion {
++    fn update(&mut self, stamp: f64, tracks: &[Track]) {
++        let Some(track) = tracks
++            .iter()
++            .filter(|t| !t.cut_in && t.distance > 0. && t.path.abs() <= 5.2)
++            .min_by(|a, b| a.distance.total_cmp(&b.distance))
++            .filter(|t| t.radar_id.is_some() && t.distance.is_finite() && t.relative.is_finite())
++        else {
++            *self = Self::default();
++            return;
++        };
++        if self.id != track.radar_id
++            || self.samples.back().is_some_and(|&(last, d, v)| {
++                (track.distance - d - v * (stamp - last)).abs() > 1.5
++                    || (track.relative - v).abs() > 2.
++            })
++        {
++            self.samples.clear();
++        }
++        self.id = track.radar_id;
++        while self.samples.len() >= 80 || self.samples.front().is_some_and(|s| stamp - s.0 > 3.) {
++            self.samples.pop_front();
++        }
++        self.samples
++            .push_back((stamp, track.distance, track.relative));
++    }
++    fn trend(&self, track: &Track) -> Option<f64> {
++        let &(end, d, _) = self.samples.back()?;
++        let &(first, start, _) = self.samples.front()?;
++        if track.cut_in
++            || self.id != track.radar_id
++            || (track.distance - d).abs() >= 1.
++            || end - first < 1.
++        {
++            return None;
++        }
++        Some((d - start) / (end - first))
++    }
++    fn opening(&self, track: &Track, trend: f64) -> f64 {
++        self.samples
++            .iter()
++            .fold(trend.min(track.relative), |v, t| v.min(t.2))
++            .max(0.)
++    }
++}
++#[derive(Default)]
++pub(super) struct Traffic {
++    lead: Motion,
++    cancelled: Option<Cancelled>,
++    left: Motion,
++    right: Motion,
++    last: Option<(f64, f64)>,
++    left_clear: Option<f64>,
++    hold: f64,
++    pub(super) changed: bool,
++}
++struct Cancelled {
++    side: u8,
++    lead: Option<i32>,
++    range: f64,
++    missing: Option<f64>,
++    lost: bool,
++    passed: Option<f64>,
++    saw_bsd: bool,
++}
++
++impl Traffic {
++    pub(super) fn record(&mut self, side: u8) {
++        self.cancelled = (self.last.is_some() && matches!(side, 1 | 2)).then(|| Cancelled {
++            side,
++            lead: self.lead.id,
++            range: self.lead.samples.back().map_or(0., |s| s.1),
++            missing: None,
++            lost: false,
++            passed: None,
++            saw_bsd: false,
++        });
++    }
++    pub(super) fn changed_after_cancel(&self, i: &Input, r: &Road) -> Option<u8> {
++        let c = self.cancelled.as_ref()?;
++        if c.side == 2 {
++            return (c.saw_bsd
++                && r.rear_available
++                && !i.car.right_blindspot
++                && !r.oem_blind[1]
++                && !r.rear_block[1]
++                && self.right.samples.is_empty())
++            .then_some(2);
++        }
++        let (t0, d0, _) = *self.lead.samples.front()?;
++        let (t, d, v) = *self.lead.samples.back()?;
++        if t - t0 < 1. || (d - d0) / (t - t0) >= -0.5 || v >= -0.5 || i.car.left_blindspot {
++            return None;
++        }
++        let changed = if c.lead.is_none() {
++            c.lost
++        } else {
++            (c.lost || self.lead.id != c.lead) && d0 > c.range + 8.
++        };
++        changed.then_some(1)
++    }
++
++    pub(super) fn update(&mut self, i: &Input, r: &Road, enabled: bool) {
++        let stamp = r.radar_model_ns as f64 * 1e-9;
++        let now = i.indicator.now;
++        if !(enabled
++            && i.car.can_valid
++            && i.indicator.assistant_valid
++            && r.radar_valid
++            && stamp > 0.
++            && now.is_finite())
++        {
++            *self = Self::default();
++            return;
++        }
++        let blind = i.car.left_blindspot || r.oem_blind[0] || r.vision_blind[0];
++        if blind {
++            self.left_clear = None;
++        }
++        if let Some((old, receipt)) = self.last {
++            let fresh = (0. ..0.2).contains(&(now - receipt));
++            if stamp == old && fresh {
++                return;
++            }
++            if !(fresh && stamp > old && stamp - old < 0.2) {
++                *self = Self::default();
++            }
++        }
++        self.last = Some((stamp, now));
++        let lead = Track {
++            distance: r.distance,
++            relative: r.relative,
++            radar_id: (r.lead && r.radar && r.id >= 0)
++                .then(|| i32::try_from(r.id).ok())
++                .flatten(),
++            ..Track::default()
++        };
++        self.lead.update(stamp, &[lead]);
++        self.left.update(stamp, &r.tracks[0]);
++        let prev = self.right.samples.back().copied();
++        self.right.update(stamp, &r.tracks[1]);
++        if !blind {
++            self.left_clear.get_or_insert(stamp);
++        }
++        if let Some(c) = self.cancelled.as_mut() {
++            if c.side == 1 {
++                if !r.lead {
++                    let since = c.missing.get_or_insert(stamp);
++                    c.lost |= stamp - *since >= 2.;
++                } else {
++                    c.missing = None;
++                }
++            } else {
++                if let (Some(&(t0, d0, _)), Some(&(t, d, _))) =
++                    (self.right.samples.front(), self.right.samples.back())
++                {
++                    if t - t0 >= 1. && (d - d0) / (t - t0) < -1. && d <= 5. {
++                        c.passed = Some(stamp);
++                    }
++                }
++                c.saw_bsd |= c.passed.is_some_and(|t| stamp - t <= 5.) && r.oem_blind[1];
++            }
++        }
++        let lost = prev.filter(|_| self.right.samples.len() <= 1);
++        if lost.is_some_and(|(_, d, v)| d > 5. && d + v * 10. < 0.) {
++            self.hold = stamp + 2.;
++        }
++        self.changed = stamp < self.hold
++            || lost.is_some_and(|(_, d, _)| d < 100.)
++            || (self.right.samples.len() == 1 && self.right.samples[0].1 < 100.);
++    }
++    pub(super) fn right_gap(&self, track: &Track, ego: f64) -> bool {
++        let v = self
++            .right
++            .trend(track)
++            .map_or(track.relative.min(0.), |trend| {
++                track
++                    .relative
++                    .min(trend)
++                    .min(self.right.opening(track, trend))
++            });
++        let headway = if v >= 2. { 2. } else { 2.75 };
++        track.distance + v * if v > 0. { 3. } else { 10. } >= (ego * headway).max(25.)
++    }
++    pub(super) fn left_margin(&self, t: &Track) -> f64 {
++        let (Some((stamp, _)), Some(clear), Some(trend), Some(&(start, _, speed))) = (
++            self.last,
++            self.left_clear,
++            self.left.trend(t),
++            self.left.samples.front(),
++        ) else {
++            return 0.;
++        };
++        if stamp - clear < 7.
++            || stamp - start < 2.5
++            || t.relative < speed + 0.5
++            || self.left.opening(t, trend) <= 0.
++        {
++            return 0.;
++        }
++        trend.min(t.relative) * 2.5
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn tick(traffic: &mut Traffic, input: &mut Input, road: &mut Road, frame: u64) {
++        road.radar_model_ns = 1_000_000_000 + frame * 50_000_000;
++        road.radar_valid = true;
++        input.car.can_valid = true;
++        input.indicator.assistant_valid = true;
++        input.indicator.now = road.radar_model_ns as f64 * 1e-9;
++        traffic.update(input, road, true);
++    }
++
++    #[test]
++    fn repeats_do_not_count_and_a_dropped_closing_neighbor_holds() {
++        let mut t = Traffic::default();
++        let mut i = Input::default();
++        let mut r = Road::default();
++        r.tracks[1].push(Track {
++            radar_id: Some(8),
++            distance: 30.,
++            relative: -4.,
++            ..Default::default()
++        });
++        tick(&mut t, &mut i, &mut r, 0);
++        tick(&mut t, &mut i, &mut r, 0);
++        assert_eq!(t.right.samples.len(), 1);
++        assert!(t.changed);
++        tick(&mut t, &mut i, &mut r, 1);
++        assert!(!t.changed);
++        r.tracks[1].clear();
++        for frame in 2..42 {
++            tick(&mut t, &mut i, &mut r, frame);
++            assert!(t.changed);
++        }
++        tick(&mut t, &mut i, &mut r, 42);
++        assert!(!t.changed);
++    }
++
++    #[test]
++    fn opening_credit_requires_continuous_measurements_and_no_recent_blindspot() {
++        let mut t = Traffic::default();
++        let mut i = Input::default();
++        let mut r = Road::default();
++        r.tracks[0].push(Track {
++            radar_id: Some(1),
++            ..Default::default()
++        });
++        for frame in 0..=150 {
++            let track = &mut r.tracks[0][0];
++            track.distance = 30. + frame as f64 * 0.10;
++            track.relative = 1. + frame as f64 * 0.015;
++            tick(&mut t, &mut i, &mut r, frame);
++        }
++        assert!(t.left_margin(&r.tracks[0][0]) > 0.);
++        i.car.left_blindspot = true;
++        tick(&mut t, &mut i, &mut r, 151);
++        assert_eq!(t.left_margin(&r.tracks[0][0]), 0.);
++        i.car.left_blindspot = false;
++        tick(&mut t, &mut i, &mut r, 160);
++        assert_eq!(t.left.samples.len(), 1);
++        assert_eq!(t.left_margin(&r.tracks[0][0]), 0.);
++    }
++
++    #[test]
++    fn slot_change_at_the_same_range_does_not_release_a_cancellation() {
++        let mut t = Traffic::default();
++        let mut i = Input::default();
++        let mut r = Road {
++            lead: true,
++            radar: true,
++            id: 2,
++            distance: 20.,
++            relative: -1.,
++            ..Default::default()
++        };
++        tick(&mut t, &mut i, &mut r, 0);
++        t.record(1);
++        r.id = 3;
++        for f in 1..=25 {
++            r.distance = 20. - f as f64 * 0.05;
++            tick(&mut t, &mut i, &mut r, f);
++        }
++        assert_eq!(t.changed_after_cancel(&i, &r), None);
++        r.id = 4;
++        for f in 26..=48 {
++            r.distance = 50. - f as f64 * 0.05;
++            tick(&mut t, &mut i, &mut r, f);
++        }
++        assert_eq!(t.changed_after_cancel(&i, &r), Some(1));
++        t.update(&i, &r, false);
++        assert_eq!(t.changed_after_cancel(&i, &r), None);
++    }
++}
+--- a/rust/crates/desire/src/ev4.rs
++++ b/rust/crates/desire/src/ev4.rs
+@@ -13,6 +13,7 @@
+ mod merge;
+ pub(crate) mod rear;
+ pub mod route;
++mod traffic;
+ pub(crate) mod turn_signal;
+
+ #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+@@ -37,6 +38,10 @@
+ }
+ #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+ pub struct Track {
++    #[serde(default)]
++    pub radar_id: Option<i32>,
++    #[serde(default)]
++    pub cut_in: bool,
+     pub distance: f64,
+     pub relative: f64,
+     pub path: f64,
+@@ -51,6 +56,8 @@
+ }
+ #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+ pub struct Road {
++    #[serde(default)]
++    pub radar_model_ns: u64,
+     #[serde(default)]
+     pub guidance: route::Guidance,
+     #[serde(default)]
+@@ -198,6 +205,7 @@
+ }
+ #[derive(Default)]
+ pub struct Policy {
++    traffic: traffic::Traffic,
+     pass: u8,
+     pub(crate) fork_cancel: turn_signal::ForkCancel,
+     pub(crate) city: turn_signal::CitySignal,
+@@ -416,7 +424,13 @@
+         direction: u8,
+         crossed: bool,
+         driver: bool,
++        observe: bool,
+     ) -> bool {
++        if let Some(r) = &i.ev4 {
++            self.traffic.update(i, r, observe);
++        } else {
++            self.traffic = traffic::Traffic::default();
++        }
+         self.auto_hold = (self.auto_hold - DT).max(0.);
+         let executing = matches!(state, State::Starting | State::Finishing);
+         let queued = self.pass != 0 || self.return_pending || self.keep_right.waiting();
+@@ -447,9 +461,39 @@
+             || opposed
+             || driver && ((self.pass != 0 || self.keep_right.active) || !executing && queued)
+         {
++            self.traffic.record(if !driver && (veto || opposed) {
++                moving
++            } else {
++                0
++            });
+             self.auto_hold = 60.;
+             self.return_pending = false;
+             self.wait = 0.;
++        }
++        if driver || self.auto_hold == 0. {
++            self.traffic.record(0);
++        }
++        // A change of traffic is evidence for a new candidate, never
++        // permission to resume the old request or skip current checks.
++        if !executing
++            && !driver
++            && !i.car.steering_pressed
++            && self.auto_hold > 0.
++            && self.auto_hold <= 50.
++        {
++            if let Some(side) = i
++                .ev4
++                .as_ref()
++                .filter(|r| !r.pedal && r.cruise)
++                .and_then(|r| self.traffic.changed_after_cancel(i, r))
++            {
++                self.cancel();
++                if side == 2 {
++                    self.keep_right.cooldown = 0.;
++                }
++                self.auto_hold = 0.;
++                self.traffic.record(0);
++            }
+         }
+         veto
+     }
+@@ -968,6 +1012,7 @@
+         let passing = matches!(purpose, Move::Overtake | Move::KeepRight);
+         let now = i.indicator.now;
+         if (!side.lane_change_available && purpose != Move::Opening)
++            || passing && s == 1 && self.traffic.changed
+             || passing && (!side.lane_available || s == 1 && r.known() && r.lane == r.count)
+             || side.side_object_detected
+             || side.bsd_hold_counter > 0
+@@ -1025,8 +1070,9 @@
+                         || t.distance < -25. && t.distance + t.relative * 3. >= -15.
+                         || s == 0
+                             && t.distance > 5.
+-                            && t.distance + (t.relative * 3.).min(0.) < i.car.v_ego * 1.7
+-                        || s == 1 && t.distance > 5. && !return_gap(t.distance, t.relative)
++                            && t.distance + (t.relative * 3.).min(self.traffic.left_margin(t))
++                                < i.car.v_ego * 1.7
++                        || s == 1 && t.distance > 5. && !self.traffic.right_gap(t, i.car.v_ego)
+                         || t.distance > 5. && !front(t.distance, t.relative)))
+         }) {
+             return false;
+@@ -1384,6 +1430,7 @@
+             relative: 2.,
+             path: -3.,
+             y: -3.,
++            ..Track::default()
+         });
+         assert!(p.atc_clear(&i, &sides[1], 2, false));
+         assert!(!p.clear_side(&i, i.ev4.as_ref().unwrap(), &sides[1], 1, Move::Overtake));
+@@ -1395,6 +1442,7 @@
+             relative: 6.,
+             path: -3.,
+             y: -3.,
++            ..Track::default()
+         };
+         assert!(p.lane_risk(&i, &sides[1], 2));
+         assert!(!p.clear_side(&i, i.ev4.as_ref().unwrap(), &sides[1], 1, Move::Overtake));
+--- a/rust/crates/desire/src/helper.rs
++++ b/rust/crates/desire/src/helper.rs
+@@ -1305,6 +1305,7 @@
+                 self.lane_change_direction,
+                 previously_crossed,
+                 physical_driver || stalk_press != 0 || remote.is_some(),
++                self.config.ev4.pass || self.config.ev4.keep_right_time > 0,
+             );
+         let ev4 = if self.ev4_enabled {
+             let busy = driver_enabled
+--- a/rust/crates/drivingd/src/ev4_wire.rs
++++ b/rust/crates/drivingd/src/ev4_wire.rs
+@@ -2,6 +2,8 @@
+ use openpilot_desire::ev4::{Exit, Road, Track};
+ fn track(v: radar_state::lead_data::Reader<'_>) -> Track {
+     Track {
++        radar_id: (v.get_radar() && v.get_radar_track_id() >= 0).then(|| v.get_radar_track_id()),
++        cut_in: false,
+         distance: v.get_d_rel().into(),
+         relative: v.get_v_rel().into(),
+         path: v.get_d_path().into(),
+@@ -66,7 +68,8 @@
+         .chain(std::iter::once(r.get_lead_cut_in_risk()?))
+         .filter(|v| v.get_status())
+     {
+-        let t = track(v);
++        let mut t = track(v);
++        t.cut_in = true;
+         if t.path > 1. || t.y > 1. {
+             tracks[0].push(t);
+         }
+@@ -113,6 +116,7 @@
+         || matches!(side, 0 | 2) && lane < junction_lane && junction_lane <= count;
+     let cap = n.get_desired_speed();
+     Ok(Road {
++        radar_model_ns: r.get_md_mono_time(),
+         speed_cap: ((1..=250).contains(&cap)
+             && matches!(
+                 n.get_desired_source()?.to_str()?,
+--- a/rust/tools/ssikssik_reference.py
++++ b/rust/tools/ssikssik_reference.py
+@@ -41,6 +41,7 @@
+   # modules imported with desire_helper (NumPy cannot be re-initialized).
+   sys.modules.setdefault("openpilot.common.params", SimpleNamespace(Params=ReplayParams, ParamKeyType=None))
+   from openpilot.selfdrive.controls.lib import desire_helper as dh
++  from openpilot.selfdrive.controls.lib.desire_lib import ev4_overtake
+
+   now = 0
+   clock = SimpleNamespace(monotonic=lambda: now * 1e-9, time=lambda: now * 1e-9, monotonic_ns=lambda: now,
+@@ -53,7 +54,10 @@
+     event = latest[name]
+     return event.valid and 0 <= now - event.logMonoTime < 350_000_000
+
+-  with patch.object(dh, "Params", ReplayParams), patch.object(dh, "read_json", lambda path, default: default), patch.object(dh, "time", clock):
++  # The traffic history reads its own time module. Host processing speed
++  # must not reset or extend the 200 ms interval between radar samples.
++  with (patch.object(dh, "Params", ReplayParams), patch.object(dh, "read_json", lambda path, default: default),
++        patch.object(dh, "time", clock), patch.object(ev4_overtake, "time", clock)):
+     helper = dh.DesireHelper(fingerprint="KIA_EV4", boundary_indicator_supported=True)
+     ev4 = False
+     for path in paths:
