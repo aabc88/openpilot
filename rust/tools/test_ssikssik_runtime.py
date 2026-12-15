@@ -310,3 +310,22 @@ def test_panel_keeps_requested_level_separate_from_zero_readback(tmp_path):
   result = describe(sample(tmp_path), current)
   assert result["power_state"] == "powerdown" and not result["zero_readback_with_request"]
   assert result["frames_per_second"] == {}
+
+
+@pytest.mark.parametrize(("name", "data"), [
+  ("optional.py", b""),
+  ("module.pyc", b""),
+  ("run", b"#!/usr/bin/env python3\n"),
+  ("plugin.so", b"\x7fELF" + bytes(248) + b"libpython3.12.so"),
+  ("helper", b"\x7fELF" + bytes(5000) + b"libpython3.so"),
+])
+def test_optional_python_dependency_rejected(tmp_path, name, data):
+  (tmp_path / name).write_bytes(data)
+  with pytest.raises(ValueError, match="Python"):
+    runtime.check_native_files(tmp_path, [{"path": name}])
+
+
+def test_documentation_and_shell_mentioning_python_are_not_interpreters(tmp_path):
+  (tmp_path / "launch").write_bytes(b"#!/bin/sh\n# no python\n")
+  (tmp_path / "guide.md").write_text("libpython")
+  runtime.check_native_files(tmp_path, [{"path": "launch"}, {"path": "guide.md"}])

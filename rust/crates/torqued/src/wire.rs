@@ -47,7 +47,7 @@ pub fn restore(
     previous: Option<&[u8]>,
     saved: Option<&[u8]>,
 ) -> Result<Option<Error>, Error> {
-    let mut values = std::array::from_fn(|i| estimator.filters[i].value());
+    let mut values = estimator.filters.each_ref().map(|filter| filter.value());
     let result = (|| -> Result<(), Error> {
         if let (Some(previous), Some(saved)) = (previous, saved) {
             let reader = serialize::read_message(Cursor::new(saved), ReaderOptions::new())?;
@@ -68,7 +68,12 @@ pub fn restore(
                     .map(f64::from);
                 }
                 let points = message.get_points()?;
-                estimator.decay = f64::from(message.get_decay());
+                let decay = f64::from(message.get_decay());
+                if !decay.is_finite() || decay < 0.0 || !values.iter().all(|v| v.is_finite()) {
+                    return Err(Error::Contract("invalid cached torque calibration"));
+                }
+                // Validate the entire packet before changing any filter or bucket.
+                let mut samples = Vec::new();
                 for point in points.iter() {
                     let point = point?;
                     if point.len() != 2 {
@@ -76,20 +81,26 @@ pub fn restore(
                             "cached torque point must contain two entries",
                         ));
                     }
-                    estimator
-                        .buckets
-                        .add(f64::from(point.get(0)), f64::from(point.get(1)));
+                    let pair = [point.get(0), point.get(1)].map(f64::from);
+                    if !pair.iter().all(|v| v.is_finite()) {
+                        return Err(Error::Contract("non-finite torque point"));
+                    }
+                    samples.push(pair);
+                }
+                estimator.decay = decay;
+                for [x, y] in samples {
+                    estimator.buckets.add(x, y);
                 }
             }
         }
         Ok(())
     })();
-    if estimator.decay + 0.05 == 0. {
-        return Err(Error::Contract("cached filter decay divides by zero"));
+    if let Err(error) = result {
+        return Ok(Some(error));
     }
     estimator.filters =
         values.map(|value| FirstOrderFilter::new(value, estimator.decay, 0.05, true));
-    Ok(result.err())
+    Ok(None)
 }
 pub fn input(event: event::Reader<'_>) -> Result<Input, Error> {
     let time = event.get_log_mono_time() as f64 * 1e-9;
@@ -163,4 +174,42 @@ pub fn encode(packet: &Packet, timestamp: u64, valid: bool) -> Result<Vec<u8>, E
         }
     }
     Ok(serialize::write_message_to_words(&builder))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::random::RandomState;
+
+    #[test]
+    fn invalid_last_point_cannot_partially_restore_torque() -> Result<(), Error> {
+        let mut cp = Builder::new_default();
+        cp.init_root::<car_params::Builder<'_>>()
+            .set_car_fingerprint("test");
+        let previous = serialize::write_message_to_words(&cp);
+        let mut estimator = Estimator::new(car(&previous)?, (false, false), RandomState::seeded(0));
+        let mut packet = Packet {
+            raw: [0.; 3],
+            filtered: [1., 0.1, 0.2],
+            live_valid: true,
+            use_params: false,
+            points: Some(vec![[0.2, 1., 0.3], [0.3, 1., f64::NAN]]),
+            count: 2,
+            percent: 0,
+            decay: 80.,
+            resets: 0.,
+        };
+        let bad = encode(&packet, 1, true)?;
+        assert!(restore(&mut estimator, Some(&previous), Some(&bad))?.is_some());
+        assert_eq!(estimator.decay, 50.);
+        assert!(estimator.buckets.is_empty());
+        assert_eq!(estimator.filters[0].value(), 0.);
+        packet.points = Some(vec![[0.2, 1., 0.3]]);
+        let good = encode(&packet, 2, true)?;
+        assert!(restore(&mut estimator, Some(&previous), Some(&good))?.is_none());
+        assert_eq!(estimator.buckets.len(), 1);
+        assert_eq!(estimator.decay, 80.);
+        assert_eq!(estimator.filters[0].value(), 1.);
+        Ok(())
+    }
 }

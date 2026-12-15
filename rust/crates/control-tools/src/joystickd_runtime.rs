@@ -19,6 +19,28 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Repeated delivery must not renew a command. Keep the last accepted
+// timestamp across invalid updates, but never accept a future time as a watermark.
+#[derive(Default)]
+struct JoystickClock {
+    latest: u64,
+    accepted: bool,
+}
+
+impl JoystickClock {
+    fn current(&mut self, now: u64, stamp: u64, updated: bool, valid: bool) -> bool {
+        if updated {
+            self.accepted = valid && stamp > self.latest && stamp <= now;
+            if self.accepted {
+                self.latest = stamp;
+            }
+        }
+        self.accepted
+            && stamp == self.latest
+            && now.checked_sub(stamp).is_some_and(|age| age <= 200_000_000)
+    }
+}
+
 pub fn run(frames: Option<NonZeroU64>) -> Result<(), Error> {
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
@@ -54,9 +76,19 @@ pub fn run(frames: Option<NonZeroU64>) -> Result<(), Error> {
     let period = Duration::from_millis(10);
     let mut deadline = None;
     let mut count = 0_u64;
+    let mut clock = JoystickClock::default();
     while !stop.load(Ordering::Relaxed) {
         subscriber.update(Duration::ZERO)?;
-        let input = wire::input(&subscriber.state)?;
+        let mut input = wire::input(&subscriber.state)?;
+        let topic = subscriber.state.topic("testJoystick")?;
+        if !clock.current(
+            timestamp()?,
+            topic.log_mono_time,
+            topic.updated,
+            topic.valid,
+        ) {
+            input.joystick_frame = 0;
+        }
         let command = controller.control(&input)?;
         publisher.send("carControl", &wire::control(&command, timestamp()?))?;
         publisher.send(
@@ -73,6 +105,11 @@ pub fn run(frames: Option<NonZeroU64>) -> Result<(), Error> {
             break;
         }
     }
+    // Do not leave the last nonzero request in the subscriber on normal shutdown.
+    publisher.send(
+        "carControl",
+        &wire::control(&Default::default(), timestamp()?),
+    )?;
     Ok(())
 }
 
@@ -87,4 +124,25 @@ fn timestamp() -> Result<u64, Error> {
                 .and_then(|nanos| seconds.checked_add(nanos))
         })
         .ok_or(Error::Contract("monotonic timestamp overflow"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_invalid_and_out_of_order_events_do_not_renew_a_request() {
+        let mut clock = JoystickClock::default();
+        assert!(!clock.current(1, 0, true, true));
+        assert!(clock.current(10, 10, true, true));
+        assert!(clock.current(200_000_010, 10, false, true));
+        assert!(!clock.current(200_000_011, 10, false, true));
+        assert!(clock.current(300_000_000, 300_000_000, true, true));
+        assert!(!clock.current(300_000_001, 300_000_000, true, true));
+        assert!(!clock.current(300_000_002, 300_000_000, false, true));
+        assert!(!clock.current(300_000_003, 299_999_999, true, true));
+        assert!(!clock.current(300_000_004, u64::MAX, true, true));
+        assert!(!clock.current(300_000_005, 300_000_005, true, false));
+        assert!(clock.current(300_000_006, 300_000_006, true, true));
+    }
 }

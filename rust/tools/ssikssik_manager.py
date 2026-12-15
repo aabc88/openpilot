@@ -1,6 +1,7 @@
 """Cross-check the native service catalog without importing hardware, Params or starting any process."""
 import ast
 import json
+from itertools import product
 import os
 import subprocess
 import sys
@@ -174,17 +175,43 @@ def check_missing_services(root, directory, commands, env):
   print(f"{len(providers)} distinct missing providers rejected and restored")
 
 
-def check(release, *, package=None):
-  binaries = binary_names()
-  directory = release if package is None else package / "rust/bin"
-  for name in sorted(binaries):
-    path = directory / name
-    with path.open("rb") as stream:
-      header = stream.read(20)
-    if not os.access(path, os.X_OK) or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
-      raise ValueError(f"not an executable ARM64 target: {name}")
-  print(f"{len(binaries)} ARM64 executables verified")
-  scenarios = list(cases())
+def ownership_cases():
+  # Vary independently. The regular replay correlates several flags by design.
+  for web in (False, True):
+    frames = []
+    for started, body, test, long, lat, tty, quectel in product((False, True), repeat=7):
+      params = {"JoystickDebugMode": int(test), "LongitudinalManeuverMode": int(long),
+                "LateralManeuverMode": int(lat), "UbloxAvailable": int(not tty)}
+      frames.append({"now": len(frames) * 1000, "started": started, "not_car": body, "brand": "hyundai", "flags": 0,
+                     "tty": tty, "quectel": quectel, "jetlink": False, "waiting": False, "running": False, "params": params})
+    yield {"device": "mici", "webcam": False, "external": False, "connect": False, "bodyteleop": web, "frames": frames}
+
+
+def check_owners(case, frame, running):
+  """Check mutual exclusion independently of Python/Rust agreement."""
+  params = frame["params"]
+  expected = set()
+  if frame["started"]:
+    body = frame["not_car"]
+    joystick = params.get("JoystickDebugMode") == 1
+    expected.add("joystickd" if body or joystick else "controlsd")
+    if body and case["bodyteleop"]:
+      expected.add("webjoystick")
+    if not body and joystick:
+      expected.add("joystick")
+    expected.add("maneuversd" if params.get("LongitudinalManeuverMode") == 1 else "plannerd")
+    if params.get("LateralManeuverMode") == 1:
+      expected.add("lateral_maneuversd")
+    if case["device"] not in ("linux", "darwin"):
+      expected.update(("pigeond", "ubloxd") if frame["tty"] and not frame["quectel"] else ("qcomgpsd",))
+  watched = {"joystickd", "controlsd", "joystick", "webjoystick", "plannerd", "maneuversd", "lateral_maneuversd",
+             "pigeond", "ubloxd", "qcomgpsd", "_pandad"}
+  if len(running) != len(set(running)) or set(running) & watched != expected:
+    raise ValueError(f"unexpected input owners: {set(running) & watched}, expected {expected}")
+
+
+def check_plans(release):
+  scenarios = [*cases(), *ownership_cases()]
   run = subprocess.run([release / "examples/ssikssik_plan"], input="".join(json.dumps(c) + "\n" for c in scenarios),
                        capture_output=True, text=True, check=True)
   comparisons = 0
@@ -195,11 +222,27 @@ def check(release, *, package=None):
       for j, (want, got) in enumerate(zip(python[key], rust[key], strict=True)):
         if want != got:
           raise ValueError(f"{case['device']} {i}/{key}/{j}: Python={want}, Rust={got}")
+    for frame, (running, _) in zip(case["frames"], rust["decisions"], strict=True):
+      check_owners(case, frame, running)
     if case["device"] == "mici":
       for running, _ in rust["decisions"]:
         c4_selected.update(running)
     comparisons += len(python["entries"]) * len(python["decisions"])
   names = [name for name, _, _ in python["entries"]]
+  return names, c4_selected, comparisons
+
+
+def check(release, *, package=None):
+  binaries = binary_names()
+  directory = release if package is None else package / "rust/bin"
+  for name in sorted(binaries):
+    path = directory / name
+    with path.open("rb") as stream:
+      header = stream.read(20)
+    if not os.access(path, os.X_OK) or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
+      raise ValueError(f"not an executable ARM64 target: {name}")
+  print(f"{len(binaries)} ARM64 executables verified")
+  names, c4_selected, comparisons = check_plans(release)
   full = full_commands(package or ROOT, directory)
   if len(full) != 35 or not full.keys() <= set(names) or set(names) - c4_selected != {"_pandad"}:
     raise ValueError(f"incomplete C4 coverage: {set(names) - c4_selected}, missing commands: {full.keys() - set(names)}")

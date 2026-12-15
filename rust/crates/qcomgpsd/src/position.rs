@@ -71,3 +71,33 @@ pub fn fill(mut target: gps_location_data::Builder<'_>, data: &Position) -> Resu
     target.set_has_fix(has_fix);
     Ok(has_fix)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::message::Builder;
+
+    #[test]
+    fn loss_and_reacquisition_publish_current_fix_and_time() -> Result<(), Error> {
+        let mut data = Position::decode(&[0; Position::SIZE])?;
+        data.w_gps_week_number = 2200;
+        for (ms, vdop, fix) in [
+            (18_000, 1., true),
+            (19_000, 500., false),
+            (20_000, 2., true),
+        ] {
+            data.q_gps_fix_time_ms = ms;
+            data.q_flt_vdop = vdop;
+            let mut builder = Builder::new_default();
+            assert_eq!(fill(builder.init_root(), &data)?, fix);
+            let gps = builder.get_root_as_reader::<gps_location_data::Reader<'_>>()?;
+            assert_eq!(gps.get_has_fix(), fix);
+            assert_eq!(
+                gps.get_unix_timestamp_millis(),
+                1_646_524_800_000 + i64::from(ms) - 18_000
+            );
+        }
+        assert_eq!(timestamp(2200, 604_799_999)? + 1, timestamp(2201, 0)?);
+        Ok(())
+    }
+}

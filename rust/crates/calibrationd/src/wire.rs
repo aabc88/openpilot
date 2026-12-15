@@ -33,14 +33,22 @@ pub fn saved(bytes: &[u8]) -> (Seed, Option<Error>) {
             return Err(Error::Contract("saved Event is not liveCalibration"));
         };
         let message = message?;
-        // Retain the source assignment order if a later cached field is unreadable.
         seed.rpy = values(message.get_rpy_calib()?);
         seed.valid_blocks = message.get_valid_blocks();
         seed.wide = values(message.get_wide_from_device_euler()?);
         seed.height = values(message.get_height()?);
+        if !(0..=i32::from(crate::types::INPUTS_WANTED)).contains(&seed.valid_blocks)
+            || seed.rpy.len() != 3
+            || !seed.rpy.iter().all(|v| v.is_finite())
+        {
+            return Err(Error::Contract("invalid saved calibration history"));
+        }
         Ok(())
     })();
-    (seed, result.err())
+    match result {
+        Ok(()) => (seed, None),
+        Err(error) => (Seed::default(), Some(error)),
+    }
 }
 
 pub fn not_car(bytes: &[u8]) -> Result<bool, Error> {
@@ -106,4 +114,25 @@ pub fn encode(calibrator: &Calibrator, timestamp: u64, valid: bool) -> Result<Ve
     );
     fill(message.init_height(1), &[calibrator.height]);
     Ok(serialize::write_message_to_words(&builder))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_calibration_history_restarts_unlearned() {
+        for (blocks, length, ok) in [(10, 3, true), (51, 3, false), (10, 1, false)] {
+            let mut msg = Builder::new_default();
+            let mut cal = msg
+                .init_root::<event::Builder<'_>>()
+                .init_live_calibration();
+            cal.set_valid_blocks(blocks);
+            cal.init_rpy_calib(length);
+            let (seed, error) = saved(&serialize::write_message_to_words(&msg));
+            assert_eq!(error.is_none(), ok);
+            assert_eq!(seed.rpy.len(), 3);
+            assert_eq!(seed.valid_blocks, if ok { blocks } else { 0 });
+        }
+    }
 }

@@ -78,17 +78,19 @@ impl Controller {
             cancel: input.cruise_enabled && (!input.enabled || !self.config.pcm_cruise),
             ..Command::default()
         };
-        let reset =
-            input.joystick_frame == 0 || input.frame.saturating_sub(input.joystick_frame) > 20;
+        let axes = match input.axes.as_slice() {
+            [gas, steer, ..]
+                if input.joystick_frame > 0
+                    && (0..=20).contains(&input.frame.saturating_sub(input.joystick_frame))
+                    && gas.is_finite()
+                    && steer.is_finite() =>
+            {
+                [*gas, *steer]
+            }
+            _ => [0.0; 2],
+        };
         if command.long_active {
-            let axis = if reset {
-                0.0
-            } else {
-                *input
-                    .axes
-                    .first()
-                    .ok_or(Error::Contract("missing longitudinal joystick axis"))?
-            };
+            let axis = axes[0];
             // Cereal Float32 assignments round before later source calculations.
             command.accel = (4.0 * clip(axis, -1.0, 1.0)) as f32;
             command.long_state = if input.speed > self.config.stopping_speed {
@@ -104,14 +106,7 @@ impl Controller {
                 .vehicle
                 .steer(max_curvature, input.speed, input.roll)?
                 .to_degrees();
-            let axis = if reset {
-                0.0
-            } else {
-                *input
-                    .axes
-                    .get(1)
-                    .ok_or(Error::Contract("missing lateral joystick axis"))?
-            };
+            let axis = axes[1];
             command.torque = clip(axis, -1.0, 1.0) as f32;
             command.steering_angle = (f64::from(command.torque) * max_angle) as f32;
             command.curvature = (f64::from(command.torque) * -max_curvature) as f32;
@@ -126,5 +121,57 @@ impl Controller {
             input.speed,
             input.roll,
         )? as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_or_expired_axes_clear_both_requests() -> Result<(), Error> {
+        let controller = Controller::new(Config {
+            physical: Physical {
+                mass: 1500.0,
+                inertia: 2500.0,
+                wheelbase: 2.7,
+                center_front: 1.2,
+                rear_ratio: 0.0,
+                stiffness_front: 90000.0,
+                stiffness_rear: 95000.0,
+                steer_ratio: 15.0,
+            },
+            stopping_speed: 0.5,
+            openpilot_longitudinal: true,
+            pcm_cruise: true,
+        });
+        let mut input = Input {
+            enabled: true,
+            active: true,
+            speed: 15.0,
+            frame: 30,
+            joystick_frame: 10,
+            axes: vec![0.25, -0.5],
+            ..Input::default()
+        };
+        let fresh = controller.control(&input)?;
+        assert_eq!((fresh.accel, fresh.torque, fresh.resume), (1.0, -0.5, true));
+        for (frame, axes) in [
+            (9, vec![1.0, 1.0]),
+            (31, vec![1.0, 1.0]),
+            (0, vec![1.0, 1.0]),
+            (30, vec![1.0]),
+            (30, vec![f64::NAN, 1.0]),
+            (30, vec![1.0, f64::INFINITY]),
+        ] {
+            input.joystick_frame = frame;
+            input.axes = axes;
+            let c = controller.control(&input)?;
+            assert_eq!(
+                (c.accel, c.torque, c.curvature, c.steering_angle, c.resume),
+                (0.0, 0.0, 0.0, 0.0, false)
+            );
+        }
+        Ok(())
     }
 }

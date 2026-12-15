@@ -191,16 +191,24 @@ fn cached(
     if !(0.5 * car.ratio <= ratio && ratio <= 2. * car.ratio) {
         return Err(Error::Contract("Invalid starting values"));
     }
+    let stiffness = f64::from(value.get_stiffness_factor());
+    let offset_degrees = f64::from(value.get_angle_offset_average_deg());
+    if !stiffness.is_finite() || !offset_degrees.is_finite() {
+        return Err(Error::Contract("Non-finite cached vehicle parameters"));
+    }
     let std = value.get_debug_filter_state()?.get_std()?;
     let covariance = if debug && !std.is_empty() {
+        if std.len() != 9 || std.iter().any(|v| !v.is_finite() || v < 0.) {
+            return Err(Error::Contract("Invalid cached filter deviations"));
+        }
         Some(diagonal(&std.iter().collect::<Vec<_>>()))
     } else {
         None
     };
     Ok(Initial {
         ratio,
-        stiffness: f64::from(value.get_stiffness_factor()),
-        offset_degrees: f64::from(value.get_angle_offset_average_deg()),
+        stiffness,
+        offset_degrees,
         covariance,
     })
 }
@@ -243,4 +251,32 @@ pub fn retrieve(
         initial.stiffness = 1.;
     }
     initial
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_cereal::car_capnp::car_params;
+
+    #[test]
+    fn reject_non_finite_and_wrong_sized_seeds() -> Result<(), Error> {
+        let mut cp = capnp::message::Builder::new_default();
+        let mut car = cp.init_root::<car_params::Builder<'_>>();
+        car.set_steer_ratio(15.);
+        car.set_wheelbase(3.);
+        car.set_center_to_front(1.5);
+        let previous = serialize::write_message_to_words(&cp);
+        let car = crate::wire::car(&previous)?;
+        for (angle, n, valid) in [(0., 9, true), (f32::NAN, 9, false), (0., 10, false)] {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut p = msg.init_root::<event::Builder<'_>>().init_live_parameters();
+            p.set_steer_ratio(15.);
+            p.set_stiffness_factor(1.);
+            p.set_angle_offset_average_deg(angle);
+            p.init_debug_filter_state().init_std(n);
+            let bytes = serialize::write_message_to_words(&msg);
+            assert_eq!(cached(&bytes, &previous, &car, true, 0.5).is_ok(), valid);
+        }
+        Ok(())
+    }
 }

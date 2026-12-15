@@ -108,7 +108,7 @@ def checkout(tmp_path, monkeypatch):
     outputs.append(path)
     folder = Path("rust/crates") / binary
     folder.mkdir(parents=True)
-    (folder / "Cargo.toml").write_text(f'[package]\nname="{binary}"\n')
+    (folder / "Cargo.toml").write_text(f'[package]\nname="{binary}"\n[dependencies]\ncereal={{path="../cereal"}}\n')
     sources.append(folder / "main.rs")
     sources[-1].write_text("first")
   for name in update.rt.SCHEMAS:
@@ -232,3 +232,78 @@ def test_activation_rejects_wrong_lock(checkout, monkeypatch, tmp_path):
     monkeypatch.setenv("CARROT_BOOT_LOCK_FD", str(wrong.fileno()))
     with pytest.raises(ValueError, match="wrong boot lock"):
       update.main()
+
+
+@pytest.mark.parametrize("damage", ["truncated", "missing", "empty", "wrong type", "partial"])
+def test_broken_ready_cannot_skip_checks_and_is_rebuilt(checkout, monkeypatch, damage):
+  import json
+  head, _, outputs = checkout
+  update.prepare(head, "1")
+  ready = update.CACHE / "pending/ready.json"
+  data = json.loads(ready.read_text())
+  if damage == "truncated":
+    ready.write_text("{")
+  elif damage == "missing":
+    ready.unlink()
+  else:
+    if damage == "empty":
+      data["files"] = {}
+    elif damage == "wrong type":
+      data["files"] = []
+    else:
+      del data["before"]
+    update.write(ready, data)
+  with pytest.raises((ValueError, FileNotFoundError)):
+    update.activate("1")
+  assert outputs[0].read_bytes().endswith(b"old")
+  build = Mock(wraps=update.build)
+  monkeypatch.setattr(update, "build", build)
+  update.prepare(head, "1")
+  build.assert_called_once()
+  update.activate("1")
+  assert outputs[0].read_bytes().endswith(b"new")
+
+
+@pytest.mark.parametrize("damage", ["{", "[]", '{}', '{"head": [], "receipts": null}'])
+def test_invalid_last_requires_full_rebuild(checkout, damage):
+  head, _, outputs = checkout
+  (update.CACHE / "last.json").write_text(damage)
+  groups = update.installed("1")
+  assert update.changes(head, groups, update.receipts(groups)) == set(outputs)
+
+
+def test_interrupted_build_then_low_space(checkout, monkeypatch):
+  head, _, outputs = checkout
+  stage = update.CACHE / "building"
+  stage.mkdir()
+  (stage / "partial").write_bytes(b"partial")
+  with monkeypatch.context() as m:
+    m.setattr(update.shutil, "disk_usage", lambda _: SimpleNamespace(free=6 * 1024**3 - 1))
+    with pytest.raises(ValueError, match="6 GiB"):
+      update.prepare(head, "1")
+  assert not stage.exists() and not (update.CACHE / "pending").exists()
+  assert all(p.read_bytes().endswith(b"old") for p in outputs)
+  update.prepare(head, "1")
+  update.activate("1")
+  assert set(update.rt.runtime_binaries()) == set(update.rt.SERVICES)
+
+
+def test_schema_change_rebuilds_installed_group(checkout, monkeypatch):
+  _, _, outputs = checkout
+  schema = Path(update.rt.SCHEMAS[0])
+  schema.write_text("new schema")
+  git("add", "--", str(schema))
+  def build(targets, stage):
+    assert set(targets) == set(outputs)
+    for path in targets:
+      new = stage / path
+      data = new.read_bytes()
+      new.unlink()
+      new.write_bytes(data + b"schema2")
+      new.chmod(0o755)
+  monkeypatch.setattr(update, "build", build)
+  update.prepare(commit(), "1")
+  assert all(p.read_bytes().endswith(b"old") for p in outputs)
+  update.activate("1")
+  assert set(update.rt.runtime_binaries()) == set(update.rt.SERVICES)
+  assert all(p.read_bytes().endswith(b"schema2") for p in outputs)

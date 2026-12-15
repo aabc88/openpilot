@@ -100,8 +100,10 @@ impl Device {
                 let mut byte = [0];
                 match rustix::io::read(rustix::stdio::stdin(), &mut byte).map_err(io::Error::from) {
                     Ok(0) => {
-                        owner.update("");
-                        Ok(None)
+                        pending.clear();
+                        let changed = owner.axes != [0.0; 2];
+                        owner.update("r");
+                        Ok(changed.then_some(owner.axes))
                     }
                     Ok(_) => {
                         pending.push(byte[0]);
@@ -155,7 +157,12 @@ impl Device {
                     return Err(Error::Contract("gamepad file was not opened"));
                 };
                 match file.read(&mut pending[*filled..]) {
-                    Ok(0) => Ok(None),
+                    Ok(0) => {
+                        let changed = owner.axes != [0.0; 2];
+                        owner.disconnected();
+                        *filled = 0;
+                        Ok(changed.then_some(owner.axes))
+                    }
                     Ok(count) => {
                         *filled += count;
                         if *filled < pending.len() {
@@ -218,4 +225,26 @@ fn discover() -> Result<Option<PathBuf>, Error> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gamepad_eof_clears_axes_and_partial_event() -> Result<(), Error> {
+        let mut owner = Gamepad::new(Profile::Pc);
+        owner.axes = [0.3, -0.7];
+        let mut device = Device::Gamepad {
+            owner,
+            path: None,
+            file: Some(File::open("/dev/null")?),
+            pending: [0; 24],
+            filled: 12,
+        };
+        assert_eq!(device.update()?, Some([0.0; 2]));
+        assert_eq!(device.update()?, None);
+        assert!(matches!(device, Device::Gamepad { filled: 0, .. }));
+        Ok(())
+    }
 }

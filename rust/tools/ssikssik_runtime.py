@@ -310,6 +310,28 @@ def manifest(root, commit):
   return digest(output)
 
 
+def check_native_files(root, artifacts):
+  # Include optional helpers, even when their manager predicates are false.
+  for entry in artifacts:
+    path = root / entry["path"]
+    if path.suffix.lower() in (".py", ".pyc", ".pyo", ".pyz") or path.name.lower().startswith("libpython"):
+      raise ValueError(f"Python artifact in standalone package: {path}")
+    with path.open("rb") as stream:
+      header = stream.read(256)
+      if header.startswith(b"#!") and b"python" in header.split(b"\n", 1)[0].lower():
+        raise ValueError(f"Python interpreter in standalone package: {path}")
+      if header.startswith(b"\x7fELF"):
+        # Scan ELF helpers and plugins too, including libraries opened via dlopen.
+        chunk = header
+        while chunk:
+          if b"libpython" in chunk:
+            raise ValueError(f"Python library reference in standalone package: {path}")
+          more = stream.read(1024 * 1024)
+          if not more:
+            break
+          chunk = chunk[-8:] + more
+
+
 def verify(root, release):
   bin_dir = root / "rust/bin"
   for target, (_, expected) in X264_FILES.items():
@@ -319,6 +341,7 @@ def verify(root, release):
   # Verify with the build host's launcher before loading libraries from the package.
   subprocess.run([release / "openpilot-launch", "--verify-package", "--root", root], env=dict(os.environ, LD_LIBRARY_PATH=""), check=True)
   data = json.loads((root / "rust/runtime-manifest.json").read_text())
+  check_native_files(root, data["files"])
   expected = digest(ROOT / "rust/tools/ssikssik_launch.sh")
   for name in ENTRYPOINTS:
     checked(root / name, expected)
@@ -329,6 +352,8 @@ def verify(root, release):
   loader = "/lib/ld-linux-aarch64.so.1"
   for name in sorted(manager.binary_names() | {"ffmpeg", "ffprobe", "openssl"}):
     deps = subprocess.check_output([loader, "--list", bin_dir / name], env=env, text=True)
+    if "libpython" in deps:
+      raise ValueError(f"Python dependency in standalone runtime: {name}")
     if "/sdk/" in deps:
       raise ValueError(f"build SDK leaked into runtime dependencies: {name}")
     if "libx264.so.164 =>" in deps and f"libx264.so.164 => {bin_dir}/lib/libx264.so.164 " not in deps:

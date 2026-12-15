@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -161,8 +162,12 @@ def changes(head, groups, before):
   last = CACHE / "last.json"
   base = None
   if last.is_file():
-    state = json.loads(last.read_text())
-    if state["receipts"] == before:
+    try:
+      state = json.loads(last.read_text())
+    except ValueError:
+      state = None
+    if (isinstance(state, dict) and state.get("receipts") == before and
+        isinstance(state.get("head"), str) and re.fullmatch("[0-9a-f]{40}", state["head"])):
       base = state["head"]
   elif (before.get("rust/bin/estimators") == IMPORTED_ESTIMATORS and
         set(rt.runtime_binaries()) == {k for services in groups.values() for k in services}):
@@ -240,11 +245,17 @@ def verify(stage, groups, selected):
             (result.returncode == 0 or "statically linked" in output), f"dependencies: {name}")
 
 
-def check_pending(pending, groups, ready):
+def check_pending(pending, groups, head, mode, before):
+  ready = json.loads((pending / "ready.json").read_text())
+  require(isinstance(ready, dict) and ready.get("head") == head and ready.get("mode") == mode and
+          ready.get("before") == before, "installation or checkout changed")
   targets = binaries(groups)
+  selected = changes(head, groups, before)
+  require(selected and isinstance(ready.get("files"), dict) and
+          set(ready["files"]) == {str(p) for p in selected}, "incomplete staged artifact list")
   for name, expected in ready["files"].items():
     require(Path(name) in targets and digest(pending / name) == expected, "staged artifact changed")
-  verify(pending, groups, {Path(name) for name in ready["files"]})
+  verify(pending, groups, selected)
 
 
 def prepare(head, mode):
@@ -252,14 +263,12 @@ def prepare(head, mode):
   groups = installed(mode)
   before = receipts(groups)
   pending = CACHE / "pending"
-  if (pending / "ready.json").is_file():
-    ready = json.loads((pending / "ready.json").read_text())
-    if (ready["head"], ready["before"], ready["mode"]) == (head, before, mode):
-      try:
-        check_pending(pending, groups, ready)
-        return
-      except (ValueError, OSError, subprocess.SubprocessError):
-        print("Rust: discarding invalid staging area")
+  if pending.is_dir():
+    try:
+      check_pending(pending, groups, head, mode, before)
+      return
+    except (ValueError, OSError, subprocess.SubprocessError):
+      print("Rust: discarding invalid staging area")
     shutil.rmtree(pending)
   selected = changes(head, groups, before)
   if not selected:
@@ -308,12 +317,10 @@ def exchange(a, b):
 
 def activate(mode):
   pending = CACHE / "pending"
-  ready = json.loads((pending / "ready.json").read_text())
-  head = ready["head"]
+  head = git("rev-parse", "HEAD")
   groups = installed(mode)
-  require(mode == ready["mode"] and receipts(groups) == ready["before"], "installation changed")
   clean(head)
-  check_pending(pending, groups, ready)
+  check_pending(pending, groups, head, mode, receipts(groups))
   clean(head)
   exchange(BIN, pending / BIN)
   try:

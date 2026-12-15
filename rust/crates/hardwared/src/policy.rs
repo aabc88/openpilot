@@ -190,3 +190,48 @@ impl Policy {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thermal_stop_cooldown_and_panda_loss() {
+        let mut policy = Policy::new("mici");
+        let mut input = Input {
+            frame: 10,
+            now: 1.,
+            panda_present: true,
+            panda_updated: true,
+            booted: true,
+            offroad_temperature: 35.,
+            ..Input::default()
+        };
+        policy.poll(&input);
+        let idle = policy.step(&input);
+        assert!(idle.power_save && !idle.started);
+        input.ignition = true;
+        policy.poll(&input);
+        let drive = policy.step(&input);
+        assert!(drive.started && drive.rising_edge && !drive.power_save);
+        for hot in [true, false] {
+            input.offroad_temperature = if hot { 120. } else { 35. };
+            for _ in 0..120 {
+                input.frame += 5;
+                input.now += 0.5;
+                policy.poll(&input);
+                policy.step(&input);
+            }
+            let out = policy.step(&input);
+            assert_eq!(out.started, !hot);
+            assert_eq!(out.temperature_alert, hot);
+        }
+        input.panda_updated = false;
+        input.panda_receive_time = input.now - 5.;
+        assert!(!policy.poll(&input).1);
+        input.now += 0.1;
+        assert!(policy.poll(&input).1);
+        let stopped = policy.step(&input);
+        assert!(!stopped.started && stopped.reset_engaged && stopped.power_save);
+    }
+}
