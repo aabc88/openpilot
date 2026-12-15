@@ -241,8 +241,13 @@ impl<B: ExitBoundary> Runtime for NativeRuntime<B> {
             && self
                 .usb
                 .available(std::path::Path::new("/sys/bus/usb/devices"));
-        // Record every transition, including while a USB GPU owns the port.
-        self.drive_model.update(&self.params, started)?;
+        // Record confirmed transitions even while a USB GPU owns the port.
+        update_drive_model(
+            &mut self.drive_model,
+            &self.params,
+            self.subscriber.state.topic("deviceState")?,
+            started,
+        )?;
         let mut bt2_due = false;
         if let Some(entry) = self
             .processes
@@ -352,5 +357,82 @@ impl<B: ExitBoundary> Runtime for NativeRuntime<B> {
     }
     fn exit(&mut self, action: ExitAction) -> Result<(), Error> {
         self.boundary.exit(action)
+    }
+}
+
+fn update_drive_model(
+    selection: &mut openpilot_ssikssik::DriveSelection,
+    params: &openpilot_params::Params,
+    device: &openpilot_messaging::state::Topic,
+    started: bool,
+) -> Result<bool, Error> {
+    // Startup passes a synthetic offroad state before the first poll. It
+    // must not consume a pending model or mark the current drive as new.
+    if !device.updated || !device.valid {
+        return Ok(false);
+    }
+    Ok(selection.update(params, started)?)
+}
+
+#[cfg(test)]
+mod drive_model_tests {
+    use super::*;
+    use openpilot_messaging::state::State;
+    use openpilot_ssikssik::{model, schedule, selected, DriveSelection, NEXT, USB};
+
+    fn packet(valid: bool, started: bool) -> Vec<u8> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut event = message.init_root::<event::Builder>();
+        event.set_valid(valid);
+        event.set_log_mono_time(1_000_000_000);
+        event.init_device_state().set_started(started);
+        capnp::serialize::write_message_to_words(&message)
+    }
+
+    #[test]
+    fn same_boot_restart_waits_for_a_real_offroad_sample() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let params = openpilot_params::Params::open(dir.path(), "d")?;
+        params.put_bool(USB, true)?;
+        params.put_bool("IsOnroad", true)?;
+        let old = selected(&params)?;
+        let target = "n16-kr-t6w5";
+        assert_ne!(old, model(target));
+        assert!(schedule(&params, target)?);
+        let pending = params.get(NEXT)?;
+        let mut selection = DriveSelection::default();
+        let mut state = State::new(&["deviceState"], Options::default())?;
+        let mut step = |state: &State, started| {
+            update_drive_model(
+                &mut selection,
+                &params,
+                state.topic("deviceState")?,
+                started,
+            )
+        };
+        // Startup launches offroad services before polling deviceState.
+        assert!(!step(&state, false)?);
+        state.update(1., &[packet(false, false)])?;
+        assert!(!step(&state, false)?);
+        state.update(2., &[packet(true, true)])?;
+        assert!(!step(&state, true)?);
+        state.update(3., &[])?;
+        assert!(!step(&state, true)?);
+        assert_eq!(selected(&params)?, old);
+        assert_eq!(params.get(NEXT)?, pending);
+        params.put_bool("IsOnroad", false)?;
+        params.put_bool("IsOffroad", true)?;
+        state.update(4., &[packet(true, false)])?;
+        assert!(step(&state, false)?);
+        assert_eq!(selected(&params)?, model(target));
+        // A timeout must not reuse a prior offroad sample for a new request.
+        assert!(schedule(&params, "default")?);
+        state.update(5., &[])?;
+        assert!(!step(&state, false)?);
+        assert_eq!(selected(&params)?, model(target));
+        state.update(6., &[packet(true, false)])?;
+        assert!(step(&state, false)?);
+        assert_eq!(selected(&params)?, old);
+        Ok(())
     }
 }
