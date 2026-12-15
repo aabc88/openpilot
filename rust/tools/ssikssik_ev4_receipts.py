@@ -1,0 +1,158 @@
+"""Inventory recorded EV4 longitudinal coverage, never certify replay parity.
+
+Run python -m rust.tools.ssikssik_ev4_receipts on individual trusted rlog.zst
+segments. A partial segment is useful for diagnosis only. Never infer an apply
+time from a publication or from the next available (non-adjacent) receipt.
+"""
+import argparse
+import json
+import math
+import struct
+from collections import Counter
+from pathlib import Path
+
+MAX_BYTES = 256 << 20
+
+
+def read_segment(stream):
+  import zstandard
+
+  decoder = zstandard.ZstdDecompressor().decompressobj()
+  data = bytearray()
+  while chunk := stream.read(4096):
+    while chunk:
+      if decoder.eof:
+        decoder = zstandard.ZstdDecompressor().decompressobj()
+      data.extend(decoder.decompress(chunk))
+      if len(data) > MAX_BYTES:
+        raise ValueError("oversized segment")
+      chunk = decoder.unused_data
+  if not data:
+    raise ValueError("empty segment")
+  return data, decoder.eof
+
+
+def frame_end(data, start):
+  """Return None only for an incomplete final segment table or message."""
+  if start + 4 > len(data):
+    return None
+  count = struct.unpack_from("<I", data, start)[0] + 1
+  if count > 256:
+    raise ValueError("invalid segment count")
+  header = ((count + 2) // 2) * 8
+  if start + header > len(data):
+    return None
+  words = sum(struct.unpack_from(f"<{count}I", data, start + 4))
+  if not 0 < words <= 2 ** 21:
+    raise ValueError("invalid message size")
+  end = start + header + 8 * words
+  return end if end <= len(data) else None
+
+
+def extract(data):
+  from openpilot.cereal import log
+
+  start = 0
+  rows = []
+  last = {}
+  while start < len(data):
+    end = frame_end(data, start)
+    if end is None:
+      break
+    with log.Event.from_bytes(memoryview(data)[start:end]) as event:
+      kind, ns = event.which(), event.logMonoTime
+      start = end
+      if kind == "carParams":
+        if event.carParams.carFingerprint != "KIA_EV4":
+          raise ValueError("expected EV4")
+      elif kind not in ("carControl", "carOutput", "modelV2", "radarState", "carState", "sendcan"):
+        continue
+      elif ns <= last.get(kind, 0):
+        raise ValueError(f"non-increasing {kind} clock")
+      last[kind] = ns
+      value = None
+      if kind == "carControl":
+        cmd = event.carControl
+        value = (cmd.longActive, cmd.actuators.accel)
+      elif kind == "carOutput":
+        output = event.carOutput
+        value = (output.carControlMonoTime, output.modelMonoTime, output.radarStateMonoTime, output.previousApplyMonoTime)
+      elif kind == "sendcan":
+        frames = [frame.dat for frame in event.sendcan if frame.src == 0 and frame.address == 0x1a0]
+        if len(frames) > 1 or (frames and len(frames[0]) != 32):
+          raise ValueError("ambiguous or malformed SCC_CONTROL")
+        if frames:
+          value = (int.from_bytes(frames[0][16:18], "little") & 0x7ff) - 1023
+      rows.append((ns, kind, event.valid, value))
+  return rows, len(data) - start
+
+
+def coverage(rows):
+  counts = Counter(outputs=0, matched=0, valid=0, active=0, positive=0, negative=0, active_scc=0,
+                   scc=0, nonzero_scc=0, car_params=0, active_commands=0, stamped=0)
+  inputs = {}
+  prior = None
+  states, sends = [], []
+  for ns, kind, valid, value in sorted(rows, key=lambda row: row[0]):
+    if kind in ("modelV2", "radarState", "carControl"):
+      inputs[kind, ns] = (valid, value)
+      if kind == "carControl":
+        counts["active_commands"] += int(value[0])
+    elif kind == "carParams":
+      counts["car_params"] += 1
+    elif kind == "carState":
+      states.append((ns, valid))
+    elif kind == "sendcan":
+      sends.append((ns, valid, value))
+      counts["scc"] += int(value is not None)
+      counts["nonzero_scc"] += int(value not in (0, None))
+    elif kind == "carOutput":
+      counts["outputs"] += 1
+      counts["stamped"] += int(all(value[:3]))
+      if prior is not None:
+        stamp, ok, (cmd, model, radar, _) = prior
+        apply = value[3]
+        keys = (("carControl", cmd), ("modelV2", model), ("radarState", radar))
+        if len(states) != 1 or len(sends) != 1:
+          counts["ambiguous_batch"] += 1
+        elif not (0 < cmd <= stamp <= states[0][0] <= apply <= sends[0][0] < ns and
+                  sends[0][0] - cmd <= 100_000_000 and 0 < model <= stamp and 0 < radar <= stamp):
+          counts["invalid_clock"] += 1
+        elif not all(key in inputs for key in keys):
+          counts["missing_input"] += 1
+        else:
+          counts["matched"] += 1
+          active, accel = inputs["carControl", cmd][1]
+          if ok and valid and states[0][1] and sends[0][1] and all(inputs[key][0] for key in keys) and math.isfinite(accel):
+            counts["valid"] += 1
+            if active:
+              counts["active"] += 1
+              counts["positive"] += int(accel > 0)
+              counts["negative"] += int(accel < 0)
+              counts["active_scc"] += int(sends[0][2] is not None)
+      prior = (ns, valid, value)
+      states.clear()
+      sends.clear()
+  counts["no_next_receipt"] = int(prior is not None)
+  return dict(counts)
+
+
+def audit(stream):
+  data, complete = read_segment(stream)
+  rows, trailing = extract(data)
+  return dict(coverage(rows), truncated_zstd=not complete, trailing_bytes=trailing)
+
+
+def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("logs", type=Path, nargs="+")
+  args = parser.parse_args()
+  if Path("/TICI").exists():
+    parser.error("offline host only")
+  for index, path in enumerate(args.logs):
+    with path.open("rb") as stream:
+      print(json.dumps(dict(segment=index, **audit(stream)), sort_keys=True))
+
+
+if __name__ == "__main__":
+  main()

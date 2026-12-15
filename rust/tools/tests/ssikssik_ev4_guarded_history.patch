@@ -1,0 +1,289 @@
+--- a/rust/crates/desire/src/ev4.rs
++++ b/rust/crates/desire/src/ev4.rs
+@@ -13,6 +13,7 @@
+ mod merge;
+ pub(crate) mod rear;
+ pub mod route;
++mod traffic;
+ pub(crate) mod turn_signal;
+
+ #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+@@ -37,6 +38,10 @@
+ }
+ #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+ pub struct Track {
++    #[serde(default)]
++    pub radar_id: Option<i32>,
++    #[serde(default)]
++    pub cut_in: bool,
+     pub distance: f64,
+     pub relative: f64,
+     pub path: f64,
+@@ -51,6 +56,8 @@
+ }
+ #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+ pub struct Road {
++    #[serde(default)]
++    pub radar_model_ns: u64,
+     #[serde(default)]
+     pub guidance: route::Guidance,
+     #[serde(default)]
+@@ -198,6 +205,7 @@
+ }
+ #[derive(Default)]
+ pub struct Policy {
++    traffic: traffic::Traffic,
+     pass: u8,
+     pub(crate) fork_cancel: turn_signal::ForkCancel,
+     pub(crate) city: turn_signal::CitySignal,
+@@ -416,7 +424,13 @@
+         direction: u8,
+         crossed: bool,
+         driver: bool,
++        observe: bool,
+     ) -> bool {
++        if let Some(r) = &i.ev4 {
++            self.traffic.update(i, r, observe);
++        } else {
++            self.traffic = traffic::Traffic::default();
++        }
+         self.auto_hold = (self.auto_hold - DT).max(0.);
+         let executing = matches!(state, State::Starting | State::Finishing);
+         let queued = self.pass != 0 || self.return_pending || self.keep_right.waiting();
+@@ -968,6 +982,7 @@
+         let passing = matches!(purpose, Move::Overtake | Move::KeepRight);
+         let now = i.indicator.now;
+         if (!side.lane_change_available && purpose != Move::Opening)
++            || passing && s == 1 && self.traffic.changed
+             || passing && (!side.lane_available || s == 1 && r.known() && r.lane == r.count)
+             || side.side_object_detected
+             || side.bsd_hold_counter > 0
+@@ -1026,7 +1041,10 @@
+                         || s == 0
+                             && t.distance > 5.
+                             && t.distance + (t.relative * 3.).min(0.) < i.car.v_ego * 1.7
+-                        || s == 1 && t.distance > 5. && !return_gap(t.distance, t.relative)
++                        || s == 1
++                            && t.distance > 5.
++                            && (!return_gap(t.distance, t.relative)
++                                || self.traffic.closing(t, i.car.v_ego))
+                         || t.distance > 5. && !front(t.distance, t.relative)))
+         }) {
+             return false;
+@@ -1384,6 +1402,7 @@
+             relative: 2.,
+             path: -3.,
+             y: -3.,
++            ..Track::default()
+         });
+         assert!(p.atc_clear(&i, &sides[1], 2, false));
+         assert!(!p.clear_side(&i, i.ev4.as_ref().unwrap(), &sides[1], 1, Move::Overtake));
+@@ -1395,6 +1414,7 @@
+             relative: 6.,
+             path: -3.,
+             y: -3.,
++            ..Track::default()
+         };
+         assert!(p.lane_risk(&i, &sides[1], 2));
+         assert!(!p.clear_side(&i, i.ev4.as_ref().unwrap(), &sides[1], 1, Move::Overtake));
+--- /dev/null
++++ b/rust/crates/desire/src/ev4/traffic.rs
+@@ -0,0 +1,159 @@
++//! Offline parity study for Python EV4OvertakeTraffic. No runtime installation.
++use super::{Road, Track};
++use crate::types::Input;
++use std::collections::VecDeque;
++
++#[derive(Default)]
++struct Motion {
++    samples: VecDeque<(f64, f64, f64)>,
++    id: Option<i32>,
++}
++impl Motion {
++    fn update(&mut self, stamp: f64, tracks: &[Track]) {
++        let Some(track) = tracks
++            .iter()
++            .filter(|t| !t.cut_in && t.distance > 0. && t.path.abs() <= 5.2)
++            .min_by(|a, b| a.distance.total_cmp(&b.distance))
++            .filter(|t| t.radar_id.is_some() && t.distance.is_finite() && t.relative.is_finite())
++        else {
++            *self = Self::default();
++            return;
++        };
++        if self.id != track.radar_id
++            || self.samples.back().is_some_and(|&(last, d, v)| {
++                (track.distance - d - v * (stamp - last)).abs() > 1.5
++                    || (track.relative - v).abs() > 2.
++            })
++        {
++            self.samples.clear();
++        }
++        self.id = track.radar_id;
++        while self.samples.len() >= 80 || self.samples.front().is_some_and(|s| stamp - s.0 > 3.) {
++            self.samples.pop_front();
++        }
++        self.samples
++            .push_back((stamp, track.distance, track.relative));
++    }
++    fn trend(&self, track: &Track) -> Option<f64> {
++        let &(end, d, _) = self.samples.back()?;
++        let &(first, start, _) = self.samples.front()?;
++        if track.cut_in
++            || self.id != track.radar_id
++            || (track.distance - d).abs() >= 1.
++            || end - first < 1.
++        {
++            return None;
++        }
++        Some((d - start) / (end - first))
++    }
++}
++#[derive(Default)]
++pub(super) struct Traffic {
++    right: Motion,
++    last: Option<(f64, f64)>,
++    hold: f64,
++    pub(super) changed: bool,
++}
++impl Traffic {
++    pub(super) fn update(&mut self, i: &Input, r: &Road, enabled: bool) {
++        let stamp = r.radar_model_ns as f64 * 1e-9;
++        let now = i.indicator.now;
++        if !(enabled
++            && i.car.can_valid
++            && i.indicator.assistant_valid
++            && r.radar_valid
++            && stamp > 0.
++            && now.is_finite())
++        {
++            *self = Self::default();
++            return;
++        }
++        if let Some((old, receipt)) = self.last {
++            let fresh = (0. ..0.2).contains(&(now - receipt));
++            if stamp == old && fresh {
++                return;
++            }
++            if !(fresh && stamp > old && stamp - old < 0.2) {
++                *self = Self::default();
++            }
++        }
++        self.last = Some((stamp, now));
++        let prev = self.right.samples.back().copied();
++        self.right.update(stamp, &r.tracks[1]);
++        let lost = prev.filter(|_| self.right.samples.len() <= 1);
++        if lost.is_some_and(|(_, d, v)| d > 5. && d + v * 10. < 0.) {
++            self.hold = stamp + 2.;
++        }
++        self.changed = stamp < self.hold
++            || lost.is_some_and(|(_, d, _)| d < 100.)
++            || (self.right.samples.len() == 1 && self.right.samples[0].1 < 100.);
++    }
++    // History can only veto an otherwise permitted return.
++    pub(super) fn closing(&self, track: &Track, ego: f64) -> bool {
++        self.right.trend(track).is_some_and(|trend| {
++            track.distance + trend.min(0.) * 10. < (ego * 2.75).max(25.)
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn tick(traffic: &mut Traffic, input: &mut Input, road: &mut Road, frame: u64) {
++        road.radar_model_ns = 1_000_000_000 + frame * 50_000_000;
++        road.radar_valid = true;
++        input.car.can_valid = true;
++        input.indicator.assistant_valid = true;
++        input.indicator.now = road.radar_model_ns as f64 * 1e-9;
++        traffic.update(input, road, true);
++    }
++
++    #[test]
++    fn repeats_do_not_count_and_a_dropped_closing_neighbor_holds() {
++        let mut t = Traffic::default();
++        let mut i = Input::default();
++        let mut r = Road::default();
++        r.tracks[1].push(Track {
++            radar_id: Some(8),
++            distance: 30.,
++            relative: -4.,
++            ..Default::default()
++        });
++        tick(&mut t, &mut i, &mut r, 0);
++        tick(&mut t, &mut i, &mut r, 0);
++        assert_eq!(t.right.samples.len(), 1);
++        assert!(t.changed);
++        tick(&mut t, &mut i, &mut r, 1);
++        assert!(!t.changed);
++        r.tracks[1].clear();
++        for frame in 2..42 {
++            tick(&mut t, &mut i, &mut r, frame);
++            assert!(t.changed);
++        }
++        tick(&mut t, &mut i, &mut r, 42);
++        assert!(!t.changed);
++    }
++
++    #[test]
++    fn measured_closing_veto_expires_on_stale_or_replaced_track() {
++        let mut t = Traffic::default();
++        let mut i = Input::default();
++        let mut r = Road::default();
++        r.tracks[1].push(Track {
++            radar_id: Some(7),
++            distance: 60.,
++            relative: 0.,
++            ..Default::default()
++        });
++        for frame in 0..=20 {
++            r.tracks[1][0].distance = 60. - frame as f64 * 0.05;
++            tick(&mut t, &mut i, &mut r, frame);
++        }
++        assert!(t.closing(&r.tracks[1][0], 20.));
++        let other = Track { radar_id: Some(8), ..r.tracks[1][0] };
++        assert!(!t.closing(&other, 20.));
++        tick(&mut t, &mut i, &mut r, 26);
++        assert!(!t.closing(&r.tracks[1][0], 20.));
++    }
++}
+--- a/rust/crates/desire/src/helper.rs
++++ b/rust/crates/desire/src/helper.rs
+@@ -1305,6 +1305,7 @@
+                 self.lane_change_direction,
+                 previously_crossed,
+                 physical_driver || stalk_press != 0 || remote.is_some(),
++                self.config.ev4.pass || self.config.ev4.keep_right_time > 0,
+             );
+         let ev4 = if self.ev4_enabled {
+             let busy = driver_enabled
+--- a/rust/crates/drivingd/src/ev4_wire.rs
++++ b/rust/crates/drivingd/src/ev4_wire.rs
+@@ -2,6 +2,8 @@
+ use openpilot_desire::ev4::{Exit, Road, Track};
+ fn track(v: radar_state::lead_data::Reader<'_>) -> Track {
+     Track {
++        radar_id: (v.get_radar() && v.get_radar_track_id() >= 0).then(|| v.get_radar_track_id()),
++        cut_in: false,
+         distance: v.get_d_rel().into(),
+         relative: v.get_v_rel().into(),
+         path: v.get_d_path().into(),
+@@ -66,7 +68,8 @@
+         .chain(std::iter::once(r.get_lead_cut_in_risk()?))
+         .filter(|v| v.get_status())
+     {
+-        let t = track(v);
++        let mut t = track(v);
++        t.cut_in = true;
+         if t.path > 1. || t.y > 1. {
+             tracks[0].push(t);
+         }
+@@ -113,6 +116,7 @@
+         || matches!(side, 0 | 2) && lane < junction_lane && junction_lane <= count;
+     let cap = n.get_desired_speed();
+     Ok(Road {
++        radar_model_ns: r.get_md_mono_time(),
+         speed_cap: ((1..=250).contains(&cap)
+             && matches!(
+                 n.get_desired_source()?.to_str()?,

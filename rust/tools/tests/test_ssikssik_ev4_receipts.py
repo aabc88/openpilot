@@ -1,0 +1,151 @@
+import io
+import math
+import struct
+
+import pytest
+
+from rust.tools.ssikssik_ev4_receipts import audit, coverage, frame_end, read_segment
+
+
+def batch(accel=0.2, active=True, apply=70):
+  return [
+    (1, "carParams", True, None),
+    (10, "modelV2", True, None),
+    (20, "radarState", True, None),
+    (30, "carControl", True, (active, accel)),
+    (40, "carOutput", True, (30, 10, 20, 5)),
+    (50, "carState", True, None),
+    (80, "sendcan", True, 0),
+    (90, "carOutput", True, (30, 10, 20, apply)),
+  ]
+
+
+@pytest.mark.parametrize("accel,active,positive,negative", [(0.2, True, 1, 0), (-0.1, True, 0, 1), (0., False, 0, 0)])
+def test_only_the_next_output_dates_the_current_apply(accel, active, positive, negative):
+  result = coverage(batch(accel, active))
+  assert result["outputs"] == 2 and result["matched"] == result["no_next_receipt"] == 1
+  assert result["positive"] == positive and result["negative"] == negative
+  assert result["active_scc"] == result["active"] == int(active)
+  assert result["nonzero_scc"] == 0
+
+
+@pytest.mark.parametrize("stamp", [0, 49, 81, 100])
+def test_bad_apply_cannot_use_publication_time(stamp):
+  result = coverage(batch(apply=stamp))
+  assert result["invalid_clock"] == 1 and result["matched"] == 0
+
+
+def test_no_fallback_or_skipping_intervening_receipt():
+  events = batch()
+  events[1] = (11, "modelV2", True, None)
+  assert coverage(events)["missing_input"] == 1
+  assert coverage([*batch(), (72, "sendcan", True, 1)])["ambiguous_batch"] == 1
+  assert coverage([*batch(), (85, "carOutput", True, (30, 10, 20, 0))])["matched"] == 0
+  assert coverage(batch(math.nan))["valid"] == 0
+  assert coverage(batch()[:-1])["matched"] == 0
+
+
+def test_frame_padding_and_incomplete_message():
+  data = struct.pack("<4I", 1, 1, 1, 0) + bytes(16)
+  assert frame_end(data, 0) == len(data)
+  for end in range(len(data)):
+    assert frame_end(data[:end], 0) is None
+  with pytest.raises(ValueError):
+    frame_end(struct.pack("<I", 256), 0)
+  with pytest.raises(ValueError):
+    frame_end(bytes(8), 0)
+
+
+def test_compressed_stream_boundaries():
+  zstd = pytest.importorskip("zstandard")
+  compress = zstd.ZstdCompressor().compress
+  assert read_segment(io.BytesIO(compress(b"first") + compress(b"second"))) == (b"firstsecond", True)
+  assert not read_segment(io.BytesIO(compress(b"first") + compress(b"second")[:-1]))[1]
+  with pytest.raises(ValueError):
+    read_segment(io.BytesIO(b""))
+
+
+def test_real_event_boundaries_and_clock_order(tmp_path):
+  zstd = pytest.importorskip("zstandard")
+  pytest.importorskip("capnp")
+  from openpilot.cereal import log
+  from rust.tools.ssikssik_reference import segment_events
+
+  def event(ts):
+    msg = log.Event.new_message(logMonoTime=ts, valid=True)
+    msg.init("carControl")
+    return msg.to_bytes()
+
+  compress = zstd.ZstdCompressor().compress
+  result = audit(io.BytesIO(compress(event(10) + event(20)[:-1])))
+  assert result["trailing_bytes"] == len(event(20)) - 1
+  assert result["active_commands"] == 0
+  with pytest.raises(ValueError, match="non-increasing"):
+    audit(io.BytesIO(compress(event(20) + event(10))))
+  path = tmp_path / "rlog.zst"
+  path.write_bytes(compress(event(10)) + compress(event(20))[:-1])
+  with pytest.raises(ValueError, match="truncated"):
+    list(segment_events(path))
+
+
+def test_reference_overrides_are_scoped():
+  pytest.importorskip("capnp")
+  from rust.tools.ssikssik_reference import comparison_policy
+
+  class Traffic:
+    def changed_since_cancel(self, cs):
+      return True
+
+    def left_opening_margin(self, obj):
+      return 1.
+
+  class Helper:
+    def _ev4_return_would_catch_up(self, distance, relative, v_ego, obj=None):
+      return bool(obj)
+
+  t, h = Traffic(), Helper()
+  with comparison_policy(Helper, Traffic, "full-hold"):
+    assert not t.changed_since_cancel(None)
+    assert t.left_opening_margin(None) == 1.
+  with comparison_policy(Helper, Traffic, "guarded"):
+    assert not t.changed_since_cancel(None)
+    assert t.left_opening_margin(None) == 0.
+    assert h._ev4_return_would_catch_up(54., 0., 20.)
+    assert not h._ev4_return_would_catch_up(55., 0., 20.)
+    assert h._ev4_return_would_catch_up(100., 0., 20., True)
+  assert t.changed_since_cancel(None)
+  assert t.left_opening_margin(None) == 1.
+  assert not h._ev4_return_would_catch_up(54., 0., 20.)
+
+
+def test_serialized_active_command_and_scc():
+  zstd = pytest.importorskip("zstandard")
+  pytest.importorskip("capnp")
+  from openpilot.cereal import log
+
+  def message(row, length=32):
+    ts, kind, valid, value = row
+    event = log.Event.new_message(logMonoTime=ts, valid=valid)
+    if kind == "sendcan":
+      frame = event.init(kind, 1)[0]
+      frame.src, frame.address = 0, 0x1a0
+      data = bytearray(32)
+      data[16:18] = (1023 - 25).to_bytes(2, "little")
+      frame.dat = bytes(data[:length])
+    else:
+      item = event.init(kind)
+      if kind == "carParams":
+        item.carFingerprint = "KIA_EV4"
+      elif kind == "carControl":
+        item.longActive, item.actuators.accel = value
+      elif kind == "carOutput":
+        item.carControlMonoTime, item.modelMonoTime, item.radarStateMonoTime, item.previousApplyMonoTime = value
+    return event.to_bytes()
+
+  compress = zstd.ZstdCompressor().compress
+  events = batch(-0.25)
+  result = audit(io.BytesIO(compress(b"".join(map(message, events)))))
+  assert result["active"] == result["negative"] == result["active_scc"] == result["nonzero_scc"] == 1
+  assert not result["positive"] and not result["truncated_zstd"]
+  with pytest.raises(ValueError, match="SCC_CONTROL"):
+    audit(io.BytesIO(compress(message(events[-2], 24))))
