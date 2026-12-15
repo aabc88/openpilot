@@ -147,7 +147,7 @@ SSIKSSIK_SPRINGBOCK_DIR=/path/to/springbock rust/tools/ssikssik_build.sh runtime
 
 [입력 파일 13개](ci/runtime/ssikssik-assets.sha256)는 `device-inputs` 또는 `SSIKSSIK_RUNTIME_INPUTS` 경로에서 찾고, 없으면 고정된 커밋에서 받아 캐시에 보관합니다. 미리 만든 `driver-models`와 `driving-models-dtr6`도 같은 입력 폴더에 둘 수 있습니다. 지정한 인덱스 해시와 저장소의 ONNX가 일치해야 합니다. [빌드 도구](tools/ssikssik_runtime.py)는 검사에 실패한 묶음을 결과 폴더로 옮기지 않습니다.
 
-독립 Rust 매니저는 이 묶음에만 있는 `ssikssik-internal-model.json`을 처음 선택할 때 사용합니다. 같은 부팅에서 이미 확정한 모델, 다음 부팅에 사용하도록 저장한 모델, 빌드할 때 지정한 모델 순으로 확인합니다. 손상된 선택 파일이나 제공되지 않는 모델을 만나면 시작을 중단합니다. Springbock을 쓸 때는 [콤마 4 전용 변환 도구](tools/ssikssik_springbock.py)로 만든 디렉터리를 지정합니다. 기본값은 입력 폴더 아래의 `springbock`입니다. `SSIKSSIK_SPRINGBOCK_DIR`을 지정하거나 입력 폴더에 `springbock` 디렉터리가 있으면 다른 모델을 기본값으로 빌드해도 같이 들어갑니다. 패키지에는 해시가 일치하는 그래프와 가중치, 커널 87개만 복사합니다. 공통 변환본은 허용하지 않습니다.
+독립 Rust 매니저는 이 묶음에만 있는 `ssikssik-internal-model.json`을 처음 선택할 때 사용합니다. 같은 부팅에서 이미 확정한 모델, 다음 부팅에 사용하도록 저장한 모델, 빌드할 때 지정한 모델 순으로 확인합니다. 손상된 선택 파일이나 제공되지 않는 모델을 만나면 시작을 중단합니다. Scarab을 쓸 때는 [콤마 4 전용 변환 도구](tools/ssikssik_springbock.py)로 만든 디렉터리를 지정합니다. 기본값은 입력 폴더 아래의 `springbock`입니다. `SSIKSSIK_SPRINGBOCK_DIR`을 지정하거나 입력 폴더에 `springbock` 디렉터리가 있으면 다른 모델을 기본값으로 빌드해도 같이 들어갑니다. 패키지에는 해시가 일치하는 그래프와 가중치, 커널 87개만 복사합니다. 공통 변환본은 허용하지 않습니다.
 
 ### 콤마 4 글꼴과 화면 진단
 

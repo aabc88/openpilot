@@ -15,6 +15,7 @@ def store(tmp_path, monkeypatch):
 def test_choice_is_independent_and_frozen_until_next_real_boot(store, monkeypatch):
   C.freeze_boot()
   assert I.freeze_boot() == 'springbock'
+  assert I.MODELS[I.effective_id()] == 'Scarab (1.0)'
   I.select('cheddar')
   C.select('flip-flop')
   assert I.freeze_boot() == I.effective_id() == 'springbock'

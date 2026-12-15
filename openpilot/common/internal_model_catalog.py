@@ -3,7 +3,7 @@ from pathlib import Path
 from openpilot.common import big_model_catalog as C, model_policy
 
 DEFAULT = 'springbock'
-MODELS = {'cd210': 'CD210', 'cheddar': 'Cheddar', 'springbock': 'Springbock (1.0)', 'dtr6': 'DTR6'}
+MODELS = {'cd210': 'CD210', 'cheddar': 'Cheddar', 'springbock': 'Scarab (1.0)', 'dtr6': 'DTR6'}
 ROOT = Path(__file__).resolve().parents[1] / 'selfdrive/modeld/models'
 
 

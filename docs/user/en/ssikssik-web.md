@@ -262,7 +262,7 @@ If only video is missing, check whether another browser owns the stream, whether
 
 ### Driving model selection
 
-In **Tools → Change model**, choose Springbock (1.0), CD210, Cheddar or DTR6 as the internal model for the next boot. Springbock is the default. Park, turn the ignition off and reboot comma to apply the choice. The first boot with a new choice may take longer while the device compiles the model.
+In **Tools → Change model**, choose Scarab (1.0), CD210, Cheddar or DTR6 as the internal model for the next boot. Scarab is the default. Park, turn the ignition off and reboot comma to apply the choice. The first boot with a new choice may take longer while the device compiles the model.
 
 DTR6 is bundled and needs no separate download. The CD210 traffic light comparison stays off with DTR6. The internal driving model runs when no external model is active and serves as a fallback after an external model failure.
 

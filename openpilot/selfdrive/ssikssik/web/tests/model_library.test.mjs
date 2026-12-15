@@ -118,7 +118,7 @@ test('internal choices are independent, show pending state and survive polling w
   const { editor, root } = setupDocument();
   const payload = { ...data, internal: 'Cheddar', internal_selection: {
     models: [{ id: 'cd210', name: 'CD210' }, { id: 'cheddar', name: 'Cheddar' },
-             { id: 'springbock', name: 'Springbock (1.0)' }, { id: 'dtr6', name: 'DTR6' }],
+             { id: 'springbock', name: 'Scarab (1.0)' }, { id: 'dtr6', name: 'DTR6' }],
     effective: 'cheddar', selected: 'cheddar', reboot_required: false,
   }};
   renderLibrary(payload);
@@ -132,6 +132,7 @@ test('internal choices are independent, show pending state and survive polling w
   assert.equal(selects.length, 2);
   assert.equal(selects[0].value, 'flip-flop');
   assert.deepEqual(selects[1].children.map(x => x.value), ['cd210', 'cheddar', 'springbock', 'dtr6']);
+  assert.equal(selects[1].children[2].textContent, 'Scarab (1.0)');
   assert.equal(selects[1].value, 'cheddar');
   let finish;
   const response = new Promise(resolve => { finish = resolve; });
