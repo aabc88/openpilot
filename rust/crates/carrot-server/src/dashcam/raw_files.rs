@@ -50,6 +50,8 @@ pub(super) fn download(
     let directory = metadata::directory(service, segment)?;
     let names: &[&str] = match kind {
         "qcamera" => &["qcamera.ts", "qcamera.mp4"],
+        "fcamera" => &["fcamera.hevc"],
+        "ecamera" => &["ecamera.hevc"],
         "rlog" => &["rlog.zst", "rlog.bz2", "rlog"],
         "qlog" => &["qlog.zst", "qlog.bz2", "qlog"],
         _ => &[],
@@ -70,4 +72,47 @@ pub(super) fn download(
         return Ok((path, headers));
     }
     Err(Failure::http(404, "artifact not found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_recorded_road_cameras_by_kind_only() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test--0");
+        fs::create_dir(&dir).unwrap();
+        let svc = Service::for_test(root.path().into(), root.path().join("state"), None, None);
+        let types = root.path().join("mime.types");
+        fs::write(&types, "video/h265 hevc\n").unwrap();
+        let mime = DownloadMime::new(vec![types]);
+        let segment = Value::text("test--0");
+        for camera in ["fcamera", "ecamera"] {
+            assert!(matches!(
+                download(&svc, &mime, &segment, camera),
+                Err(Failure::Http { status: 404, .. })
+            ));
+            let name = format!("{camera}.hevc");
+            fs::write(dir.join(&name), b"sample").unwrap();
+            let (path, headers) = download(&svc, &mime, &segment, camera).unwrap();
+            assert_eq!(path, dir.join(&name));
+            assert_eq!(headers[header::CONTENT_TYPE], "video/h265");
+            assert_eq!(
+                headers[header::CONTENT_DISPOSITION],
+                format!("attachment; filename=\"test--0--{name}\"")
+            );
+        }
+        fs::write(dir.join("dcamera.hevc"), b"private").unwrap();
+        for kind in ["dcamera", "ecamera.hevc", "../fcamera"] {
+            assert!(matches!(
+                download(&svc, &mime, &segment, kind),
+                Err(Failure::Http { status: 404, .. })
+            ));
+        }
+        assert!(matches!(
+            download(&svc, &mime, &Value::text("../test--0"), "fcamera"),
+            Err(Failure::Http { status: 400, .. })
+        ));
+    }
 }

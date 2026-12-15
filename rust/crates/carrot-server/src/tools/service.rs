@@ -45,6 +45,10 @@ impl Service {
             },
         }
     }
+    pub(super) async fn history_commit(&self, hash: &str) -> Option<Value> {
+        let _admission = self.count.admit().ok()?;
+        super::git_log::history_commit(&self.context(None), hash).await
+    }
     pub fn start(self: &Arc<Self>, body: Value) -> Result<Reply, Error> {
         if let Err(value) = Action::parse(body.get("action")) {
             return Ok(Reply { status: 400, value });
