@@ -3,6 +3,7 @@
 use super::Point;
 
 pub(super) const DISPLAY_M: f64 = 300.;
+pub(super) const MAP_STEP_M: f64 = 10.;
 const BASE_S: f64 = 2.;
 const EXTRA_S: f64 = 2.;
 
@@ -32,8 +33,12 @@ impl Approach {
             .clamp(DISPLAY_M, 800.)
     }
 
+    fn target(&self, speed: f64) -> f64 {
+        (speed * self.factor).max(self.floor)
+    }
+
     pub fn ceiling(&self, speed: f64, distance: f64, extra: bool) -> f64 {
-        let target = (speed * self.factor).max(self.floor);
+        let target = self.target(speed);
         let response =
             ((self.v - target) / self.a).clamp(0., BASE_S + if extra { EXTRA_S } else { 0. });
         // Solve d = (u² - target²)/(2a) + u*T. Limit the extra lead to
@@ -48,6 +53,42 @@ impl Approach {
             .max(reachable(distance, response))
             .max(reachable(near, base))
     }
+
+    /// Apply the current-position constraint from RouteGeometry.speeds
+    /// separately from the Gaussian apex used to plan the approach.
+    pub fn limit_junction(&self, planned: f64, turns: &Turns, road_limit: f64) -> f64 {
+        // A missing floor is the legacy raw left/right calibration path.
+        if self.floor <= 0. {
+            return planned;
+        }
+        const WINDOW: f64 = 40.;
+        const NEAR: f64 = (WINDOW + MAP_STEP_M) / 2.;
+        let ahead = &turns.0[..turns.0.partition_point(|&(d, _)| d < WINDOW)];
+        let net: f64 = ahead.iter().map(|&(_, delta)| delta).sum();
+        if net.abs() <= JUNCTION_DEG {
+            return planned;
+        }
+
+        let mut best = planned;
+        for &(distance, delta) in ahead {
+            // Smooth arcs and opposite changes cannot create a junction.
+            let angle = (delta * net.signum()).min(net.abs());
+            if angle <= JUNCTION_DEG {
+                continue;
+            }
+            let target = self.target(curvature_speed(angle.to_radians() / WINDOW, road_limit));
+            if target >= best {
+                continue;
+            }
+            // Use the full bound within half a window plus half a map
+            // sample. Blend squared speeds over the remaining distance
+            // so crossing that boundary cannot introduce a speed step.
+            let weight = ((distance - NEAR) / (WINDOW - NEAR)).max(0.);
+            let cap = (target * target + weight * (planned * planned - target * target)).sqrt();
+            best = best.min(cap);
+        }
+        best
+    }
 }
 
 // Only original vertices can establish a sustained bend. Sampling one
@@ -55,9 +96,9 @@ impl Approach {
 pub(super) struct Turns(Vec<(f64, f64)>);
 
 impl Turns {
-    pub fn new(path: &[Point], along: &[f64]) -> Self {
+    pub fn new(path: &[Point], along: &[f64], entry: Option<f64>) -> Self {
         let mut turns = Vec::new();
-        let mut previous: Option<f64> = None;
+        let mut previous = entry;
         for (i, pair) in path.windows(2).enumerate() {
             if along[i + 1] - along[i] <= 1e-6 {
                 continue;
@@ -143,6 +184,10 @@ pub(super) fn junction_speed(window: &[Point], forward_only: bool, road_limit: f
     let weight = ((delta.to_degrees() - 30.) / 15.).clamp(0., 1.);
     k += weight * (tight - k).max(0.);
 
+    curvature_speed(k, road_limit)
+}
+
+fn curvature_speed(k: f64, road_limit: f64) -> f64 {
     // V_CURVE_LOOKUP_BP / V_CRUVE_LOOKUP_VALS in route_speed.py
     let table = [
         (0., 300.),
@@ -212,6 +257,25 @@ mod tests {
     }
 
     #[test]
+    fn current_bound_needs_a_matching_sharp_vertex_and_cannot_raise_the_plan() {
+        let plan = Approach::new(20., 1.5, 1.2, 15.);
+        let cap = |turns| plan.limit_junction(8., &Turns(turns), 50.);
+        assert_eq!(cap(vec![]), 8.);
+        assert_eq!(cap(vec![(10., 90.), (30., -90.)]), 8.);
+        assert_eq!(cap(vec![(10., 35.), (15., 35.), (20., 20.)]), 8.);
+        assert_eq!(cap(vec![(40., 90.)]), 8.);
+        assert_eq!(cap(vec![(5., 90.)]), 15. / 3.6);
+        assert_eq!(plan.limit_junction(4., &Turns(vec![(5., 90.)]), 50.), 4.);
+        let mut last = 8.;
+        for d in (0..=400).rev() {
+            let current = cap(vec![(f64::from(d) / 10., -90.)]);
+            assert!(current <= last && current >= 15. / 3.6);
+            assert!(last - current < 0.05);
+            last = current;
+        }
+    }
+
+    #[test]
     fn only_supported_turns_receive_extra_lead() {
         assert!(!Turns(vec![(95., 10.)]).extra(100.));
         assert!(!Turns(vec![(75., 8.), (125., -8.)]).extra(100.));
@@ -220,6 +284,7 @@ mod tests {
         let right = Turns::new(
             &[(0., 0.), (100., 0.), (100., 0.), (100., 20.)],
             &[0., 100., 100., 120.],
+            None,
         );
         assert!(right.extra(100.));
         assert!(!right.extra(60.));

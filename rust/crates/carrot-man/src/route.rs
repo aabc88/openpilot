@@ -4,7 +4,7 @@ use crate::{
     geos::Geos,
     Error,
 };
-use approach::{Approach, Turns, DISPLAY_M};
+use approach::{Approach, Turns, DISPLAY_M, MAP_STEP_M};
 use openpilot_navd::geometry::{limit_route_points, Coordinate};
 use serde::{Deserialize, Serialize};
 
@@ -544,7 +544,7 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64, entry: Opti
             sum / norm
         })
         .collect();
-    let turns = Turns::new(path, &along);
+    let turns = Turns::new(path, &along, entry);
     let mut targets = Vec::with_capacity(smooth.len());
     for i in 0..smooth.len() {
         let (a, b) = (i.saturating_sub(1), (i + 1).min(smooth.len() - 1));
@@ -557,10 +557,10 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64, entry: Opti
     }
     let mut best = f64::INFINITY;
     const HALF: usize = (40. / STEP) as usize;
-    const STRIDE: usize = (10. / STEP) as usize;
+    const STRIDE: usize = (MAP_STEP_M / STEP) as usize;
     // Like RouteGeometry.speeds, keep the last two 10 m samples for
     // geometry. Extra chord support must not extend the planning range.
-    let last_constraint = (horizon / 10.).floor() * 10. - 20.;
+    let last_constraint = ((horizon / MAP_STEP_M).floor() - 2.) * MAP_STEP_M;
     for (i, &target) in targets.iter().enumerate() {
         let distance = i as f64 * STEP;
         if distance > last_constraint {
@@ -589,6 +589,7 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64, entry: Opti
         }
         best = best.min(approach.ceiling(speed, distance, turns.extra(distance)));
     }
+    let best = approach.limit_junction(best, &turns, road_limit);
     // serv/tick applies the map factor when selecting the route source.
     NONE.min(best * 3.6 / approach.factor)
 }
@@ -754,6 +755,31 @@ mod curve_speed_tests {
             }
             let exit = [(0., 0.), (0., 0.), (0., side * 300.)];
             assert_eq!(super::curve_speed(&exit, &plan, 50., None), 300.);
+        }
+    }
+
+    #[test]
+    fn sharp_turn_keeps_the_physical_floor_after_map_scaling() {
+        // Python RouteGeometry.speeds anchors the current constraint on
+        // the original 90 degree turn. Compare after serv/tick scaling.
+        for floor in 15..=20 {
+            for factor in [0.8, 1., 1.2] {
+                for side in [-1., 1.] {
+                    for d in [22., 20., 15., 5., 1., 0.5, 0.01, 0.] {
+                        let plan = Approach::new(20. / 3.6, 1.5, factor, f64::from(floor));
+                        let path = [(0., 0.), (d, 0.), (d, 0.), (d, side * 300.)];
+                        let entry = (d == 0.).then_some(0.);
+                        let cap = super::curve_speed(&path, &plan, 50., entry) * factor;
+                        assert!(
+                            (cap - f64::from(floor)).abs() < 1e-6,
+                            "floor {floor}, factor {factor}, side {side}, distance {d}: {cap}"
+                        );
+                    }
+                    let plan = Approach::new(20. / 3.6, 1.5, factor, f64::from(floor));
+                    let exit = [(0., 0.), (0., side * 300.)];
+                    assert_eq!(super::curve_speed(&exit, &plan, 50., None), 300.);
+                }
+            }
         }
     }
 
