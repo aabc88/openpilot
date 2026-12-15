@@ -189,3 +189,57 @@ def test_c4_x264_includes_verified_library_and_notice(tmp_path, monkeypatch):
   library.unlink()
   with pytest.raises(ValueError, match="libx264-164"):
     runtime.package_x264(tmp_path / "missing", usr)
+
+
+def test_full_entrypoints_are_explicit_and_do_not_run_the_checkout(tmp_path):
+  import os
+  import subprocess
+
+  root = tmp_path / "standalone runtime"
+  directory = root / "rust/bin"
+  directory.mkdir(parents=True)
+  launcher = directory / "openpilot-launch"
+  launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+  launcher.chmod(0o755)
+  runtime.entrypoints(root)
+  for name in runtime.ENTRYPOINTS:
+    entry = root / name
+
+    def invoke(*args, mode="full", entry=entry):
+      return subprocess.run([entry, *args], cwd=tmp_path, env=dict(os.environ, SSIKSSIK_RUST=mode), capture_output=True, text=True)
+
+    manifest = root / "rust/runtime-manifest.json"
+    assert invoke().returncode == 1
+    manifest.write_text("{}")
+    assert invoke(mode="estimators").returncode == 2
+    assert invoke(mode="").returncode == 2
+    assert invoke("--root", "/").returncode == 2
+    assert invoke("--check-services", mode="").stdout.splitlines() == ["--root", str(root), "--check-services"]
+    assert invoke().stdout.splitlines() == ["--root", str(root)]
+    marker = root / "rust/.device-built"
+    marker.touch()
+    assert invoke().returncode == 1
+    assert invoke("--check-services").returncode == 1
+    marker.unlink()
+    manifest.unlink()
+  with pytest.raises(FileExistsError):
+    runtime.entrypoints(root)
+
+
+def test_standalone_contract_rejects_wrong_process_modes(tmp_path):
+  manager = runtime.manager
+  binaries = tmp_path / "rust/bin"
+  commands = manager.full_commands(tmp_path, binaries)
+  assert len(commands) == 35
+  for name, argv in commands.items():
+    with pytest.raises(ValueError, match="expected"):
+      manager.check_full_entry({"name": name}, argv + ["--unexpected"], argv, tmp_path)
+  entry = {"name": "manage_athenad", "cwd": str(tmp_path), "pid_key": None}
+  with pytest.raises(ValueError, match="persistence"):
+    manager.check_full_entry(entry, commands["manage_athenad"], commands["manage_athenad"], tmp_path)
+  entry = {"name": "_pandad", "cwd": str(tmp_path / "openpilot/selfdrive/pandad"), "enabled": True, "pid_key": None}
+  with pytest.raises(ValueError, match="independently"):
+    manager.check_full_entry(entry, commands["_pandad"], commands["_pandad"], tmp_path)
+  entry = {"name": "encoderd", "cwd": str(tmp_path), "pid_key": None}
+  with pytest.raises(ValueError, match="working directory"):
+    manager.check_full_entry(entry, commands["encoderd"], commands["encoderd"], tmp_path)

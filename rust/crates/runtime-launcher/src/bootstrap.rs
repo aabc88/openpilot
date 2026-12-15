@@ -75,6 +75,20 @@ fn verified_package_identity(repository: &std::path::Path) -> Result<String, Err
     Ok(digest)
 }
 
+fn check_services(paths: &Paths) -> Result<(), Error> {
+    let status = Command::new(paths.binary("openpilot-manager"))
+        .args(["--check-services", "--root"])
+        .arg(&paths.repository)
+        .current_dir(&paths.repository)
+        .status()?;
+    if !status.success() {
+        return Err(Error::Configuration(format!(
+            "native service check failed: {status}"
+        )));
+    }
+    Ok(())
+}
+
 fn ready(
     paths: &Paths,
     lock: &File,
@@ -85,6 +99,13 @@ fn ready(
         return Ok(());
     }
     let package_digest = verified_package_identity(&paths.repository)?;
+    if paths
+        .repository
+        .join("rust/runtime-manifest.json")
+        .try_exists()?
+    {
+        check_services(paths)?;
+    }
     if env::var("CARROT_WEB_EXTERNAL").is_ok_and(|value| value == "1") {
         background(
             paths,
@@ -159,9 +180,11 @@ fn ready(
 pub fn main() -> Result<(), Error> {
     let mut paths = Paths::default();
     let mut verification_only = false;
+    let mut services_only = false;
     let mut arguments = env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
+            Some("--check-services") => services_only = true,
             Some("--verify-package") => verification_only = true,
             Some("--paths") => {
                 let file = arguments
@@ -176,13 +199,21 @@ pub fn main() -> Result<(), Error> {
                     .into()
             }
             Some("--help" | "-h") => {
-                println!("usage: openpilot-launch [--root REPOSITORY] [--paths PATHS_JSON] [--verify-package]");
+                println!("usage: openpilot-launch [--root REPOSITORY] [--paths PATHS_JSON] [--verify-package | --check-services]");
                 return Ok(());
             }
             _ => return Err(Error::Configuration("unexpected launcher argument".into())),
         }
     }
     paths.repository = paths.repository.canonicalize()?;
+    if services_only {
+        if verification_only || paths.repository.join("rust/.device-built").try_exists()? {
+            return Err(Error::Configuration("expected standalone package".into()));
+        }
+        verify_package(&paths.repository)?;
+        paths.environment()?;
+        return check_services(&paths);
+    }
     if verification_only {
         return verify_package(&paths.repository);
     }

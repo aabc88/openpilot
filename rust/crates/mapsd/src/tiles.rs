@@ -16,8 +16,15 @@ use std::{
 pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Bytes kept on disk across versions; oldest files go first.
 pub const STORE_LIMIT: u64 = 1 << 30;
-/// No remote attempt for this long after a failure (offline, server down).
+/// Upper bound on the wait after repeated remote failures.
 pub const OFFLINE_BACKOFF: f64 = 30.;
+
+/// Match mapsd.py's retry schedule, including the initial two-second retry.
+/// Apply it to the remote cache as well as the renderer, otherwise the
+/// cache suppresses every early retry for the full 30 seconds.
+pub fn retry_delay(failures: u32) -> f64 {
+    f64::from(2 << failures.saturating_sub(1).min(4)).min(OFFLINE_BACKOFF)
+}
 
 /// A remote archive.
 pub trait Remote {
@@ -52,6 +59,7 @@ pub struct HybridTiles<R: Remote> {
     /// The remote version, refreshed hourly.
     version: Option<(String, f64)>,
     offline_until: f64,
+    failures: u32,
     clock: Box<dyn FnMut() -> f64 + Send>,
     written: u64,
 }
@@ -68,6 +76,7 @@ impl<R: Remote> HybridTiles<R> {
             remote,
             version: None,
             offline_until: 0.,
+            failures: 0,
             clock,
             written: 0,
         })
@@ -171,6 +180,11 @@ impl<R: Remote> HybridTiles<R> {
         Ok(())
     }
 
+    fn remote_failure(&mut self, now: f64) {
+        self.failures = self.failures.saturating_add(1);
+        self.offline_until = now + retry_delay(self.failures);
+    }
+
     fn remote_version(&mut self, now: f64) -> Option<String> {
         if let Some((version, checked)) = &self.version {
             if now - checked < 3600. {
@@ -185,7 +199,7 @@ impl<R: Remote> HybridTiles<R> {
                 Some(version)
             }
             Err(_) => {
-                self.offline_until = now + OFFLINE_BACKOFF;
+                self.remote_failure(now);
                 None
             }
         }
@@ -215,6 +229,7 @@ impl<R: Remote> TileSource for HybridTiles<R> {
         if let (Some(version), Some(remote)) = (remote_version, self.remote.as_mut()) {
             match remote.fetch(z, x, y) {
                 Ok(tile) => {
+                    self.failures = 0;
                     self.store(&version, z, x, y, tile.as_deref())?;
                     return Ok(tile);
                 }
@@ -222,7 +237,7 @@ impl<R: Remote> TileSource for HybridTiles<R> {
                     // Archive::fetch may discard its handle after an ETag change.
                     // Refresh the version before storing bytes from the next open.
                     self.version = None;
-                    self.offline_until = now + OFFLINE_BACKOFF;
+                    self.remote_failure(now);
                 }
             }
         }
@@ -237,6 +252,14 @@ impl<R: Remote> TileSource for HybridTiles<R> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn retry_schedule_is_bounded_even_after_a_long_outage() {
+        assert_eq!(
+            [1, 2, 3, 4, 5, u32::MAX].map(retry_delay),
+            [2., 4., 8., 16., 30., 30.]
+        );
+    }
 
     struct Fake {
         version: Arc<Mutex<Option<String>>>,
@@ -321,7 +344,9 @@ mod tests {
         assert_eq!(tiles.tile(15, 1, 2).unwrap().unwrap(), b"v2");
         assert!(tiles.tile(15, 5, 5).is_err());
         *online.lock().unwrap() = true;
-        *now.lock().unwrap() += OFFLINE_BACKOFF;
+        *now.lock().unwrap() = 9001.99;
+        assert!(tiles.tile(15, 5, 5).is_err());
+        *now.lock().unwrap() = 9002.;
         assert_eq!(tiles.tile(15, 5, 5).unwrap().unwrap(), b"v2");
         // Losing the handle between version checks can reopen a different build.
         *online.lock().unwrap() = false;

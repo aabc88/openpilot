@@ -90,7 +90,7 @@ impl Descriptor {
             enabled,
             restart_if_crash,
             sigkill: false,
-            daemon: false,
+            daemon: matches!(source, SourceProcess::Persistent { .. }),
             rust: availability(name),
         }
     }

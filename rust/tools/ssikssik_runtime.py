@@ -1,15 +1,19 @@
 """Build an isolated ARM64 runtime tree. Never activate it or run a vehicle service."""
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
 import runpy
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+from contextlib import closing
 from pathlib import Path
 
 if __package__:
@@ -241,6 +245,18 @@ def copy_source(root):
     shutil.copyfile(ROOT / path, target)
 
 
+ENTRYPOINTS = ("launch_openpilot.sh", "launch_chffrplus.sh")
+
+
+def entrypoints(root):
+  # These live only in the standalone tree. Never overwrite a checkout launcher.
+  for name in ENTRYPOINTS:
+    dest = root / name
+    with dest.open("xb") as out:
+      out.write((ROOT / "rust/tools/ssikssik_launch.sh").read_bytes())
+    dest.chmod(0o755)
+
+
 def metadata(root, commit):
   version = (root / "openpilot/common/version.h").read_text().split('"')[1]
   notes = (root / "RELEASES.md").read_text().split("\n\n", 1)[0]
@@ -271,6 +287,10 @@ def verify(root, release):
   # Verify with the build host's launcher before loading libraries from the package.
   subprocess.run([release / "openpilot-launch", "--verify-package", "--root", root], env=dict(os.environ, LD_LIBRARY_PATH=""), check=True)
   data = json.loads((root / "rust/runtime-manifest.json").read_text())
+  expected = digest(ROOT / "rust/tools/ssikssik_launch.sh")
+  for name in ENTRYPOINTS:
+    checked(root / name, expected)
+  subprocess.run([root / ENTRYPOINTS[0], "--check-services"], check=True, env=dict(os.environ, LD_LIBRARY_PATH=""))
   print(f"{len(data['files'])} packaged files verified for {data['source_commit']}")
   env = dict(os.environ, LD_LIBRARY_PATH=str(bin_dir / "lib"))
   subprocess.run([release / "examples/ssikssik_runtime", root], env=env, check=True)
@@ -324,6 +344,7 @@ def build(release, model, base):
     for name in sorted(manager.binary_names()):
       shutil.copy(release / name, bin_dir / name)
     (bin_dir / "ssikssik-internal-model.json").write_text(json.dumps({"selected": model}) + "\n")
+    entrypoints(root)
     metadata(root, commit)
     identity = manifest(root, commit)
     dest = output / f"{commit[:12]}-{model}-{identity[:16]}"
@@ -338,6 +359,56 @@ def build(release, model, base):
     return dest
 
 
+def check_web(root):
+  """Exercise the packaged server on loopback only. Never start a watchdog or use device Params."""
+  if any(Path(path).exists() for path in ("/TICI", "/AGNOS", "/data/openpilot")):
+    raise ValueError("isolated ARM64 host required for web test")
+  with tempfile.TemporaryDirectory() as tmp:
+    data = Path(tmp)
+    directory = root / "rust/bin"
+    env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": str(directory / "lib"),
+           "OPENPILOT_ROOT": str(root), "BASEDIR": str(root), "OPENPILOT_PREFIX": data.name, "SIMULATION": "1",
+           "PARAMS_ROOT": str(data / "params"), "CARROT_DATA_DIR": str(data / "carrot"),
+           "JETLINK_MODEL_CACHE": str(data / "jetlink"), "CARROT_BIG_MODEL_DIR": str(data / "models")}
+    with socket.socket() as listener:
+      listener.bind(("127.0.0.1", 0))
+      port = listener.getsockname()[1]
+    args = [directory / "openpilot-carrot-server", "--host", "127.0.0.1", "--port", str(port)]
+    with subprocess.Popen(args, cwd=root, env=env) as proc:
+      try:
+        for _ in range(100):
+          if proc.poll() is not None:
+            raise RuntimeError(f"web server exited during startup: {proc.returncode}")
+          try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+              break
+          except ConnectionRefusedError:
+            time.sleep(0.05)
+        else:
+          raise TimeoutError("packaged web server did not start")
+        for path in ("/", "/js/generated/drive.js", "/api/obd/live", "/api/settings"):
+          with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            body = response.read()
+          if response.status != 200 or not body:
+            raise ValueError(f"web check failed for {path}: {response.status}")
+          if path == "/api/obd/live":
+            state = json.loads(body)
+            if state["onroad"] or state["running"] or not state["meta"]:
+              raise ValueError("expected idle OBD service with diagnostic metadata")
+          if path == "/api/settings" and json.loads(body)["ok"] is not True:
+            raise ValueError("packaged settings unavailable")
+        print("Loopback web, drive JS, idle OBD metadata and settings verified")
+      finally:
+        proc.terminate()
+        try:
+          proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+          proc.kill()
+          raise
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("release", type=Path)
@@ -345,11 +416,16 @@ def main():
   modes.add_argument("--model", choices=("cd210", "cheddar", "dtr6", "springbock"))
   modes.add_argument("--check", type=Path)
   parser.add_argument("--base")
+  parser.add_argument("--check-web", action="store_true", help="also start an isolated loopback server on the build host")
   args = parser.parse_args()
   release = args.release.resolve()
   if args.check:
     verify(args.check.resolve(), release)
+    if args.check_web:
+      check_web(args.check.resolve())
   else:
+    if args.check_web:
+      parser.error("--check-web requires --check")
     if not args.base:
       parser.error("--base is required for runtime preparation")
     print(build(release, args.model, args.base))

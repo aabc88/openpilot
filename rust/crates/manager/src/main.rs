@@ -9,6 +9,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 enum Mode {
     Inspect,
+    CheckServices,
     Run,
     StdoutChild,
 }
@@ -23,7 +24,7 @@ fn options() -> Result<Option<(Installation, Mode)>, Error> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help") => {
-                println!("openpilot-manager --root REPOSITORY [--bin-dir DIRECTORY] [--inspect]\nRuns the installed native catalog, startup registration and manager IPC lifecycle.\nUses original Params/Paths environment; receives CARROT_BOOT_LOCK_SOCKET as an owned lock.");
+                println!("openpilot-manager --root REPOSITORY [--bin-dir DIRECTORY] [--inspect | --check-services]\nRuns the installed native catalog, startup registration and manager IPC lifecycle.\nUses original Params/Paths environment; receives CARROT_BOOT_LOCK_SOCKET as an owned lock.");
                 return Ok(None);
             }
             Some("--root") => root = args.next().ok_or(Error::Contract("missing root"))?.into(),
@@ -33,6 +34,7 @@ fn options() -> Result<Option<(Installation, Mode)>, Error> {
                         .ok_or(Error::Contract("missing bin directory"))?,
                 ))
             }
+            Some("--check-services") => mode = Mode::CheckServices,
             Some("--inspect") => mode = Mode::Inspect,
             Some("--stdout-child") => mode = Mode::StdoutChild,
             _ => return Err(Error::Contract("unknown manager option")),
@@ -55,6 +57,11 @@ fn main() -> ExitCode {
     use std::os::unix::process::ExitStatusExt;
     let result = options().and_then(|options| match options {
         None => Ok(None),
+        Some((installation, Mode::CheckServices)) => {
+            let count = openpilot_manager::installed::check_services(&installation)?;
+            println!("{count} native services checked");
+            Ok(None)
+        }
         Some((installation, Mode::Inspect)) => {
             println!(
                 "{}",

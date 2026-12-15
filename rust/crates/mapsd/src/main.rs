@@ -17,7 +17,7 @@ use openpilot_mapsd::{
     remote::{Archive, Mapbox},
     renderer::{MapRenderer, Position},
     route::{car_pose, RouteSelection, RouteTracker, MAX_ROUTE_POINTS},
-    tiles::{HybridTiles, Remote},
+    tiles::{retry_delay, HybridTiles, Remote},
     Error,
 };
 use openpilot_messaging::{runtime::SubMaster, state::Options};
@@ -34,6 +34,19 @@ use std::{
 fn monotonic() -> f64 {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+fn cpu_time() -> f64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+fn heading(mode: &str) -> (bool, bool) {
+    match mode {
+        "0" => (false, false),
+        "1" => (true, false),
+        _ => (true, true), // mode 2, including a missing or malformed setting
+    }
 }
 
 enum Source {
@@ -349,6 +362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = TileConfig::read(&params);
     let clock: Box<dyn FnMut() -> f64 + Send> = Box::new(monotonic);
     let mut tiles = HybridTiles::new(&store_root(), config.connect(), clock)?;
+    let mut failures = 0u32;
     let mut coordinates = Vec::new();
     let mut route_id = 0u64;
     let mut selection = RouteSelection::default();
@@ -381,6 +395,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tiles = HybridTiles::new(&store_root(), config.connect(), clock)?;
                 // Decoded roads and cached gaps belong to the previous source.
                 renderer = MapRenderer::default();
+                failures = 0;
                 retry_at = 0.;
                 next_render = 0.;
             }
@@ -420,8 +435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if now >= demand_checked {
             wanted = demand(&params);
             let mode = text(&params, "MapCarHeading");
-            car_heading = mode != "0";
-            route_align = mode == "2";
+            (car_heading, route_align) = heading(&mode);
             demand_checked = now + 1.;
             panel_style = display::read_demand(Path::new(display::DEMAND_PATH));
         }
@@ -447,6 +461,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         was_ready = ready;
         let started = monotonic();
+        let cpu_started = cpu_time();
         let mut map = Map {
             route_id,
             rendered_ns: (started * 1e9) as u64,
@@ -494,14 +509,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Some(aligned.as_deref().unwrap_or_else(|| tracker.route())),
                     ) {
                         Ok(result) if result.valid() => {
+                            failures = 0;
                             map.valid = true;
                             map.image = result.image;
                             reason = "ready";
                         }
                         Ok(_) => reason = "tiles",
                         Err(error) => {
-                            eprintln!("mapsd: map unavailable; retry in 30 seconds: {error}");
-                            retry_at = monotonic() + 30.;
+                            failures = failures.saturating_add(1);
+                            let delay = retry_delay(failures);
+                            if failures >= 5 || matches!(error, Error::Format(_)) {
+                                renderer = MapRenderer::default();
+                                if let Ok(new_tiles) = HybridTiles::new(
+                                    &store_root(),
+                                    config.connect(),
+                                    Box::new(monotonic),
+                                ) {
+                                    tiles = new_tiles;
+                                }
+                            }
+                            eprintln!("mapsd: map unavailable; retry in {delay} seconds: {error}");
+                            retry_at = monotonic() + delay;
                         }
                     }
                 }
@@ -519,7 +547,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             reason = "slow";
         }
         // At most 10 Hz, ~10% of one core (carrot render_interval).
-        let interval = (elapsed * 10.).max(0.1);
+        let interval = ((cpu_time() - cpu_started) * 10.).max(0.1);
         next_render = finished
             + if map.valid {
                 interval
@@ -550,6 +578,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_heading_uses_the_same_route_alignment_as_python() {
+        assert_eq!(heading("0"), (false, false));
+        assert_eq!(heading("1"), (true, false));
+        for mode in ["", "2", "invalid"] {
+            assert_eq!(heading(mode), (true, true));
+        }
+    }
 
     #[test]
     fn rotating_a_token_of_the_same_length_replaces_the_map_source() {

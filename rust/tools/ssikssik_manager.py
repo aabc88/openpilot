@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from enum import IntFlag
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,6 +105,75 @@ def binary_names():
   return binaries
 
 
+def full_commands(root, directory):
+  """Independent contract for the 35 standalone-only entries, including disabled _pandad."""
+  def cmd(binary, *args):
+    return [str(directory / binary), *map(str, args)]
+
+  direct = ("selfdrived", "radard", "dmonitoringd", "signalcolord", "camerad", "encoderd", "mapsd", "hardwared",
+            "modem", "qcomgpsd", "updated", "joystick", "joystickd")
+  dbc = directory / "radarcan-dbc"
+  return {name: cmd(f"openpilot-{name}") for name in direct} | {
+    "card": cmd("openpilot-card", "--root", root, "--dbc", dbc, "--numerics", directory / "card-numerics"),
+    "controlsd": cmd("openpilot-controlsd", "--numerics", directory / "controlsd-numerics", "--assets", root / "opendbc/car/torque_data"),
+    "plannerd": cmd("openpilot-plannerd", "--solver", directory / "plannerd-acados"),
+    "torqued": cmd("openpilot-torqued", "--numerics", directory / "torqued-numerics"),
+    "radarcan": cmd("openpilot-radarcan", "--numerics", directory / "radarcan-numerics", "--dbc", dbc),
+    "pandad": cmd("openpilot-pandad-supervisor", "--basedir", root, "--firmware", root / "panda/board/obj"),
+    "_pandad": cmd("openpilot-pandad"),
+    "ssikssik_man": cmd("openpilot-carrot-man"),
+    "modeld": cmd("openpilot-driving-modeld", "--trusted-catalog", directory / "driving-models"),
+    "dmonitoringmodeld": cmd("openpilot-dmonitoringmodeld", "--trusted-catalog", directory / "driver-models"),
+    "stream_encoderd": cmd("openpilot-encoderd", "--stream"),
+    "ssikssik_vision_encoderd": cmd("openpilot-encoderd", "--carrot-vision-road"),
+    "jetlinkd": cmd("jetlinkd-rs", "--run"),
+    "ui": cmd("openpilot-ui", "--source-root", root),
+    "ssikssik_cluster": cmd("openpilot-cluster-autorun", "--root", root),
+    "ssikssik_server": cmd("openpilot-carrot-server"),
+    "beep": cmd("openpilot-beepd"),
+    "ssikssik_bt2": cmd("ssikssik-bt2", "--auto"),
+    "manage_athenad": cmd("openpilot-manage-athenad"),
+    "webjoystick": cmd("openpilot-webjoystick", "--root", root, "--openssl", directory / "openssl"),
+    "maneuversd": cmd("openpilot-longitudinal-maneuversd"),
+    "lateral_maneuversd": cmd("openpilot-lateral-maneuversd"),
+  }
+
+
+def check_full_entry(entry, argv, expected, root):
+  name = entry["name"]
+  if argv != expected:
+    raise ValueError(f"{name}: expected {expected}, got {argv}")
+  cwd = {"_pandad": "openpilot/selfdrive/pandad", "camerad": "openpilot/system/camerad",
+         "encoderd": "openpilot/system/loggerd", "stream_encoderd": "openpilot/system/loggerd",
+         "ssikssik_vision_encoderd": "openpilot/system/loggerd"}
+  if Path(entry["cwd"]) != root / cwd.get(name, "."):
+    raise ValueError(f"{name}: incorrect working directory")
+  if entry["pid_key"] != ("AthenadPid" if name == "manage_athenad" else None):
+    raise ValueError(f"{name}: unexpected persistence policy")
+  if name == "_pandad" and entry["enabled"]:
+    raise ValueError("the supervised Panda child must never be started independently")
+
+
+def check_missing_services(root, directory, commands, env):
+  """Drop one provider at a time in a temporary view. No packaged files or services are touched."""
+  with tempfile.TemporaryDirectory() as tmp:
+    view = Path(tmp)
+    for item in directory.iterdir():
+      (view / item.name).symlink_to(item)
+    check = [directory / "openpilot-manager", "--check-services", "--root", root, "--bin-dir", view]
+    subprocess.run(check, env=env, check=True, stdout=subprocess.DEVNULL)
+    providers = sorted({Path(argv[0]) for argv in commands.values()})
+    for binary in providers:
+      link = view / binary.name
+      link.unlink()
+      result = subprocess.run(check, env=env, capture_output=True, text=True)
+      if result.returncode != 1 or str(link) not in result.stderr:
+        raise ValueError(f"{binary.name}: missing provider was not rejected as expected: {result.stderr}")
+      link.symlink_to(binary)
+    subprocess.run(check, env=env, check=True, stdout=subprocess.DEVNULL)
+  print(f"{len(providers)} distinct missing providers rejected and restored")
+
+
 def check(release, *, package=None):
   binaries = binary_names()
   directory = release if package is None else package / "rust/bin"
@@ -118,14 +188,21 @@ def check(release, *, package=None):
   run = subprocess.run([release / "examples/ssikssik_plan"], input="".join(json.dumps(c) + "\n" for c in scenarios),
                        capture_output=True, text=True, check=True)
   comparisons = 0
+  c4_selected = set()
   for i, (case, data) in enumerate(zip(scenarios, run.stdout.splitlines(), strict=True)):
     rust, python = json.loads(data), python_plan(case)
     for key in python:
       for j, (want, got) in enumerate(zip(python[key], rust[key], strict=True)):
         if want != got:
           raise ValueError(f"{case['device']} {i}/{key}/{j}: Python={want}, Rust={got}")
+    if case["device"] == "mici":
+      for running, _ in rust["decisions"]:
+        c4_selected.update(running)
     comparisons += len(python["entries"]) * len(python["decisions"])
   names = [name for name, _, _ in python["entries"]]
+  full = full_commands(package or ROOT, directory)
+  if len(full) != 35 or not full.keys() <= set(names) or set(names) - c4_selected != {"_pandad"}:
+    raise ValueError(f"incomplete C4 coverage: {set(names) - c4_selected}, missing commands: {full.keys() - set(names)}")
   env = None if package is None else dict(os.environ, LD_LIBRARY_PATH=str(directory / "lib"))
   inspection = json.loads(subprocess.check_output([directory / "openpilot-manager", "--inspect",
                                                   "--root", package or ROOT, "--bin-dir", directory], env=env))
@@ -136,12 +213,12 @@ def check(release, *, package=None):
     raise ValueError(f"check native coverage {missing}")
   launcher = ["--launcher", str(directory / "openpilot-process-child")]
   peripherals = {"ssikssik_bt2": "ssikssik-bt2", "ccnc_lane_type": "ssikssik-ccnc-lane-type", "obdd": "ssikssik-obdd"}
-  extra = {"ssikssik_bt2": ["--auto"], "obdd": [], "ccnc_lane_type": [],
-           "ssikssik_vision_encoderd": ["--carrot-vision-road"], "stream_encoderd": ["--stream"], "jetlinkd": ["--run"],
-           "sensord": launcher, "pigeond": launcher}
+  extra = {"obdd": [], "ccnc_lane_type": [], "sensord": launcher, "pigeond": launcher, "deleter": ["--whole-segments"]}
   for entry in inspection:
     # Rust serializes OsString losslessly as Unix bytes on this platform.
     argv = [os.fsdecode(bytes(arg["Unix"])) for arg in entry["argv"]]
+    if entry["name"] in full:
+      check_full_entry(entry, argv, full[entry["name"]], package or ROOT)
     binary = Path(argv[0])
     if binary.parent != directory or binary.name not in binaries:
       raise ValueError(f"missing binary for {entry['name']}")
@@ -149,6 +226,7 @@ def check(release, *, package=None):
       raise ValueError(f"check executable and required files for {entry['name']}")
     if entry["name"] in extra and argv[1:] != extra[entry["name"]]:
       raise ValueError(f"incorrect arguments for {entry['name']}")
+  print(f"{len(full)} standalone commands verified, {len(c4_selected)} C4 services selected across scenarios, _pandad disabled")
   print(f"{comparisons} service decisions match, {len(names)-len(missing)}/{len(names)} native bindings")
   unavailable = [e for e in inspection if not e["ready"]]
   print(f"{len(names) - len(unavailable)}/{len(names)} services ready for startup checks")
@@ -156,6 +234,8 @@ def check(release, *, package=None):
     if package is not None:
       raise ValueError("\n".join(f"{e['name']}: {e['error']}" for e in unavailable))
     print("Missing companion files:", ", ".join(e["name"] for e in unavailable))
+  elif package is not None:
+    check_missing_services(package, directory, full, env)
 
 
 if __name__ == "__main__":

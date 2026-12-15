@@ -270,12 +270,41 @@ pub fn resolve(entry: Descriptor, installation: &Installation) -> Option<Binding
                     .into_os_string(),
             );
         }
+        "deleter" => bound.argv.push("--whole-segments".into()),
         "jetlinkd" => bound.argv.push("--run".into()),
         "soundd" => bound.directory(
             "--assets",
             installation.root.join("openpilot/selfdrive/assets"),
         ),
         _ => {}
+    }
+    // The standalone package must carry the actual data used by these
+    // processes, even when their start condition is currently false.
+    let files: &[&str] = match entry.name {
+        "card" => &["card-numerics/manifest.json"],
+        "controlsd" => &["controlsd-numerics/manifest.json"],
+        "radarcan" => &["radarcan-numerics/manifest.json"],
+        "torqued" => &["torqued-numerics/manifest.json"],
+        "plannerd" => &[
+            "plannerd-acados/libacados_ocp_solver_lat.so",
+            "plannerd-acados/libacados_ocp_solver_long.so",
+        ],
+        "modeld" => &["driving-models/current.json"],
+        "dmonitoringmodeld" => &["driver-models/current.json"],
+        "signalcolord" => &[
+            "signal-qcom/detector/signal-qcom.json",
+            "signal-qcom/detector/graph.json",
+            "signal-qcom/classifier/signal-qcom.json",
+            "signal-qcom/classifier/graph.json",
+        ],
+        "ssikssik_man" => &["carrot-geos/manifest.json"],
+        "ssikssik_server" => &["brotli/manifest.json"],
+        _ => &[],
+    };
+    for file in files {
+        bound
+            .requirements
+            .push(Requirement::File(installation.binaries.join(file)));
     }
     Some(bound)
 }

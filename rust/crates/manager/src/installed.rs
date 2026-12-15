@@ -16,9 +16,39 @@ use openpilot_process_supervision::{
     PersistentDaemonProcess, ProcessLog,
 };
 
+/// Resolve the entire installed catalog without opening Params, IPC or any
+/// device. Include dormant services so a later mode change cannot surprise us.
+pub fn check_services(installation: &Installation) -> Result<usize, Error> {
+    let mut names = std::collections::BTreeSet::new();
+    for descriptor in catalog(ImportConfig::from_environment(true)) {
+        let name = descriptor.name;
+        if !names.insert(name) {
+            return Err(Error::Contract("duplicate native service name"));
+        }
+        let bound = binding::resolve(descriptor, installation)
+            .ok_or_else(|| Error::Unavailable(name.into()))?;
+        bound
+            .validate()
+            .map_err(|e| Error::Unavailable(format!("{name}: {e}")))?;
+        if descriptor.daemon != bound.pid_key.is_some() {
+            return Err(Error::Unavailable(format!(
+                "{name}: inconsistent persistent service"
+            )));
+        }
+    }
+    if names.len() != 64 {
+        return Err(Error::Contract("incomplete ssikssik service catalog"));
+    }
+    Ok(names.len())
+}
+
 pub fn processes(installation: &Installation, factory: &Factory) -> Result<Processes, Error> {
     let mut config = ImportConfig::from_environment(binding::bodyteleop_available(installation));
     config.bt2_waiting = config.mici && openpilot_ssikssik::peripherals::bt2_waiting();
+    let packaged = installation
+        .root
+        .join("rust/runtime-manifest.json")
+        .try_exists()?;
     let mut entries = Vec::new();
     for descriptor in catalog(config) {
         let binding = binding::resolve(descriptor, installation);
@@ -42,6 +72,9 @@ pub fn processes(installation: &Installation, factory: &Factory) -> Result<Proce
             },
             None => None,
         };
+        if packaged && process.is_none() {
+            return Err(Error::Unavailable(descriptor.name.into()));
+        }
         entries.push(Entry {
             descriptor,
             process,

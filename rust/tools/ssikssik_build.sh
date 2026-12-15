@@ -215,7 +215,7 @@ if [[ $mode == verify || $mode == runtime ]]; then
     "$dest/examples/ssikssik_curve" < "$SSIKSSIK_EV4_OBSERVATIONS/curve.bin"
     "$dest/examples/ssikssik_scans" < "$SSIKSSIK_EV4_OBSERVATIONS/scans.bin"
   fi
-  ssikssik_cargo test "${packages[@]}" --lib "${peripheral_bins[@]}" --no-fail-fast
+  ssikssik_cargo test "${packages[@]}" --lib "${peripheral_bins[@]}" --bin openpilot-mapsd --no-fail-fast
   ssikssik_cargo test "${packages[@]}" --lib curve_settings -- --ignored
   exit 0
 fi

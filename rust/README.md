@@ -1,6 +1,6 @@
 # ssikssik-pilot Rust 개발 브랜치
 
-[씩씩파일럿 main `9be4b3e9b4`](https://github.com/ssikssik/ssikssik-pilot/commit/9be4b3e9b46535f540407c6ebf0b19982825b8c0)에 Rust 실행 코드와 비교 도구를 추가했습니다. 콤마 4의 실행 관리는 기존 Python 매니저가 맡습니다. 브랜치를 받거나 빌드하는 것만으로 차량 동작이 바뀌지 않습니다.
+[씩씩파일럿 main `9be4b3e9b4`](https://github.com/ssikssik/ssikssik-pilot/commit/9be4b3e9b46535f540407c6ebf0b19982825b8c0)에 Rust 실행 코드와 비교 도구를 추가했습니다. 기본 구성은 Python 매니저가 최대 29개를 Rust로 선택합니다. 별도의 전체 Rust 패키지에서는 Rust 매니저가 64개 모두를 관리합니다. 브랜치를 받거나 빌드하는 것만으로 차량 동작이 바뀌지 않습니다.
 
 | 범위 | 현재 동작 |
 | --- | --- |
@@ -12,7 +12,7 @@
 | 내비 안내와 알림음 | 기존 17개에 검증한 `guidance`를 추가하면 `navd`와 `soundd`까지 총 19개를 선택합니다. |
 | OBD 동글·순정 내비 차선 인식·Xiaoge 데이터 공유 | 기존 19개에 `obd`, `ccnc`, `xiaoge`를 개별로 추가할 수 있습니다. 이 세 가지까지 포함하면 22개입니다. 각 기능은 기존 실행 조건을 따릅니다. |
 | 외부 내비 수신·리모컨·영상·기록 | `offline`으로 만든 6개 묶음에서 7개 서비스를 추가할 수 있습니다. 모두 포함하면 64개 중 29개를 선택합니다. |
-| vNAVI·ATC·지도 처리(`mapsd`)·화면·웹 | 기존 경로를 유지합니다. |
+| vNAVI·ATC·지도 처리(`mapsd`)·화면·웹 | 기본 구성은 기존 경로를 유지합니다. 독립 패키지는 Rust 실행 파일을 선택합니다. 아래에 기능별 검증 범위를 정리했습니다. |
 | 블루투스 OS 설치 관리·순정 내비 차선 인식·OBD 동글 | Rust 매니저에 세 실행 파일을 연결했습니다. Rust 전용 구성에서도 계기판·차로변경 판단에 차선 인식 결과를 반영하고, 웹 진단기에서 OBD 동글을 이용할 수 있습니다. |
 | 젯링크 | Rust 후보에 N16 KR T6w5 (v9) 등 N16 4종을 포함한 기본 모델 41개를 등록했습니다. 모의 USB 요청을 확인했습니다. 젯슨에서의 엔진 준비와 추론은 검증하지 않았습니다. |
 
@@ -138,12 +138,15 @@ SSIKSSIK_SPRINGBOCK_DIR=/path/to/springbock rust/tools/ssikssik_build.sh runtime
 
 [독립 실행기의 젯링크 비교 절차](crates/drivingd/README.md)는 모델 전환과 N16 전송 데이터를 Python과 대조합니다. 기존 Python 매니저에 연결된 전용 실행기와 독립 실행기는 각각 별도로 검증해야 합니다.
 
-다시 검사할 때는 `package`에 위의 결과 디렉터리를 지정합니다. 실행기에서 파일 목록과 해시를 검증한 뒤 Rust 매니저의 `--inspect`로 64개 서비스의 기동 전 조건을 확인합니다. 서비스가 동시에 실행되거나 차량에서 정상 작동한다는 뜻은 아닙니다.
+[기동 스크립트](tools/ssikssik_launch.sh)는 독립 패키지의 `launch_openpilot.sh`와 `launch_chffrplus.sh` 두 이름으로 제공됩니다. 두 파일 모두 `--check-services`를 지정하면 파일과 기동 조건만 검사하고 종료합니다. 인자 없이 기동하려면 독립 패키지에서 `SSIKSSIK_RUST=full`을 명시해야 합니다. 기존 저장소의 Python 매니저에는 이 모드가 없습니다. 두 구성을 섞거나 동시에 실행하지 마세요.
+
+다시 검사할 때는 `package`에 위의 결과 디렉터리를 지정합니다. 첫 명령은 매니저의 서비스 검사만 실행합니다. 마지막 명령은 차량과 분리한 빌드 호스트에서 사용합니다. `--check-web`은 로컬 주소에 웹 서버를 잠시 띄워 화면·주행 스크립트·설정·OBD 대기 상태를 조회한 뒤 종료합니다. 이 옵션을 빼면 웹 서버도 시작하지 않습니다.
 
 ```bash
+"$package/launch_openpilot.sh" --check-services
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
 release="${CARGO_TARGET_DIR:-$store/target}/aarch64-unknown-linux-gnu/release"
-python3 rust/tools/ssikssik_runtime.py "$release" --check "$package"
+python3 rust/tools/ssikssik_runtime.py "$release" --check "$package" --check-web
 ```
 
 ## 선택 조건과 복귀
@@ -225,7 +228,15 @@ PYTHONPATH=. python3 rust/tools/ssikssik_offline_check.py "$CARGO_TARGET_DIR/aar
 
 기기에서 확인할 항목은 실제 리모컨, 외부 내비 앱, 차량 카메라 인코더와 장시간 로그 보존입니다. 차량과 분리한 호스트의 결과만으로 주행 중 동작을 판단할 수 없습니다.
 
-### 기존 경로에 남긴 35개
+### 독립 패키지에서 추가로 선택하는 35개
+
+[검사 도구](tools/ssikssik_manager.py)가 아래 35개의 실행 파일, 인자, 작업 폴더와 상주 프로세스 정책을 대조합니다. 인코더 3개는 한 파일을 서로 다른 인자로 실행합니다. 별도 임시 폴더에서 실행 파일 33개를 하나씩 누락시켜 시작이 거부되는지도 확인합니다. 전체 패키지는 모델·수치 계산·신호 인식 자료까지 기동 전에 검사합니다. 필수 항목이 빠지면 다른 구현으로 자동 교체하지 않습니다.
+
+5가지 기기 환경의 기동 판단 122,880건을 Python과 대조합니다. 콤마 4 시나리오에서 63개가 한 번 이상 선택되고 `_pandad`는 별도로 시작하지 않습니다. `pandad`가 자식 프로세스를 관리합니다. 외부 웹 감시를 쓰면 매니저가 웹 서버를 중복 기동하지 않습니다. 블루투스 OS 작업은 기존의 대기·정차 조건을 유지하며 `--check-services`로 설치되지 않습니다.
+
+지도 오류가 발생하면 2·4·8·16·30초 간격으로 재시도합니다. 정상 렌더링 후에는 첫 대기 시간으로 돌아갑니다. 지도 방향 설정이 없거나 잘못된 경우 2번 모드를 사용합니다. 렌더링 주기는 CPU 사용 시간으로 계산하고, 0.5초 이상 걸린 지도는 계속 무효 처리합니다. 로그 삭제는 기존과 같이 구간 단위로 처리합니다.
+
+아래 항목은 후속 검증 범위입니다. 64개 연결 확인만으로 개별 서비스의 기능이 모두 동일하거나 실제 주행에 사용할 수 있다고 판단할 수 없습니다.
 
 | 범위 | 서비스 | 다음 확인 사항 |
 | --- | --- | --- |
