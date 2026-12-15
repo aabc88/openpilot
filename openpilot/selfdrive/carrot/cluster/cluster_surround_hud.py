@@ -288,9 +288,8 @@ def _draw_stock_turn(renderer: ClusterUiRenderer, turn: StockTurn, dark: bool, t
     distance, unit = turn_distance_parts(turn.distance_m, renderer.is_metric)
     if turn.fork is not None:
         muted = (130, 150, 166) if dark else (91, 109, 124)
-        renderer._draw_text("순정 내비" if korean else "Navigation", cx, 36, 22, muted, anchor="center")
         for angle, width, color in ((turn.fork.other_deg, 7, muted), (turn.fork.selected_deg, 12, ink)):
-            dx = math.copysign(29 + min(abs(angle) * 2.75, 44), angle)
+            dx = 0. if angle == 0 else math.copysign(29 + min(abs(angle) * 2.75, 44), angle)
             prev = rl.Vector2(cx, 169)
             for j in range(11):
                 t = j / 10.
@@ -341,13 +340,13 @@ class LaneStrip:
         self.lanes, self.korean = lanes, korean
         current = lanes.current
         if not 1 <= current <= lanes.total:
-            self.position = "현재 미확인" if korean else "Lane -"
+            self.position = "---"
         else:
             self.position = f"{current}차로" if korean else f"Lane {current}"
         self.total = f"총 {lanes.total}차로" if korean else f"of {lanes.total}"
 
 
-def _draw_stock_lanes(renderer: ClusterUiRenderer, lanes: StockLanes, dark: bool, text, muted, with_turn: bool) -> None:
+def _draw_stock_lanes(renderer: ClusterUiRenderer, lanes: StockLanes, dark: bool, text, muted) -> None:
     """The highlighted slot is the ego lane, never a turn instruction."""
     count, current = lanes.total, lanes.current
     if not 1 <= count < 15:
@@ -356,7 +355,7 @@ def _draw_stock_lanes(renderer: ClusterUiRenderer, lanes: StockLanes, dark: bool
     if strip is None or strip.dark != dark:
         renderer._lane_strip = strip = LaneStrip(dark, muted)
     strip.update_labels(lanes, renderer.language == CLUSTER_LANGUAGE_KO)
-    cx, y = 505., 345. if with_turn else 190.
+    cx, y = 505., 345.
     size = 23
     split = cx + (renderer._measure_text(strip.position, size)[0] - renderer._measure_text(strip.total, size)[0]) / 2
     ink = strip.accent if 1 <= current <= count else muted
@@ -472,7 +471,7 @@ def draw_surround_hud(
     if show_turn:
         _draw_stock_turn(renderer, state.stock_turn, dark, text)
     if lanes is not None:
-        _draw_stock_lanes(renderer, lanes, dark, text, muted, show_turn)
+        _draw_stock_lanes(renderer, lanes, dark, text, muted)
     _draw_assist(renderer, state, assist, muted)
     _draw_follow(renderer, state, text, muted, assist, track)
 

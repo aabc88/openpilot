@@ -4149,9 +4149,9 @@ class ClusterUiRenderer:
         from openpilot.common.indicator_display import ORIGINS, REASONS, STATES
         fixed = ("좌회전 우회전 앞차 출발 차선 변경 경로 안내 주차 후진 후측방 핸들 가운데 왼쪽 오른쪽 "
                  "후방 카메라와 주변을 함께 확인하세요 이번 주행 거리 시간 평균 자동주행 급가속 급감속 급코너 "
-                 "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 미확인 현재 차로 총 "
+                 "월화수목금토일요일 타이어 공기압 차량 램프 양쪽 차로 총 "
                  "조향 가감속 보조 대기 앞차 거리 차간 단계 설정 좌측 우측 사각지대 "
-                 "순정 내비 분기 직진 유턴 톨게이트 목적지 회전교차로 진입 출구 방향 고속도로 연결로 통과")
+                 "분기 직진 유턴 톨게이트 목적지 회전교차로 진입 출구 방향 고속도로 연결로 통과")
         labels = " ".join((fixed, *KOREAN_HUD_LABELS, *ORIGINS.values(), *REASONS.values(), *STATES.values()))
         return tuple(sorted({*range(0x20, 0x0250), *range(0x2000, 0x2070), 0x20A9,
                              *(ord(c) for c in labels)}))

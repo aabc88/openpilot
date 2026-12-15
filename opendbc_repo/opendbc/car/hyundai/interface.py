@@ -66,7 +66,7 @@ class CarInterface(CarInterfaceBase):
       # ForkObserver validates the calculated path itself and ignores all-FF padding.
       # In some speed modes that padding makes the separate curve-speed state unavailable.
       if (getattr(self.CS, "navi_fork_display", False) and not self.CS.navi_turn.explicit_tbt_seen and
-          observation is not None and observation.atc_eligible and
+          observation is not None and observation.can_display(ret) and
           (ret.vehicleNaviTurnSource == 3 or (ret.vehicleNaviTurnSource == 2 and ret.vehicleNaviTurnInfo == -1))):
         fork = ret.init("stockDisplayFork")
         fork.distanceM = observation.distance

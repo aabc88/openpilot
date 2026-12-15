@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 from statistics import median
 from time import monotonic_ns
+from typing import NamedTuple
 
 SEC = 1_000_000_000
 EMPTY_READ_GRACE = SEC // 10
@@ -27,6 +28,7 @@ class ForkProtocol:
   path: int
   alt_path: int
   atc_fow: int | None = None  # validated form of way for both branches
+  display_exit_fow: tuple[int, int] | None = None  # selected exit, straight alternative
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,25 @@ class Observation:
   other_radius: float | None
   atc_eligible: bool = False
   selected_angle: float = 0.
+  display_exit: bool = False
+
+  def can_display(self, state):
+    if self.atc_eligible:
+      return True
+    # A straight-through alternative is a screen-only hint. Do not retain it
+    # during reroutes or use it to decorate an existing turn instruction.
+    return (self.display_exit and state.vehicleNaviControlledAccessRoad and
+            state.vehicleNaviCurveRouteActive and state.vehicleNaviCurveRouteState == 1 and
+            state.vehicleNaviTurnSource == 2 and state.vehicleNaviTurnInfo == -1)
+
+
+class _ForkPoint(NamedTuple):
+  node: float
+  delta: float
+  stamp: int
+  atc: bool
+  angle: float
+  display_exit: bool
 
 
 @dataclass(frozen=True)
@@ -114,15 +135,18 @@ class ForkObserver:
     # A relative angle alone can describe two bends on the same side. Only
     # use a shallow split straddling straight ahead on the verified road type.
     eligible = ((a.road & 15) == (b.road & 15) == self.p.atc_fow and a.angle * b.angle < 0 and abs(delta) < 45)
-    for idx, (node, prev, stamp, _, angle) in enumerate(self.points):
-      if abs(node - a.node) < NODE_MARGIN:
+    # Both STUBs have matched their respective SEGMENTs above. Only show
+    # a selected exit, never invert a through-route into a turn instruction.
+    exit_pair = ((a.road & 15, b.road & 15) == self.p.display_exit_fow and b.angle == 0 and abs(delta) < 45)
+    for idx, point in enumerate(self.points):
+      if abs(point.node - a.node) < NODE_MARGIN:
         # Repetition cannot drag a target forward or restore a conflicted direction.
-        if delta * prev <= 0:
-          self.points[idx] = (node, 0.0, stamp, False, angle)
-        elif not eligible:
-          self.points[idx] = (node, prev, stamp, False, angle)
+        if delta * point.delta <= 0:
+          self.points[idx] = point._replace(delta=0., atc=False, display_exit=False)
+        elif (point.atc and not eligible) or (point.display_exit and not exit_pair):
+          self.points[idx] = point._replace(atc=False, display_exit=False)
         return
-    self.points.append((a.node, delta, part.stamp, eligible, a.angle))
+    self.points.append(_ForkPoint(a.node, delta, part.stamp, eligible, a.angle, exit_pair))
 
   def _frame(self, stamp, addr, data):
     p = self.p
@@ -223,23 +247,23 @@ class ForkObserver:
       self._clear()
     if speed < 15 / 3.6 or not self.route or not self.points:
       return None
-    best = min((pt for pt in self.points if pt[0] >= self.distance - 30 and now - pt[2] <= 600 * SEC), default=None)
-    if best is None or not best[1]:
+    best = min((pt for pt in self.points if pt.node >= self.distance - 30 and now - pt.stamp <= 600 * SEC), default=None)
+    if best is None or not best.delta:
       return None
-    node, delta, stamp, eligible, angle = best
-    eligible = (eligible and ATC_MIN_AGE <= now - stamp <= ATC_MAX_AGE and 0 < node - self.distance <= ATC_MAX_DISTANCE
-                and not any(0 < abs(pt[0] - node) < 60 for pt in self.points))
+    node, delta = best.node, best.delta
+    ready = (ATC_MIN_AGE <= now - best.stamp <= ATC_MAX_AGE and 0 < node - self.distance <= ATC_MAX_DISTANCE
+             and not any(0 < abs(pt.node - node) < 60 for pt in self.points))
 
     def radius(path):
       return min((r for goal, p, r, ts in self.curves if p == path and -30 <= goal - node < 190 and now - ts <= 600 * SEC),
                  key=abs, default=None)
 
     return Observation(node, node - self.distance, "right" if delta > 0 else "left", delta, radius(self.p.path), radius(self.p.alt_path),
-                       eligible, angle)
+                       best.atc and ready, best.angle, best.display_exit and ready)
 
   def display_curves(self, obs):
     """Two bounded display profiles from the same confirmed node, in selected/other order."""
-    if obs is None or not obs.atc_eligible or not 0 < obs.distance <= 110:
+    if obs is None or not (obs.atc_eligible or obs.display_exit) or not 0 < obs.distance <= 110:
       return None
     if self._display_node == obs.node and self.last_time < self._display_until:
       return self._display_curves

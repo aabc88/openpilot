@@ -402,6 +402,45 @@ def test_mode_8_draws_selected_stock_branch_and_releases_it(monkeypatch, side, t
   assert not frames[-1].fork_path
 
 
+@pytest.mark.parametrize("sign, side, label", ((1, 4, "오른쪽 분기"), (-1, 3, "왼쪽 분기")))
+def test_exit_keeps_the_other_arrow_and_road_straight(monkeypatch, sign, side, label):
+  cs = _fork_message(vehicleNaviControlledAccessRoad=True)
+  cs.stockDisplayFork.selectedDeg, cs.stockDisplayFork.otherDeg = sign * 18.28125, 0.
+  state = _fork_state(cs)
+  assert state.stock_turn.info == side
+  renderer = ClusterUiRenderer(language="ko", screen_mode=8)
+  lines, labels = [], []
+  renderer._draw_navi_round_line = lambda p, q, width, color: lines.append((p.x, q.x, width))
+  renderer._draw_text = lambda value, *_args, **_kw: labels.append(value)
+  monkeypatch.setattr(hud.rl, "Vector2", lambda x, y: SimpleNamespace(x=x, y=y))
+  hud._draw_stock_turn(renderer, state.stock_turn, True, (255, 255, 255))
+  assert labels == ["50 m", label]
+  # Exclude the two arrowhead strokes at the end of each shaft.
+  main = [(x, y) for x, y, width in lines if width == 7][:-2]
+  exit_leg = [(x, y) for x, y, width in lines if width == 12][:-2]
+  assert main and all(x == y for x, y in main)
+  assert sign * (exit_leg[-1][1] - exit_leg[0][0]) > 40
+  road = ForkRoad()
+  assert road.update(state, 1.) is None
+  road.update(state, 1.2)
+  shape = road.update(state, 1.4)
+  assert shape is not None
+  assert shape._leg(-sign, (0,) * 10)[0][-1] == pytest.approx(0.)
+  assert sign * shape._leg(sign, (0,) * 10)[0][-1] > 5.
+
+
+def test_no_exit_when_selected_route_is_straight_or_unknown():
+  cs = _fork_message(vehicleNaviControlledAccessRoad=True)
+  cs.stockDisplayFork.selectedDeg, cs.stockDisplayFork.otherDeg = 0., 18.28125
+  assert _fork_state(cs).stock_turn is None
+  cs.stockDisplayFork.selectedDeg, cs.stockDisplayFork.otherDeg = 18.28125, 0.
+  for key, value in (("vehicleNaviControlledAccessRoad", False), ("vehicleNaviCurveRouteState", 3),
+                     ("vehicleNaviCurveRouteActive", False), ("canValid", False)):
+    assert _fork_state(SimpleNamespace(**(vars(cs) | {key: value}))).stock_turn is None
+  cs.stockDisplayFork.distanceM = 2001.
+  assert _fork_state(cs).stock_turn is None
+
+
 def test_stock_fork_precedence_and_freshness():
   def read(cs, age=.01, fresh=True):
     return stock_turn(cs, valid=True, age=age, path_fresh=fresh)
@@ -444,8 +483,13 @@ def test_lane_strip_labels_and_turn_coexist(readouts, monkeypatch):
   for theme in (DARK_CLUSTER_THEME, LIGHT_CLUSTER_THEME):
     labels, _ = readouts(state, theme)
     assert {"우회전", "2차로", "총 4차로"} <= labels.keys()
+    without_turn, _ = readouts(replace(state, stock_turn=None), theme)
+    for label in ("2차로", "총 4차로"):
+      assert without_turn[label] == labels[label]
+      assert labels[label][1] == 317.
     assert "1차로" in readouts(replace(state, stock_lanes=StockLanes(4, 1, True)), theme)[0]
-    assert "현재 미확인" in readouts(replace(state, stock_lanes=StockLanes(4)), theme)[0]
+    unknown, _ = readouts(replace(state, stock_lanes=StockLanes(4)), theme)
+    assert {"---", "총 4차로"} <= unknown.keys()
     assert "총 4차로" not in readouts(replace(state, external_nav_active=True), theme)[0]
 
 
@@ -476,22 +520,23 @@ def test_lane_geometry_scratch_is_constant_and_labels_refresh(monkeypatch):
   draws = MagicMock()
   draws.Vector2.side_effect = lambda x, y: SimpleNamespace(x=x, y=y)
   monkeypatch.setattr(hud, "rl", draws)
-  def draw(lanes, dark=True, turn=False):
-    hud._draw_stock_lanes(renderer, lanes, dark, (0, 0, 0), (127, 127, 127), turn)
+  def draw(lanes, dark=True):
+    hud._draw_stock_lanes(renderer, lanes, dark, (0, 0, 0), (127, 127, 127))
     return renderer._lane_strip
 
   assert renderer._lane_strip is None
   lanes = StockLanes(4, 1, True)
   strip = draw(lanes)
   label = strip.position
-  assert draw(lanes, turn=True).position is label
+  assert draw(lanes).position is label
   assert draw(StockLanes(14, 14)).position == "14차로"
   renderer.language = "en"
   assert draw(lanes).position == "Lane 1"
+  assert draw(StockLanes(2)).position == "---"
   renderer.language = "ko"
   assert draw(lanes).position == "1차로"
   assert draws.Vector2.call_count == 4
   assert draws.Color.call_count == 5
   assert draw(lanes, dark=False) is not strip
-  assert draw(StockLanes(2), dark=False).position == "현재 미확인"
+  assert draw(StockLanes(2), dark=False).position == "---"
   assert draws.Vector2.call_count == 8

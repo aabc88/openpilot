@@ -311,6 +311,62 @@ def test_display_pair_serialized_without_changing_control(monkeypatch, reverse):
   assert not ci.update([(5 * SEC, live())])._has("stockDisplayFork")
 
 
+def _exit_pair():
+  # Same node, selected one-lane exit and alternate three-lane through road.
+  return [(address, bytes.fromhex(payload), 0) for address, payload in (
+    (P.segment, "cd0779491530fcff"), (P.stub, "cd0719a9a90d15e3"),
+    (P.alt_segment, "cd2739a93210fcff"), (P.stub, "c6073949a90032e0"))]
+
+
+def test_straight_main_road_exit_is_only_published_to_screen_8(monkeypatch):
+  ci = CarInterface.__new__(CarInterface)
+  ci.can_parsers = {Bus.pt: SimpleNamespace(bus=0)}
+  ci.CS = SimpleNamespace(navi_fork=ForkObserver(P), navi_fork_atc=True, navi_fork_log=False, navi_fork_display=True,
+                          navi_turn=SimpleNamespace(explicit_tbt_seen=False), totalDistance=0., vehicleNaviCurvePathIndex=P.path)
+  fields = dict(canValid=True, gearShifter="drive", vEgo=14., vehicleNaviTurnSource=2, vehicleNaviTurnInfo=-1,
+                vehicleNaviCurveRouteState=1, vehicleNaviCurveRouteActive=True, vehicleNaviControlledAccessRoad=True,
+                vehicleNaviCurveRoadAllowed=True, speedBumpDistance=44.)
+  monkeypatch.setattr(CarInterfaceBase, "update", lambda *_: structs.CarState(**fields))
+  parts = _exit_pair()
+  assert not ci.update([(SEC, live() + parts[:3])])._has("stockDisplayFork")
+  ci.CS.totalDistance = 7.
+  assert not ci.update([(SEC * 3 // 2, live() + parts[3:])])._has("stockDisplayFork")
+  ci.CS.totalDistance = 21.
+  ret = ci.update([(SEC * 5 // 2, live())])
+  with structs.CarState.from_bytes(ret.to_bytes()) as cs:
+    assert (cs.stockDisplayFork.distanceM, cs.stockDisplayFork.selectedDeg, cs.stockDisplayFork.otherDeg) == (1976., 18.28125, 0.)
+    assert (cs.vehicleNaviTurnSource, cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDistance) == (2, -1, 0.)
+    assert cs.speedBumpDistance == 44.
+  ci.CS.navi_fork_display = False
+  assert not ci.update([(3 * SEC, live())])._has("stockDisplayFork")
+  ci.CS.navi_fork_display = True
+  for key, value in (("vehicleNaviCurveRouteState", 3), ("vehicleNaviCurveRouteActive", False),
+                     ("vehicleNaviControlledAccessRoad", False), ("vehicleNaviTurnInfo", 2)):
+    prev, fields[key] = fields[key], value
+    assert not ci.update([(3 * SEC, live())])._has("stockDisplayFork")
+    fields[key] = prev
+  assert not ci.update([(4 * SEC, live() + [frame(P.segment, 2 << 22 | P.path << 13)])])._has("stockDisplayFork")
+  assert not ci.update([(5 * SEC, live())])._has("stockDisplayFork")
+
+
+def test_exit_display_rejects_main_road_conflicts_and_non_matching_pairs():
+  for changes in ({1: (5, 0), 3: (5, 13)}, {3: (5, 1)}, {1: (5, 32)}, {1: (6, 0x25)},
+                  {0: (4, 0x12), 1: (6, 0x12)}, {3: (4, 0xa1)}):
+    obs, frames = ForkObserver(P), _exit_pair()
+    for i, (index, value) in changes.items():
+      addr, raw, bus = frames[i]
+      frames[i] = (addr, raw[:index] + bytes([value]) + raw[index + 1:], bus)
+    step(obs, frames)
+    result = step(obs, [], 2 * SEC)
+    assert not result or not (result.display_exit or result.atc_eligible)
+  obs = ForkObserver(P)
+  step(obs, _exit_pair())
+  assert step(obs, [], 2 * SEC).display_exit
+  opposite = (P.stub, bytes.fromhex("cd0719a9a9f315e3"), 0)
+  assert step(obs, [opposite], 3 * SEC) is None
+  assert step(obs, _exit_pair(), 4 * SEC) is None
+
+
 def test_no_display_geometry_from_one_curve_or_from_a_previous_route():
   obs = ForkObserver(P)
   curves = display_curves()

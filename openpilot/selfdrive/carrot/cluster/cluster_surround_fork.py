@@ -132,7 +132,12 @@ class ForkProjection:
         spread = math.radians(max(8., min(18., abs(a - b) * .68)))
         # Diagrammatic separation for readability. Sampled curvature is +right.
         curve = np.interp(_LEG, _KNOTS, samples) * .00001
-        heading = self.tangent + (side * spread + math.radians((a + b) * .12)) * np.minimum(_LEG / 8., 1.)
+        if b == 0:
+            # Anchor the through road to the approach instead of drawing a Y.
+            bend = side * min(2. * spread, math.radians(30.)) if side * a > 0 else 0.
+        else:
+            bend = side * spread + math.radians((a + b) * .12)
+        heading = self.tangent + bend * np.minimum(_LEG / 8., 1.)
         heading = np.clip(heading + np.cumsum(curve) * 2., -.66, .66)
         start = np.interp(self.distance, _GRID, self.mid)
         x = start + np.r_[0., np.cumsum(np.sin(heading[:-1])) * 2.]

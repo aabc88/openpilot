@@ -186,7 +186,11 @@ def _display_fork(cs, info: int, path_fresh: bool) -> StockTurn | None:
         return None
     a, b = fork.selectedDeg, fork.otherDeg
     side = 3 if a < b else 4
-    if not (a * b < 0 and 5 <= abs(a - b) < 45 and info in (-1, side)):
+    # A selected highway exit can leave a perfectly straight main road.
+    # Require the live route for this display-only case, including on replay.
+    exit_pair = (b == 0 and info == -1 and getattr(cs, "vehicleNaviControlledAccessRoad", False)
+                 and getattr(cs, "vehicleNaviCurveRouteState", 0) == 1 and getattr(cs, "vehicleNaviCurveRouteActive", False))
+    if not ((a * b < 0 or exit_pair) and 5 <= abs(a - b) < 45 and info in (-1, side)):
         return None
     if info == side and not (0 < cs.vehicleNaviTurnDistance and abs(cs.vehicleNaviTurnDistance - fork.distanceM) < 1.):
         return None
