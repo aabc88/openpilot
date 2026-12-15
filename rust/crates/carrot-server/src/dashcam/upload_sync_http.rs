@@ -1,4 +1,4 @@
-use super::{upload_http_parse as parse, upload_sync::SyncUploads, Failure};
+use super::{upload_sync::SyncUploads, Failure};
 use crate::{
     http::{Body, RequestBody},
     http_response::{json_response, text},
@@ -47,11 +47,7 @@ pub async fn handle(request: Request<RequestBody>, service: Arc<SyncUploads>) ->
                 Value::Object(Vec::new())
             }
         };
-        let segments = parse::segments(&body)?;
-        service
-            .upload(admission, segments, parse::include_all_files(&body)?)
-            .await
-            .map(Ok)
+        service.upload(admission, &body).await.map(Ok)
     }
     .await;
     let (status, payload) = match result {
@@ -69,7 +65,7 @@ pub async fn handle(request: Request<RequestBody>, service: Arc<SyncUploads>) ->
             ]),
         ),
     };
-    json_response(
+    let mut response = json_response(
         StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         payload,
         head,
@@ -81,5 +77,12 @@ pub async fn handle(request: Request<RequestBody>, service: Arc<SyncUploads>) ->
             "500 Internal Server Error",
             head,
         )
-    })
+    });
+    if status == 200 {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }

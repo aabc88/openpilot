@@ -1,7 +1,7 @@
 use super::{state, Admission, SyncState};
+use crate::dashcam::upload_http_parse::Upload;
 use crate::{dashcam::Failure, Error, Value};
 use openpilot_dashcam_upload::catalog;
-use openpilot_dashcam_upload::worker::Settings;
 use std::{path::PathBuf, sync::Arc};
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -11,12 +11,10 @@ use tokio::{
 pub(super) struct Config {
     pub root: PathBuf,
     pub executable: PathBuf,
-    pub settings: Option<Settings>,
 }
 pub(super) struct Start {
     pub admission: Admission,
-    pub segments: Vec<String>,
-    pub include_all_files: bool,
+    pub upload: Upload,
     pub response: oneshot::Sender<Result<Value, Failure>>,
 }
 fn reply(start: Start, result: Result<Value, Failure>) {
@@ -40,8 +38,8 @@ pub(super) async fn run(
                 let config = Arc::clone(&config);
                 let stopped = stopped.clone();
                 workers.spawn(async move {
-                    let result = match catalog::validate_selection(&config.root, &start.segments) {
-                        Ok(segments) => super::worker::run(config, segments, start.include_all_files, stopped).await.map_err(Failure::from),
+                    let result = match catalog::validate_selection(&config.root, &start.upload.segments) {
+                        Ok(segments) => super::worker::run(config, segments, &start.upload, stopped).await.map_err(Failure::from),
                         Err(openpilot_dashcam_upload::Error::Http { status, text }) => Err(Failure::Http { status, message: text }),
                         Err(error) => Err(Error::Source(error.to_string()).into()),
                     };

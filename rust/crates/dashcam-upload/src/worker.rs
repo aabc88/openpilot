@@ -18,6 +18,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) const NAS: &str = "https://logs.ssikssik.synology.me";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub root: PathBuf,
@@ -37,9 +39,6 @@ impl Settings {
             "CARROT_DEVICE_SERIAL",
             "DEVICE_SERIAL",
             "SERIAL",
-            "CARROT_DISCORD_WEBHOOK_URL",
-            "DISCORD_WEBHOOK_URL",
-            "CARROT_DISCORD_WEBHOOK_DISABLE",
             "CARROT_WEB_UPLOAD_CONCURRENCY",
         ]
         .into_iter()
@@ -52,37 +51,33 @@ impl Settings {
             Ok((key.to_owned(), value))
         })
         .collect::<Result<BTreeMap<_, _>, Error>>()?;
-        let (repo, settings) = metadata::runtime_paths();
-        let private_upload = settings.with_file_name("private_upload.json");
-        let (base_url, token) = if openpilot_web_upload::WebDav::load(&private_upload)
-            .map_err(openpilot_web_upload::Error::from)?
-            .is_some()
-        {
-            (String::new(), String::new())
-        } else {
-            let upload_environment = openpilot_web_upload::Environment::for_runtime()
-                .map_err(|error| Error::Runtime(error.to_string()))?;
-            metadata::target_settings(&settings, &upload_environment)?
-        };
-        Ok(Self {
+        let (repo, _) = metadata::runtime_paths();
+        let metadata = metadata::upload_metadata(
+            Some(&params),
+            &repo,
+            &environment,
+            &metadata::hardware_serial(),
+            logger,
+        );
+        Ok(Self::nas(metadata, &environment))
+    }
+
+    // Interactive log uploads have exactly one destination. Never read
+    // legacy WebDAV, alternate URL, static token or webhook settings here.
+    fn nas(metadata: Value, environment: &BTreeMap<String, String>) -> Self {
+        Self {
             root: "/data/media/0/realdata".into(),
-            base_url,
-            token,
-            private_upload: Some(private_upload),
-            metadata: metadata::upload_metadata(
-                Some(&params),
-                &repo,
-                &environment,
-                &metadata::hardware_serial(),
-                logger,
-            ),
-            webhook: metadata::webhook_url(Some(&params), &environment, logger),
+            base_url: NAS.into(),
+            token: String::new(),
+            private_upload: None,
+            metadata,
+            webhook: String::new(),
             concurrency: concurrency(
                 environment
                     .get("CARROT_WEB_UPLOAD_CONCURRENCY")
                     .map(String::as_str),
             ),
-        })
+        }
     }
 }
 pub fn concurrency(value: Option<&str>) -> usize {
@@ -224,5 +219,29 @@ pub fn run() -> Result<(), Error> {
                 },
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn runtime_does_not_honor_alternate_receivers_or_reuse_tokens() {
+        let settings = Settings::nas(
+            serde_json::json!({"serial":"fixture"}),
+            &BTreeMap::from([
+                ("CARROT_WEB_UPLOAD_CONCURRENCY".into(), "5".into()),
+                ("CARROT_WEB_UPLOAD_URL".into(), "http://127.0.0.1:1".into()),
+                ("CARROT_WEB_UPLOAD_TOKEN".into(), "fixture".into()),
+                (
+                    "CARROT_DISCORD_WEBHOOK_URL".into(),
+                    "http://127.0.0.1:1".into(),
+                ),
+            ]),
+        );
+        assert_eq!(settings.concurrency, 5);
+        assert_eq!(settings.base_url, "https://logs.ssikssik.synology.me");
+        assert!(settings.token.is_empty() && settings.webhook.is_empty());
+        assert!(settings.private_upload.is_none());
     }
 }

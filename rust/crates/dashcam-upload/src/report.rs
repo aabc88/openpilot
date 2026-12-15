@@ -1,4 +1,5 @@
-use crate::catalog::{decimal_digit, segment_index};
+use crate::worker::NAS;
+use chrono::{DateTime, FixedOffset, Utc};
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
@@ -50,47 +51,80 @@ pub fn public_url(value: &str) -> String {
     }
     output
 }
-fn item_url(payload: &Value, item: &Value) -> String {
-    if payload.get("target").and_then(Value::as_str) == Some("webdav") {
-        return String::new();
-    }
-    let remote = text(item, "remotePath", "").trim();
-    if !remote.is_empty() {
-        return public_url(remote);
-    }
-    let base = text(payload, "remoteBasePath", "")
-        .trim()
-        .trim_end_matches('/');
-    let segment = text(item, "segment", "").trim();
-    if !base.is_empty() && !segment.is_empty() {
-        public_url(&format!("{base}/{segment}"))
-    } else {
-        String::new()
-    }
+fn kst(time: DateTime<Utc>) -> String {
+    let zone = FixedOffset::east_opt(9 * 3600).expect("valid KST offset");
+    time.with_timezone(&zone)
+        .format("%Y-%m-%d %H:%M:%S KST")
+        .to_string()
 }
-fn parts(item: &Value) -> Option<(&str, i64)> {
-    let segment = text(item, "segment", "").trim();
-    let (route, index) = segment.rsplit_once("--")?;
-    if route.len() != 20
-        || !route
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.|-".contains(&byte))
-        || index.is_empty()
-    {
-        return None;
+pub(crate) fn uploaded_at() -> String {
+    kst(Utc::now())
+}
+pub(crate) fn storage_path(car: &str, device: &str) -> String {
+    let invalid = regex::Regex::new(r"[^A-Za-z0-9_. -]+").expect("literal folder pattern");
+    let folder = invalid.replace_all(car, "_");
+    let folder = folder.trim_matches([' ', '.']);
+    let name = if folder.is_empty() {
+        "none"
+    } else {
+        &folder[..folder.len().min(96)]
+    };
+    format!("logs/routes/{name} {device}/")
+}
+fn share_url(url: &str) -> bool {
+    url.strip_prefix(NAS)
+        .and_then(|s| s.strip_prefix("/s/"))
+        .is_some_and(|token| {
+            token.len() == 43
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+fn reason_lines(payload: &Value) -> Vec<String> {
+    let meta = &payload["meta"];
+    let labels = text(meta, "reasonTags", "")
+        .split(',')
+        .filter_map(|tag| {
+            Some(match tag {
+                "steer" => "조향",
+                "brake" => "감속·제동",
+                "accel" => "가속",
+                "disengage" => "해제·경고",
+                "navdy" => "나브디",
+                "screen" => "화면",
+                "other" => "기타",
+                _ => return None,
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut lines = Vec::new();
+    if !labels.is_empty() {
+        lines.push(labels);
     }
-    let parsed = segment_index(segment);
-    let route_field = text(item, "route", route).trim();
-    let index_field = item.get("segmentIndex").map_or(Some(parsed), |value| {
-        value.as_i64().or_else(|| value.as_str()?.parse().ok())
-    })?;
-    if route_field != route || index_field != parsed {
-        return None;
+    let note = text(payload, "note", "").trim();
+    if !note.is_empty() {
+        lines.extend([note.into(), String::new()]);
     }
-    if !index.chars().all(|c| decimal_digit(c).is_some()) {
-        return None;
+    let segment = text(meta, "reasonSegment", "");
+    if !segment.is_empty() {
+        if let Ok(offset) = text(meta, "reasonOffset", "").parse::<u32>() {
+            let mut moment = format!("문제 시각 {segment} +{}:{:02}", offset / 60, offset % 60);
+            if let Some(time) = text(meta, "reasonEpoch", "")
+                .parse::<i64>()
+                .ok()
+                .and_then(|n| DateTime::from_timestamp(n, 0))
+            {
+                moment.push_str(&format!(" ({})", kst(time)));
+            }
+            lines.extend([moment, String::new()]);
+        }
     }
-    Some((route, parsed))
+    if lines.last().is_some_and(|line| !line.is_empty()) {
+        lines.push(String::new());
+    }
+    lines
 }
 fn success(item: &Value) -> bool {
     item.get("ok").and_then(Value::as_bool) == Some(true)
@@ -98,11 +132,12 @@ fn success(item: &Value) -> bool {
 pub fn message_lines(payload: &Value, maximum: Option<usize>) -> Vec<String> {
     let meta = &payload["meta"];
     let commit = text(meta, "commit", "").trim();
-    let commit_text = if commit.is_empty() || commit == "unknown" {
-        "unknown".into()
-    } else {
-        format!("[{commit}](https://github.com/bin9208/openpilot-rust/commit/{commit})")
-    };
+    let commit_text =
+        if !(7..=40).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            "unknown".into()
+        } else {
+            format!("[{commit}](https://github.com/ssikssik/ssikssik-pilot/commit/{commit})")
+        };
     let all = payload
         .get("results")
         .and_then(Value::as_array)
@@ -110,14 +145,21 @@ pub fn message_lines(payload: &Value, maximum: Option<usize>) -> Vec<String> {
     let mut sorted: Vec<_> = all.iter().filter(|item| success(item)).collect();
     sorted.extend(all.iter().filter(|item| !success(item)));
     let visible = &sorted[..maximum.unwrap_or(sorted.len()).min(sorted.len())];
-    let mut lines = vec![
-        "# Carrot Dashcam Upload".into(),
+    let mut lines = reason_lines(payload);
+    lines.extend([
+        "# ssikssik pilot Dashcam Upload".into(),
         "### Upload".into(),
         format!("- Time: {}", text(payload, "uploadedAt", "")),
         format!(
-            "- Path: {}",
-            public_url(text(payload, "remoteBasePath", ""))
+            "- Path: `{}`",
+            text(payload, "remoteBasePath", "logs/routes/")
         ),
+    ]);
+    let expires = text(payload, "shareExpiresAt", "");
+    if !expires.is_empty() {
+        lines.push(format!("- Expires: {expires} (7일)"));
+    }
+    lines.extend([
         "### Device".into(),
         format!("- Car name: {}", text(meta, "carName", "none")),
         format!("- DongleId: {}", text(meta, "dongleId", "unknown")),
@@ -127,59 +169,19 @@ pub fn message_lines(payload: &Value, maximum: Option<usize>) -> Vec<String> {
             "- Commit: {commit_text} ({})",
             text(meta, "commitDate", "unknown")
         ),
-    ];
-    let mut runs: Vec<Vec<&Value>> = Vec::new();
-    let mut current: Vec<&Value> = Vec::new();
-    for item in visible.iter().filter(|item| success(item)) {
-        let consecutive = parts(item).is_some_and(|(route, index)| {
-            current
-                .last()
-                .and_then(|last| parts(last))
-                .is_some_and(|(last_route, last_index)| {
-                    last_route == route && last_index.checked_add(1) == Some(index)
-                })
-        });
-        if !consecutive {
-            if current.len() > 1 {
-                runs.push(std::mem::take(&mut current));
-            }
-            current.clear();
-        }
-        if parts(item).is_some() {
-            current.push(item);
-        }
-    }
-    if current.len() > 1 {
-        runs.push(current);
-    }
-    if !runs.is_empty() && payload.get("target").and_then(Value::as_str) != Some("webdav") {
-        lines.push("### Open & Analyze".into());
-        for run in runs {
-            if let (Some((route, first)), Some((_, last))) =
-                (parts(run[0]), parts(run[run.len() - 1]))
-            {
-                let first_url = item_url(payload, run[0]);
-                if let (Some((prefix, _)), Some(end)) =
-                    (first_url.rsplit_once('/'), last.checked_add(1))
-                {
-                    let url = public_url(&format!("{prefix}/{route}--{first}:{end}"));
-                    lines.push(format!(
-                        "- [Segments {first}–{last} ({} logs) · Web/Video/Tools]({url})",
-                        run.len()
-                    ));
-                }
-            }
-        }
-    }
+    ]);
     lines.push("### Result".into());
     for item in visible {
         let segment = text(item, "segment", "unknown");
         if success(item) {
-            let url = item_url(payload, item);
-            lines.push(if url.is_empty() {
-                format!("- {segment} OK")
-            } else {
+            let url = text(item, "shareUrl", "");
+            let shared = payload["share"] == true;
+            lines.push(if shared && share_url(url) {
                 format!("- [{segment} OK · Open]({url})")
+            } else if shared {
+                format!("- {segment} OK · 공유 링크 미발급")
+            } else {
+                format!("- {segment} OK")
             });
         } else {
             let error = text(item, "error", "").trim();
@@ -215,4 +217,33 @@ pub fn discord_content(payload: &Value) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn private_uploads_do_not_turn_storage_paths_into_links() {
+        let mut payload = json!({"meta":{"reasonTags":"steer,other","reasonSegment":"test--0","reasonOffset":"65","reasonEpoch":"1700011111"},
+            "note":"test note","share":false,"results":[{"ok":true,"segment":"test--0","remotePath":"https://invalid.test/log","shareUrl":"https://invalid.test/s/abc"}]});
+        let private = share_text(&payload);
+        assert!(private.starts_with("조향 · 기타\ntest note\n\n문제 시각 test--0 +1:05 ("));
+        assert!(private.ends_with("- test--0 OK"));
+        assert!(!private.contains("https://"));
+        payload["share"] = json!(true);
+        assert!(share_text(&payload).ends_with("공유 링크 미발급"));
+        payload["results"][0]["shareUrl"] = json!(format!("{NAS}/s/{}", "x".repeat(43)));
+        assert!(share_text(&payload).contains(" · Open]"));
+        payload["share"] = json!(false);
+        assert!(!share_text(&payload).contains(" · Open]"));
+    }
+    #[test]
+    fn storage_path_uses_the_nas_folder_name_not_an_access_url() {
+        assert_eq!(
+            storage_path(" ..Car/한글! ..", "fixture"),
+            "logs/routes/Car_ fixture/"
+        );
+        assert_eq!(storage_path("...", "fixture"), "logs/routes/none fixture/");
+    }
 }

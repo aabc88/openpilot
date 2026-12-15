@@ -67,6 +67,13 @@ pub(crate) fn run(
         .transpose()
         .map_err(openpilot_web_upload::Error::from)?
         .flatten();
+    // Keep the free-form note out of session metadata. Unlike the reason
+    // fields it belongs only in the completion payload and job result.
+    let note = settings
+        .metadata
+        .as_object_mut()
+        .and_then(|meta| meta.remove("_dashcamNote"))
+        .unwrap_or_else(|| json!(""));
     let fields = metadata::fields(&settings.metadata)?;
     let device = openpilot_web_upload::device_id(&fields)?;
     let car = settings
@@ -75,19 +82,20 @@ pub(crate) fn run(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("none");
-    let directory = format!("{car} {device}").trim().to_owned();
+
     if webdav.is_none() && settings.token.is_empty() {
         settings.token =
             openpilot_web_upload::create_session(&settings.base_url, &fields, SessionMode::Async)?;
     }
     let remote = if webdav.is_some() {
-        format!("routes/{directory}/")
+        format!("routes/{car} {device}/")
     } else {
-        format!("{}/routes/{directory}/", settings.base_url).replace('\\', "/")
+        report::storage_path(car, &device)
     };
     let total = segments.len();
     let context = Arc::new(Context {
         settings,
+        note,
         webdav,
         segments,
         include_all_files,
@@ -192,8 +200,9 @@ fn execute(context: Arc<Context>) -> Result<Value, Error> {
     context.check()?;
     let results = lock(&context.transfer)?.results();
     let uploaded = results.iter().filter(|item| item["ok"] == true).count();
-    let mut result = json!({"ok":uploaded==results.len(),"uploaded":uploaded,"total":results.len(),"uploadedAt":chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),"target":context.target(),"deviceId":context.device,"remoteBasePath":context.remote,"meta":context.settings.metadata,"results":results,"message":format!("{uploaded}/{} uploaded",results.len())});
-    result["shareText"] = json!(report::share_text(&result));
+    let mut result = json!({"ok":uploaded==results.len(),"uploaded":uploaded,"total":results.len(),"uploadedAt":report::uploaded_at(),"target":context.target(),"deviceId":context.device,"remoteBasePath":context.remote,"meta":context.settings.metadata,"results":results,"message":format!("{uploaded}/{} uploaded",results.len())});
+    result["note"] = context.note.clone();
+    result["share"] = json!(false);
     context.notified("Sending notification", 98.0, 0)?;
     context.check()?;
     if context.webdav.is_none() {
@@ -206,7 +215,10 @@ fn execute(context: Arc<Context>) -> Result<Value, Error> {
         result["storageOnly"] = json!(true);
     }
     context.notified("Sending notification", 99.0, 1)?;
-    result["discord"] = metadata::send_webhook(&context.settings.webhook, &result);
+    result["shareText"] = json!(report::share_text(&result));
+    if !context.settings.webhook.is_empty() {
+        result["discord"] = metadata::send_webhook(&context.settings.webhook, &result);
+    }
     context.notified("Finalizing upload", 99.0, 2)?;
     Ok(result)
 }

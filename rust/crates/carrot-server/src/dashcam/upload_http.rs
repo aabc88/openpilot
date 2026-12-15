@@ -120,7 +120,7 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
                     Value::Object(Vec::new())
                 }
             };
-            let include_all_files = if matches!(route, Route::Summary | Route::Start) {
+            let include_all_files = if matches!(route, Route::Summary) {
                 match parse::include_all_files(&body) {
                     Ok(value) => value,
                     Err(Failure::Http { status, message }) => {
@@ -145,10 +145,7 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
                     }
                     Err(error) => Err(error),
                 },
-                Route::Start => match parse::segments(&body) {
-                    Ok(segments) => uploads.start(segments, include_all_files).await,
-                    Err(error) => Err(error),
-                },
+                Route::Start => uploads.start(&body).await,
                 Route::Cancel => {
                     let id = match parse::cancel_id(&body) {
                         Ok(id) if !id.is_empty() => id,
@@ -170,7 +167,14 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
             } else {
                 404
             };
-            reply(status, payload, head)
+            let mut response = reply(status, payload, head);
+            if matches!(route, Route::Job) && status == 200 {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+            }
+            response
         }
         Err(Failure::Http { status, message }) => rejected(status, &message, head),
         Err(error) if matches!(route, Route::Summary | Route::Start) => {
