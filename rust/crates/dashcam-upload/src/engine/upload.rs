@@ -116,7 +116,13 @@ pub(super) fn upload_one(
             }
             .run(&mut observer)
         }
-        .map_err(|error| error.to_string());
+        .map_err(|error| {
+            if context.webdav.is_none() {
+                super::nas_failure("file upload", &error)
+            } else {
+                error.to_string()
+            }
+        });
         if let Some(error) = transport_error {
             return Err(error.to_string());
         }

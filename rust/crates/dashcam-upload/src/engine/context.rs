@@ -44,6 +44,7 @@ impl Transfer {
 pub(super) struct Context {
     pub(super) settings: Settings,
     pub(super) note: Value,
+    pub(super) share: bool,
     pub(super) webdav: Option<openpilot_web_upload::WebDav>,
     pub(super) segments: Vec<String>,
     pub(super) include_all_files: bool,

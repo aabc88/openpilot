@@ -27,6 +27,7 @@ pub(crate) struct Client {
     agent: ureq::Agent,
     total: Option<Duration>,
     requests: bool,
+    follow_redirects: bool,
 }
 impl Client {
     pub(crate) fn total() -> Self {
@@ -34,6 +35,7 @@ impl Client {
             agent: agent(Policy::Total),
             total: Some(Duration::from_secs(12)),
             requests: false,
+            follow_redirects: false,
         }
     }
     pub(crate) fn file() -> Self {
@@ -41,6 +43,7 @@ impl Client {
             agent: agent(Policy::File),
             total: None,
             requests: false,
+            follow_redirects: false,
         }
     }
     pub(crate) fn socket(seconds: u64) -> Self {
@@ -48,7 +51,13 @@ impl Client {
             agent: agent(Policy::Socket(Duration::from_secs(seconds))),
             total: None,
             requests: true,
+            follow_redirects: false,
         }
+    }
+    // Only non-NAS webhooks retain their original redirect semantics.
+    pub(crate) fn for_webhook(mut self) -> Self {
+        self.follow_redirects = true;
+        self
     }
     pub(crate) fn request(
         &self,
@@ -61,8 +70,10 @@ impl Client {
         let started = Instant::now();
         let limit = if self.requests { 30 } else { 10 };
         let mut count = 0;
-        let mut retry_connection =
-            !self.requests && matches!(method, ureq::http::Method::GET | ureq::http::Method::PUT);
+        // FolderUpload owns retries for streams and reopens the file at offset zero.
+        let mut retry_connection = !self.requests
+            && !matches!(body, Body::Stream(_))
+            && matches!(method, ureq::http::Method::GET | ureq::http::Method::PUT);
         loop {
             let mut builder = ureq::http::Request::builder()
                 .method(method.clone())
@@ -121,6 +132,13 @@ impl Client {
                 Err(error) => return Err(error.into()),
             };
             let status = response.status().as_u16();
+            // Some multipart callers accept any status < 400. Reject redirects
+            // here, before reading a body, following Location or replaying a file.
+            if !self.follow_redirects && (300..400).contains(&status) {
+                return Err(Error::Source(format!(
+                    "upload redirect rejected (HTTP {status})"
+                )));
+            }
             let response_headers = response.headers().clone();
             let mut bytes = Vec::new();
             response.body_mut().as_reader().read_to_end(&mut bytes)?;

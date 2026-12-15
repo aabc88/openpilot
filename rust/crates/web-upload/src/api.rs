@@ -24,7 +24,7 @@ fn json_request(
     )
 }
 pub fn post_json_total(url: &str, payload: &Fields) -> Result<Response, Error> {
-    json_request(&Client::total(), url, "", payload)
+    json_request(&Client::total().for_webhook(), url, "", payload)
 }
 pub fn post_bytes_socket(
     url: &str,
@@ -32,7 +32,7 @@ pub fn post_bytes_socket(
     bytes: Vec<u8>,
     timeout_seconds: u64,
 ) -> Result<Response, Error> {
-    Client::socket(timeout_seconds).request(
+    Client::socket(timeout_seconds).for_webhook().request(
         Request {
             url,
             method: ureq::http::Method::POST,
@@ -85,6 +85,11 @@ pub fn create_session_with_purpose(
         Ok(token.into())
     }
 }
+fn receipt(response: &Response) -> Option<serde_json::Value> {
+    let body: serde_json::Value = serde_json::from_str(&response.text().ok()?).ok()?;
+    (body["ok"] == true).then_some(body)
+}
+
 pub fn health(base: &str, token: &str) -> serde_json::Value {
     let started = Instant::now();
     let result = (|| {
@@ -96,11 +101,10 @@ pub fn health(base: &str, token: &str) -> serde_json::Value {
             },
             Body::Empty,
         )?;
-        let text = response.text()?;
-        Ok::<_, Error>(if response.status == 200 {
+        Ok::<_, Error>(if response.status == 200 && receipt(&response).is_some() {
             serde_json::json!({"ok":true,"status":response.status})
         } else {
-            serde_json::json!({"ok":false,"status":response.status,"error":truncate(&text,300)})
+            serde_json::json!({"ok":false,"status":response.status,"error":"invalid upload health response"})
         })
     })();
     let mut value =
@@ -119,12 +123,21 @@ pub fn send_complete(base: &str, token: &str, payload: &Fields) -> serde_json::V
             token,
             payload,
         )?;
-        let text = response.text()?;
-        Ok::<_, Error>(if (200..300).contains(&response.status) {
-            serde_json::json!({"ok":true,"status":response.status})
-        } else {
-            serde_json::json!({"ok":false,"status":response.status,"error":truncate(&text,300)})
-        })
+        let status = response.status;
+        let Some(body) = receipt(&response).filter(|_| (200..300).contains(&status)) else {
+            // Never send an untrusted error body back to a web client.
+            return Ok::<_, Error>(serde_json::json!({
+                "ok": false, "status": status, "error": "invalid upload completion"
+            }));
+        };
+        let mut result = serde_json::json!({"ok": true, "status": status});
+        if matches!(payload.get("share"), Some(crate::Value::Bool(true)))
+            && body["shares"].is_object()
+        {
+            result["shares"] = body["shares"].clone();
+            result["expiresAt"] = body["expiresAt"].clone();
+        }
+        Ok(result)
     })();
     result.unwrap_or_else(|error| serde_json::json!({"ok":false,"error":error.to_string()}))
 }

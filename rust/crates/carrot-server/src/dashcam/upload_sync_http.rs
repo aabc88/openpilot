@@ -38,6 +38,7 @@ pub async fn handle(request: Request<RequestBody>, service: Arc<SyncUploads>) ->
     }
     let result = async {
         let admission = service.begin()?;
+        let origin = crate::nas::check_origin(request.headers());
         let body = match crate::http_request::read_json_detailed(request).await {
             Ok(body) => body,
             Err(error) => {
@@ -47,6 +48,7 @@ pub async fn handle(request: Request<RequestBody>, service: Arc<SyncUploads>) ->
                 Value::Object(Vec::new())
             }
         };
+        super::upload_http_parse::check_share_origin(&body, origin)?;
         service.upload(admission, &body).await.map(Ok)
     }
     .await;
