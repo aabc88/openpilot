@@ -118,7 +118,7 @@ test('internal choices are independent, show pending state and survive polling w
   const { editor, root } = setupDocument();
   const payload = { ...data, internal: 'Cheddar', internal_selection: {
     models: [{ id: 'cd210', name: 'CD210' }, { id: 'cheddar', name: 'Cheddar' },
-             { id: 'springbock', name: 'Springbock (0.11.3)' }, { id: 'dtr6', name: 'DTR6' }],
+             { id: 'springbock', name: 'Springbock (1.0)' }, { id: 'dtr6', name: 'DTR6' }],
     effective: 'cheddar', selected: 'cheddar', reboot_required: false,
   }};
   renderLibrary(payload);

@@ -10,7 +10,7 @@
 
 ## 지원 기기와 버전
 
-`main`의 [앱 버전](openpilot/common/version.h)은 **`0.11.3-ssikssik`**입니다. EV4 조향, 가감속 플래너, vNAVI는 [carrot-ssikssik](https://github.com/ssikssik/openpilot/tree/carrot-ssikssik)을 따릅니다. 기본 주행 모델 Springbock, 운전자 모니터링 모델과 C4용 AGNOS 20.8은 [openpilot 0.11.3 소스](https://github.com/commaai/openpilot/tree/825e2ae257c71c006870175b6ad510b2e501dfe2)에서 가져왔습니다.
+`main`의 [앱 버전](openpilot/common/version.h)은 **`1.0-ssikssik`**입니다. EV4 조향, 가감속 플래너, vNAVI는 [carrot-ssikssik](https://github.com/ssikssik/openpilot/tree/carrot-ssikssik)을 따릅니다. 기본 주행 모델 Springbock, 운전자 모니터링 모델과 C4용 AGNOS 20.8은 [openpilot 0.11.3 소스](https://github.com/commaai/openpilot/tree/825e2ae257c71c006870175b6ad510b2e501dfe2)에서 가져왔습니다. [공식 1.0과의 차이](https://github.com/commaai/openpilot/compare/825e2ae257c71c006870175b6ad510b2e501dfe2...v1.0)는 버전 번호와 릴리스 제목뿐입니다. 두 모델의 파일 해시도 공식 1.0과 일치합니다.
 
 | 기기 | 씩씩파일럿이 선택하는 AGNOS | 지원 범위 |
 | --- | --- | --- |
@@ -32,12 +32,12 @@
 
 ### 순정 openpilot과 비교
 
-2026년 12월 14일에 확인한 **comma.ai 순정 배포 브랜치** 기준입니다. 기기별 배포 시점에 따라 [씩씩파일럿이 참고한 소스의 AGNOS 버전](https://github.com/commaai/openpilot/blob/825e2ae257c71c006870175b6ad510b2e501dfe2/launch_env.sh)과 다를 수 있습니다.
+2026년 12월 16일에 확인한 **comma.ai 순정 배포 브랜치** 기준입니다. 기기별 배포 시점에 따라 [씩씩파일럿이 참고한 소스의 AGNOS 버전](https://github.com/commaai/openpilot/blob/825e2ae257c71c006870175b6ad510b2e501dfe2/launch_env.sh)과 다를 수 있습니다.
 
 | 기기 | 순정 배포 브랜치 | openpilot | AGNOS |
 | --- | --- | --- | --- |
-| 콤마 4 | `release-mici` | [0.11.2](https://github.com/commaai/openpilot/blob/f7db927c728bab57bb1263e05465766a8f28fc9d/openpilot/common/version.h) | [19.9](https://github.com/commaai/openpilot/blob/f7db927c728bab57bb1263e05465766a8f28fc9d/launch_env.sh) |
-| 콤마 3X | `release-tizi` | [0.11.3](https://github.com/commaai/openpilot/blob/52b2b626541536a0743d4a0dfc9144d703070eba/openpilot/common/version.h) | [20.6](https://github.com/commaai/openpilot/blob/52b2b626541536a0743d4a0dfc9144d703070eba/launch_env.sh) |
+| 콤마 4 | `release-mici` | [1.0](https://github.com/commaai/openpilot/blob/4cbaf87aa42dba546c8b9cc019bf1a6a6733d2e7/openpilot/common/version.h) | [20.8](https://github.com/commaai/openpilot/blob/4cbaf87aa42dba546c8b9cc019bf1a6a6733d2e7/launch_env.sh) |
+| 콤마 3X | `release-tizi` | [1.0](https://github.com/commaai/openpilot/blob/4cbaf87aa42dba546c8b9cc019bf1a6a6733d2e7/openpilot/common/version.h) | [20.8](https://github.com/commaai/openpilot/blob/4cbaf87aa42dba546c8b9cc019bf1a6a6733d2e7/launch_env.sh) |
 | 콤마 3 | `release-tici` ([장기 지원](https://blog.comma.ai/010release/)) | [0.10.0](https://github.com/commaai/openpilot/blob/551d088497144425feb14299c6d725b63f1b942e/common/version.h) | [12.8](https://github.com/commaai/openpilot/blob/551d088497144425feb14299c6d725b63f1b942e/launch_env.sh) |
 
 ## 업데이트와 모델 선택

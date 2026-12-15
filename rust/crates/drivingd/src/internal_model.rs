@@ -54,7 +54,7 @@ pub const MODELS: [Model; 6] = [
     },
     Model {
         id: "springbock",
-        name: "Springbock (0.11.3)",
+        name: "Springbock (1.0)",
         directory: "driving-models-springbock",
     },
 ];
