@@ -1,16 +1,23 @@
 //! File-only EV4 replay. No sockets, hardware, transmitters or production parameter store.
 //! Use one ordered sequence of trusted zstd rlog segments per invocation. Report differences from historical
 //! decisions separately from violations of the bounds on the recomputed output.
-//! --require-match additionally rejects unstamped, incomplete or differing comparisons.
+//! --require-match rejects missing/duplicate clocks, substituted commands,
+//! mismatched validity, upstream commands and all CAN batch differences.
 //! --recorded-control only substitutes the input to Hyundai::apply, so we can
 //! distinguish controller differences from timing and vehicle interface effects.
 //! Legacy only: --model-delay-us=N accounts for the gap from model creation
 //! to availability at the card subscriber. --before-high-speed-curve replays
 //! the pre-feature policy. Neither option is allowed with --require-match.
+#[path = "ev4_chain/audit.rs"]
+mod audit;
+use audit::{CanAudit, Clocks, Differences};
 use capnp::{dynamic_value, message::ReaderOptions, serialize};
 use openpilot_can::{Frame, Packet};
 use openpilot_card::brands::hyundai::{flags, ApplyInput, Hyundai, Setup};
-use openpilot_cereal::{car_capnp::car_control, log_capnp::event};
+use openpilot_cereal::{
+    car_capnp::{car_control, car_state},
+    log_capnp::event,
+};
 use openpilot_control_policy::numerics::Numerics;
 use openpilot_controlsd::{
     config::Config, controller::Controls, input_decode, interface::ControlInterface, publication,
@@ -128,6 +135,14 @@ fn unique_receipt(
 
 #[derive(Default, serde::Serialize)]
 struct Stats {
+    control_audit: audit::ControlAudit,
+    can_audit: CanAudit,
+    can_valid: Differences,
+    can_timeout: Differences,
+    last_apply_unstamped: bool,
+    missing_apply_receipts: usize,
+    orphan_apply_receipts: usize,
+    missing_control: usize,
     recorded_control: bool,
     before_high_speed_curve: bool,
     model_delay_us: u64,
@@ -207,6 +222,11 @@ struct Stats {
 impl Stats {
     fn require_match(&self) -> Result<()> {
         if self.applied == 0
+            || self.can_audit.ticks != self.applied
+            || self.last_apply_unstamped
+            || self.missing_apply_receipts > 0
+            || self.orphan_apply_receipts > 0
+            || self.missing_control > 0
             || self.stamped_ticks != self.applied
             || self.input_stamps != self.steps
             || self.apply_stamps != self.applied
@@ -220,6 +240,19 @@ impl Stats {
             || self.accel_extra > 0
         {
             return Err("incomplete comparison or unstamped card inputs".into());
+        }
+        if self.can_audit.different_ticks > 0
+            || self.can_valid.different > 0
+            || self.can_timeout.different > 0
+        {
+            return Err("EV4 CAN validity or complete frame batch differs".into());
+        }
+        if self.control_audit.command_angle.different > 0
+            || self.control_audit.command_accel.different > 0
+            || self.control_audit.command_target.different > 0
+            || self.control_audit.authority.different > 0
+        {
+            return Err("EV4 command or authority differs".into());
         }
         if self.angle_diff > 0
             || self.torque_diff > 0
@@ -330,7 +363,9 @@ fn main() -> Result<()> {
         .map(str::parse::<u64>)
         .transpose()?
         .unwrap_or_default();
-    if model_delay_us > 20_000 || (strict && (before_high_speed_curve || delay.is_some())) {
+    if model_delay_us > 20_000
+        || (strict && (recorded_control || before_high_speed_curve || delay.is_some()))
+    {
         return Err("invalid legacy replay options".into());
     }
     let [root, first, rest @ ..] = &args[usize::from(delay.is_some())..] else {
@@ -360,6 +395,9 @@ fn main() -> Result<()> {
     let mut can = vec![];
     let mut commands = History::default();
     let mut signatures = std::collections::VecDeque::new();
+    let mut clocks = Clocks::default();
+    let mut previous_send = false;
+    let mut state_count = 0;
     let mut first_state = true;
     let mut latched = None;
     let mut sensors = Sensors::default();
@@ -458,6 +496,13 @@ fn main() -> Result<()> {
                             | "StoppingAccel"
                             | "IsMetric"
                             | "HyundaiCameraSCC"
+                            | "CcncClusterDisplay"
+                            | "CcncTrafficBackground"
+                            | "CcncFrontRadarSide"
+                            | "CanfdDebug"
+                            | "EnableCornerRadar"
+                            | "HDPuse"
+                            | "PaddleMode"
                             | "AutoTurnControlSpeedTurn"
                             | "JetlinkLaneChangeBoost"
                             | "PocketLaneHold"
@@ -483,6 +528,11 @@ fn main() -> Result<()> {
             } else if SERVICES.contains(&name)
                 || matches!(name, "can" | "carControl" | "sendcan" | "controlsState")
             {
+                // Different publishers interleave. Check each individual stream
+                // before sorting, or a reversed frame could look well ordered.
+                if strict {
+                    clocks.publish(name, ev.get_log_mono_time())?;
+                }
                 events.push((
                     ev.get_log_mono_time(),
                     name,
@@ -533,6 +583,7 @@ fn main() -> Result<()> {
         let mut receipts = std::collections::BTreeMap::new();
         let mut previous_output = None;
         let mut apply_times = std::collections::BTreeMap::new();
+        let mut authorities = std::collections::BTreeMap::new();
         for (stamp, name, buf) in &events {
             if *name != "carOutput" {
                 continue;
@@ -547,6 +598,7 @@ fn main() -> Result<()> {
                     if legacy {
                         receipts.insert(before, signature(o.get_actuators_output()?)?);
                     }
+                    authorities.insert(before, o.get_actuators_output()?.get_torque_output_can());
                     let t = o.get_previous_apply_mono_time();
                     if t != 0 {
                         apply_times.insert(before, t);
@@ -630,6 +682,9 @@ fn main() -> Result<()> {
                             t.get_onroad_events(),
                         ];
                         let now = t.get_evaluation();
+                        if strict {
+                            clocks.publish("EV4 evaluation", now)?;
+                        }
                         if now == 0
                             || now > ns
                             || t.get_clamp() > ns
@@ -641,6 +696,7 @@ fn main() -> Result<()> {
                     } else {
                         None
                     };
+                    stats.missing_control += usize::from(anchors.is_some());
                     anchors = Some((
                         ns,
                         cs.get_lateral_plan_mono_time(),
@@ -662,6 +718,13 @@ fn main() -> Result<()> {
                     let command = o.get_car_control_mono_time();
                     let model_time = o.get_model_mono_time();
                     let radar_time = o.get_radar_state_mono_time();
+                    if strict {
+                        clocks.poll(ns, [command, model_time, radar_time])?;
+                    }
+                    stats.orphan_apply_receipts +=
+                        usize::from(!previous_send && o.get_previous_apply_mono_time() != 0);
+                    previous_send = false;
+                    stats.last_apply_unstamped = false;
                     let legacy = command == 0 && model_time == 0 && radar_time == 0;
                     let inferred = if legacy {
                         receipts
@@ -701,7 +764,8 @@ fn main() -> Result<()> {
                     let event::CarState(cs) = m.get_root::<event::Reader>()?.which()? else {
                         unreachable!()
                     };
-                    let r = cs?.get_radar_input()?;
+                    let cs = cs?;
+                    let r = cs.get_radar_input()?;
                     let end = r.get_last_can_mono_time();
                     if first_state && r.get_first_can_mono_time() != 0 {
                         let skip = can.partition_point(|pkt: &Packet| {
@@ -721,7 +785,22 @@ fn main() -> Result<()> {
                         stats.unmatched_can += 1;
                         stats.first_can_mismatch += usize::from(stats.aligned == 0);
                     }
-                    vehicle.update(&can[..n], ns)?;
+                    let observed = vehicle.update(&can[..n], ns)?;
+                    let observed = observed.get_root_as_reader::<car_state::Reader>()?;
+                    state_count += 1;
+                    stats.can_valid.record(
+                        state_count,
+                        f64::from(observed.get_can_valid() != cs.get_can_valid()),
+                    );
+                    stats.can_timeout.record(
+                        state_count,
+                        f64::from(observed.get_can_timeout() != cs.get_can_timeout()),
+                    );
+                    // card::core::step projects the recorded tail into vehicle
+                    // state every cycle, even when there is no apply that tick.
+                    // commit_state alone does not update Hyundai's soft-hold latch.
+                    vehicle.set_soft_hold(cs.get_soft_hold_active());
+                    vehicle.commit_state(cs)?;
                     can.drain(..n);
                     card_state = Some((ns, packet_bytes.clone()));
                 }
@@ -879,6 +958,13 @@ fn main() -> Result<()> {
                     };
                     let cc = cc?;
                     let reference = original?;
+                    stats.control_audit.command(
+                        stats.steps + 1,
+                        &input,
+                        tuning[1].is_finite() && tuning[1] > 10.,
+                        cc.get_actuators()?,
+                        reference.get_actuators()?,
+                    )?;
                     if cs.get_paddle_pause() {
                         stats.paddle_ticks += 1;
                         stats.paddle_violations += usize::from(
@@ -917,6 +1003,7 @@ fn main() -> Result<()> {
                     );
                 }
                 event::Sendcan(list) => {
+                    previous_send = true;
                     let frames = list?;
                     let mut steering = frames
                         .iter()
@@ -959,7 +1046,8 @@ fn main() -> Result<()> {
                     }
                     stats.max_control_age_us =
                         stats.max_control_age_us.max((ns - control_ns) / 1000);
-                    stats.reused += usize::from(prior_control == Some(control_ns));
+                    let reused = prior_control == Some(control_ns);
+                    stats.reused += usize::from(reused);
                     prior_control = Some(control_ns);
                     macro_rules! read_event {
                         ($buf:ident, $kind:ident) => {
@@ -982,7 +1070,6 @@ fn main() -> Result<()> {
                     if ambiguous {
                         stats.ambiguous += 1;
                     }
-                    vehicle.commit_state(cs)?;
                     stats.applied += 1;
                     stats.inferred_ticks += usize::from(inferred.is_some());
                     stats.inferred_older += usize::from(inferred == Some(true));
@@ -991,6 +1078,8 @@ fn main() -> Result<()> {
                     let applied = if recorded_control { reference } else { cc };
                     let apply_time = apply_times.get(&out_ns).copied();
                     stats.apply_stamps += usize::from(apply_time.is_some());
+                    stats.missing_apply_receipts += usize::from(apply_time.is_none());
+                    stats.last_apply_unstamped = apply_time.is_none();
                     let applied_ns = apply_clock(apply_time, cs_ns, ns)?;
                     let output = vehicle.apply(ApplyInput {
                         control: applied,
@@ -1008,7 +1097,28 @@ fn main() -> Result<()> {
                     let act = output
                         .actuators
                         .get_root_as_reader::<car_control::actuators::Reader>()?;
+                    let expected = frames
+                        .iter()
+                        .map(|f| {
+                            Ok(Frame {
+                                address: f.get_address(),
+                                bus: f.get_src(),
+                                data: f.get_dat()?.to_vec(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    stats.can_audit.compare(
+                        &expected,
+                        &output.can,
+                        &vehicle.state.inputs.pt.dbc,
+                    )?;
                     stats.frames += output.can.len();
+                    if let Some(authority) = authorities.get(&out_ns) {
+                        stats.control_audit.authority.record(
+                            stats.applied,
+                            f64::from(act.get_torque_output_can() - authority),
+                        );
+                    }
                     let degrees = act.get_steering_angle_deg();
                     if !degrees.is_finite() || degrees.abs() > 175. || !act.get_accel().is_finite()
                     {
@@ -1066,12 +1176,21 @@ fn main() -> Result<()> {
                         stats.angle_delta_over_one_degree += usize::from(raw.abs_diff(r) > 10);
                         stats.max_torque_delta = stats.max_torque_delta.max(t.abs_diff(torque));
                         stats.torque_diff += usize::from(torque != t);
+                        stats.control_audit.torque(
+                            stats.applied,
+                            cs.get_steering_pressed(),
+                            vehicle.controller.steering.authority.recovering,
+                            reused,
+                            apply_time.is_some(),
+                            i16::from(torque) - i16::from(t),
+                        );
                     }
                 }
                 _ => {}
             }
         }
     }
+    stats.missing_control += usize::from(anchors.is_some());
     stats.missing = stats.recorded_steering - stats.compared;
     stats.accel_missing = stats.recorded_accel - stats.accel_compared;
     stats.accel_extra = stats.accel_frames - stats.accel_compared;
@@ -1111,59 +1230,40 @@ mod tests {
     use super::*;
     #[test]
     fn strict_matching_rejects_unstamped_missing_extra_and_mismatched_fields() {
-        let mut stats = Stats {
-            applied: 1,
-            steps: 1,
-            aligned: 1,
-            input_stamps: 1,
-            apply_stamps: 1,
-            ..Stats::default()
+        let valid = || {
+            let mut stats = Stats {
+                applied: 1,
+                steps: 1,
+                aligned: 1,
+                stamped_ticks: 1,
+                input_stamps: 1,
+                apply_stamps: 1,
+                ..Stats::default()
+            };
+            stats.can_audit.ticks = 1;
+            stats
         };
-        assert!(stats.require_match().is_err());
-        stats.stamped_ticks = 1;
-        assert!(stats.require_match().is_ok());
-        assert!(Stats {
-            input_stamps: 0,
-            ..stats
+        assert!(valid().require_match().is_ok());
+        let faults: &[fn(&mut Stats)] = &[
+            |s| s.stamped_ticks = 0,
+            |s| s.last_apply_unstamped = true,
+            |s| s.missing_control = 1,
+            |s| s.orphan_apply_receipts = 1,
+            |s| s.can_audit.different_ticks = 1,
+            |s| s.control_audit.command_accel.record(1, 0.1),
+            |s| s.input_stamps = 0,
+            |s| s.apply_stamps = 0,
+            |s| s.accel_missing = 1,
+            |s| s.steering_extra = 1,
+            |s| s.torque_diff = 1,
+            |s| s.active_diff = 1,
+            |s| s.accel_raw_diff = 1,
+        ];
+        for fault in faults {
+            let mut stats = valid();
+            fault(&mut stats);
+            assert!(stats.require_match().is_err());
         }
-        .require_match()
-        .is_err());
-        assert!(Stats {
-            apply_stamps: 0,
-            ..stats
-        }
-        .require_match()
-        .is_err());
-        assert!(Stats {
-            accel_missing: 1,
-            ..stats
-        }
-        .require_match()
-        .is_err());
-        assert!(Stats {
-            steering_extra: 1,
-            ..stats
-        }
-        .require_match()
-        .is_err());
-        assert!(Stats {
-            torque_diff: 1,
-            ..stats
-        }
-        .require_match()
-        .is_err());
-        assert!(Stats {
-            active_diff: 1,
-            ..stats
-        }
-        .require_match()
-        .is_err());
-        assert!(Stats {
-            accel_raw_diff: 1,
-            ..stats
-        }
-        .require_match()
-        .is_err());
     }
 
     #[test]

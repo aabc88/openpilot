@@ -317,6 +317,31 @@ mod tests {
         }
     }
     #[test]
+    fn lane_loss_drains_lead_and_reacquisition_requires_new_history() {
+        for side in [-1., 1.] {
+            let (mut seq, mut s) = drive(side);
+            let mut previous = seq.extra.abs();
+            for i in 0..25 {
+                if i % 5 == 0 {
+                    s.model.eof += 0.05;
+                    s.model.confident_lanes = i >= 20;
+                }
+                s.now += 0.01;
+                let added = side
+                    * seq
+                        .update(&s, true, s.model.desired_curvature, side * 0.000025, LIMITS)
+                        .unwrap();
+                assert!((0.0..=previous).contains(&added));
+                assert!(seq.history.len() <= 1);
+                if i >= 20 {
+                    assert!(added < 1e-12);
+                }
+                previous = added;
+            }
+        }
+    }
+
+    #[test]
     fn reject_unreliable_lanes_and_do_not_lead_on_unwind() {
         let (mut seq, mut s) = drive(1.);
         assert_eq!(

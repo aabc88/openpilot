@@ -559,6 +559,27 @@ mod ev4_tests {
         }
         assert!(g.limit(true, &s, 1.).0.is_infinite());
     }
+    // Identical car/plan input at a vturn speed update. The preceding 49
+    // km/h sample and new 50 km/h sample give distinct caps for one tick.
+    #[test]
+    fn ev4_vturn_change_uses_the_selected_navigation_receipt() {
+        let mut s = Inputs::default();
+        s.car.speed = 12.416522026062012;
+        s.car.cluster_ratio = 0.9489535689353943;
+        s.model_checks = true;
+        s.model.lane_change = true;
+        s.carrot_fresh = true;
+        s.carrot.desired_source = "vturn".into();
+        let mut g = Propulsion::default();
+        s.carrot.desired = 49.;
+        let earlier = g.limit(true, &s, 1.).0;
+        s.carrot.desired = 50.;
+        let latest = g.limit(true, &s, 1.).0;
+        assert_eq!(earlier as f32, 0.49979043);
+        assert_eq!(latest as f32, 0.76338863);
+        assert!((latest - earlier - s.car.cluster_ratio / 3.6).abs() < 1e-12);
+    }
+
     #[test]
     fn lead_stop_requires_valid_recent_input_and_rejects_override() {
         let mut s = Inputs::default();

@@ -172,3 +172,113 @@ impl StateMachine {
             .extend([EventType::OverrideLateral, EventType::OverrideLongitudinal]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{EventType as T, State, StateMachine};
+    use crate::events::{Catalog, Events};
+    use openpilot_cereal::log_capnp::onroad_event::EventName::{self, *};
+
+    // Use the C4 alert catalog and the same event ordering as controller::step.
+    // A gas override is deliberately distinct from DisengageOnAccelerator.
+    fn step(
+        machine: &mut StateMachine,
+        events: &mut Events,
+        names: &[EventName],
+        state: State,
+        alerts: &[T],
+    ) {
+        events.clear();
+        for name in names {
+            events.add(*name, false);
+        }
+        let types = events
+            .names()
+            .iter()
+            .flat_map(|name| events.categories(*name).map(|item| item.category))
+            .collect::<Vec<_>>();
+        let flags = machine.update(&types);
+        assert_eq!(machine.state, state, "{names:?}");
+        assert_eq!(flags.enabled, state != State::Disabled);
+        assert_eq!(
+            flags.active,
+            matches!(
+                state,
+                State::Enabled | State::Overriding | State::SoftDisabling
+            )
+        );
+        assert_eq!(machine.current_alert_types, alerts, "{names:?}");
+    }
+
+    #[test]
+    fn disengagement_has_priority_and_clearing_faults_is_not_an_enable() {
+        use State::*;
+        use T::{
+            Enable, ImmediateDisable, NoEntry, OverrideLateral, OverrideLongitudinal, Permanent,
+            SoftDisable, UserDisable, Warning,
+        };
+        let mut events = Events::new(Catalog::load(true).unwrap());
+        for (fault, reason) in [
+            (PedalPressed, UserDisable),
+            (ButtonCancel, UserDisable),
+            (CruiseDisabled, ImmediateDisable),
+            (CanError, ImmediateDisable),
+        ] {
+            let mut machine = StateMachine::default();
+            let mut tick = |names: &[EventName], state, alerts: &[T]| {
+                step(&mut machine, &mut events, names, state, alerts)
+            };
+            tick(&[ButtonEnable], Enabled, &[Permanent, Enable, Warning]);
+            tick(
+                &[SteerOverride, GasPressedOverride, DriverDistracted3],
+                Overriding,
+                &[Permanent, OverrideLateral, OverrideLongitudinal, Warning],
+            );
+            tick(
+                &[SteerOverride, SensorDataInvalid],
+                SoftDisabling,
+                &[Permanent, SoftDisable, Warning],
+            );
+            tick(
+                &[SteerOverride, SensorDataInvalid, CanError, fault],
+                Disabled,
+                &[Permanent, reason],
+            );
+            tick(&[], Disabled, &[Permanent]);
+            tick(
+                &[ButtonEnable, SensorDataInvalid],
+                Disabled,
+                &[Permanent, NoEntry],
+            );
+            tick(&[GasPressedOverride], Disabled, &[Permanent]);
+            tick(&[ButtonEnable], Enabled, &[Permanent, Enable, Warning]);
+        }
+    }
+
+    #[test]
+    fn transient_sensor_recovery_and_soft_timeout_are_distinct() {
+        use State::*;
+        use T::{Permanent, SoftDisable, Warning};
+        let mut events = Events::new(Catalog::load(true).unwrap());
+        let mut machine = StateMachine::default();
+        let mut tick = |names: &[EventName], state, alerts: &[T]| {
+            step(&mut machine, &mut events, names, state, alerts)
+        };
+        tick(&[ButtonEnable], Enabled, &[Permanent, T::Enable, Warning]);
+        tick(
+            &[SensorDataInvalid],
+            SoftDisabling,
+            &[Permanent, SoftDisable, Warning],
+        );
+        tick(&[DriverDistracted3], Enabled, &[Permanent, Warning]);
+        for _ in 0..300 {
+            tick(
+                &[SensorDataInvalid, DriverDistracted3],
+                SoftDisabling,
+                &[Permanent, SoftDisable, Warning],
+            );
+        }
+        tick(&[SensorDataInvalid], Disabled, &[Permanent]);
+        tick(&[], Disabled, &[Permanent]);
+    }
+}
