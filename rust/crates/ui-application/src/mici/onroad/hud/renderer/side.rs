@@ -224,7 +224,7 @@ impl Hud {
         }
         Ok(Some((lamp.into(), remain.to_string(), None)))
     }
-    fn traffic(&self, draw: &mut dyn Draw, position: [f64; 2]) -> Result<bool, Error> {
+    pub(super) fn traffic(&self, draw: &mut dyn Draw, position: [f64; 2]) -> Result<bool, Error> {
         let Some((lamp, remain, _)) = &self.traffic else {
             return Ok(false);
         };

@@ -53,6 +53,7 @@ pub struct Hud {
     cluster_seen: bool,
     engaged: bool,
     top_icons: bool,
+    status_timer_visible: bool,
     critical: bool,
     debug_speed: bool,
     debug_traffic: bool,
@@ -91,6 +92,7 @@ impl Hud {
             cluster_seen: false,
             engaged: false,
             top_icons: true,
+            status_timer_visible: false,
             critical: false,
             debug_speed: false,
             debug_traffic: false,
@@ -114,6 +116,9 @@ impl Hud {
     }
     pub fn set_wheel_critical_icon(&mut self, critical: bool) {
         self.critical = critical;
+    }
+    pub fn set_status_timer_visible(&mut self, visible: bool) {
+        self.status_timer_visible = visible;
     }
     pub fn set_can_draw_top_icons(&mut self, enabled: bool) {
         self.top_icons = enabled;
@@ -262,6 +267,14 @@ impl Widget for Hud {
         Ok(())
     }
     fn paint(&mut self, frame: &Frame<'_>, draw: &mut dyn Draw) -> Result<RenderResult, Error> {
+        if self.status_timer_visible {
+            // Keep the wheel and signal countdown clear of the centered timer.
+            // The cached speed panel, corner badges and animations would overlap it.
+            self.draw_wheel(frame, draw)?;
+            let rect = self.state.rect;
+            self.traffic(draw, [f64::from(rect.x) + 212., f64::from(rect.y) + 40.])?;
+            return Ok(RenderResult::None);
+        }
         self.noo.refresh(&self.context);
         let state = self
             .overlay_state

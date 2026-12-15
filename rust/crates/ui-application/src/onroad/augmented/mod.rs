@@ -442,8 +442,8 @@ impl Widget for Road {
                     Ok(())
                 })?;
             }
-            let (alert, absent) = match &mut self.alerts {
-                Alerts::Compact(alerts) => alerts.will_render()?,
+            let ((alert, absent), timer_visible) = match &mut self.alerts {
+                Alerts::Compact(alerts) => (alerts.will_render()?, alerts.timer_visible()),
                 Alerts::Big(_) => return Err(Error::Contract("compact alert renderer")),
             };
             measure(2, &mut || {
@@ -452,6 +452,7 @@ impl Widget for Road {
                 Ok(())
             })?;
             if let Hud::Compact(hud) = &mut self.hud {
+                hud.set_status_timer_visible(timer_visible);
                 hud.set_can_draw_top_icons(alert.is_none());
                 hud.set_wheel_critical_icon(
                     alert
