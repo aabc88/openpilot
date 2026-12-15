@@ -23,7 +23,7 @@ SETTINGS_PATH = Path(__file__).resolve().parents[3] / "carrot_settings.json"
 PARAMS_KEYS_PATH = Path(__file__).resolve().parents[4] / "common" / "params_keys.h"
 
 # Mirrors SETTING_DISPLAY_UNIT_TYPES / SETTING_CONTROL_KINDS in setting.js.
-KNOWN_DISPLAY_UNITS = {"raw", "speedKph", "speedSelected", "distanceM", "distanceCm", "timeSec", "timeMs", "timeMin", "percent", "degree"}
+KNOWN_DISPLAY_UNITS = {"raw", "speedKph", "speedSelected", "distanceM", "distanceCm", "timeSec", "timeMs", "timeMin", "clockTime", "percent", "degree"}
 KNOWN_CONTROL_KINDS = {"toggle", "segmented", "select", "slider"}
 KNOWN_RISK_LEVELS = {"high", "medium"}
 
@@ -647,6 +647,11 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   brightness = by_name["ClusterHudBrightness"]
   assert (brightness["min"], brightness["max"], brightness["default"]) == (0, 100, 0)
   assert "live_update" not in brightness
+  for key, default in (("ClusterHudAutoBrightnessMin", 1), ("ClusterHudAutoBrightnessMax", 100)):
+    limit = by_name[key]
+    assert (limit["min"], limit["max"], limit["default"], limit["unit"]) == (1, 100, default, 1)
+    assert limit["display_unit"] == "percent"
+    assert f'{{"{key}", {{PERSISTENT, INT, "{default}"}}}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
   orientation = by_name["ClusterHudOrientation"]
   assert (orientation["min"], orientation["max"], orientation["default"]) == (0, 3, 0)
@@ -675,11 +680,21 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   hud = next(group for group in display["groups"] if group["id"] == "DISP_HUD")
   basic = next(group for group in hud["groups"] if group["id"] == "HUD_BASIC")
   screen = next(group for group in hud["groups"] if group["id"] == "HUD_SCREEN")
-  assert basic["params"][:3] == [
+  assert basic["params"][:6] == [
     "ClusterHud",
     "ClusterHudBrightness",
+    "ClusterHudBrightnessSource",
+    "ClusterHudAutoBrightnessMin",
+    "ClusterHudAutoBrightnessMax",
     "ClusterHudOrientation",
   ]
+  for key, default in (("ClusterHudDayStart", 450), ("ClusterHudNightStart", 1010)):
+    clock = by_name[key]
+    assert key in basic["params"]
+    assert (clock["min"], clock["max"], clock["default"], clock["unit"], clock["display_unit"]) == (0, 1439, default, 1, "clockTime")
+    assert f'{{"{key}", {{PERSISTENT, INT, "{default}"}}}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  assert by_name["ClusterHudTheme"]["options"]["ko"] == ["시간 자동", "다크", "라이트", "차량 조도센서"]
+  assert by_name["ClusterHudBrightnessSource"]["default"] == 0
   assert screen["params"] == [
     "ClusterHudEncoder",
     "ClusterHudScreenMode",

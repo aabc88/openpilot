@@ -13,6 +13,37 @@ function fn(name, indent = "") {
   return page.slice(start, page.indexOf(`\n${indent}}`, start) + indent.length + 2);
 }
 
+test("HUD schedule uses HH:mm and stores minutes since midnight", async () => {
+  for (const [name, initial] of [["ClusterHudDayStart", "07:30"], ["ClusterHudNightStart", "16:50"]]) {
+    const p = item(name);
+    const units = settingUnits(p, false);
+    assert.equal(units.format(p.default), initial);
+    for (let minute = 0; minute < 1440; minute++) {
+      assert.equal(units.toRaw(units.number(minute)), minute);
+      assert.equal(units.toRaw(units.toDisplay(minute)), minute);
+    }
+    for (const [input, expected] of [["00:00", 0], ["23:59", 1439], ["08:05", 485], [initial, null],
+                                    ["24:00", null], ["12:60", null], ["", null], [null, null]]) {
+      const writes = [];
+      const context = vm.createContext({
+        p, name, title: p.title, rangeMeta: "", val: { dataset: { rawValue: String(p.default) } },
+        getSettingUnits: () => units, getUIText: (_, fallback) => fallback,
+        appPrompt: async (_, options) => {
+          assert.equal(options.inputType, "time");
+          assert.equal(options.defaultValue, initial);
+          return input;
+        },
+        showAppToast() {}, commitSettingValue: async (value) => writes.push(value),
+      });
+      vm.runInContext(fn("normalizeSettingNumericValue"), context);
+      context.normalizeSettingValue = (value) => context.normalizeSettingNumericValue(value, p);
+      vm.runInContext(fn("promptSettingValue", "    "), context);
+      await context.promptSettingValue();
+      assert.deepEqual(writes, expected == null ? [] : [expected]);
+    }
+  }
+});
+
 test("fixed-unit settings convert, existing selected-unit cruise presets do not convert twice", () => {
   assert.equal(settingUnits(item("AutoNaviSpeedBumpSpeed"), false).format(35), "21.75mph");
   for (const name of ["CruiseSpeed1", "CruiseSpeed5", "CruiseSpeedUnit", "AutoGasTokSpeed", "UseLaneLineSpeed"]) {

@@ -430,7 +430,7 @@ Jetson HUD에는 `jetSON` 아래에 Jetson 내부 센서의 최고 온도가 표
 | 정보 표시 | `ShowDebugUI`, `ShowTpms`, `ShowDateTime`, `ShowPathEnd`, `ShowDeviceState`, `ShowLaneInfo`, `ShowRadarInfo`, `ShowRouteInfo`, `ShowPlotMode` | 주행 화면의 디버그, 타이어, 시간, 차선, 레이더와 경로 정보 |
 | 경로 표시 | `ShowPathMode`, `ShowPathColor`, `ShowPathColorCruiseOff`, `ShowPathModeLane`, `ShowPathColorLane` | 레인리스·레인모드·크루즈 OFF 상태의 경로 모양과 색상 |
 | 밝기·주행화면 | `ShowCustomBrightness`, `ShowModelView`, `ShowCameraWithCluster` | 주행 중 밝기, 카메라·모델 표시 조합과 외부 HUD 연결 중 본체 카메라 표시 |
-| 외부 HUD·기본 | `ClusterHud`, `ClusterHudBrightness`, `ClusterHudOrientation`, `ClusterHudMirror`, `ClusterHudTheme`, `ClusterNaviMapTheme`, `ClusterNaviMapType`, `ClusterNaviMapFps` | TURZX 외부 HUD, 밝기, 화면 회전, 미러링과 지도 테마 |
+| 외부 HUD·기본 | `ClusterHud`, `ClusterHudBrightness`, `ClusterHudBrightnessSource`, `ClusterHudAutoBrightnessMin`, `ClusterHudAutoBrightnessMax`, `ClusterHudOrientation`, `ClusterHudMirror`, `ClusterHudTheme`, `ClusterHudDayStart`, `ClusterHudNightStart`, `ClusterNaviMapTheme`, `ClusterNaviMapType`, `ClusterNaviMapFps` | TURZX 외부 HUD, 밝기와 자동 조절 범위, 화면 회전, 미러링과 지도 테마 |
 | 외부 HUD·화면·카메라 | `ClusterHudEncoder`, `ClusterHudScreenMode`, `ClusterHudSurroundFps`, `ClusterHudPanelLayout`, `ClusterHudCameraViewMode` | 인코더와 화면·카메라·좌우 패널 구성 |
 | 외부 HUD·레이더 표시 | `ClusterHudRadarInfo`, `ClusterHudRadarDisplay`, `ClusterHudRadarSourceColor` | 외부 HUD의 레이더 정보와 색상 |
 | 외부 HUD·디버그 | `ClusterHudDebug` | 진단 정보 |
@@ -459,7 +459,15 @@ Onroad에서는 본체 UI가 CPU 6번, 외부 HUD가 CPU 7번을 일반 스케�
 
 `ShowModelView`(주행화면 구성)는 C4에서 `0` 카메라 + 차선·경로, `1` 카메라만, `2` 검은 배경에 차선·경로만, `3` 둘 다 숨김을 선택합니다. 차선·경로 그림에는 앞차 표시도 포함됩니다. 자동 밝기와 100%를 포함한 모든 밝기 설정에서 적용되며, 주행 시작 후 별도의 대기 시간은 없습니다. 주행 중 변경하면 재부팅 없이 약 5초 안에 반영됩니다. 속도·경고·운전자 상태는 계속 표시되고, 카메라 촬영·주행 판단·차량 제어는 바뀌지 않습니다. C3/C3X에는 적용되지 않습니다. 외부 HUD 연결 중 `ShowCameraWithCluster=0`이면 이 선택과 관계없이 본체의 카메라와 차선·경로를 모두 숨깁니다.
 
-`ClusterHudBrightness=0`은 카메라 노출값을 따르는 자동 밝기이고, `1~100`은 고정 밝기입니다. `ClusterHudOrientation`은 `0`(0도)과 `2`(180도)만 지원하며 `1`, `3`은 무시합니다. 실행 중인 TURZX 프로세스는 두 저장값을 100ms마다 확인합니다. 밝기는 실행 중 적용되고, 관리형 H.264의 회전값이 바뀌면 HUD가 자동 재시작되어 캡처와 동일한 스트림 설정 절차로 적용됩니다.
+**화면 표시 → 외부 HUD → 기본**에서 **외부 HUD 밝기**(`ClusterHudBrightness`)를 `0`으로 두면 자동 밝기가 켜집니다. **자동 밝기 기준**에서 기본인 **콤마 본체**를 선택하면 본체 화면 밝기를 따라갑니다. **자동 밝기 최저값**(`ClusterHudAutoBrightnessMin`, 기본 1%)과 **자동 밝기 최고값**(`ClusterHudAutoBrightnessMax`, 기본 100%)은 1%씩 조절합니다. 예를 들어 20~70%로 설정하면 본체가 10%일 때 HUD는 20%, 45%일 때 45%, 90%일 때 70%가 됩니다. 최저값이 최고값을 넘으면 최고값을 우선합니다. 외부 HUD 밝기를 `1~100`으로 선택하면 자동 범위와 관계없이 그 밝기로 고정합니다.
+
+**차량 조도센서**를 밝기 기준으로 고르면 K8 하이브리드 PE의 센서값으로 30~100%의 목표 밝기를 계산해 부드럽게 조절합니다. 두 기준 모두 최저·최고 설정을 따릅니다. 센서 정보가 0.5초 넘게 끊기면 본체 밝기로 돌아갑니다. 자동 밝기는 처음에 설정 범위 안에서 30%로 시작하고, 사용할 수 있는 밝기 정보가 없으면 범위 안에서 직전 밝기를 유지합니다.
+
+**외부 HUD 테마**는 밝기와 별개로 화면 색상을 정합니다. **시간 자동**(`0`)은 콤마 현지 시각을 사용합니다. **주간 시작 시각**(기본 07:30)과 **야간 시작 시각**(기본 16:50)을 눌러 분 단위로 바꾸면 약 1초 안에 적용됩니다. 주간 시작을 더 늦은 시각으로 정하면 주간 구간이 자정을 넘습니다. 두 시각이 같으면 기본 시간표를 사용합니다.
+
+**다크**(`1`)와 **라이트**(`2`)는 고정입니다. **차량 조도센서**(`3`)는 차량이 판단한 명암 변화가 2초간 유지되면 테마를 바꿉니다. 신호가 없는 차종이나 수신이 끊긴 경우 시간 자동으로 동작합니다.
+
+`ClusterHudOrientation`은 `0`(0도)과 `2`(180도)만 지원하며 `1`, `3`은 무시합니다. 실행 중인 TURZX 프로세스는 밝기와 회전 설정을 100ms마다 확인합니다. 밝기는 실행 중 적용되고, 관리형 H.264의 회전값이 바뀌면 HUD가 자동 재시작되어 캡처와 동일한 스트림 설정 절차로 적용됩니다.
 
 `ClusterHudPanelLayout=0`은 `ClusterHudCameraViewMode`가 선택한 주행 화면을 왼쪽에, 화면 모드·디버그·내비 상태에 따라 선택되는 정보 패널을 오른쪽에 배치합니다. `1`은 두 영역을 서로 바꿔 정보 패널을 왼쪽에, 주행 화면을 오른쪽에 표시합니다. 실행 중 약 1초 안에 적용되며 재시작하지 않습니다. 전체화면 그래프와 전체화면 내비처럼 좌우 영역이 없는 모드는 바뀌지 않습니다. `ClusterHudDebug`은 HUD 상시 출력과 디버그 UI·내비 입력을 강제로 켜는 설정이며, 그 결과 표시되는 디버그·내비 정보 패널도 선택한 좌우 배치를 따릅니다.
 

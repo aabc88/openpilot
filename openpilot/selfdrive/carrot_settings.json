@@ -683,9 +683,14 @@
               "params": [
                 "ClusterHud",
                 "ClusterHudBrightness",
+                "ClusterHudBrightnessSource",
+                "ClusterHudAutoBrightnessMin",
+                "ClusterHudAutoBrightnessMax",
                 "ClusterHudOrientation",
                 "ClusterHudMirror",
                 "ClusterHudTheme",
+                "ClusterHudDayStart",
+                "ClusterHudNightStart",
                 "ClusterNaviMapTheme",
                 "ClusterNaviMapType",
                 "ClusterNaviMapFps"
@@ -5161,16 +5166,81 @@
       "group": "외부 HUD",
       "name": "ClusterHudBrightness",
       "title": "외부 HUD 밝기(0)",
-      "descr": "0: 자동\n1~100: 밝기",
+      "descr": "0은 아래 자동 밝기 기준과 최저·최고 밝기 설정을 따릅니다. 1~100은 범위와 관계없이 선택한 밝기로 고정합니다. 주야간 색상은 외부 HUD 테마에서 설정합니다.",
       "egroup": "CLUSTER HUD",
       "etitle": "External HUD Brightness(0)",
-      "edescr": "0: Auto\n1-100: Brightness",
+      "edescr": "At 0 the HUD follows the selected brightness source within the automatic minimum and maximum. Values 1–100 set a fixed brightness independent of these limits. Select day or night colors in External HUD Theme.",
       "cgroup": "外部 HUD",
       "ctitle": "外部 HUD 亮度(0)",
-      "cdescr": "0: 自动\n1-100: 亮度",
+      "cdescr": "设为 0 时，按照下方选择的来源和上下限自动调节亮度。1–100 为固定亮度，不受上下限影响。日夜配色请在外部 HUD 主题中设置。",
       "min": 0,
       "max": 100,
       "default": 0,
+      "unit": 1,
+      "display_unit": "percent"
+    },
+    {
+      "group": "외부 HUD",
+      "name": "ClusterHudBrightnessSource",
+      "title": "자동 밝기 기준",
+      "descr": "외부 HUD 밝기가 0일 때 사용합니다. 콤마 본체의 화면 밝기 또는 지원 차량의 조도센서를 선택합니다. 센서값을 받을 수 없으면 본체 밝기를 따릅니다.",
+      "egroup": "CLUSTER HUD",
+      "etitle": "Auto Brightness Source",
+      "edescr": "When External HUD Brightness is 0, follow the device screen or use the vehicle light sensor on supported cars. If the sensor is unavailable, the HUD follows the device.",
+      "cgroup": "外部 HUD",
+      "ctitle": "自动亮度来源",
+      "cdescr": "外部 HUD 亮度为 0 时，可选择主机屏幕或支持车型的车载光线传感器。传感器不可用时跟随主机。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "select",
+      "options": {
+        "ko": [
+          "콤마 본체",
+          "차량 조도센서"
+        ],
+        "en": [
+          "Device screen",
+          "Vehicle light sensor"
+        ],
+        "zh": [
+          "主机屏幕",
+          "车载光线传感器"
+        ]
+      }
+    },
+    {
+      "group": "외부 HUD",
+      "name": "ClusterHudAutoBrightnessMin",
+      "title": "자동 밝기 최저값",
+      "descr": "외부 HUD 밝기가 0일 때만 적용합니다. 본체 또는 차량 센서로 계산한 밝기가 이 값보다 낮으면 이 밝기를 유지합니다. 최저값이 최고값보다 크면 최고값을 우선합니다.",
+      "egroup": "CLUSTER HUD",
+      "etitle": "Minimum Auto Brightness",
+      "edescr": "Applies when External HUD Brightness is 0. The HUD stays at this level if either source would make it dimmer. The maximum takes priority if the minimum is higher.",
+      "cgroup": "外部 HUD",
+      "ctitle": "自动亮度下限",
+      "cdescr": "仅在外部 HUD 亮度为 0 时生效。主机或传感器计算的亮度低于此值时，HUD 保持此亮度。下限高于上限时，以上限为准。",
+      "min": 1,
+      "max": 100,
+      "default": 1,
+      "unit": 1,
+      "display_unit": "percent"
+    },
+    {
+      "group": "외부 HUD",
+      "name": "ClusterHudAutoBrightnessMax",
+      "title": "자동 밝기 최고값",
+      "descr": "외부 HUD 밝기가 0일 때만 적용합니다. 본체 또는 차량 센서로 계산한 밝기가 더 높아도 이 값을 넘지 않습니다. 최저값이 더 크면 이 값으로 고정됩니다.",
+      "egroup": "CLUSTER HUD",
+      "etitle": "Maximum Auto Brightness",
+      "edescr": "Applies when External HUD Brightness is 0. Both automatic sources respect this limit. A higher minimum fixes brightness at this maximum.",
+      "cgroup": "外部 HUD",
+      "ctitle": "自动亮度上限",
+      "cdescr": "仅在外部 HUD 亮度为 0 时生效。两种自动亮度来源均遵守此上限。下限更高时，亮度固定在此上限。",
+      "min": 1,
+      "max": 100,
+      "default": 100,
       "unit": 1,
       "display_unit": "percent"
     },
@@ -5231,17 +5301,72 @@
       "group": "외부 HUD",
       "name": "ClusterHudTheme",
       "title": "외부 HUD 테마(0)",
-      "descr": "0: 자동\n1: 다크\n2: 라이트",
+      "descr": "시간 자동은 콤마 현지 시각과 아래 주간·야간 시작 시각을 따릅니다. 다크와 라이트는 고정입니다. 차량 조도센서는 명암 상태가 2초간 유지되면 전환하고, 신호가 없으면 시간 자동을 사용합니다. 화면 밝기는 별도로 설정합니다.",
       "egroup": "CLUSTER HUD",
       "etitle": "External HUD Theme(0)",
-      "edescr": "0: Auto\n1: Dark\n2: Light",
+      "edescr": "Schedule follows the device's local time and the day and night start times below. Dark and Light are fixed. Vehicle light sensor switches after a stable change for two seconds and falls back to the schedule if unavailable. Brightness is separate.",
       "cgroup": "外部 HUD",
       "ctitle": "外部 HUD 主题(0)",
-      "cdescr": "0: 自动\n1: 深色\n2: 浅色",
+      "cdescr": "定时模式按主机当地时间及下方的日夜开始时间切换。深色和浅色模式固定。车载光线传感器的明暗状态变化持续 2 秒后切换，无信号时使用定时模式。亮度单独设置。",
       "min": 0,
-      "max": 2,
+      "max": 3,
       "default": 0,
-      "unit": 1
+      "unit": 1,
+      "control": "select",
+      "options": {
+        "ko": [
+          "시간 자동",
+          "다크",
+          "라이트",
+          "차량 조도센서"
+        ],
+        "en": [
+          "Schedule",
+          "Dark",
+          "Light",
+          "Vehicle light sensor"
+        ],
+        "zh": [
+          "定时",
+          "深色",
+          "浅色",
+          "车载光线传感器"
+        ]
+      }
+    },
+    {
+      "group": "외부 HUD",
+      "name": "ClusterHudDayStart",
+      "title": "주간 시작 시각",
+      "descr": "시간 자동에서 라이트로 전환할 시각입니다. 시각을 눌러 분 단위로 바꿀 수 있습니다. 주간과 야간 시작을 같은 시각으로 설정하면 기본 시간표를 사용합니다.",
+      "egroup": "CLUSTER HUD",
+      "etitle": "Day Start Time",
+      "edescr": "In Schedule mode, switch to Light at this local time. Tap the time to edit it to the minute. Equal day and night start times use the default schedule.",
+      "cgroup": "外部 HUD",
+      "ctitle": "日间开始时间",
+      "cdescr": "定时模式下在该当地时间切换为浅色。点击时间可精确到分钟。日夜开始时间相同时使用默认时间表。",
+      "min": 0,
+      "max": 1439,
+      "default": 450,
+      "unit": 1,
+      "display_unit": "clockTime"
+    },
+    {
+      "group": "외부 HUD",
+      "name": "ClusterHudNightStart",
+      "title": "야간 시작 시각",
+      "descr": "시간 자동에서 다크로 전환할 시각입니다. 시각을 눌러 분 단위로 바꿀 수 있습니다. 주간과 야간 시작을 같은 시각으로 설정하면 기본 시간표를 사용합니다.",
+      "egroup": "CLUSTER HUD",
+      "etitle": "Night Start Time",
+      "edescr": "In Schedule mode, switch to Dark at this local time. Tap the time to edit it to the minute. Equal day and night start times use the default schedule.",
+      "cgroup": "外部 HUD",
+      "ctitle": "夜间开始时间",
+      "cdescr": "定时模式下在该当地时间切换为深色。点击时间可精确到分钟。日夜开始时间相同时使用默认时间表。",
+      "min": 0,
+      "max": 1439,
+      "default": 1010,
+      "unit": 1,
+      "display_unit": "clockTime"
     },
     {
       "group": "외부 HUD",

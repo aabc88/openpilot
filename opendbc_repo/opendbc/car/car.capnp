@@ -334,6 +334,8 @@ struct CarState {
 
   stockMapLaneCount @149 :UInt8; # display-only fresh map count, independent of lane position; 0 unknown
   stockDisplayFork @150 :StockDisplayFork; # optional schematic for the cluster, never a driving instruction
+  stockAmbientLevel @151 :UInt16; # external HUD only, LIGHT_SENSOR raw units, zero when unavailable
+  stockAmbientDark @152 :Bool; # valid only with a fresh stockAmbientLevel
 
   struct StockDisplayFork {
     distanceM @0 :Float32;

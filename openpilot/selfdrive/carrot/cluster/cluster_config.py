@@ -54,10 +54,15 @@ CLUSTER_ENCODER_SOFTWARE = 3
 CLUSTER_HUD_PARAM = "ClusterHud"
 CLUSTER_HUD_DEBUG_PARAM = "ClusterHudDebug"
 CLUSTER_BRIGHTNESS_PARAM = "ClusterHudBrightness"
+CLUSTER_BRIGHTNESS_SOURCE_PARAM = "ClusterHudBrightnessSource"
+CLUSTER_AUTO_BRIGHTNESS_MIN_PARAM = "ClusterHudAutoBrightnessMin"
+CLUSTER_AUTO_BRIGHTNESS_MAX_PARAM = "ClusterHudAutoBrightnessMax"
 CLUSTER_ORIENTATION_PARAM = "ClusterHudOrientation"
 CLUSTER_ENCODER_PARAM = "ClusterHudEncoder"
 CLUSTER_HUD_MIRROR_PARAM = "ClusterHudMirror"
 CLUSTER_THEME_PARAM = "ClusterHudTheme"
+CLUSTER_DAY_START_PARAM = "ClusterHudDayStart"
+CLUSTER_NIGHT_START_PARAM = "ClusterHudNightStart"
 CLUSTER_RADAR_INFO_PARAM = "ClusterHudRadarInfo"
 CLUSTER_RADAR_DISPLAY_PARAM = "ClusterHudRadarDisplay"
 CLUSTER_RADAR_SOURCE_COLOR_PARAM = "ClusterHudRadarSourceColor"
@@ -97,8 +102,8 @@ CLUSTER_RADAR_DISPLAY_DETAIL = 1
 CLUSTER_RADAR_SOURCE_COLOR_DEFAULT = 0
 CLUSTER_RADAR_SOURCE_COLOR_BY_SOURCE = 1
 SHOW_PLOT_MODE_PARAM = "ShowPlotMode"
-AUTO_DARK_START_HOUR = 18
-AUTO_LIGHT_START_HOUR = 6
+DEFAULT_DAY_START = 7 * 60 + 30
+DEFAULT_NIGHT_START = 16 * 60 + 50
 H264_AUTO_BITRATE_REFERENCE_FPS = 30
 H264_AUTO_BITRATE_REFERENCE_BPS = 7_000_000
 H264_AUTO_BITRATE_MIN_BPS = 1_000_000
@@ -512,17 +517,24 @@ def normalize_cluster_radar_source_color_mode(value: object) -> int:
     return CLUSTER_RADAR_SOURCE_COLOR_DEFAULT
 
 
+def scheduled_theme_mode(day_start: int = DEFAULT_DAY_START, night_start: int = DEFAULT_NIGHT_START,
+                         now: float | None = None) -> str:
+    local = time.localtime(now) if now is not None else time.localtime()
+    minute = local.tm_hour * 60 + local.tm_min
+    if day_start == night_start:
+        day_start, night_start = DEFAULT_DAY_START, DEFAULT_NIGHT_START
+    if day_start < night_start:
+        light = day_start <= minute < night_start
+    else:
+        light = minute >= day_start or minute < night_start
+    return "light" if light else "dark"
+
+
 def current_cluster_theme(mode: object = "auto", now: float | None = None) -> ClusterTheme:
     normalized = normalize_cluster_theme_mode(mode)
-    if normalized == "dark":
-        return DARK_CLUSTER_THEME
-    if normalized == "light":
-        return LIGHT_CLUSTER_THEME
-
-    local_hour = time.localtime(now).tm_hour if now is not None else time.localtime().tm_hour
-    if local_hour >= AUTO_DARK_START_HOUR or local_hour < AUTO_LIGHT_START_HOUR:
-        return DARK_CLUSTER_THEME
-    return LIGHT_CLUSTER_THEME
+    if normalized == "auto":
+        normalized = scheduled_theme_mode(now=now)
+    return DARK_CLUSTER_THEME if normalized == "dark" else LIGHT_CLUSTER_THEME
 
 
 BG = LIGHT_CLUSTER_THEME.bg

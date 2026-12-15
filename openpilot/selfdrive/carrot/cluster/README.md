@@ -464,13 +464,30 @@ worker also explicitly selects `SCHED_OTHER` before `ls-remote`/`fetch`.
 Native H.264 callback output is queued as complete access units. The bounded
 queue retains the latest codec config, keyframe, and frame without waiting for
 USB; stale access units are dropped and reported instead of failing the run.
-When `--usb-brightness` is omitted, USB launches follow `ClusterHudBrightness`:
-`0` auto follows live `wideRoadCameraState.exposureValPercent` after samples are
-available, falling back to `deviceState.screenBrightnessPercent`; `1` through
-`100` are fixed brightness percentages. `ClusterHudOrientation` supports `0`
-(0 degrees) and `2` (180 degrees); values `1` and `3` are ignored. The existing
-web settings UI stores both Params without a custom slider path. The running
-HUD checks the stored brightness and orientation every 100 ms. Brightness
+When `--usb-brightness` is omitted, `ClusterHudBrightness=0` uses
+`ClusterHudBrightnessSource` (0 device screen, 1 vehicle light sensor).
+Both sources respect `ClusterHudAutoBrightnessMin`
+(default 1%) and `ClusterHudAutoBrightnessMax` (default 100%). The maximum
+wins if the limits cross. Live output starts at 30% within these limits and
+retains the last brightness within the limits during a device data gap.
+An offroad shutdown can still set brightness to zero. Fixed brightness
+values 1–100 and CLI overrides bypass the automatic limits.
+
+The K8 HEV PE display profile reads the 8-byte LIGHT_SENSOR message on
+bus 0. Levels from 256 to 500 map to 30–100% using a square-root curve.
+Higher valid samples saturate at 100%. A 0.8 s filter and a two-point
+deadband reduce USB updates. Samples older than 500 ms are discarded.
+When unavailable, the HUD uses `deviceState.screenBrightnessPercent`.
+
+`ClusterHudTheme` selects schedule (0), dark (1), light (2) or the vehicle
+sensor (3). The sensor follows IS_DARK after a stable change for two seconds,
+falling back to the schedule. `ClusterHudDayStart` and `ClusterHudNightStart`
+store minutes past local midnight. The default schedule is light from 07:30
+until 16:50. Equal times use the default schedule. Overnight ranges are valid.
+
+`ClusterHudOrientation` supports `0` (0 degrees) and `2` (180 degrees).
+Values `1` and `3` are ignored. The running HUD checks the stored
+brightness, automatic limits and orientation every 100 ms. Brightness
 applies without restarting. A managed H.264 orientation change exits cleanly
 and autorun relaunches immediately. The new stream uses the captured
 `10, 111, 112, 13, 14, 52, 102, 15, 17` setup sequence, including the selected

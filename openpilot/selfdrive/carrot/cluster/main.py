@@ -11,9 +11,13 @@ import time
 from pathlib import Path
 
 from cluster_config import (
+    CLUSTER_AUTO_BRIGHTNESS_MAX_PARAM,
+    CLUSTER_AUTO_BRIGHTNESS_MIN_PARAM,
     CLUSTER_BRIGHTNESS_PARAM,
+    CLUSTER_BRIGHTNESS_SOURCE_PARAM,
     CLUSTER_CAMERA_VIEW_MODE_PARAM,
     CLUSTER_CAMERA_VIEW_MODE_ROAD_CAMERA,
+    CLUSTER_DAY_START_PARAM,
     CLUSTER_ENCODER_AUTO,
     CLUSTER_ENCODER_HARDWARE,
     CLUSTER_ENCODER_JPEG,
@@ -22,6 +26,7 @@ from cluster_config import (
     CLUSTER_HUD_MIRROR_PARAM,
     CLUSTER_HUD_DEBUG_PARAM,
     CLUSTER_HUD_PARAM,
+    CLUSTER_NIGHT_START_PARAM,
     CLUSTER_ORIENTATION_PARAM,
     CLUSTER_PANEL_LAYOUT_DRIVING_LEFT,
     CLUSTER_PANEL_LAYOUT_PARAM,
@@ -36,6 +41,8 @@ from cluster_config import (
     CLUSTER_SCREEN_MODE_PARAM,
     CLUSTER_SURROUND_FPS_PARAM,
     CLUSTER_THEME_PARAM,
+    DEFAULT_DAY_START,
+    DEFAULT_NIGHT_START,
     DESIGN_HEIGHT,
     DESIGN_WIDTH,
     normalize_cluster_brightness_percent,
@@ -50,6 +57,7 @@ from cluster_config import (
     normalize_cluster_screen_mode,
     normalize_cluster_theme_mode,
     resolved_usb_h264_bitrate,
+    scheduled_theme_mode,
 )
 from cluster_gamepad import DualSenseSimulator
 from cluster_git_status import GitBranchStatusProvider
@@ -88,6 +96,7 @@ from openpilot.selfdrive.controls.lib.cutin_alert import CutinAlertCandidate, Cu
 
 DEFAULT_FPS = 0.0
 DEFAULT_USB_BRIGHTNESS = 80
+INITIAL_LIVE_USB_BRIGHTNESS = 30
 DEFAULT_H264_BITRATE = "auto"
 DEFAULT_H264_GOP = 1
 DEFAULT_H264_DIMENSION_ALIGN = 1
@@ -233,13 +242,28 @@ class ClusterThemeParamReader:
         except Exception:
             pass
 
-    def read(self) -> str:
-        if self._params is None:
-            return "auto"
+    def _minute(self, key: str, default: int) -> int:
         try:
-            return normalize_cluster_theme_mode(self._params.get_int(CLUSTER_THEME_PARAM))
+            value = int(self._params.get(key, return_default=True))
+            return value if 0 <= value < 1440 else default
         except Exception:
-            return "auto"
+            return default
+
+    def read(self, live_source: OpenpilotLiveSource | None = None, now: float | None = None) -> str:
+        if self._params is None:
+            return scheduled_theme_mode(now=now)
+        try:
+            mode = self._params.get_int(CLUSTER_THEME_PARAM)
+        except Exception:
+            mode = 0
+        if mode in (1, 2):
+            return normalize_cluster_theme_mode(mode)
+        if mode == 3 and live_source is not None:
+            ambient = live_source.ambient_light()
+            if ambient is not None:
+                return "dark" if ambient[1] else "light"
+        return scheduled_theme_mode(self._minute(CLUSTER_DAY_START_PARAM, DEFAULT_DAY_START),
+                                    self._minute(CLUSTER_NIGHT_START_PARAM, DEFAULT_NIGHT_START), now)
 
 
 class ClusterDisplayPreferencesParamReader:
@@ -331,13 +355,25 @@ class ClusterHudBrightnessParamReader:
         except Exception:
             pass
 
-    def read(self) -> int:
+    def _read_percent(self, key: str, default: int) -> int:
         if self._params is None:
-            return 0
+            return default
         try:
-            return normalize_cluster_brightness_percent(self._params.get_int(CLUSTER_BRIGHTNESS_PARAM))
+            return normalize_cluster_brightness_percent(self._params.get_int(key)) or default
         except Exception:
-            return 0
+            return default
+
+    def read(self) -> int:
+        return self._read_percent(CLUSTER_BRIGHTNESS_PARAM, 0)
+
+    def read_limits(self) -> tuple[int, int]:
+        lower = self._read_percent(CLUSTER_AUTO_BRIGHTNESS_MIN_PARAM, 1)
+        upper = self._read_percent(CLUSTER_AUTO_BRIGHTNESS_MAX_PARAM, 100)
+        # The two controls are saved separately. Never exceed the selected ceiling.
+        return min(lower, upper), upper
+
+    def use_vehicle_sensor(self) -> bool:
+        return self._read_percent(CLUSTER_BRIGHTNESS_SOURCE_PARAM, 0) == 1
 
 
 class ClusterHudOrientationParamReader:
@@ -591,18 +627,26 @@ def resolved_usb_brightness(
     setting: int,
     live_source: OpenpilotLiveSource | None,
     *,
-    auto_enabled: bool,
+    reader: ClusterHudBrightnessParamReader | None,
+    fallback: int,
 ) -> int:
     normalized = normalize_cluster_brightness_percent(setting)
-    if normalized > 0 or not auto_enabled:
+    if normalized > 0 or reader is None:
         return normalized
 
+    lower, upper = reader.read_limits()
+    target = fallback
     if live_source is not None:
-        auto_brightness = live_source.screen_brightness_percent()
-        if auto_brightness is not None:
-            return normalize_cluster_brightness_percent(auto_brightness)
-
-    return DEFAULT_USB_BRIGHTNESS
+        if live_source.onroad_state() is False:
+            return 0
+        if reader.use_vehicle_sensor():
+            ambient = live_source.ambient_light()
+            if ambient is not None:
+                return min(upper, max(lower, ambient[0]))
+        device_brightness = live_source.screen_brightness_percent()
+        if device_brightness is not None:
+            target = device_brightness
+    return min(upper, max(lower, target))
 
 
 def build_rgba_color_test_pattern(width: int, height: int) -> bytearray:
@@ -735,11 +779,11 @@ def run_demo(
     hud_mirror_param_reader = ClusterHudMirrorParamReader()
     active_hud_mirror_mode = hud_mirror_param_reader.read()
 
-    usb_brightness_auto_enabled = usb_brightness_param_reader is not None
     initial_usb_brightness = resolved_usb_brightness(
         active_brightness_setting,
         None,
-        auto_enabled=usb_brightness_auto_enabled,
+        reader=usb_brightness_param_reader,
+        fallback=INITIAL_LIVE_USB_BRIGHTNESS if input_mode == "live" else DEFAULT_USB_BRIGHTNESS,
     )
     if output_mode in ("usb", "both"):
         usb_display = TuringUsbDisplay(
@@ -1189,7 +1233,7 @@ def run_demo(
                 next_hud_mirror_param_read = now + HUD_MIRROR_PARAM_POLL_SECONDS
 
             if theme_override is None and now >= next_theme_param_read:
-                next_theme_mode = theme_param_reader.read() if theme_param_reader is not None else "auto"
+                next_theme_mode = theme_param_reader.read(live_source) if theme_param_reader is not None else "auto"
                 if next_theme_mode != renderer.theme_mode:
                     renderer.set_theme_mode(next_theme_mode)
                 next_theme_param_read = now + THEME_PARAM_POLL_SECONDS
@@ -1615,7 +1659,8 @@ def run_demo(
                 next_usb_brightness = resolved_usb_brightness(
                     active_brightness_setting,
                     live_source,
-                    auto_enabled=usb_brightness_auto_enabled,
+                    reader=usb_brightness_param_reader,
+                    fallback=usb_display.brightness,
                 )
                 usb_display.set_brightness(next_usb_brightness)
                 next_orientation = usb_orientation_param_reader.read()
@@ -2039,7 +2084,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Manual TURZX brightness 0-100. When omitted, live USB mode reads "
-            f"{CLUSTER_BRIGHTNESS_PARAM}: 0 auto, 1-100 manual."
+            f"{CLUSTER_BRIGHTNESS_PARAM}: 0 follows device brightness within the configured limits, 1-100 manual."
         ),
     )
     parser.add_argument(

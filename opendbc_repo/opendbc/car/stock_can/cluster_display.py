@@ -23,7 +23,7 @@ class StockClusterDisplay:
   def __init__(self, profile, dbc_name, panda_offset):
     self.parsers = {}
     self.inputs = {}
-    self.icons = self.lamp_parser = None
+    self.icons = self.lamp_parser = self.light_parser = None
 
     def subscribe(bus, name):
       bus += panda_offset
@@ -42,6 +42,8 @@ class StockClusterDisplay:
     if profile.rear_lamp_bus is not None:
       self.lamp_parser = subscribe(profile.rear_lamp_bus, "BLINKERS")
       subscribe(profile.rear_lamp_bus, "BRAKE_LIGHT_412")
+    if profile.light_sensor_bus is not None:
+      self.light_parser = subscribe(profile.light_sensor_bus, "LIGHT_SENSOR")
 
   def publish(self, state, batches, now):
     # Skip unrelated traffic before DBC decoding; preserve receive timestamps and order.
@@ -56,3 +58,8 @@ class StockClusterDisplay:
       self.icons.publish(state, self.icon_parser, now)
     if self.lamp_parser is not None:
       publish_rear_lamps(state, self.lamp_parser, now)
+    if self.light_parser is not None:
+      light = fresh_values(self.light_parser, "LIGHT_SENSOR", 0x41C, 8, now, 500_000_000)
+      level = int(light["LIGHT_LEVEL"]) if light is not None else 0
+      state.stockAmbientLevel = level if 256 <= level < 1023 else 0
+      state.stockAmbientDark = bool(state.stockAmbientLevel and light["IS_DARK"])

@@ -111,7 +111,6 @@ LIVE_SERVICES_BASE = (
     "navRoute",
     "carrotMan",
     "carrotNavi",
-    "wideRoadCameraState",
 )
 LIVE_CAN_SERVICES = ("can", "sendcan")
 NAVI_TRAFFIC_LIGHT_HOLD_SECONDS = 10.0
@@ -122,6 +121,43 @@ def live_route_parser() -> RouteLogParser:
     # liveTracks here duplicates radard's per-track motion pipeline and makes
     # the external HUD cost grow sharply with dense radar scenes.
     return RouteLogParser(recompute_cutins=False)
+
+
+class HudAmbientLight:
+    """Filter display-only LIGHT_SENSOR samples independently of the render rate."""
+
+    def __init__(self) -> None:
+        self.last_t: float | None = None
+        self.filtered = 0.0
+        self.percent = 0
+        self.dark = False
+        self.pending_since: float | None = None
+
+    def sample(self, level: int, dark: bool, now: float) -> tuple[int, bool] | None:
+        if not 256 <= level < 1023:
+            self.last_t = None
+            return None
+
+        # Relative counts, not lux. Keep night levels readable and compress bright daylight.
+        target = 30.0 + 70.0 * math.sqrt(min(level - 256, 244) / 244.0)
+        if self.last_t is None or now - self.last_t > 1.5:
+            self.filtered = target
+            self.percent = round(target)
+            self.dark = dark
+            self.pending_since = None
+        else:
+            self.filtered += (target - self.filtered) * (1.0 - math.exp(-(now - self.last_t) / 0.8))
+            if abs(self.filtered - self.percent) >= 2.0:
+                self.percent = round(self.filtered)
+            if dark == self.dark:
+                self.pending_since = None
+            elif self.pending_since is None:
+                self.pending_since = now
+            elif now - self.pending_since >= 2.0:
+                self.dark = dark
+                self.pending_since = None
+        self.last_t = now
+        return self.percent, self.dark
 
 
 class OpenpilotLiveSource:
@@ -148,6 +184,7 @@ class OpenpilotLiveSource:
         self.timeout_ms = max(0, int(timeout_ms))
         self.last_state: ClusterUiState | None = None
         self.start_t = time.monotonic()
+        self._ambient = HudAmbientLight()
         self.frames = 0
         self._current_car_params_loaded = False
         self.params: Any | None = None
@@ -659,43 +696,19 @@ class OpenpilotLiveSource:
         self._profile_add("source.live.status_text", profile_stage)
         return text
 
-    def screen_brightness_percent(self) -> int | None:
-        camera_brightness = self._camera_brightness_percent()
-        if camera_brightness is not None:
-            return camera_brightness
+    def ambient_light(self) -> tuple[int, bool] | None:
+        car = self._service_data("carState") if self._service_alive("carState") and self._service_valid("carState") else None
+        return self._ambient.sample(int(safe_get(car, "stockAmbientLevel", 0)),
+                                    bool(safe_get(car, "stockAmbientDark", False)), time.monotonic())
 
-        if not self._service_alive("deviceState"):
-            return None
-        try:
-            if not bool(self.sm["deviceState"].started):
-                return 0
-        except Exception:
+    def screen_brightness_percent(self) -> int | None:
+        if not self._service_alive("deviceState") or not self._service_valid("deviceState"):
             return None
         try:
             value = float(self.sm["deviceState"].screenBrightnessPercent)
-        except Exception:
+        except (AttributeError, KeyError, TypeError, ValueError):
             return None
-        if not math.isfinite(value):
-            return None
-        return int(round(clamp(value, 0.0, 100.0)))
-
-    def _camera_brightness_percent(self) -> int | None:
-        if not self._service_alive("wideRoadCameraState") or not self._service_valid("wideRoadCameraState"):
-            return None
-        try:
-            exposure = float(self.sm["wideRoadCameraState"].exposureValPercent)
-        except Exception:
-            return None
-        if not math.isfinite(exposure):
-            return None
-
-        lightness = clamp(100.0 - exposure, 0.0, 100.0)
-        if lightness <= 8.0:
-            normalized = lightness / 903.3
-        else:
-            normalized = ((lightness + 16.0) / 116.0) ** 3.0
-        brightness = 30.0 + clamp(normalized, 0.0, 1.0) * 70.0
-        return int(round(clamp(brightness, 0.0, 100.0)))
+        return round(value) if 0.0 <= value <= 100.0 else None
 
     def close(self) -> None:
         if self._carrot_navi_media is not None:
