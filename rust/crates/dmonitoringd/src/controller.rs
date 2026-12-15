@@ -586,3 +586,142 @@ fn replay_fresh(state: &State, names: &[&str], now: f64) -> bool {
             })
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_cereal::log_capnp::driver_monitoring_state::AlertLevel;
+    use openpilot_messaging::state::Options;
+
+    fn packet(stamp: u64, fill: impl FnOnce(event::Builder<'_>)) -> Vec<u8> {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut root = msg.init_root::<event::Builder>();
+        root.set_log_mono_time(stamp);
+        root.set_valid(true);
+        fill(root);
+        capnp::serialize::write_message_to_words(&msg)
+    }
+
+    #[test]
+    fn driver_attention_delay_recovery_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put_bool("DriverMonitoringEnabled", true).unwrap();
+        let new_controller = || {
+            let mut dm = Controller::new(&params).unwrap();
+            dm.bluetooth = CommandReader::new(dir.path(), "attention", 0.);
+            dm
+        };
+        let mut dm = new_controller();
+        let mut state = State::new(
+            TOPICS,
+            Options {
+                simulation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut step =
+            |dm: &mut Controller, frame: u32, yaw: f32, face: f32, wheel: f32, lag_ms: u64| {
+                let stamp = 10_000_000_000 + u64::from(frame) * 50_000_000;
+                let now = stamp as f64 / 1e9;
+                state
+                    .update(
+                        now,
+                        &[
+                            packet(stamp, |r| {
+                                let mut car = r.init_car_state();
+                                car.set_can_valid(true);
+                                car.set_v_ego(20.);
+                                car.set_gear_shifter(GearShifter::Drive);
+                            }),
+                            packet(stamp, |r| r.init_selfdrive_state().set_enabled(true)),
+                            packet(stamp, |r| {
+                                r.init_live_calibration().init_rpy_calib(3);
+                            }),
+                            packet(stamp, |r| {
+                                r.init_model_v2()
+                                    .init_meta()
+                                    .init_disengage_predictions()
+                                    .init_brake_disengage_probs(1);
+                            }),
+                            packet(stamp - lag_ms * 1_000_000, |r| {
+                                let mut d = r.init_driver_state_v2();
+                                d.set_frame_id(frame);
+                                d.set_wheel_on_right_prob(wheel);
+                                let mut left = d.init_left_driver_data();
+                                left.set_face_prob(face);
+                                left.set_left_eye_prob(1.);
+                                left.set_right_eye_prob(1.);
+                                left.reborrow().init_face_orientation(3).set(1, yaw);
+                                left.reborrow().init_face_orientation_std(3);
+                                left.reborrow().init_face_position(2);
+                                left.init_face_position_std(2);
+                            }),
+                        ],
+                    )
+                    .unwrap();
+                let bytes = dm.prepare_at(&state, now).unwrap().unwrap().bytes;
+                let reader =
+                    capnp::serialize::read_message(&bytes[..], Default::default()).unwrap();
+                let root = reader.get_root::<event::Reader>().unwrap();
+                assert!(root.get_valid());
+                let event::DriverMonitoringState(data) = root.which().unwrap() else {
+                    panic!("unexpected topic")
+                };
+                let data = data.unwrap();
+                let vision = data.get_vision_policy_state().unwrap();
+                (
+                    data.get_camera_unavailable(),
+                    vision.get_face_detected(),
+                    vision.get_is_distracted(),
+                    data.get_alert_level().unwrap(),
+                )
+            };
+        for frame in 0..=40 {
+            let out = step(&mut dm, frame, 0., 1., 0., 0);
+            assert_eq!(out.0, frame < 40);
+        }
+        assert_eq!(
+            step(&mut dm, 41, 0., 1., 0., 0),
+            (false, true, false, AlertLevel::None)
+        );
+        for frame in 42..=171 {
+            step(&mut dm, frame, 1., 1., 0., 0);
+        }
+        assert_eq!(
+            step(&mut dm, 172, 1., 1., 0., 0),
+            (false, true, true, AlertLevel::One)
+        );
+        assert!(!step(&mut dm, 173, 0., 0., 0., 0).1);
+        // A new transport receipt must not renew the old model timestamp.
+        assert!(step(&mut dm, 174, 0., 1., 0., 500).0);
+        for frame in 175..=215 {
+            assert_eq!(step(&mut dm, frame, 0., 1., 0., 0).0, frame < 215);
+        }
+        assert!(step(&mut dm, 216, 0., 1., f32::NAN, 0).0);
+        assert!(dm
+            .monitoring
+            .monitor
+            .wheelpos_offsetter
+            .filtered_stat
+            .mean
+            .is_finite());
+        for frame in 217..=257 {
+            assert_eq!(step(&mut dm, frame, 0., 1., 0., 0).0, frame < 257);
+        }
+        // Disable and reactivate at a settings refresh boundary. A recently
+        // healthy camera still has to re-establish availability.
+        params.put_bool("DriverMonitoringEnabled", false).unwrap();
+        dm.frame = 280;
+        dm.refresh(&params).unwrap();
+        assert!(!dm.enabled);
+        params.put_bool("DriverMonitoringEnabled", true).unwrap();
+        dm.refresh(&params).unwrap();
+        assert!(dm.enabled);
+        assert!(step(&mut dm, 258, 0., 1., 0., 0).0);
+        dm = new_controller();
+        assert!(step(&mut dm, 259, 0., 1., 0., 500).0);
+        assert!(step(&mut dm, 260, 0., 1., 0., 0).0);
+    }
+}

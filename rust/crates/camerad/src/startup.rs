@@ -84,3 +84,30 @@ impl FrameSync {
         self.transition
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_cameras_require_fresh_alignment_after_restart() {
+        for epoch in [1_000_000_000, 6_000_000_000] {
+            let mut sync = FrameSync::new(3);
+            assert!(!sync.observe(0, 3, epoch, false));
+            assert!(!sync.observe(1, 2, epoch, false));
+            // The staggered camera is just outside the 200 us tolerance.
+            assert!(!sync.observe(2, 7, epoch + 25_200_001, true));
+            assert!(!sync.is_synced());
+            let next = epoch + 50_000_000;
+            assert!(!sync.observe(0, 4, next, false));
+            assert!(!sync.observe(1, 3, next, false));
+            assert!(!sync.observe(2, 8, next + 25_200_000, true));
+            assert!(sync.transition().synchronized);
+            assert!(!sync.transition().timed_out);
+            for (camera, id, delta) in [(0, 5, 0), (1, 4, 0), (2, 9, 25_000_000)] {
+                assert!(sync.observe(camera, id, next + 50_000_000 + delta, camera == 2));
+                assert_eq!(sync.frame_id(camera, id), 0);
+            }
+        }
+    }
+}

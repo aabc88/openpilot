@@ -440,6 +440,22 @@ pub fn publish(
     root: &std::path::Path,
     selections: &[Selection],
     backend: &str,
+    emit: impl FnMut(
+        &Selection,
+        &std::path::Path,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>>,
+) -> std::result::Result<String, Box<dyn std::error::Error>> {
+    publish_checked(root, selections, backend, require_space, emit)
+}
+
+fn publish_checked(
+    root: &std::path::Path,
+    selections: &[Selection],
+    backend: &str,
+    check_space: impl FnOnce(
+        &std::path::Path,
+        usize,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>>,
     mut emit: impl FnMut(
         &Selection,
         &std::path::Path,
@@ -471,7 +487,7 @@ pub fn publish(
             .parent()
             .ok_or("model catalog has no existing ancestor")?;
     }
-    require_space(existing, 256 * 1024 * 1024)?;
+    check_space(existing, 256 * 1024 * 1024)?;
     std::fs::create_dir_all(root)?;
     let stage = tempfile::Builder::new()
         .prefix(".build-")
@@ -559,19 +575,40 @@ mod publication_tests {
     #[test]
     fn duplicate_failed_emission_corruption_and_extra_files_preserve_pointer() {
         let temp = tempfile::tempdir().unwrap();
-        let digest = publish(temp.path(), &[selection()], "cpu", emit).unwrap();
+        // Our stub writes ten bytes, independent of the host's free disk space.
+        let enough = |_: &std::path::Path, _: usize| Ok(());
+        let digest = publish_checked(temp.path(), &[selection()], "cpu", enough, emit).unwrap();
         let pointer = std::fs::read(temp.path().join("current.json")).unwrap();
-        assert!(publish(temp.path(), &[selection(), selection()], "cpu", emit).is_err());
-        assert!(publish(temp.path(), &[selection()], "cpu", |_, _| Err(
-            "compile failed".into()
-        ))
+        let full = |_: &std::path::Path, growth: usize| {
+            assert_eq!(growth, 256 * 1024 * 1024);
+            Err("insufficient space".into())
+        };
+        assert!(
+            publish_checked(temp.path(), &[selection()], "cpu", full, |_, _| panic!(
+                "unexpected emission"
+            ))
+            .is_err()
+        );
+        assert!(publish_checked(
+            temp.path(),
+            &[selection(), selection()],
+            "cpu",
+            enough,
+            emit
+        )
         .is_err());
+        assert!(
+            publish_checked(temp.path(), &[selection()], "cpu", enough, |_, _| Err(
+                "compile failed".into()
+            ))
+            .is_err()
+        );
         let bundle = temp.path().join(&digest).join("driver-1344x760");
         std::fs::write(bundle.join("extra"), "unexpected").unwrap();
-        assert!(publish(temp.path(), &[selection()], "cpu", emit).is_err());
+        assert!(publish_checked(temp.path(), &[selection()], "cpu", enough, emit).is_err());
         std::fs::remove_file(bundle.join("extra")).unwrap();
         std::fs::write(bundle.join("graph.json"), "corrupted").unwrap();
-        assert!(publish(temp.path(), &[selection()], "cpu", emit).is_err());
+        assert!(publish_checked(temp.path(), &[selection()], "cpu", enough, emit).is_err());
         assert_eq!(
             std::fs::read(temp.path().join("current.json")).unwrap(),
             pointer

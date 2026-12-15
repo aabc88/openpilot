@@ -92,6 +92,11 @@ impl Recovery {
                 };
             }
             Role::Source if !self.held && elapsed >= 3. => {
+                // The probe is rate limited, but every observation can break
+                // the continuous Jetson presence required for a retry.
+                if !c.jetson || c.egpu {
+                    self.jetson_since = None;
+                }
                 if !self.settled {
                     if c.egpu {
                         self.settled = true;
@@ -101,11 +106,10 @@ impl Recovery {
                     }
                 } else if !self.retried && now >= self.next_probe {
                     self.next_probe = now + 2.;
-                    if !c.jetson {
-                        self.jetson_since = None;
+                    if !c.jetson || c.egpu {
                         return;
                     }
-                    if now - *self.jetson_since.get_or_insert(now) >= 3. && !c.egpu && c.parked {
+                    if now - *self.jetson_since.get_or_insert(now) >= 3. && c.parked {
                         self.retried = true;
                         self.held = apply(Action::Retry);
                     }
@@ -242,6 +246,34 @@ pub fn apply(name: &str, observed: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_requires_continuous_jetson_presence_between_probes() {
+        let mut recovery = Recovery::default();
+        let source = Cable {
+            role: Role::Source,
+            parked: true,
+            jetson: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        // The initial hold failed. Observe a disconnect between two 2 s probes.
+        for t in [0., 3., 4., 6., 7., 8., 10., 12., 14.] {
+            recovery.step(
+                t,
+                Cable {
+                    jetson: t != 7.,
+                    ..source
+                },
+                |a| {
+                    actions.push((t, a));
+                    a == Action::Retry
+                },
+            );
+        }
+        assert_eq!(actions, [(3., Action::Hold), (12., Action::Retry)]);
+        assert!(recovery.held());
+    }
 
     #[test]
     fn no_write_without_positive_park_and_no_reset_of_a_live_link() {

@@ -246,6 +246,19 @@ impl ModelSpec {
                 return Err(Error::Contract("action output"));
             }
         }
+        // The driving parser reads these optional heads into fixed arrays.
+        // Refuse incompatible layouts during negotiation, before any frames.
+        for (name, width) in [
+            ("noo_aux", openpilot_modeld::prediction::NOO_AUX_LEN),
+            ("desired_curvature", 2),
+        ] {
+            if self.output_slices.contains_key(name) {
+                let [start, end] = self.range(name)?;
+                if end - start != width {
+                    return Err(Error::Contract("optional driving output width"));
+                }
+            }
+        }
         let legacy: Self = serde_json::from_str(LEGACY_JSON)?;
         if self.sha256 == legacy.sha256 {
             let mut canonical = self.clone();
@@ -266,6 +279,20 @@ impl ModelSpec {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn reject_bad_optional_heads_before_the_first_inference() {
+        use crate::jetson_pick::{navigation_pick, T6W5_SHA};
+        let spec = navigation_pick(T6W5_SHA).unwrap().unwrap().spec;
+        for (name, width) in [("noo_aux", 16), ("desired_curvature", 1)] {
+            let mut malformed = spec.clone();
+            malformed.output_slices.remove("noo_aux");
+            malformed
+                .output_slices
+                .insert(name.into(), vec![Some(18_580), Some(18_580 + width)]);
+            assert!(malformed.validate().is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn carrot_n16_is_a_valid_navigation_graph_with_59_packed_floats() {

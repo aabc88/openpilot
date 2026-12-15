@@ -2,16 +2,16 @@ use crate::{
     sensor::{Kind, Sensor, Value},
     Bus, Clock, Error,
 };
-struct TestClock(f64);
+struct TestClock(f64, i128);
 impl Clock for TestClock {
     fn monotonic(&mut self) -> f64 {
         self.0
     }
     fn monotonic_ns(&mut self) -> i128 {
-        1_000_000_000
+        (self.0 * 1e9) as i128
     }
     fn realtime_ns(&mut self) -> i128 {
-        2_000_000_000
+        self.monotonic_ns() + self.1
     }
     fn sleep(&mut self, _: f64) {}
 }
@@ -21,7 +21,7 @@ impl Bus for TestBus {
         Ok(match reg {
             0x0f => vec![0x6a],
             0x1e => vec![3],
-            0x28 => vec![0, 128, 0, 0, 0, 64],
+            0x28 | 0x22 => vec![0, 128, 0, 0, 0, 64],
             _ => vec![0],
         })
     }
@@ -32,7 +32,7 @@ impl Bus for TestBus {
 #[test]
 fn signed_samples_and_settling_when_native_boundaries_are_absent() {
     let mut sensor = Sensor::new(Kind::Accelerometer, TestBus);
-    let mut clock = TestClock(1.);
+    let mut clock = TestClock(1., 1_000_000_000);
     sensor.init(&mut clock, None).expect("chip ID");
     let event = sensor.get_event(&mut clock, Some(55)).expect("event");
     let Value::Acceleration(values) = event.value else {
@@ -60,4 +60,55 @@ fn signed_samples_and_settling_when_native_boundaries_are_absent() {
         panic!("accelerometer required")
     };
     assert_eq!(sensor.expect("sensor").get_timestamp(), 55);
+}
+
+#[test]
+fn imu_timeout_and_clock_jump_never_replay_the_previous_interrupt() {
+    use crate::loops::{Interrupt, Poll, Sink};
+    use crate::sensor::Event;
+    #[derive(Default)]
+    struct Capture(Vec<(Kind, i64, u64)>);
+    impl Sink for Capture {
+        fn send(&mut self, kind: Kind, event: &Event, sent: u64) -> Result<(), Error> {
+            self.0.push((kind, event.timestamp, sent));
+            Ok(())
+        }
+        fn log(&mut self, _: &str, _: &str, _: Option<&Error>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let data = |stamp: u64| {
+        let mut event = vec![0; 16];
+        event[..8].copy_from_slice(&stamp.to_ne_bytes());
+        Poll::Data(event)
+    };
+    let mut clock = TestClock(1., 1_000_000_000);
+    let mut irq = Interrupt::new(&mut clock);
+    let mut accel = Sensor::new(Kind::Accelerometer, TestBus);
+    let mut gyro = Sensor::new(Kind::Gyroscope, TestBus);
+    let mut sensors = [&mut accel, &mut gyro];
+    for sensor in &mut sensors {
+        sensor.init(&mut clock, None).unwrap();
+    }
+    let mut capture = Capture::default();
+    for (now, offset, poll) in [
+        (1.25, 1, data(2_249_000_000)),
+        (2., 1, data(2_999_000_000)),
+        (2.25, 1, Poll::Timeout),
+        (2.5, 2, data(4_499_000_000)),
+        (3., 2, data(4_999_000_000)),
+    ] {
+        clock = TestClock(now, offset * 1_000_000_000);
+        irq.step(poll, &mut sensors, &mut clock, &mut capture)
+            .unwrap();
+    }
+    assert_eq!(
+        capture.0,
+        [
+            (Kind::Accelerometer, 1_999_000_000, 2_000_000_000),
+            (Kind::Gyroscope, 1_999_000_000, 2_000_000_000),
+            (Kind::Accelerometer, 2_999_000_000, 3_000_000_000),
+            (Kind::Gyroscope, 2_999_000_000, 3_000_000_000),
+        ]
+    );
 }

@@ -110,6 +110,7 @@ pub fn camera_usable(state: &State, rhd: bool, demo: bool, now: f64) -> Result<b
         d.get_left_driver_data()?
     })?;
     if ![
+        f64::from(d.get_wheel_on_right_prob()),
         value.face_prob,
         value.left_eye_prob,
         value.right_eye_prob,

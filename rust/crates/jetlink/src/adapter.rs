@@ -159,6 +159,29 @@ mod n16_tests {
     use super::*;
 
     #[test]
+    fn t6w5_keeps_auxiliary_outputs_in_frame_order_and_resets_after_loss() {
+        use crate::jetson_pick::{navigation_pick, T6W5_SHA};
+        use openpilot_modeld::prediction::NOO_AUX_LEN;
+        let spec = navigation_pick(T6W5_SHA).unwrap().unwrap().spec;
+        let mut adapter = Adapter::for_spec(&spec).unwrap();
+        let [start, end] = spec.range("noo_aux").unwrap();
+        let mut output = vec![0.; spec.output_count().unwrap()];
+        let deadline = Deadline(crate::now_ns() + 1_000_000_000);
+        for frame in 0..3 {
+            let aux = std::array::from_fn::<_, NOO_AUX_LEN, _>(|i| (frame * 100 + i) as f32);
+            output[start..end].copy_from_slice(&aux);
+            assert_eq!(adapter.reset_next(), frame != 1);
+            assert_eq!(adapter.parse(&output, deadline).unwrap().noo_aux, Some(aux));
+            if frame == 1 {
+                assert!(adapter.parse(&output[..start], deadline).is_err());
+                output[end - 1] = f32::NAN;
+                assert!(adapter.parse(&output, deadline).is_err());
+                adapter.reset();
+            }
+        }
+    }
+
+    #[test]
     fn rejected_frames_leave_the_next_desire_pulse_intact() {
         let mut adapter = Adapter::new().unwrap();
         let warped = vec![0; contract::WARPED_BYTES];
