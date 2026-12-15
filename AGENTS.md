@@ -1,3 +1,12 @@
+# Rust 공동작업
+
+현재 작업 브랜치가 `ssikssik-rust-sub` 또는 `ssikssik/ssikssik-rust-sub`이면 먼저 [만도님 작업 목록](rust/MANDO.md)을 읽는다. 한국어로 진행 상황과 검증 결과를 보고한다.
+
+- 만도님은 웹·UI·HUD·씩씩비전, 영상 공유, 블루투스 리모컨 입력, 소리, OBD 진단, 로그·업로드·네트워크를 담당한다.
+- 통합 담당자는 주행 제어, ATC·내비 판단, CAN·Panda, 모델 추론·젯슨 통신, 매니저·빌드·업데이트를 맡는다. 공용 메시지·Cargo 의존성이나 담당 경계를 바꿔야 하면 먼저 협의한다.
+- 기능별 테스트와 `git diff --check`를 확인한다. 변경한 파일만 지정해 스테이징한다. 강제 푸시, 일괄 스테이징, 다른 사람의 변경 삭제를 금지한다.
+- 만도님 작업은 원격 `ssikssik-rust-sub`에만 푸시한다. PR 대상은 `ssikssik-rust`이다. 차량 접속·설치·CAN 송신 없이 오프라인으로 검증하고 실차 미검증 범위를 기록한다.
+
 # Repository memory
 
 - 2026-12-13: Owner wants route slowing 1–2 s earlier, ATC lane change and
