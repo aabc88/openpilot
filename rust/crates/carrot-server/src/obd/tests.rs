@@ -316,3 +316,36 @@ fn diagnostic_identification_mode_01_and_individual_battery_blocks() {
     );
     assert_eq!(read("220111", &[0; 8]), Value::Null);
 }
+
+#[tokio::test]
+async fn live_understands_prefixed_watch_and_spaced_bytes_only_on_the_read_path() {
+    let (tmp, s) = fixture();
+    let bytes = "00 00 00 00 00 80 78";
+    queue::write(
+        &tmp.path().join("live.json"),
+        &json!({"time":queue::wall().as_secs_f64(),"state":"polling",
+            "dids":{"7B3:0100":[bytes,0.1], "7B3:0101":["A 0",0.2]}}),
+        false,
+    )
+    .unwrap();
+    for watch in ["0x7b3", "0X7B3", "7B3"] {
+        let (code, data) = call(&s, get(&format!("/api/obd/live?watch={watch}"))).await;
+        assert_eq!(code, Status::OK);
+        assert_eq!(
+            data["ecuData"][0],
+            json!({"did":"0100","hex":bytes,"age":0.1,"decoded":{"indoorTemp":24.0,"outdoorTemp":20.0}})
+        );
+        assert_eq!(data["ecuData"][1]["decoded"], Value::Null);
+        assert!(data["live"].get("dids").is_none());
+    }
+    for watch in ["0x999", "0x+7B3", "0x", "7b3%00"] {
+        let (_, data) = call(&s, get(&format!("/api/obd/live?watch={watch}"))).await;
+        assert!(data.get("ecuData").is_none());
+        assert!(!tmp.path().join("watch.json").exists());
+    }
+    assert_eq!(parse_ecu("0x7B3"), None);
+    assert_eq!(live_bytes("aA\tBB \n0f"), Some(vec![0xaa, 0xbb, 0x0f]));
+    for input in ["A 0", "", " ", "zz"] {
+        assert_eq!(live_bytes(input), None);
+    }
+}

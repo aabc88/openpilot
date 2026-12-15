@@ -48,6 +48,31 @@ fn parse_ecu(s: &str) -> Option<u16> {
     ECUS.iter().any(|entry| entry.0 == ecu).then_some(ecu)
 }
 
+// Match the Python live viewer's hexadecimal query syntax without
+// changing the validation of diagnostic requests or clear operations.
+fn watch_ecu(query: &str) -> Option<u16> {
+    let value = query.trim();
+    let digits = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    parse_ecu(digits)
+}
+
+// Like bytes.fromhex(), accept ASCII whitespace between complete bytes only.
+fn live_bytes(value: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    for group in value.split(|c: char| c.is_ascii_whitespace() || c == '\x0b') {
+        if !group.is_empty() {
+            bytes.extend(hex::decode(group).ok()?);
+        }
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 fn same_origin(headers: &hyper::HeaderMap) -> bool {
     if headers
         .get_all("sec-fetch-site")
@@ -145,8 +170,7 @@ impl Service {
                     let item = &dids[format!("{ecu:03X}:{did:04X}")];
                     let decoded = item[0]
                         .as_str()
-                        .filter(|s| !s.is_empty())
-                        .and_then(|s| hex::decode(s).ok())
+                        .and_then(live_bytes)
                         .map(|b| decode::payload(ecu, &format!("22{did:04X}"), &b));
                     rows.push(json!({"did":format!("{did:04X}"),"hex":item[0],"age":item[1],"decoded":decoded}));
                 }
@@ -171,7 +195,7 @@ impl Service {
             let watch =
                 url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
                     .find(|(key, _)| key == "watch")
-                    .and_then(|(_, value)| parse_ecu(&value));
+                    .and_then(|(_, value)| watch_ecu(&value));
             return self.live(watch, request.method() == Method::HEAD);
         }
         if request.method() != Method::POST
