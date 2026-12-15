@@ -54,6 +54,7 @@ def audit():
   scripts = (FORK / "web/src/features/tools").glob("*.js")
   fields = {field for script in scripts for field in re.findall(r"\.(orin_\w+)", script.read_text())}
   shared = (CRATES / "ssikssik/src/lib.rs").read_text().split("#[cfg(test)]", 1)[0]
+  shared += (SERVER / "egpu_library.rs").read_text().split("#[cfg(test)]", 1)[0]
   supplied = set(re.findall(r'value\["(orin_\w+)"\]\s*=', shared))
   result["model_fields"] = sorted(fields & supplied)
   result["model_fields_to_check"] = sorted(fields - supplied)
