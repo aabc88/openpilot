@@ -7,10 +7,26 @@ from pathlib import Path
 
 import pytest
 
+from openpilot.common.cluster_hud_params import migrate_cluster_hud_fps
+
+
+@pytest.mark.parametrize("old", [None, 5, 15, 23, 30])
+def test_surround_migration_changes_only_old_default_and_runs_once(old):
+  fps = "ClusterHudSurroundFps"
+  values = {} if old is None else {fps: old}
+  params = types.SimpleNamespace(get_int=lambda k: values.get(k, 0), get_bool=lambda k: values.get(k, False),
+                                put_int=values.__setitem__, put_bool=values.__setitem__)
+  migrate_cluster_hud_fps(params)
+  assert values.get(fps) == (30 if old == 15 else old)
+  assert values["ClusterHudSurroundFpsMigrated"] is True
+  values[fps] = 15
+  migrate_cluster_hud_fps(params)
+  assert values[fps] == 15
+
 
 def load_policy(monkeypatch, active=False, device=True):
   params = types.ModuleType('openpilot.common.params')
-  state = {'active': active, 'ClusterHudScreenMode': 0, 'ClusterHudCameraViewMode': 0, 'ClusterHudSurroundFps': 15}
+  state = {'active': active, 'ClusterHudScreenMode': 0, 'ClusterHudCameraViewMode': 0, 'ClusterHudSurroundFps': 30}
   params.Params = lambda: types.SimpleNamespace(get_bool=lambda key: state['active'], get_int=state.__getitem__)
   monkeypatch.setitem(sys.modules, 'openpilot.common.params', params)
   path = Path(__file__).resolve().parents[1] / 'cluster/main.py'
@@ -75,9 +91,9 @@ def test_surround_rate_switches_with_layout_and_camera(monkeypatch, codec, activ
   args = argparse.Namespace(fps=10, fps_from_cli=True, output='usb', input='live', usb_codec=codec,
                             screen_mode=None, camera_view_mode=None, usb_h264_fps=10, usb_display_fps=10)
   fps, _, reader, panel, auto = scope['resolve_usb_output_rate'](args)
-  assert (fps, panel, auto) == (15, 15, True)
-  assert scope['resolved_h264_encoder_fps'](fps, 10) == 15
-  for selected, expected in ((5, 5), (20, 20), (30, 30), (50, 30), (2, 5), (0, 15)):
+  assert (fps, panel, auto) == (30, 30, True)
+  assert scope['resolved_h264_encoder_fps'](fps, 10) == 30
+  for selected, expected in ((5, 5), (20, 20), (30, 30), (50, 30), (2, 5), (0, 30), (15, 15)):
     state['ClusterHudSurroundFps'] = selected
     assert reader.read() == expected
   state['ClusterHudSurroundFps'] = 27

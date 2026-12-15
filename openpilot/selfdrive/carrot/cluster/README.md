@@ -303,7 +303,8 @@ hardware path.
 `--usb-h264-align 16` deliberately tests macroblock-aligned output such as
 1920x464. When `--fps` is omitted, non-live H264 USB runs use
 `--usb-h264-fps 30` as the render cap. Device live USB output fixes rendering,
-encoding and the TURZX controller to `ClusterHudSurroundFps` (5–30, default 15) in 3D Surround (8). Other layouts use 10 FPS, or 5 FPS with an active eGPU.
+encoding and the TURZX controller to `ClusterHudSurroundFps` (5–30, default 30) in 3D Surround (8). Other layouts use 10 FPS, or 5 FPS with an active eGPU.
+Manager moves an existing 15 FPS setting to 30 once. Subsequent selections, including 15, persist across restarts.
 Diagnostic non-live runs still accept explicit FPS overrides. H264 chunks are no-ACK by
 default like JPEG frame uploads; use
 `--usb-h264-wait-ack` for strict response diagnostics, or
@@ -318,6 +319,25 @@ the SPS summary should show `display=462x1920` rather than only the coded
 If the hardware SPS summary shows `vui=0`, `timing=0`, or `timing=?`, the
 default patch rebuilds SPS VUI timing and bitstream restriction info to match
 the selected H264 FPS and the libx264-style no-reorder DPB metadata.
+
+On ARM64 Linux, Surround sends nearby sedan geometry to a Rust batch renderer.
+The mesh and colors come from the same Python model. The helper transforms the
+vertices and emits ordered quads using the active raylib context. If the module
+or its versioned symbol is unavailable, the Python renderer draws the sedan.
+The device uses the bundled library and needs no Rust installation.
+
+To rebuild from the cluster directory with Rust 1.100.1 and rustup
+on a Linux development host, use the following commands.
+
+```sh
+cd native
+rustup target add aarch64-unknown-linux-gnu
+host=$(rustc -vV | sed -n 's/^host: //p')
+linker="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+rustc --target aarch64-unknown-linux-gnu --edition=2021 --crate-type=cdylib \
+  -C panic=abort -C opt-level=3 -C linker-flavor=ld.lld -C linker="$linker" \
+  -C strip=symbols sedan.rs -o libcluster_sedan_aarch64.so
+```
 
 For route replay against a saved device route, run:
 

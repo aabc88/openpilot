@@ -45,4 +45,4 @@ def test_surround_rate_reaches_manager_render_and_panel_args():
   params = SimpleNamespace(get_bool=lambda key: True, get_int=lambda key: 8 if key == "ClusterHudScreenMode" else 0)
   fps = cluster_autorun._live_usb_fps(params)
   args = cluster_autorun._cluster_args(1, 0, cluster_autorun.ENCODER_HARDWARE, usb_fps=fps)
-  assert args[args.index("--fps") + 1] == args[args.index("--usb-display-fps") + 1] == "15"
+  assert args[args.index("--fps") + 1] == args[args.index("--usb-display-fps") + 1] == "30"

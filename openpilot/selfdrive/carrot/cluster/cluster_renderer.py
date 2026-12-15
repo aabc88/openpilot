@@ -27,6 +27,7 @@ from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 
 from cluster_gles_dmabuf import DirectNv12DmabufError, create_tici_nv12_dmabuf_pool
 from cluster_gles_readback import DirectNv12ReadbackError, create_tici_direct_readback
+from cluster_sedan import draw_sedan_batch
 from cluster_display import (
     CLUSTER_LANGUAGE_KO,
     KOREAN_HUD_LABELS,
@@ -5487,27 +5488,30 @@ class ClusterUiRenderer:
         )
 
     def _draw_vehicle_sedan(self, vehicle: VehicleBox, *, surround: bool = False) -> None:
-        vertices, faces, edges = _sedan_mesh(
+        shape = (
             vehicle.width_m, vehicle.length_m, vehicle.height_m, vehicle.body_color, vehicle.side_color,
             vehicle.rear_color, vehicle.primary, vehicle.cut_in,
         )
-        # Update every pose from the current frame, transforming each shared vertex just once.
         cx, cy = vehicle.center.x, vehicle.center.y
         rx, ry, fx, fy = vehicle.right_x, vehicle.right_y, vehicle.forward_x, vehicle.forward_y
-        points = [(cx + rx * p.x + fx * p.y, cy + ry * p.x + fy * p.y, p.z) for p in vertices]
         self._draw_vehicle_shadow(vehicle, soft=surround)
-        # The arguments are already scalars. Avoid PyRay's generic argument conversion per vertex.
-        vertex, set_color = batch_vertex_functions(rl)
-        rl.rl_begin(rl.RL_QUADS)
-        try:
-            for a, b, c, d, color in faces:
-                set_color(*color)
-                vertex(*points[a])
-                vertex(*points[b])
-                vertex(*points[c])
-                vertex(*points[d])
-        finally:
-            rl.rl_end()
+        batch = draw_sedan_batch(rl, _sedan_mesh, shape, (cx, cy, rx, ry, fx, fy)) if surround else None
+        if batch is not None:
+            points, edges = batch
+        else:
+            vertices, faces, edges = _sedan_mesh(*shape)
+            points = [(cx + rx * p.x + fx * p.y, cy + ry * p.x + fy * p.y, p.z) for p in vertices]
+            vertex, set_color = batch_vertex_functions(rl)
+            rl.rl_begin(rl.RL_QUADS)
+            try:
+                for a, b, c, d, color in faces:
+                    set_color(*color)
+                    vertex(*points[a])
+                    vertex(*points[b])
+                    vertex(*points[c])
+                    vertex(*points[d])
+            finally:
+                rl.rl_end()
         if edges:
             outline = rl_color(vehicle.outline_color)
             for start, end in edges:

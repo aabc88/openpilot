@@ -6,7 +6,7 @@
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### 동작
 +
-+콤마 USB에서 8번 서라운드의 기본값은 15 FPS입니다. 화면·카메라의 8번 서라운드 FPS에서 5~30 FPS를 선택할 수 있습니다. 3D 뷰에서는 주변 차량과 도로를 전체 폭으로 그리고 속도와 주행 보조 상태를 가장자리에 표시합니다. 로드카메라 뷰는 기본 화면을 사용하고, onroad P/R에서는 주차·후진 화면을 먼저 표시합니다.
++콤마 USB에서 8번 서라운드의 기본값은 30 FPS입니다. 화면·카메라의 8번 서라운드 FPS에서 5~30 FPS를 선택할 수 있습니다. 3D 뷰에서는 주변 차량과 도로를 전체 폭으로 그리고 속도와 주행 보조 상태를 가장자리에 표시합니다. 로드카메라 뷰는 기본 화면을 사용하고, onroad P/R에서는 주차·후진 화면을 먼저 표시합니다.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->
@@ -24,7 +24,7 @@
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### Behavior
 +
-+On the device USB output, 3D Surround (8) defaults to 15 FPS. Use Surround (8) frame rate under Screen & Camera to select 5–30 FPS. In 3D views, the road and adjacent vehicles fill the screen, with speed and driving assist status at the edges. Road-camera view uses the default layout. Onroad P/R prioritizes parking and reverse screens.
++On the device USB output, 3D Surround (8) defaults to 30 FPS. Use Surround (8) frame rate under Screen & Camera to select 5–30 FPS. In 3D views, the road and adjacent vehicles fill the screen, with speed and driving assist status at the edges. Road-camera view uses the default layout. Onroad P/R prioritizes parking and reverse screens.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->
@@ -39,11 +39,11 @@
 @@ -29,3 +29,14 @@
  <!-- CARROT:MANUAL:BEGIN ClusterHudSurroundFps -->
 -<!-- CARROT:REVIEW reviewed-for="" -->
-+<!-- CARROT:REVIEW reviewed-for="9df51cda4841e6d2c75386d4b01421409a7e1c424ef2b0de718df35c7d4c9782" reviewed-at="2026-12-12T21:10:58+09:00" -->
++<!-- CARROT:REVIEW reviewed-for="2dd8110e2755f7532d697ebdf1cf2b5e60b8410782f1f858b50e9e2399d9e444" reviewed-at="2026-12-15T19:10:00+09:00" -->
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### 동작
 +
-+값을 올리면 USB 화면이 초당 더 자주 갱신되며 실제 프레임 수는 기기 부하에 따라 달라집니다.
++값을 올리면 USB 화면이 초당 더 자주 갱신되며 실제 프레임 수는 기기 부하에 따라 달라집니다. 업데이트 후 처음 시작할 때 저장된 15 FPS만 30 FPS로 바뀝니다. 그 뒤에는 15 FPS를 다시 선택해도 설정이 유지됩니다.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->
@@ -57,11 +57,11 @@
 @@ -29,3 +29,14 @@
  <!-- CARROT:MANUAL:BEGIN ClusterHudSurroundFps -->
 -<!-- CARROT:REVIEW reviewed-for="" -->
-+<!-- CARROT:REVIEW reviewed-for="9df51cda4841e6d2c75386d4b01421409a7e1c424ef2b0de718df35c7d4c9782" reviewed-at="2026-12-12T21:10:58+09:00" -->
++<!-- CARROT:REVIEW reviewed-for="2dd8110e2755f7532d697ebdf1cf2b5e60b8410782f1f858b50e9e2399d9e444" reviewed-at="2026-12-15T19:10:00+09:00" -->
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### Behavior
 +
-+A higher target refreshes the USB display more frequently. The achieved frame rate depends on device load.
++A higher target refreshes the USB display more frequently. The achieved frame rate depends on device load. The first startup after this update changes a saved 15 FPS to 30 FPS once. You can select 15 FPS again and it will persist.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->
