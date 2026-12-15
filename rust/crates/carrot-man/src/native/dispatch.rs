@@ -115,25 +115,6 @@ pub fn frame(
     Ok(())
 }
 
-pub fn binary_route(
-    owner: &mut Owner,
-    points: Vec<(f64, f64)>,
-    complete: bool,
-) -> Result<Option<Vec<openpilot_navd::geometry::Coordinate>>, Error> {
-    owner.route.points = points;
-    if !complete {
-        return Ok(None);
-    }
-    let coordinates: Vec<_> = owner
-        .route
-        .points
-        .iter()
-        .map(|p| openpilot_navd::geometry::Coordinate::new(p.1, p.0))
-        .collect();
-    owner.route.start_index = 0;
-    owner.route.active = !coordinates.is_empty();
-    Ok(Some(owner.route.send_routes(&coordinates, false)?))
-}
 pub fn route_destination(owner: &mut Owner, params: &Params) -> Result<(), Error> {
     if let Some(destination) = owner.route.points.last() {
         use openpilot_web_upload::{Fields, Value};

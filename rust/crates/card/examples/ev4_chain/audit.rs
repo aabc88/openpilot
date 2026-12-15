@@ -22,8 +22,55 @@ struct Message {
     length_diff: usize,
     data_diff: usize,
     signals: BTreeMap<String, usize>,
+    // Exactly one group per payload difference, including checksum changes.
+    // Individual DBC signal counts above can overlap within the same frame.
+    signal_sets: BTreeMap<String, Timing>,
+    paired_timing: Timing,
     byte_offsets: BTreeMap<usize, usize>,
     first_tick: Option<usize>,
+}
+
+/// Publications observed between CAN reception and carOutput. This is a
+/// window, not a claim that card received any particular publication.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Window {
+    pub received: u64,
+    pub output: u64,
+    pub latest: [u64; 3],
+    pub legacy: bool,
+    pub applied: bool,
+    pub reused: bool,
+}
+
+#[derive(Default, Serialize)]
+struct Timing {
+    frames: usize,
+    missing_window: usize,
+    control: usize,
+    model: usize,
+    radar: usize,
+    legacy: usize,
+    missing_apply: usize,
+    reused: usize,
+}
+
+impl Timing {
+    fn record(&mut self, window: Window) {
+        self.frames += 1;
+        self.legacy += usize::from(window.legacy);
+        self.missing_apply += usize::from(!window.applied);
+        self.reused += usize::from(window.reused);
+        if window.received == 0 || window.received > window.output {
+            self.missing_window += 1;
+            return;
+        }
+        let [control, model, radar] = window
+            .latest
+            .map(|stamp| usize::from(window.received < stamp && stamp <= window.output));
+        self.control += control;
+        self.model += model;
+        self.radar += radar;
+    }
 }
 
 impl CanAudit {
@@ -33,7 +80,18 @@ impl CanAudit {
             .or_default()
     }
 
-    pub fn compare(&mut self, expected: &[Frame], actual: &[Frame], dbc: &Dbc) -> Result<()> {
+    #[cfg(test)]
+    fn compare(&mut self, expected: &[Frame], actual: &[Frame], dbc: &Dbc) -> Result<()> {
+        self.compare_window(expected, actual, dbc, Window::default())
+    }
+
+    pub fn compare_window(
+        &mut self,
+        expected: &[Frame],
+        actual: &[Frame],
+        dbc: &Dbc,
+        window: Window,
+    ) -> Result<()> {
         self.ticks += 1;
         let tick = self.ticks;
         let mut used = vec![false; actual.len()];
@@ -58,6 +116,7 @@ impl CanAudit {
             reordered |= highest.is_some_and(|n| n > index);
             highest = highest.max(Some(index));
             counts.paired += 1;
+            counts.paired_timing.record(window);
             if frame.data != generated.data {
                 different = true;
                 counts.first_tick.get_or_insert(tick);
@@ -72,6 +131,7 @@ impl CanAudit {
                     }
                 }
                 counts.data_diff += usize::from(mismatch);
+                let mut changed = Vec::new();
                 // The byte audit above still covers unknown/reserved fields
                 // and frames without a matching DBC layout.
                 if let Some(message) = dbc
@@ -82,8 +142,18 @@ impl CanAudit {
                     for signal in &message.signals {
                         if signal.raw(&frame.data)? != signal.raw(&generated.data)? {
                             *counts.signals.entry(signal.name.clone()).or_default() += 1;
+                            changed.push(signal.name.as_str());
                         }
                     }
+                }
+                if mismatch {
+                    changed.sort_unstable();
+                    let key = if changed.is_empty() {
+                        "<unmapped>".to_owned()
+                    } else {
+                        changed.join("+")
+                    };
+                    counts.signal_sets.entry(key).or_default().record(window);
                 }
             }
         }
@@ -224,6 +294,52 @@ mod tests {
             wire.message(&a).signals,
             BTreeMap::from([("COUNTER".to_string(), 1)])
         );
+    }
+
+    #[test]
+    fn count_each_frame_once_even_with_checksum_and_multiple_signal_changes() {
+        let dbc = Dbc::parse(
+            "fixture",
+            r#"BO_ 1 Sample: 3 XXX
+ SG_ CHECKSUM : 0|8@1+ (1,0) [0|255] "" XXX
+ SG_ VALUE : 8|8@1+ (1,0) [0|255] "" XXX"#,
+        )
+        .unwrap();
+        let a = Frame {
+            bus: 0,
+            address: 1,
+            data: vec![0, 0, 0],
+        };
+        let mut wire = CanAudit::default();
+        for (received, data) in [
+            (10, vec![1, 2, 0]),
+            (0, vec![1, 2, 0]),
+            (10, vec![0, 0, 1]),
+            (10, vec![0, 0, 0]),
+        ] {
+            let window = Window {
+                received,
+                output: 20,
+                latest: [10, 20, 21],
+                legacy: true,
+                ..Default::default()
+            };
+            wire.compare_window(
+                std::slice::from_ref(&a),
+                &[Frame { data, ..a.clone() }],
+                &dbc,
+                window,
+            )
+            .unwrap();
+        }
+        let m = wire.message(&a);
+        assert_eq!((m.paired, m.data_diff), (4, 3));
+        assert_eq!(m.paired_timing.model, 3);
+        assert_eq!(m.signal_sets["<unmapped>"].frames, 1);
+        let pair = &m.signal_sets["CHECKSUM+VALUE"];
+        assert_eq!((pair.frames, pair.missing_window), (2, 1));
+        assert_eq!((pair.control, pair.model, pair.radar), (0, 1, 0));
+        assert_eq!((pair.legacy, pair.missing_apply), (2, 2));
     }
 
     #[test]

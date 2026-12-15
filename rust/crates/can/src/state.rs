@@ -133,7 +133,9 @@ impl MessageState {
         }
         let Some(last) = self.timestamps.back() else {
             return self.first_seen != 0
-                && i128::from(nanos) - i128::from(self.first_seen) < 2_000_000_000;
+                && nanos
+                    .checked_sub(self.first_seen)
+                    .is_some_and(|age| age < 2_000_000_000);
         };
         let age = i128::from(nanos) - i128::from(*last);
         age.to_f64()
@@ -148,5 +150,29 @@ impl MessageState {
             });
             self.last_warning = nanos;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_grace_only_covers_two_seconds_from_registration() {
+        let msg = Message {
+            name: "Test".into(),
+            address: 245,
+            size: 8,
+            signals: vec![],
+        };
+        let registered = 5_000_000_000;
+        let state = MessageState::new(&msg, Some(10.), registered);
+        assert!(!state.valid(0));
+        assert!(!state.valid(registered - 1));
+        assert!(state.valid(registered));
+        assert!(state.valid(registered + 1_999_999_999));
+        assert!(!state.valid(registered + 2_000_000_000));
+        assert!(!MessageState::new(&msg, Some(10.), 0).valid(1));
+        assert!(MessageState::new(&msg, Some(f64::NAN), registered).valid(0));
     }
 }

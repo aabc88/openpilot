@@ -93,6 +93,9 @@ fn read_route(stream: &mut TcpStream, handle: &Handle) -> Result<(), Error> {
     }
     let length = usize::try_from(u32::from_be_bytes(header))
         .map_err(|_| Error::Contract("route frame length"))?;
+    if length > crate::route::MAX_ROUTE_POINTS * 8 || length % 8 != 0 {
+        return Ok(());
+    }
     let mut bytes = Vec::new();
     let read = stream
         .take(u64::try_from(length).map_err(|_| Error::Contract("route frame length"))?)

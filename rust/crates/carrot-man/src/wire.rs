@@ -21,14 +21,14 @@ fn count(value: usize) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| Error::Contract("cereal list size"))
 }
 
-pub fn route(coordinates: &[Coordinate], timestamp: u64) -> Result<Vec<u8>, Error> {
+pub fn route(coordinates: &[Coordinate], timestamp: u64, route_id: u64) -> Result<Vec<u8>, Error> {
     let mut output = capnp::message::Builder::new_default();
     let mut event = output.init_root::<event::Builder>();
     event.set_log_mono_time(timestamp);
     event.set_valid(true);
-    let mut list = event
-        .init_nav_route()
-        .init_coordinates(count(coordinates.len())?);
+    let mut route = event.init_nav_route();
+    route.set_carrot_route_id(route_id);
+    let mut list = route.init_coordinates(count(coordinates.len())?);
     for (i, coordinate) in coordinates.iter().enumerate() {
         let mut point = list.reborrow().get(count(i)?);
         point.set_latitude(float(coordinate.latitude)?);
@@ -256,6 +256,24 @@ pub fn instruction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serialized_route_and_clear_carry_the_selected_id() -> Result<(), Error> {
+        for points in [vec![Coordinate::new(37., 127.)], vec![]] {
+            let bytes = route(&points, 400, 123)?;
+            let message =
+                capnp::serialize::read_message(&mut bytes.as_slice(), Default::default())?;
+            let event = message.get_root::<event::Reader<'_>>()?;
+            assert_eq!(event.get_log_mono_time(), 400);
+            let event::Which::NavRoute(selected) = event.which()? else {
+                panic!("expected navRoute")
+            };
+            let selected = selected?;
+            assert_eq!(selected.get_carrot_route_id(), 123);
+            assert_eq!(selected.get_coordinates()?.len() as usize, points.len());
+        }
+        Ok(())
+    }
 
     fn serv() -> CarrotServ {
         let settings = serde_json::from_value(serde_json::json!({"bump_speed":0.,"bump_time":0.,"bump_end_distance":0.,"control_end":0.,"rear_hold_distance":0.,"control_mode":0,"vehicle_can_control":0,"school_control":false,"camera_control_mode":0,"safety_factor":0.,"deceleration":0.,"countdown_mode":0,"turn_speed_mode":0,"map_turn_factor":0.,"auto_turn_speed":0.,"auto_turn_map_change":0,"auto_turn_control":0,"auto_turn_end":0.,"curve_lower_limit":0.,"is_metric":true,"road_limit_offset":0.,"curve_factor":0.,"language":"en"})).unwrap();

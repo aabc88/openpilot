@@ -16,6 +16,8 @@ pub struct RouteState {
     pub session_id: String,
     pub sequence: i64,
     pub owned: bool,
+    #[serde(skip)]
+    pub(crate) sources: RouteSources,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +56,27 @@ pub struct RouteOutput {
     pub speed: f64,
 }
 
+pub(crate) const MAX_ROUTE_POINTS: usize = 4096;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RouteSources {
+    // Both input caches use (latitude, longitude). RouteState.points, used
+    // for geometry, uses (longitude, latitude).
+    mapbox: Vec<Point>,
+    legacy: Option<Vec<Point>>,
+    external: bool,
+    legacy_selected: bool,
+    route_id: u64,
+    sent_at: u64,
+}
+
+fn valid_route(points: &[Point]) -> bool {
+    points.len() <= MAX_ROUTE_POINTS
+        && points
+            .iter()
+            .all(|&(lat, lon)| lat.abs() <= 85.05112878 && lon.abs() <= 180.)
+}
+
 impl RouteState {
     pub fn send_routes(
         &mut self,
@@ -71,6 +94,120 @@ impl RouteState {
             self.navd_active = self.active;
         }
         Ok(coordinates)
+    }
+
+    /// Stage a whole TCP route. Only the actor selecting the current TBT
+    /// owner can publish it, so a partial packet cannot replace a live path.
+    pub(crate) fn stage_binary(&mut self, points: Vec<Point>, complete: bool) -> bool {
+        // The binary channel has no session identifier of its own. Never
+        // queue it before a legacy session or while another source owns TBT.
+        if !self.sources.legacy_selected || !complete || points.len() > MAX_ROUTE_POINTS {
+            return false;
+        }
+        let route: Vec<_> = points.into_iter().map(|(lon, lat)| (lat, lon)).collect();
+        if !valid_route(&route) {
+            return false;
+        }
+        self.sources.legacy = Some(route);
+        true
+    }
+
+    pub(crate) fn legacy_selected(&self) -> bool {
+        self.sources.legacy_selected && self.sources.legacy.is_some()
+    }
+
+    /// Match navigation/source.py. An external session owns geometry even
+    /// when it explicitly selects an empty route. Speed-only Waze does not.
+    pub(crate) fn select_live(
+        &mut self,
+        mapbox: Option<Vec<Coordinate>>,
+        legacy_session: Option<&str>,
+        projected: Option<RouteRef<'_>>,
+    ) -> Option<Vec<Coordinate>> {
+        if let Some(route) = mapbox {
+            let points: Vec<_> = route
+                .into_iter()
+                .map(|p| (p.latitude, p.longitude))
+                .collect();
+            self.sources.mapbox = if valid_route(&points) {
+                points
+            } else {
+                Vec::new()
+            };
+        }
+        let session = projected.as_ref().map(|r| r.session_id).or(legacy_session);
+        let external = session.is_some();
+        let legacy = projected.is_none() && legacy_session.is_some_and(|s| !s.is_empty());
+        let source_changed = external != self.sources.external
+            || legacy != self.sources.legacy_selected
+            || self.session_id != session.unwrap_or_default();
+        if source_changed || !legacy {
+            self.sources.legacy = None;
+        }
+        if source_changed {
+            self.session_id.clear();
+            self.session_id.push_str(session.unwrap_or_default());
+        }
+        self.sources.external = external;
+        self.sources.legacy_selected = legacy;
+        let points = if let Some(update) = projected {
+            self.sequence = update.sequence;
+            if valid_route(update.points) {
+                update.points
+            } else {
+                &[]
+            }
+        } else {
+            self.sequence = -1;
+            if external {
+                self.sources.legacy.as_deref().unwrap_or_default()
+            } else {
+                &self.sources.mapbox
+            }
+        };
+        if !source_changed
+            && self.points.len() == points.len()
+            && self
+                .points
+                .iter()
+                .zip(points)
+                .all(|(&(lon, lat), &p)| p == (lat, lon))
+        {
+            return None;
+        }
+        self.points = points.iter().map(|&(lat, lon)| (lon, lat)).collect();
+        self.start_index = 0;
+        self.active = !points.is_empty();
+        self.owned = external && self.active;
+        self.navd_active = self.active;
+        Some(
+            points
+                .iter()
+                .map(|&(lat, lon)| Coordinate::new(lat, lon))
+                .collect(),
+        )
+    }
+
+    /// A zero id means an unstamped legacy route to mapsd. Stamp explicit
+    /// clears too. Late subscribers get the same id and path every two seconds.
+    pub(crate) fn publication(
+        &mut self,
+        now: u64,
+        changed: Option<Vec<Coordinate>>,
+    ) -> Option<(u64, Vec<Coordinate>)> {
+        if changed.is_some() || self.sources.route_id == 0 {
+            self.sources.route_id = now.max(self.sources.route_id.saturating_add(1));
+        } else if now.saturating_sub(self.sources.sent_at) < 2_000_000_000 {
+            return None;
+        }
+        self.sources.sent_at = now;
+        let coordinates = changed.unwrap_or_else(|| {
+            self.points
+                .iter()
+                .map(|&(lon, lat)| Coordinate::new(lat, lon))
+                .collect()
+        });
+        Some((self.sources.route_id, coordinates))
     }
 
     pub fn update(
@@ -177,7 +314,10 @@ impl RouteState {
             || geos.is_none()
             || (input.active_carrot <= 1 && !self.navd_active)
         {
-            if self.active {
+            // A selected route can arrive before ignition or the geometry
+            // backend. Pausing computation must not consume that selection.
+            // Legacy packets without an owner still expire on disconnect.
+            if input.onroad && self.active && !self.navd_active && input.active_carrot <= 1 {
                 self.points.clear();
                 self.active = false;
             }
@@ -451,6 +591,165 @@ mod curve_speed_tests {
 #[cfg(test)]
 mod route_update_tests {
     use super::{Error, RouteRef, RouteState};
+
+    #[test]
+    fn malformed_binary_routes_cannot_replace_a_selected_path() -> Result<(), Error> {
+        let mut state = RouteState::default();
+        let path = vec![(127., 37.), (127.001, 37.), (127.002, 37.)];
+        assert_eq!(state.select_live(None, Some("phone"), None), Some(vec![]));
+        assert!(state.stage_binary(path.clone(), true));
+        assert_eq!(
+            state.select_live(None, Some("phone"), None).unwrap().len(),
+            3
+        );
+        state.start_index = 1;
+        for (incoming, complete) in [
+            (vec![(128., 38.)], false),
+            (vec![], false),
+            (vec![(128., 38.), (f64::NAN, 38.)], true),
+            (vec![(128., f64::INFINITY)], true),
+            (vec![(181., 38.)], true),
+            (vec![(128., -91.)], true),
+        ] {
+            assert!(!state.stage_binary(incoming, complete));
+            assert!(state.select_live(None, Some("phone"), None).is_none());
+            assert_eq!(state.points, path);
+            assert!(state.active);
+            assert_eq!(state.start_index, 1);
+        }
+        assert!(state.stage_binary(vec![], true));
+        assert!(state
+            .select_live(None, Some("phone"), None)
+            .unwrap()
+            .is_empty());
+        assert!(!state.active && state.points.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn external_geometry_and_tbt_never_mix_with_a_saved_mapbox_route() {
+        let mut state = RouteState::default();
+        let map = |lon| {
+            vec![
+                super::Coordinate::new(37., lon),
+                super::Coordinate::new(37.01, lon),
+            ]
+        };
+        assert_eq!(
+            state.select_live(Some(map(127.)), None, None),
+            Some(map(127.))
+        );
+        let projected = |points| RouteRef {
+            session_id: "phone",
+            sequence: 1,
+            points,
+            onroad: true,
+        };
+        let phone = [(37., 126.), (37.01, 126.)];
+        assert_eq!(
+            state.select_live(Some(map(128.)), None, Some(projected(&phone))),
+            Some(map(126.))
+        );
+        // Leaving the route may leave the geometry revision unchanged.
+        assert_eq!(
+            state.select_live(None, None, Some(projected(&[]))),
+            Some(vec![])
+        );
+        assert!(state
+            .select_live(Some(map(129.)), None, Some(projected(&[])))
+            .is_none());
+        assert!(!state.active && state.points.is_empty());
+        assert_eq!(
+            state.select_live(None, None, Some(projected(&phone))),
+            Some(map(126.))
+        );
+        assert_eq!(state.select_live(None, None, None), Some(map(129.)));
+        assert!(state.select_live(None, None, None).is_none());
+    }
+
+    #[test]
+    fn reconnect_requires_new_legacy_geometry_and_invalid_mapbox_updates_clear() {
+        let mut state = RouteState::default();
+        let map = vec![super::Coordinate::new(37., 127.)];
+        assert!(!state.stage_binary(vec![(126., 36.)], true));
+        assert_eq!(
+            state.select_live(Some(map.clone()), None, None),
+            Some(map.clone())
+        );
+        assert_eq!(state.select_live(None, Some("phone"), None), Some(vec![]));
+        assert!(state.stage_binary(vec![(126., 36.)], true));
+        assert_eq!(
+            state.select_live(None, Some("phone"), None),
+            Some(vec![super::Coordinate::new(36., 126.)])
+        );
+        assert_eq!(state.select_live(None, Some("another"), None), Some(vec![]));
+        assert_eq!(state.select_live(None, None, None), Some(map));
+        assert_eq!(state.select_live(None, Some("phone"), None), Some(vec![]));
+        let bad = vec![super::Coordinate::new(86., 126.)];
+        assert_eq!(state.select_live(Some(bad), None, None), Some(vec![]));
+        assert!(!state.stage_binary(vec![(126., 36.); super::MAX_ROUTE_POINTS + 1], true));
+        assert_eq!(state.select_live(None, Some("phone"), None), Some(vec![]));
+    }
+
+    #[test]
+    fn route_heartbeat_preserves_identity_and_a_clear_replaces_it() {
+        let mut state = RouteState::default();
+        let map = vec![
+            super::Coordinate::new(37., 127.),
+            super::Coordinate::new(37.1, 127.),
+        ];
+        let initial = state.select_live(Some(map.clone()), None, None);
+        assert_eq!(state.publication(1, initial), Some((1, map.clone())));
+        assert!(state.publication(2_000_000_000, None).is_none());
+        assert_eq!(state.publication(2_000_000_001, None), Some((1, map)));
+        let choice = RouteRef {
+            session_id: "v2",
+            sequence: 1,
+            points: &[],
+            onroad: true,
+        };
+        let clear = state.select_live(None, None, Some(choice));
+        assert_eq!(
+            state.publication(2_000_000_002, clear),
+            Some((2_000_000_002, vec![]))
+        );
+        assert!(!state.stage_binary(vec![(126., 36.)], true));
+        assert_eq!(state.select_live(None, Some("legacy"), None), Some(vec![]));
+    }
+
+    #[test]
+    fn a_selected_route_survives_paused_preview_until_source_expiry() -> Result<(), Error> {
+        let mut state = RouteState::default();
+        let points = [(37., 127.), (37.001, 127.001)];
+        let selected = RouteRef {
+            session_id: "nav",
+            sequence: 1,
+            points: &points,
+            onroad: false,
+        };
+        assert!(state.update_borrowed(Some(selected), false)?.is_some());
+        for onroad in [false, true] {
+            let preview = state.preview(
+                super::RouteInput {
+                    onroad,
+                    active_carrot: 0,
+                    position: (127., 37.),
+                    heading_deg: 0.,
+                    road_limit: 60.,
+                    deceleration: 1.5,
+                    v_ego: 0.,
+                },
+                None,
+            )?;
+            assert_eq!(preview.speed, 300.);
+            assert!(preview.points.is_empty());
+            assert!(state.active && state.owned);
+            assert_eq!(state.points, [(127., 37.), (127.001, 37.001)]);
+        }
+        assert!(state.update_borrowed(None, false)?.unwrap().is_empty());
+        assert!(!state.active && !state.owned && state.points.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn unchanged_route_is_skipped_until_requested_again_or_cleared() -> Result<(), Error> {

@@ -27,6 +27,8 @@ pub struct Hyundai {
     pub rcp_tracks: Option<Reader>,
     pub rcp_scc: Option<Reader>,
     pub rcp_corner_objects: Option<Reader>,
+    // Only the EV4 0x235 reader uses publication-bounded observations.
+    ev4_corner_published_ns: Option<u64>,
     pub rcp_corner_objects_180: Option<Reader>,
     pub updated_tracks: IntegerSet,
     pub updated_scc: IntegerSet,

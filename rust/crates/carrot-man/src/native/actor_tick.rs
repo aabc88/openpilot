@@ -72,14 +72,6 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
     let mut inputs = bus::read(&sub.state, gps)?;
     let mono = clock::monotonic();
     network_connected.store(inputs.network_connected, Ordering::Relaxed);
-    let navd_updated = inputs.navd_route.is_some();
-    if let Some(route) = &inputs.navd_route {
-        let coordinates = owner.route.send_routes(route, true)?;
-        publisher.send(
-            "navRoute",
-            &crate::wire::route(&coordinates, clock::timestamp()?)?,
-        )?;
-    }
     if let Some(payload) = inputs.v2.take() {
         owner.navigation.accept_v2(payload, mono);
     } else if !inputs.v2_alive {
@@ -108,11 +100,18 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
         writes.send(Write::Traffic(action))?;
     }
     let route_update = owner.serv.projected.as_ref().and_then(|p| {
-        let control = &p.selection.snapshot.as_ref()?.control;
+        let snapshot = p.selection.snapshot.as_ref()?;
+        let control = &snapshot.control;
+        if snapshot.source == crate::sources::Source::TmapLegacy
+            && !control.route_present
+            && !control.off_route
+        {
+            return None;
+        }
         Some(RouteRef {
             session_id: &p.session_id,
             sequence: i64::try_from(p.sequences[4]).unwrap_or(i64::MAX),
-            points: if control.route_present {
+            points: if control.route_present && !control.off_route {
                 &control.route_points
             } else {
                 &[]
@@ -120,10 +119,19 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
             onroad,
         })
     });
-    if let Some(coordinates) = owner.route.update_borrowed(route_update, navd_updated)? {
+    let legacy_session = crate::wire::external_route_connected(&owner.serv)
+        .then_some(owner.serv.session_id.as_str());
+    let changed = owner
+        .route
+        .select_live(inputs.navd_route.take(), legacy_session, route_update);
+    if changed.is_some() && owner.route.legacy_selected() {
+        super::super::dispatch::route_destination(owner, params)?;
+    }
+    let now_ns = clock::timestamp()?;
+    if let Some((route_id, coordinates)) = owner.route.publication(now_ns, changed) {
         publisher.send(
             "navRoute",
-            &crate::wire::route(&coordinates, clock::timestamp()?)?,
+            &crate::wire::route(&coordinates, now_ns, route_id)?,
         )?;
     }
     let factor = f64::from_bits(CURVE_FACTOR_BITS.load(Ordering::Relaxed));

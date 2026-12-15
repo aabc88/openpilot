@@ -43,8 +43,33 @@ impl Corner {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Scan {
+    previous: u64,
+    now: u64,
+}
+
+impl Scan {
+    fn new(published: &mut u64, now: u64, track_only: bool) -> Self {
+        let previous = *published;
+        if !track_only {
+            *published = now;
+        }
+        Self { previous, now }
+    }
+
+    fn accepts(self, stamp: u64) -> bool {
+        stamp > self.previous && stamp <= self.now && self.now - stamp <= 70_000_000
+    }
+}
+
 impl Hyundai {
-    pub(super) fn update_corner(&mut self, base: &mut Base, corner: Corner) -> Result<(), Error> {
+    pub(super) fn update_corner(
+        &mut self,
+        base: &mut Base,
+        corner: Corner,
+        track_only: bool,
+    ) -> Result<(), Error> {
         let layout = corner.layout();
         let (reader, updated) = match corner {
             Corner::Radar235 => (&mut self.rcp_corner_objects, &self.updated_corner_objects),
@@ -56,12 +81,29 @@ impl Hyundai {
         let Some(reader) = reader else {
             return Ok(());
         };
-        if updated.is_empty() {
+        let scan = match corner {
+            Corner::Radar235 => self
+                .ev4_corner_published_ns
+                .as_mut()
+                .map(|published| Scan::new(published, reader.parser.last_update, track_only)),
+            Corner::Radar180 => None,
+        };
+        if updated.is_empty() || scan.is_some_and(|s| s.now <= s.previous) {
             return self.clear_corner(base, corner);
         }
         let mut candidates = Vec::new();
         for index in 0..layout.messages {
             let address = layout.first + index;
+            if let Some(scan) = scan {
+                let stamp = reader
+                    .parser
+                    .states
+                    .get(&address)
+                    .and_then(|s| s.timestamps.back());
+                if !updated.contains(address) || !stamp.is_some_and(|&t| scan.accepts(t)) {
+                    continue;
+                }
+            }
             for slot in 0..layout.slots {
                 let prefix = match corner {
                     Corner::Radar235 => "OBJ_".to_owned(),
@@ -88,6 +130,12 @@ impl Hyundai {
                 }
             }
         }
+        let candidates = deduplicate(&candidates);
+        if track_only {
+            self.corner_object_track_ids
+                .assign(layout.source, &candidates)?;
+            return Ok(());
+        }
         for slot in layout.offset..layout.offset + u64::from(layout.messages * layout.slots) {
             clear_point(
                 base.pts
@@ -96,7 +144,6 @@ impl Hyundai {
                 base.v_ego,
             );
         }
-        let candidates = deduplicate(&candidates);
         let ids = self
             .corner_object_track_ids
             .assign(layout.source, &candidates)?;
@@ -141,4 +188,37 @@ fn clear_point(point: &mut Point, ego: f64) {
     point.v_lead = ego as f32;
     point.a_rel = f32::NAN;
     point.yv_rel = 0.;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Scan;
+
+    #[test]
+    fn ev4_window_excludes_stale_repeats_and_future_samples() {
+        let mut published = 20_000_000;
+        let scan = Scan::new(&mut published, 100_000_000, false);
+        assert!(!scan.accepts(29_999_999));
+        assert!(scan.accepts(30_000_000));
+        assert!(scan.accepts(100_000_000));
+        assert!(!scan.accepts(100_000_001));
+        let next = Scan::new(&mut published, 110_000_000, false);
+        assert!(!next.accepts(100_000_000));
+        assert!(next.accepts(100_000_001));
+    }
+
+    #[test]
+    fn ev4_handoff_does_not_consume_slots_before_publication() {
+        let mut published = 10;
+        for stamp in [20, 30] {
+            let handoff = Scan::new(&mut published, stamp, true);
+            assert!(handoff.accepts(20));
+            assert_eq!(published, 10);
+        }
+        let frame = Scan::new(&mut published, 40, false);
+        assert!(frame.accepts(20) && frame.accepts(30));
+        assert_eq!(published, 40);
+        assert!(!Scan::new(&mut published, 40, false).accepts(40));
+        assert!(!Scan::new(&mut published, 35, false).accepts(35));
+    }
 }

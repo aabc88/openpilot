@@ -235,6 +235,9 @@ impl Hyundai {
             corner_object_430_tracks: false,
             rcp_tracks,
             rcp_scc,
+            ev4_corner_published_ns: (config.candidate == "KIA_EV4"
+                && rcp_corner_objects.is_some())
+            .then_some(0),
             rcp_corner_objects,
             rcp_corner_objects_180,
             updated_tracks: IntegerSet::default(),

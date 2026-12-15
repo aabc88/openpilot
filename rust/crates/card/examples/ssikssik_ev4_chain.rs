@@ -836,6 +836,11 @@ fn main() -> Result<()> {
                         inferred.map(|stamp| signatures.back().is_some_and(|e| e.0 != stamp)),
                         legacy,
                         apply_receipts.remove(&ns),
+                        [
+                            commands.0.back().map_or(0, |p| p.0),
+                            model.0.back().map_or(0, |p| p.0),
+                            radar.0.back().map_or(0, |p| p.0),
+                        ],
                     ));
                     card_state = None;
                     stats.superseded += controls_since_tick.saturating_sub(1usize);
@@ -1124,7 +1129,7 @@ fn main() -> Result<()> {
                     }
                     stats.recorded_steering += usize::from(frame.is_some());
                     let (
-                        Some((out_ns, Some(m), Some(r), inferred, legacy, receipt)),
+                        Some((out_ns, Some(m), Some(r), inferred, legacy, receipt, latest)),
                         Some((cs_ns, cs)),
                         Some((control_ns, original, recomputed)),
                     ) = (snapshot.take(), card_state.take(), latched.take())
@@ -1204,10 +1209,18 @@ fn main() -> Result<()> {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    stats.can_audit.compare(
+                    stats.can_audit.compare_window(
                         &expected,
                         &output.can,
                         &vehicle.state.inputs.pt.dbc,
+                        audit::Window {
+                            received: cs.get_radar_input()?.get_receive_mono_time(),
+                            output: out_ns,
+                            latest,
+                            legacy,
+                            applied: apply_time.is_some(),
+                            reused,
+                        },
                     )?;
                     stats.frames += output.can.len();
                     if let Some(ApplyReceipt { authority, .. }) = receipt {

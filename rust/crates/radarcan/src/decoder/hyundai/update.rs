@@ -34,9 +34,15 @@ impl Hyundai {
         let mut corner_ready = false;
         if let Some(reader) = &mut self.rcp_corner_objects {
             reader.update(packets, &mut self.updated_corner_objects)?;
-            corner_ready = self
-                .updated_corner_objects
-                .contains(self.trigger_msg_corner_objects);
+            corner_ready = if self.ev4_corner_published_ns.is_some() {
+                reader
+                    .parser
+                    .successful_addresses()
+                    .contains(&self.trigger_msg_corner_objects)
+            } else {
+                self.updated_corner_objects
+                    .contains(self.trigger_msg_corner_objects)
+            };
         }
         let mut corner_180_ready = false;
         if let Some(reader) = &mut self.rcp_corner_objects_180 {
@@ -52,13 +58,13 @@ impl Hyundai {
             self.update_front(base)?;
             self.updated_tracks.clear();
         }
-        if corner_ready {
-            self.update_corner(base, Corner::Radar235)?;
+        if corner_ready && self.ev4_corner_published_ns.is_none() {
+            self.update_corner(base, Corner::Radar235, false)?;
             self.corner_object_missed_updates = 0;
             self.updated_corner_objects.clear();
         }
         if corner_180_ready {
-            self.update_corner(base, Corner::Radar180)?;
+            self.update_corner(base, Corner::Radar180, false)?;
             self.corner_object_180_missed_updates = 0;
             self.updated_corner_objects_180.clear();
         }
@@ -71,14 +77,21 @@ impl Hyundai {
             track_ready || scc_ready
         };
         if !publish_ready {
+            // Keep the identity handoff at corner-scan cadence, but compute
+            // velocities only at the common front/SCC publication boundary.
+            if self.ev4_corner_published_ns.is_some() && corner_ready {
+                self.update_corner(base, Corner::Radar235, true)?;
+            }
             return Ok(None);
         }
         if self.rcp_scc.is_some() {
             self.update_scc(base)?;
         }
-        if self.rcp_corner_objects.is_some() {
+        if self.ev4_corner_published_ns.is_some() {
+            self.update_corner(base, Corner::Radar235, false)?;
+        } else if self.rcp_corner_objects.is_some() {
             if !self.updated_corner_objects.is_empty() {
-                self.update_corner(base, Corner::Radar235)?;
+                self.update_corner(base, Corner::Radar235, false)?;
                 self.corner_object_missed_updates = 0;
             } else {
                 self.corner_object_missed_updates += 1;
@@ -89,7 +102,7 @@ impl Hyundai {
         }
         if self.rcp_corner_objects_180.is_some() {
             if !self.updated_corner_objects_180.is_empty() {
-                self.update_corner(base, Corner::Radar180)?;
+                self.update_corner(base, Corner::Radar180, false)?;
                 self.corner_object_180_missed_updates = 0;
             } else {
                 self.corner_object_180_missed_updates += 1;

@@ -487,25 +487,3 @@
          speed_cap: ((1..=250).contains(&cap)
              && matches!(
                  n.get_desired_source()?.to_str()?,
---- a/rust/tools/ssikssik_reference.py
-+++ b/rust/tools/ssikssik_reference.py
-@@ -41,6 +41,7 @@
-   # modules imported with desire_helper (NumPy cannot be re-initialized).
-   sys.modules.setdefault("openpilot.common.params", SimpleNamespace(Params=ReplayParams, ParamKeyType=None))
-   from openpilot.selfdrive.controls.lib import desire_helper as dh
-+  from openpilot.selfdrive.controls.lib.desire_lib import ev4_overtake
-
-   now = 0
-   clock = SimpleNamespace(monotonic=lambda: now * 1e-9, time=lambda: now * 1e-9, monotonic_ns=lambda: now,
-@@ -53,7 +54,10 @@
-     event = latest[name]
-     return event.valid and 0 <= now - event.logMonoTime < 350_000_000
-
--  with patch.object(dh, "Params", ReplayParams), patch.object(dh, "read_json", lambda path, default: default), patch.object(dh, "time", clock):
-+  # The traffic history reads its own time module. Host processing speed
-+  # must not reset or extend the 200 ms interval between radar samples.
-+  with (patch.object(dh, "Params", ReplayParams), patch.object(dh, "read_json", lambda path, default: default),
-+        patch.object(dh, "time", clock), patch.object(ev4_overtake, "time", clock)):
-     helper = dh.DesireHelper(fingerprint="KIA_EV4", boundary_indicator_supported=True)
-     ev4 = False
-     for path in paths:

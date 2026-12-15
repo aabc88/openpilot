@@ -192,7 +192,10 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
     } else {
         None
     };
-    let navd_route = if state.topic("navRouteNavd")?.updated {
+    let navd_topic = state.topic("navRouteNavd")?;
+    let navd_route = if navd_topic.updated && !navd_topic.valid {
+        Some(Vec::new())
+    } else if navd_topic.updated {
         Some(
             topic!(state, "navRouteNavd", NavRouteNavd)
                 .get_coordinates()?
