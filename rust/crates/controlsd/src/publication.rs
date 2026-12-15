@@ -43,6 +43,8 @@ pub fn publish(
         {
             let mut actuators = cc.reborrow().init_actuators();
             actuators.set_long_control_state(state(controls.longitudinal.state));
+            actuators
+                .set_smooth_lead_stop(controls.longitudinal.smooth_lead && command.longitudinal);
             actuators.set_accel(command.accel);
             actuators.set_a_target(command.target);
             actuators.set_jerk(command.jerk);
@@ -102,6 +104,7 @@ pub fn publish(
         event.set_valid(input.car.can_valid);
         event.set_log_mono_time(clock());
         let mut cs = event.init_controls_state();
+        cs.set_clamp_steer_active(controls.ev4_path.alert && command.lateral);
         cs.set_curvature(controls.curvature as f32);
         cs.set_longitudinal_plan_mono_time(input.long_time);
         cs.set_lateral_plan_mono_time(input.model_time);

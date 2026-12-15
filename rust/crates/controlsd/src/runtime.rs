@@ -102,7 +102,8 @@ pub fn run(frames: Option<u64>, assets: &Path, numerics: &Path) -> Result<(), Er
             use crate::parameters::Parameters;
             model = crate::input_decode::decode_model(
                 &subscriber.state,
-                params.integer("LanelessCentering")? > 0
+                controls.config.fingerprint == "KIA_EV4"
+                    || params.integer("LanelessCentering")? > 0
                     || params.integer("JetlinkLaneChangeBoost")? > 100
                     || params.integer("PocketLaneHold")? > 0,
             )?;

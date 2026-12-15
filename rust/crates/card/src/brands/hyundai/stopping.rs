@@ -46,6 +46,14 @@ pub struct StopCommand {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CanfdStopping {
+    #[serde(skip)]
+    pub ev4: bool,
+    #[serde(skip)]
+    pub smooth_lead: bool,
+    #[serde(skip)]
+    pub final_taper: bool,
+    #[serde(skip)]
+    pub taper: Option<Taper>,
     pub last_scc_stop_req: u8,
     pub last_scc_jerk_upper: f64,
     pub phase: StopPhase,
@@ -65,6 +73,10 @@ pub struct CanfdStopping {
 impl Default for CanfdStopping {
     fn default() -> Self {
         Self {
+            ev4: false,
+            smooth_lead: false,
+            final_taper: false,
+            taper: None,
             last_scc_stop_req: 0,
             last_scc_jerk_upper: 1.,
             phase: StopPhase::Idle,
@@ -76,6 +88,33 @@ impl Default for CanfdStopping {
             unheld_motion: false,
             scc_held_seen: false,
         }
+    }
+}
+// Follow the observed fraction of the requested deceleration while approaching
+// standstill. A new stop always starts from the last SCC value, never from zero.
+#[derive(Debug)]
+pub struct Taper {
+    value: f64,
+    tracking: f64,
+    min_rate: f64,
+}
+impl Taper {
+    fn step(&mut self, speed: f64, accel: f64) -> f64 {
+        if self.value < -0.05 {
+            let share = (accel / self.value).clamp(0.3, 1.2);
+            self.tracking += (share - self.tracking) * (DT / 0.5);
+        }
+        if self.value < -0.15 {
+            let mean = (-(self.value - 0.15) * 0.5 * self.tracking).max(0.03);
+            let left = (speed - MOVING_SPEED).max(0.) / mean;
+            let rate = if left > DT {
+                (-0.15 - self.value) / left
+            } else {
+                1.
+            };
+            self.value = (self.value + rate.max(self.min_rate).min(1.) * DT).min(-0.15);
+        }
+        self.value
     }
 }
 impl CanfdStopping {
@@ -92,6 +131,7 @@ impl CanfdStopping {
         jerk_upper
     }
     pub fn reset(&mut self) {
+        self.taper = None;
         self.phase = StopPhase::Idle;
         self.reason = Cow::Borrowed("inactive");
         self.stopped_time = 0.;
@@ -103,13 +143,23 @@ impl CanfdStopping {
         self.reason = reason.into();
     }
     pub fn update(&mut self, i: StopInput) -> Option<StopCommand> {
+        self.update_motion(i, 0., false)
+    }
+    pub fn update_motion(
+        &mut self,
+        i: StopInput,
+        a_ego: f64,
+        soft_hold: bool,
+    ) -> Option<StopCommand> {
+        let entry = if self.ev4 { MOVING_SPEED } else { ENTRY_SPEED };
+        let smooth = self.ev4 && self.smooth_lead && !soft_hold;
         if !i.active || !i.requested {
             self.reset();
             return None;
         }
         if self.phase == StopPhase::Idle {
             self.enter(
-                if i.speed > 0.7 {
+                if i.speed > entry {
                     StopPhase::Approach
                 } else {
                     StopPhase::Request
@@ -117,7 +167,7 @@ impl CanfdStopping {
                 "stop_requested",
             );
         }
-        if self.phase == StopPhase::Approach && i.speed <= 0.7 {
+        if self.phase == StopPhase::Approach && i.speed <= entry {
             self.enter(StopPhase::Request, "entry_speed");
         }
         self.stopped_time = if i.speed <= 0.05 {
@@ -137,6 +187,9 @@ impl CanfdStopping {
         } else if self.phase == StopPhase::Held {
             self.enter(StopPhase::Request, "motion_after_hold");
             self.unheld_motion = self.unheld_motion || !self.scc_held_seen;
+        }
+        if self.phase != StopPhase::Approach {
+            self.taper = None;
         }
         if self.unheld_brake
             && matches!(self.phase, StopPhase::Request | StopPhase::Held)
@@ -161,7 +214,31 @@ impl CanfdStopping {
             });
         }
         // Preserve Python min/max operand order as well as approach braking.
-        let raw = if -0.5 < i.accel { -0.5 } else { i.accel };
+        if self.ev4
+            && self.final_taper
+            && !smooth
+            && !self.scc_held_seen
+            && i.accel >= -1.
+            && i.speed < 0.8
+            && a_ego.is_finite()
+        {
+            let start = i.previous_value.min(0.);
+            let taper = self.taper.get_or_insert(Taper {
+                value: start,
+                tracking: 1.,
+                min_rate: ((-0.15 - start) / 3.).max(0.),
+            });
+            let value = taper.step(i.speed, a_ego);
+            return Some(StopCommand {
+                stop_req: 0,
+                raw: value,
+                value,
+                lower: STOP_LOWER_BAND,
+            });
+        }
+        self.taper = None;
+        let ceiling = if smooth { 0. } else { APPROACH_ACCEL };
+        let raw = if ceiling < i.accel { ceiling } else { i.accel };
         let upper = i.previous_value + i.jerk_u * DT;
         let limited = if upper < raw { upper } else { raw };
         let lower = i.previous_value - i.jerk_l * DT;
@@ -226,5 +303,76 @@ mod tests {
         assert_eq!(cmd.stop_req, 1);
         assert_eq!(cmd.raw, 0.0);
         assert_eq!(cmd.value, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod ev4_tests {
+    use super::*;
+    fn approach() -> StopInput {
+        StopInput {
+            active: true,
+            requested: true,
+            speed: 0.6,
+            held: false,
+            accel: -0.7,
+            previous_value: -0.7,
+            jerk_u: 1.,
+            jerk_l: 1.,
+        }
+    }
+    #[test]
+    fn ev4_approach_holds_until_entry_and_restarts_without_old_taper() {
+        let mut c = CanfdStopping {
+            ev4: true,
+            final_taper: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            CanfdStopping::default()
+                .update(approach())
+                .unwrap()
+                .stop_req,
+            1
+        );
+        let cmd = c.update_motion(approach(), -0.4, false).unwrap();
+        assert_eq!(cmd.stop_req, 0);
+        assert!(cmd.raw > -0.7 && cmd.raw <= -0.68);
+        let cmd = c
+            .update(StopInput {
+                speed: 0.1,
+                ..approach()
+            })
+            .unwrap();
+        assert_eq!((cmd.stop_req, cmd.value), (1, 0.));
+        assert!(c.taper.is_none());
+        assert!(c
+            .update(StopInput {
+                active: false,
+                ..approach()
+            })
+            .is_none());
+        let urgent = c
+            .update(StopInput {
+                accel: -1.1,
+                ..approach()
+            })
+            .unwrap();
+        assert_eq!(urgent.raw, -1.1);
+        assert!(c.taper.is_none());
+    }
+    #[test]
+    fn soft_hold_never_consumes_smooth_lead_flag() {
+        let mut c = CanfdStopping {
+            ev4: true,
+            smooth_lead: true,
+            ..Default::default()
+        };
+        let i = || StopInput {
+            accel: -0.2,
+            ..approach()
+        };
+        assert_eq!(c.update_motion(i(), -0.3, false).unwrap().raw, -0.2);
+        assert_eq!(c.update_motion(i(), -0.3, true).unwrap().raw, -0.5);
     }
 }

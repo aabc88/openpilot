@@ -48,16 +48,20 @@ pub fn apply_stopping(
         || state.parking_brake;
     let mode = get(data, "ACCMode")?;
     let previous_phase = controller.phase;
-    let command = controller.update(StopInput {
-        active: mode == 1. && !blocked,
-        requested: get(data, "StopReq")? != 0.,
-        speed,
-        held: state.scc_hold,
-        accel: input.accel,
-        previous_value: input.value_last,
-        jerk_u: clip(jerk_u, 0., 5.),
-        jerk_l: clip(input.jerk_l, 1., 5.),
-    });
+    let command = controller.update_motion(
+        StopInput {
+            active: mode == 1. && !blocked,
+            requested: get(data, "StopReq")? != 0.,
+            speed,
+            held: state.scc_hold,
+            accel: input.accel,
+            previous_value: input.value_last,
+            jerk_u: clip(jerk_u, 0., 5.),
+            jerk_l: clip(input.jerk_l, 1., 5.),
+        },
+        state.a_ego,
+        soft_hold,
+    );
     if blocked || mode != 1. {
         set(
             data,

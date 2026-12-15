@@ -44,6 +44,8 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         jetlink_latched: jetlink.get_loss_latched(),
         jetlink: jetlink.get_source() == Ok(log_capnp::jetlink_frame_status::Source::Jetlink),
         // An unknown phase inhibits centering but cannot request a lamp.
+        eof: model.get_timestamp_eof() as f64 * 1e-9,
+        maneuver: meta.get_desire() != Ok(log_capnp::Desire::None),
         lane_change: phase != Some(log_capnp::LaneChangeState::Off),
         lane_change_starting: phase == Some(log_capnp::LaneChangeState::LaneChangeStarting),
         lane_left: side == Some(log_capnp::LaneChangeDirection::Left),
@@ -69,6 +71,7 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
             value.left_y = floats(left.get_y()?);
         }
         if lines.len() > 2 {
+            value.right_x = floats(lines.get(2).get_x()?);
             value.right_y = floats(lines.get(2).get_y()?);
         }
         let probs = model.get_lane_line_probs()?;
@@ -81,6 +84,18 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         if lines.len() > 3 && probs.len() > 3 {
             value.outer_y = floats(lines.get(3).get_y()?);
             value.outer_prob = f64::from(probs.get(3));
+        }
+        let edges = model.get_road_edges()?;
+        let stds = model.get_road_edge_stds()?;
+        if edges.len() >= 2 && stds.len() >= 2 {
+            for i in 0..2u32 {
+                let edge = edges.get(i);
+                value.edges[i as usize] = Some((
+                    floats(edge.get_x()?),
+                    floats(edge.get_y()?),
+                    f64::from(stds.get(i)),
+                ));
+            }
         }
         let position = model.get_position()?;
         value.path_x = floats(position.get_x()?);
@@ -109,6 +124,21 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
     let car = service!(state, "carState", CarState);
     let cruise = car.get_cruise_state()?;
     let gear = car.get_gear_shifter();
+    let narrow_road = (4.0..40. / 3.6).contains(&car.get_v_ego())
+        && car.get_vehicle_navi_available()
+        && !car.get_navi_motorway()
+        && !car.get_vehicle_navi_controlled_access_road()
+        && !car.get_vehicle_navi_curve_road_allowed()
+        && !car.get_vehicle_navi_mainline()
+        && car.get_vehicle_navi_junction_type() == 0
+        && car
+            .get_vehicle_navi_lane_count()
+            .max(car.get_vehicle_navi_mapped_lane_count())
+            <= 1
+        && (car.get_vehicle_navi_turn_info() <= 0 || car.get_vehicle_navi_turn_distance() > 60.)
+        && !(car.get_turn_signal_driver_valid() && car.get_turn_signal_driver_direction() != 0)
+        && !car.get_left_blindspot()
+        && !car.get_right_blindspot();
     let car = CarState {
         speed: f64::from(car.get_v_ego()),
         accel: f64::from(car.get_a_ego()),
@@ -179,7 +209,8 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
             .to_owned(),
     };
     let plan = service!(state, "longitudinalPlan", LongitudinalPlan);
-    let longitudinal = LongPlan {
+    let mut longitudinal = LongPlan {
+        smooth_lead: None,
         acceleration: f64::from(plan.get_a_target()),
         speed: f64::from(plan.get_v_target_now()),
         jerk: f64::from(plan.get_j_target_now()),
@@ -197,6 +228,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         desired_distance: f64::from(plan.get_desired_distance()),
     };
     let lateral = service!(state, "lateralPlan", LateralPlan);
+    let narrow_road = narrow_road && !lateral.get_lane_avoidance()?.get_apply_enabled();
     let lateral = LateralPlan {
         lane_lines: lateral.get_use_lane_lines(),
         solution_valid: lateral.get_mpc_solution_valid(),
@@ -211,8 +243,53 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         && !errors.get_wrong_config()
         && !errors.get_radar_unavailable_temporary();
     let lead = radar.get_lead_one()?;
+    let other = radar.get_lead_two()?;
+    if plan.get_smooth_lead_stop()
+        && lead.get_status()
+        && lead.get_radar()
+        && lead.get_v_lead().abs() <= 0.25
+        && lead.get_radar_track_id() == plan.get_smooth_lead_track_id()
+        && lead.get_d_rel().is_finite()
+        && plan.get_smooth_lead_min_range() >= 0.
+        && lead.get_d_rel() >= plan.get_smooth_lead_min_range()
+        && (!other.get_status()
+            || other.get_radar_track_id() == lead.get_radar_track_id()
+            || other.get_d_rel() > lead.get_d_rel() + 2.)
+    {
+        longitudinal.smooth_lead = Some([
+            f64::from(plan.get_smooth_lead_accel()),
+            f64::from(plan.get_smooth_lead_jerk()),
+        ]);
+    }
+    let narrow_clear = narrow_road
+        && radar_healthy
+        && !radar.get_closing_merge()
+        && !radar.get_lead_cut_in_risk()?.get_status()
+        && [lead, other, radar.get_lead_left()?, radar.get_lead_right()?]
+            .iter()
+            .all(|l| !l.get_status() || l.get_d_rel() >= 40.)
+        && [
+            radar.get_leads_center()?,
+            radar.get_leads_left()?,
+            radar.get_leads_right()?,
+            radar.get_leads_left2()?,
+            radar.get_leads_right2()?,
+            radar.get_leads_cut_in()?,
+        ]
+        .iter()
+        .all(|list| list.iter().all(|l| l.get_d_rel() >= 40.))
+        && [
+            "carState",
+            "modelV2",
+            "carrotMan",
+            "radarState",
+            "lateralPlan",
+        ]
+        .iter()
+        .all(|k| state.topic(k).is_ok_and(|topic| topic.fresh(now, 0.25)));
     let radar = Radar {
         lead: Lead {
+            probability: f64::from(lead.get_model_prob()),
             status: lead.get_status(),
             distance: f64::from(lead.get_d_rel()),
             relative_speed: f64::from(lead.get_v_rel()),
@@ -247,6 +324,8 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
     let assistance = state.topic("driverAssistance")?;
     let startup = crate::readiness::decode(state)?;
     let mut input = Inputs {
+        narrow_clear: narrow_clear && (carrot.turn_info <= 0 || carrot.turn_distance > 60.),
+        now,
         startup,
         car,
         live,
@@ -296,6 +375,9 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
             }
         },
         center_to_front_ratio,
+        radar_current: radar_healthy
+            && current_motion(radar_topic, state.frame(), now)
+            && state.all_checks(&["radarState"])?,
         stop_object_inputs: radar_healthy
             && current_motion(plan_topic, state.frame(), now)
             && current_motion(radar_topic, state.frame(), now)

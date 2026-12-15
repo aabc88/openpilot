@@ -134,6 +134,7 @@ pub struct Controls {
     pub vm: VehicleModel,
     pub longitudinal: Longitudinal,
     pub lateral: Lateral,
+    pub(crate) ev4_path: crate::ev4_path::Path,
     pub suspend: Suspend,
     pub meb: Option<Pid>,
     pub curvature: f64,
@@ -216,6 +217,7 @@ impl Controls {
             turn_speed,
             calibration: [0.; 3],
             pose: None,
+            ev4_path: Default::default(),
             physical_hold,
         })
     }
@@ -304,6 +306,21 @@ impl Controls {
             && input.carrot.turn_speed.abs() > f64::from(params.integer("UseLaneLineCurveSpeed")?);
         self.lane_lines = requested && lane_ready;
         let meb = self.config.meb();
+        let ev4_path = self.config.fingerprint == "KIA_EV4"
+            && self.config.angle
+            && lateral
+            && model_current
+            && finite_target
+            && !requested
+            && !meb
+            && cs.can_valid
+            && !cs.can_timeout;
+        let boundary = if ev4_path {
+            self.ev4_path.update(input, params)?
+        } else {
+            self.ev4_path.reset();
+            0.
+        };
         // (aim, smoothing time constant applied to it)
         let (aim, filter) = if !lateral || !finite_target {
             (self.curvature, None)
@@ -386,8 +403,13 @@ impl Controls {
                 path_x: &model.path_x,
                 path_y: &model.path_y,
             });
-            let target = model.desired_curvature + correction + boost + pocket;
-            let tau = drive::laneless_curvature_smooth_tau(cs.speed, target, self.desired)?;
+            let target = model.desired_curvature + correction + boost + pocket + boundary;
+            let growing = self.desired * target > 0. && self.desired.abs() < target.abs();
+            let clear =
+                ev4_path && boundary == 0. && correction == 0. && boost == 0. && pocket == 0.;
+            let damping = self.ev4_path.narrow.observe(input, clear, growing);
+            let tau =
+                drive::laneless_curvature_smooth_tau(cs.speed, target, self.desired)? + damping;
             (target, Some(tau))
         };
         self.target = aim;
@@ -401,8 +423,24 @@ impl Controls {
             self.pocket_hold = crate::pocket_hold::PocketHold::default();
         }
         let (desired, curvature_limited) =
-            drive::clip_curvature(cs.speed, self.desired, new, live.roll)?;
+            if self.config.fingerprint == "KIA_EV4" && self.config.angle {
+                drive::clip_curvature_with_limits(
+                    cs.speed,
+                    self.desired,
+                    new,
+                    live.roll,
+                    crate::ev4_path::limits(params)?,
+                )?
+            } else {
+                drive::clip_curvature(cs.speed, self.desired, new, live.roll)?
+            };
         self.desired = desired;
+        let lead = if ev4_path {
+            self.ev4_path
+                .lead(input, desired, params.float("LatEntryLead")? * 0.01)
+        } else {
+            0.
+        };
         let mut curvature = desired;
         if let Some(pid) = &mut self.meb {
             if !lateral {
@@ -435,7 +473,7 @@ impl Controls {
                 input,
                 live: &live,
                 active: lateral,
-                curvature: desired,
+                curvature: desired + lead,
                 limited: self.safety_limited,
                 curvature_limited,
             },

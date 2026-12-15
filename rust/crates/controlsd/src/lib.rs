@@ -1,6 +1,7 @@
 pub mod centering;
 pub mod config;
 pub mod controller;
+mod ev4_path;
 mod feedback;
 pub mod fingerprints;
 mod hud;
@@ -11,6 +12,7 @@ pub mod lane_change_boost;
 pub mod lateral;
 mod lateral_torque;
 pub mod longitudinal;
+mod narrow_curve;
 pub mod parameters;
 pub mod physical_hold;
 pub mod pocket_hold;

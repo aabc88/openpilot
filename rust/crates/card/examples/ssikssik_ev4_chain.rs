@@ -2,7 +2,6 @@
 //! Use one ordered sequence of trusted zstd rlog segments per invocation. Report differences from historical
 //! decisions separately from violations of the bounds on the recomputed output.
 //! --require-match additionally rejects unstamped, incomplete or differing comparisons.
-//! --entry-probe isolates the historical LatEntryLead term in memory only.
 //! --recorded-control only substitutes the input to Hyundai::apply, so we can
 //! distinguish controller differences from timing and vehicle interface effects.
 use capnp::{dynamic_value, message::ReaderOptions, serialize};
@@ -94,37 +93,39 @@ impl<T: Clone> History<T> {
     }
 }
 
-// Diagnostic only. The Python EV4 pipeline also has narrow-road damping,
-// high-speed corrections and lane/edge guards. Do not deploy this partial
-// reconstruction or feed it back into the controller's curvature history.
-#[derive(Default)]
-struct EntryProbe {
-    previous: Option<f64>,
-    rate: f64,
+// Python Hyundai copies these fields unchanged into the NEXT carOutput.
+// Never use steering angle, torque, acceleration or any sendcan byte as a
+// pairing key. Only a unique match can refine a legacy publication estimate.
+// Inferred matches still fail the explicit receipt requirement in strict mode.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Signature([u32; 5]);
+fn signature(a: car_control::actuators::Reader<'_>) -> Result<Signature> {
+    Ok(Signature([
+        a.get_curvature().to_bits(),
+        a.get_a_target().to_bits(),
+        a.get_jerk().to_bits(),
+        a.get_long_control_state()? as u32,
+        u32::from(a.get_smooth_lead_stop()),
+    ]))
 }
-
-impl EntryProbe {
-    fn lead(&mut self, k: f64, speed: f64, active: bool, suppress: bool, seconds: f64) -> f64 {
-        if !active || !k.is_finite() || !speed.is_finite() {
-            *self = Self::default();
-            return 0.;
-        }
-        let rate = (k - self.previous.replace(k).unwrap_or(k)) / 0.01;
-        self.rate += (rate - self.rate) / 16.;
-        if suppress || rate * k <= 0. || self.rate * k <= 0. {
-            return 0.;
-        }
-        let bound = (0.35 * k.abs()).min(0.01);
-        (seconds.clamp(0., 0.5) * self.rate * ((speed - 8.) / 4.).clamp(0., 1.))
-            .clamp(-bound, bound)
-    }
+fn unique_receipt(
+    history: &std::collections::VecDeque<(u64, Signature)>,
+    prior: Option<u64>,
+    now: u64,
+    source: Signature,
+) -> Option<u64> {
+    let mut found = history.iter().rev().filter(|(t, s)| {
+        *s == source
+            && *t >= prior.unwrap_or(0)
+            && now.checked_sub(*t).is_some_and(|age| age <= 100_000_000)
+    });
+    let first = found.next()?.0;
+    found.next().is_none().then_some(first)
 }
 
 #[derive(Default, serde::Serialize)]
 struct Stats {
     recorded_control: bool,
-    entry_probe: bool,
-    entry_adjustments: usize,
     warmup: usize,
     steps: usize,
     applied: usize,
@@ -133,6 +134,13 @@ struct Stats {
     superseded: usize,
     ambiguous: usize,
     stamped_ticks: usize,
+    inferred_ticks: usize,
+    inferred_older: usize,
+    startup_can_packets: usize,
+    inferred_ready_delay: Option<usize>,
+    accel_peak_tick: usize,
+    angle_peak_tick: usize,
+    torque_peak_tick: usize,
     unmatched_can: usize,
     recorded_steering: usize,
     recorded_accel: usize,
@@ -212,15 +220,29 @@ impl Stats {
     }
 }
 
+// The nonblocking ControlsReady write is asynchronous. The camera parser
+// reports the actual ready counter independently of the transmitted frames.
+// logmessaged delivery can lag, so use the earliest bound among observations.
+// Never infer a delay outside the first 100 ms of initialization.
+fn ready_delay(times: &[u64], first: u64, markers: &[(u64, usize)]) -> Option<usize> {
+    let start = times.partition_point(|t| *t <= first);
+    markers
+        .iter()
+        .filter_map(|(ns, count)| {
+            let n = times.partition_point(|t| t <= ns);
+            let offset = n.checked_sub(start)?.checked_sub(*count)?;
+            (offset <= 10 && times.get(start + offset)?.checked_sub(first)? <= 100_000_000)
+                .then_some(offset)
+        })
+        .min()
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let strict = args.first().is_some_and(|a| a == "--require-match");
     let args = &args[usize::from(strict)..];
     let recorded_control = args.first().is_some_and(|a| a == "--recorded-control");
-    let entry_probe = args.first().is_some_and(|a| a == "--entry-probe");
-    let mut probe = EntryProbe::default();
-    let mut seconds = 0.;
-    let [root, first, rest @ ..] = &args[usize::from(recorded_control || entry_probe)..] else {
+    let [root, first, rest @ ..] = &args[usize::from(recorded_control)..] else {
         return Err("expected standalone package root and rlog.zst".into());
     };
     let root = Path::new(root);
@@ -230,7 +252,7 @@ fn main() -> Result<()> {
         ("HyundaiCameraSCC", "1"),
         ("EV4ShudderDamping", "1"),
         ("IsMetric", "1"),
-        ("ControlsReady", "1"),
+        ("ControlsReady", "0"),
         ("FingerPrints", "{0:{},1:{},2:{},3:{},4:{},5:{},6:{},7:{}}"),
     ] {
         p.put(name, value.as_bytes())?;
@@ -238,13 +260,14 @@ fn main() -> Result<()> {
 
     let mut stats = Stats {
         recorded_control,
-        entry_probe,
         ..Stats::default()
     };
     // SubMaster delivers at most one update per topic per poll.
     let mut batch = std::collections::BTreeMap::new();
     let mut can = vec![];
     let mut commands = History::default();
+    let mut signatures = std::collections::VecDeque::new();
+    let mut first_state = true;
     let mut latched = None;
     let mut model_queue = Stream::default();
     let mut plan_queue = Stream::default();
@@ -273,6 +296,7 @@ fn main() -> Result<()> {
 
         let mut params = vec![];
         let mut settings = std::collections::BTreeMap::new();
+        let mut markers = Vec::new();
         while !stream.is_empty() {
             let start = stream;
             let msg = serialize::read_message_from_flat_slice(&mut stream, ReaderOptions::new())?;
@@ -282,7 +306,24 @@ fn main() -> Result<()> {
             };
             let Some(field) = d.which()? else { continue };
             let name = field.get_proto().get_name()?.to_str()?;
-            if let event::InitData(init) = ev.which()? {
+            if index == 0 && name == "logMessage" {
+                if let event::LogMessage(raw) = ev.which()? {
+                    let raw = raw?.to_str().unwrap_or_default();
+                    if raw.contains("CAN-FD camera TX template ready:") {
+                        if let Ok(info) = serde_json::from_str::<serde_json::Value>(raw) {
+                            if let Some(count) = info["msg"]
+                                .as_str()
+                                .and_then(|v| v.strip_prefix("CAN-FD camera TX template ready: "))
+                                .and_then(|v| v.split_once(" bus=2 ready_count="))
+                                .and_then(|(_, n)| n.parse::<usize>().ok())
+                                .filter(|n| (121..=200).contains(n))
+                            {
+                                markers.push((ev.get_log_mono_time(), count));
+                            }
+                        }
+                    }
+                }
+            } else if let event::InitData(init) = ev.which()? {
                 // Only controller scalars. Never copy the device parameter directory.
                 for entry in init?.get_params()?.get_entries()?.iter() {
                     let key = entry.get_key()?.to_str()?;
@@ -292,7 +333,15 @@ fn main() -> Result<()> {
                             | "CustomSR"
                             | "SteerRatioRate"
                             | "SteerRatioHighSpeedRate"
+                            | "LatAccelMaxLow"
+                            | "LatAccelMaxHigh"
+                            | "LatJerkMax"
                             | "LatEntryLead"
+                            | "ClampEnable"
+                            | "ClampMinDistLane"
+                            | "ClampMinDistEdge"
+                            | "ClampSteerGain"
+                            | "ClampSteerAlert"
                             | "EV4ShudderDamping"
                             | "SteerActuatorDelay"
                             | "LatSmoothSec"
@@ -310,7 +359,9 @@ fn main() -> Result<()> {
                             | "JetlinkLaneChangeBoost"
                             | "PocketLaneHold"
                             | "AutoCruiseControl"
-                            | "StopGoAssist"
+                            | "StopGoLongAssist"
+                            | "SmoothFinalStop"
+                            | "SmoothLeadStop"
                             | "StopGoStartStrength"
                     ) {
                         let value = entry.get_value()?;
@@ -337,6 +388,16 @@ fn main() -> Result<()> {
             }
         }
         events.sort_by_key(|e| e.0);
+        if index == 0 {
+            if let Some((first, _, _)) = events.iter().find(|e| e.1 == "sendcan") {
+                let times: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.1 == "carState")
+                    .map(|e| e.0)
+                    .collect();
+                stats.inferred_ready_delay = ready_delay(&times, *first, &markers);
+            }
+        }
         if let Some(end) = prior_end {
             if !events
                 .iter()
@@ -366,11 +427,29 @@ fn main() -> Result<()> {
         } else {
             events.partition_point(|x| x.0 < end.saturating_sub(500_000_000))
         };
+        let mut receipts = std::collections::BTreeMap::new();
+        let mut previous_output = None;
+        for (stamp, name, buf) in &events {
+            if *name != "carOutput" {
+                continue;
+            }
+            if let Some((before, legacy)) = previous_output {
+                if legacy && stamp - before <= 100_000_000 {
+                    let msg = serialize::read_message(&buf[..], ReaderOptions::new())?;
+                    let event::CarOutput(o) = msg.get_root::<event::Reader>()?.which()? else {
+                        unreachable!()
+                    };
+                    receipts.insert(before, signature(o?.get_actuators_output()?)?);
+                }
+            }
+            let msg = serialize::read_message(&buf[..], ReaderOptions::new())?;
+            let event::CarOutput(o) = msg.get_root::<event::Reader>()?.which()? else {
+                unreachable!()
+            };
+            previous_output = Some((*stamp, o?.get_car_control_mono_time() == 0));
+        }
         let current = events.drain(..split);
         for (key, value) in settings {
-            if key == "LatEntryLead" {
-                seconds = std::str::from_utf8(&value)?.parse::<f64>()? * 0.01;
-            }
             p.put(&key, &value)?;
         }
         if chain.is_none() {
@@ -441,11 +520,20 @@ fn main() -> Result<()> {
                     let model_time = o.get_model_mono_time();
                     let radar_time = o.get_radar_state_mono_time();
                     let legacy = command == 0 && model_time == 0 && radar_time == 0;
-                    latched = commands.sample(command, legacy);
+                    let inferred = if legacy {
+                        receipts
+                            .get(&ns)
+                            .and_then(|s| unique_receipt(&signatures, prior_control, ns, *s))
+                    } else {
+                        None
+                    };
+                    latched =
+                        commands.sample(inferred.unwrap_or(command), legacy && inferred.is_none());
                     snapshot = Some((
                         ns,
                         model.sample(model_time, legacy),
                         radar.sample(radar_time, legacy),
+                        inferred.map(|stamp| signatures.back().is_some_and(|e| e.0 != stamp)),
                         legacy,
                     ));
                     card_state = None;
@@ -460,6 +548,14 @@ fn main() -> Result<()> {
                     };
                     let r = cs?.get_radar_input()?;
                     let end = r.get_last_can_mono_time();
+                    if first_state && r.get_first_can_mono_time() != 0 {
+                        let skip = can.partition_point(|pkt: &Packet| {
+                            pkt.mono_time < r.get_first_can_mono_time()
+                        });
+                        stats.startup_can_packets = skip;
+                        can.drain(..skip);
+                        first_state = false;
+                    }
                     let n = can.partition_point(|pkt: &Packet| pkt.mono_time <= end);
                     let count = r.get_can_packet_count() as usize;
                     if count != n
@@ -539,35 +635,7 @@ fn main() -> Result<()> {
                     let cs = cs?;
 
                     let input = input_decode::decode(state, now)?;
-                    let mut command = controls.control(&input, &mut p)?;
-                    if entry_probe {
-                        let event::ModelV2(model) = state.topic("modelV2")?.event()?.which()?
-                        else {
-                            unreachable!()
-                        };
-                        let suppress = input.car.steering_pressed
-                            || input.car.blinker
-                            || input.model.lane_change
-                            || model?.get_meta()?.get_desire()
-                                != Ok(openpilot_cereal::log_capnp::Desire::None);
-                        let speed = input.car.speed;
-                        let lead = probe.lead(
-                            controls.desired,
-                            speed,
-                            command.lateral && input.model_checks,
-                            suppress,
-                            seconds,
-                        );
-                        if lead != 0. {
-                            // The linear steering model maps the delta with zero roll/offset.
-                            let delta = controls.vm.steer(-lead, speed, 0.)?.to_degrees();
-                            command.angle += delta as f32;
-                            if !command.angle.is_finite() {
-                                return Err("invalid probe".into());
-                            }
-                            stats.entry_adjustments += 1;
-                        }
-                    }
+                    let command = controls.control(&input, &mut p)?;
                     if !command.errors.is_empty() {
                         return Err("control error".into());
                     }
@@ -587,6 +655,10 @@ fn main() -> Result<()> {
                                     != car_control::actuators::LongControlState::Off,
                         );
                     }
+                    if signatures.len() == 32 {
+                        signatures.pop_front();
+                    }
+                    signatures.push_back((ns, signature(reference.get_actuators()?)?));
                     commands.push(ns, (ns, packet_bytes.clone(), published[1].clone()));
                     controls_since_tick += 1;
                     stats.steps += 1;
@@ -626,15 +698,17 @@ fn main() -> Result<()> {
                     if steering.next().is_some() || accel.next().is_some() {
                         return Err("duplicate control frame".into());
                     }
+                    // card sets ControlsReady after the first initialized state
+                    // update. Empty startup cycles still advance the controller.
+                    if stats.applied == stats.inferred_ready_delay.unwrap_or(0) {
+                        p.put("ControlsReady", b"1")?;
+                    }
                     if frame.is_none() && scc.is_none() {
                         stats.other_ticks += 1;
-                        if stats.applied == 0 {
-                            continue;
-                        }
                     }
                     stats.recorded_steering += usize::from(frame.is_some());
                     let (
-                        Some((out_ns, Some(m), Some(r), legacy)),
+                        Some((out_ns, Some(m), Some(r), inferred, legacy)),
                         Some((cs_ns, cs)),
                         Some((control_ns, original, recomputed)),
                     ) = (snapshot.take(), card_state.take(), latched.take())
@@ -678,6 +752,8 @@ fn main() -> Result<()> {
                     }
                     vehicle.commit_state(cs)?;
                     stats.applied += 1;
+                    stats.inferred_ticks += usize::from(inferred.is_some());
+                    stats.inferred_older += usize::from(inferred == Some(true));
                     let cc = recomputed;
                     let reference = original;
                     let applied = if recorded_control { reference } else { cc };
@@ -715,6 +791,9 @@ fn main() -> Result<()> {
                         stats.ambiguous_accel_diff += usize::from(ambiguous && v != value);
                         stats.max_raw_delta_hundredths =
                             stats.max_raw_delta_hundredths.max(rr.abs_diff(raw));
+                        if v.abs_diff(value) > stats.max_accel_delta_hundredths {
+                            stats.accel_peak_tick = stats.applied;
+                        }
                         stats.max_accel_delta_hundredths =
                             stats.max_accel_delta_hundredths.max(v.abs_diff(value));
                     }
@@ -734,6 +813,12 @@ fn main() -> Result<()> {
                         let reference_active = reference.get_lat_active();
                         let (r, m, t) = angle(frame.get_dat()?)?;
                         stats.compared += 1;
+                        if raw.abs_diff(r) > stats.max_angle_delta_tenths {
+                            stats.angle_peak_tick = stats.applied;
+                        }
+                        if t.abs_diff(torque) > stats.max_torque_delta {
+                            stats.torque_peak_tick = stats.applied;
+                        }
                         stats.max_angle_delta_tenths =
                             stats.max_angle_delta_tenths.max(raw.abs_diff(r));
                         stats.angle_diff += usize::from(raw != r);
@@ -777,6 +862,17 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delayed_camera_log_does_not_shift_earliest_observation() {
+        let times: Vec<_> = (0..200).map(|i| i * 10_000_000).collect();
+        assert_eq!(
+            ready_delay(&times, 1, &[(1_250_000_000, 121), (1_290_000_000, 122)]),
+            Some(4)
+        );
+        assert_eq!(ready_delay(&times, 1, &[(1_450_000_000, 121)]), None);
+        assert_eq!(ready_delay(&times, 1, &[]), None);
+    }
+
     use super::*;
     #[test]
     fn strict_matching_rejects_unstamped_missing_extra_and_mismatched_fields() {
@@ -822,16 +918,15 @@ mod tests {
     }
 
     #[test]
-    fn probe_suppresses_override_unwind_and_inactive_samples() {
-        let mut probe = EntryProbe::default();
-        assert_eq!(probe.lead(0., 15., true, false, 0.15), 0.);
-        assert!(probe.lead(0.001, 15., true, false, 0.15) > 0.);
-        assert_eq!(probe.lead(0.002, 15., true, true, 0.15), 0.);
-        assert_eq!(probe.lead(0.001, 15., true, false, 0.15), 0.);
-        assert_eq!(probe.lead(0., 15., false, false, 0.15), 0.);
-        assert_eq!(probe.lead(0.01, 15., true, false, 0.15), 0.);
+    fn receipt_must_be_unique_recent_and_monotonic() {
+        let key = Signature([0; 5]);
+        let mut samples = std::collections::VecDeque::from([(7, key), (9, Signature([1; 5]))]);
+        assert_eq!(unique_receipt(&samples, None, 10, key), Some(7));
+        assert_eq!(unique_receipt(&samples, Some(8), 10, key), None);
+        assert_eq!(unique_receipt(&samples, None, 100_000_008, key), None);
+        samples.push_back((11, key));
+        assert_eq!(unique_receipt(&samples, None, 12, key), None);
     }
-
     #[test]
     fn never_substitute_a_later_command_for_a_missing_receipt() {
         let mut history = History::default();

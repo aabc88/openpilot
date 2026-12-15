@@ -90,10 +90,31 @@ pub fn clip_curvature(
     new: f64,
     roll: f64,
 ) -> Result<(f64, bool), Error> {
+    clip_curvature_with_limits(speed, previous, new, roll, [4.5, 3., 5.])
+}
+
+/// Same units and bounds as read_lat_accel_limits in drive_helpers.py.
+/// These are curvature constraints. Vehicle angle/rate limits remain downstream.
+pub fn clip_curvature_with_limits(
+    speed: f64,
+    previous: f64,
+    new: f64,
+    roll: f64,
+    limits: [f64; 3],
+) -> Result<(f64, bool), Error> {
+    let bounded = |v: f64, default: f64, upper: f64| {
+        if v.is_finite() {
+            v.clamp(0.5, upper)
+        } else {
+            default
+        }
+    };
+    let low = bounded(limits[0], 4.5, 12.);
+    let high = bounded(limits[1], 3., 10.);
     let speed = maximum(speed, 1.);
-    let rate = 5. / speed.powi(2);
+    let rate = bounded(limits[2], 5., 20.) / speed.powi(2);
     let rate_limited = clip(new, previous - rate * 0.01, previous + rate * 0.01);
-    let allowed = interp(speed, &[80. / 3.6, 120. / 3.6], &[4.5, 3.])?;
+    let allowed = interp(speed, &[80. / 3.6, 120. / 3.6], &[low, high])?;
     let low = (-allowed + roll * 9.81) / speed.powi(2);
     let high = (allowed + roll * 9.81) / speed.powi(2);
     let accel = clip(rate_limited, low, high);

@@ -18,6 +18,8 @@ pub struct Longitudinal {
     pub correction: f64,
     pub stopping_accel: f64,
     pub reads: u8,
+    pub smooth_lead: bool,
+    propulsion: Propulsion,
 }
 /// carrot `is_ray_pedal_control`: the Ray EV Comma Pedal keeps adjustable
 /// speed PID gains instead of Hyundai's fixed longitudinal tuning.
@@ -72,6 +74,8 @@ impl Longitudinal {
             correction: 0.,
             stopping_accel: 0.,
             reads: 0,
+            smooth_lead: false,
+            propulsion: Propulsion::default(),
         };
         out.refresh_stop(params)?;
         if ray {
@@ -142,7 +146,26 @@ impl Longitudinal {
         self.pid.high = limits[1];
         // Match controlsd.py: retain the engagement decision, but reset the
         // speed loop while SCC ignores acceleration under a held paddle.
-        self.transition(config, active && !input.car.paddle_pause, input);
+        let active = active && !input.car.paddle_pause;
+        let (cap, held) = if config.fingerprint == "KIA_EV4" && config.openpilot_long {
+            self.propulsion.limit(active, input, self.last)
+        } else {
+            (f64::INFINITY, false)
+        };
+        let previous = self.state;
+        self.transition(config, active, input);
+        self.smooth_lead = false;
+        if config.fingerprint == "KIA_EV4"
+            && matches!(previous, State::Pid | State::Stopping)
+            && matches!(self.state, State::Pid | State::Stopping)
+            && params.boolean("SmoothLeadStop")?
+        {
+            if let Some([target, jerk]) = smooth_target(input) {
+                self.reset();
+                self.smooth_lead = true;
+                return Ok([limit_accel(target, limits, &mut self.last), target, jerk]);
+            }
+        }
         let plan = &input.longitudinal;
         let output = match self.state {
             State::Off => {
@@ -178,6 +201,9 @@ impl Longitudinal {
                 let mut step = Step::new(error, input.car.speed, plan.acceleration);
                 let previous = self.pid.i;
                 let mut output = self.pid.update(step)?;
+                if output > cap {
+                    self.pid.i = previous.min(0.);
+                }
                 if relief > 0. && output < 0. {
                     self.pid.i = previous;
                     step.freeze = true;
@@ -192,10 +218,127 @@ impl Longitudinal {
             }
         };
         let accel = limit_accel(output, limits, &mut self.last);
+        if cap.is_finite()
+            && accel.is_finite()
+            && plan.acceleration.is_finite()
+            && plan.jerk.is_finite()
+        {
+            let jerk = if held || accel.max(plan.acceleration) > cap {
+                plan.jerk.min(0.)
+            } else {
+                plan.jerk
+            };
+            self.last = accel.min(cap);
+            return Ok([self.last, plan.acceleration.min(cap), jerk]);
+        }
         Ok([accel, plan.acceleration, plan.jerk])
     }
 }
 
+// EV4 propulsion caps only limit positive requests. All counters use DT_CTRL.
+#[derive(Default)]
+struct Propulsion {
+    arm: u8,
+    clear: u8,
+    blocked: bool,
+    queue: u8,
+    curve: u8,
+}
+impl Propulsion {
+    fn limit(&mut self, active: bool, s: &Inputs, last: f64) -> (f64, bool) {
+        let cs = &s.car;
+        let l = &s.radar.lead;
+        let v = cs.speed;
+        let d = l.distance;
+        let rel = l.relative_speed;
+        let measured =
+            s.radar_current && l.status && l.path.abs() <= 1.2 && d.is_finite() && rel.is_finite();
+        let armed = self.arm != 0;
+        self.arm = self.arm.saturating_sub(1);
+        if cs.brake || cs.gas {
+            self.arm = if cs.gas && !cs.brake { 50 } else { 0 };
+        }
+        if cs.brake || cs.gas || !active || v < 8.3 {
+            self.clear = 0;
+            self.blocked = false;
+        } else if armed || self.blocked {
+            let headway = if self.blocked { 0.65 } else { 0.50 };
+            let close = d <= (v * headway).max(6.) && (d <= 6. || rel < 1.);
+            let closing = l.radar && rel <= -2. && d <= 3. * v && d + rel * 4.5 <= v;
+            if measured && (l.radar || l.probability >= 0.9) && d > 0. && (close || closing) {
+                self.blocked = true;
+                self.clear = 0;
+            } else if self.blocked {
+                self.clear += 1;
+                self.blocked = self.clear < 25;
+            }
+        }
+        if active
+            && !cs.brake
+            && !cs.gas
+            && measured
+            && v >= 12.
+            && (40.0..=150.).contains(&d)
+            && rel >= -v - 3.
+            && rel <= -0.45 * v
+            && d <= -14. * rel
+            && (l.radar || l.probability >= if self.queue > 0 { 0.50 } else { 0.60 })
+        {
+            self.queue = (self.queue + 1).min(25);
+        } else {
+            self.queue = 0;
+        }
+        let mut cap = if self.blocked {
+            0.
+        } else if self.queue == 25 {
+            (last - 0.01).max(0.)
+        } else {
+            f64::INFINITY
+        };
+        if !active {
+            self.curve = 0;
+        } else if s.model.lane_change && s.model_checks {
+            self.curve = 150;
+        }
+        if active && self.curve > 0 {
+            if !s.model.lane_change || !s.model_checks {
+                self.curve -= 1;
+            }
+            if s.carrot_fresh
+                && matches!(
+                    s.carrot.desired_source.as_str(),
+                    "route" | "vturn" | "hda_curve" | "hda_ramp"
+                )
+            {
+                let ratio = if cs.cluster_ratio > 0.5 && cs.cluster_ratio < 1. {
+                    cs.cluster_ratio
+                } else {
+                    1.
+                };
+                cap = cap.min((s.carrot.desired * (1. / 3.6) * ratio - v).max(0.));
+            }
+        }
+        (cap, self.blocked)
+    }
+}
+
+fn smooth_target(input: &Inputs) -> Option<[f64; 2]> {
+    let car = &input.car;
+    let [target, jerk] = input.longitudinal.smooth_lead?;
+    (input.stop_object_inputs
+        && (0.0..=0.15).contains(&input.plan_age)
+        && !input.longitudinal.fcw
+        && !car.soft_hold
+        && !car.brake
+        && !car.gas
+        && !car.standstill
+        && car.can_valid
+        && !car.can_timeout
+        && !car.paddle_pause
+        && (-2.0..=0.).contains(&target)
+        && jerk.is_finite())
+    .then_some([target, jerk])
+}
 fn limit_accel(output: f64, limits: [f64; 2], last: &mut f64) -> f64 {
     let accel = clip(output, limits[0], limits[1]);
     // Keep the offending value for sanitize::apply, but seed Stopping
@@ -355,5 +498,82 @@ mod tests {
         assert_eq!(eligible_relief(true, &input, 1.), 0.);
         input.model_checks = true;
         assert!(eligible_relief(true, &input, 1.) > 0.);
+    }
+}
+
+#[cfg(test)]
+mod ev4_tests {
+    use super::*;
+    #[test]
+    fn guard_arms_only_after_pedal_and_releases_with_hysteresis() {
+        let mut s = Inputs::default();
+        let mut g = Propulsion::default();
+        s.car.speed = 15.;
+        s.radar_current = true;
+        s.radar.lead.status = true;
+        s.radar.lead.radar = true;
+        s.radar.lead.distance = 5.;
+        assert!(!g.limit(true, &s, 1.).1);
+        s.car.gas = true;
+        assert!(!g.limit(true, &s, 1.).1);
+        s.car.gas = false;
+        assert_eq!(g.limit(true, &s, 1.), (0., true));
+        s.radar_current = false;
+        for _ in 0..24 {
+            assert_eq!(g.limit(true, &s, 1.), (0., true));
+        }
+        assert_eq!(g.limit(true, &s, 1.), (f64::INFINITY, false));
+    }
+    #[test]
+    fn queue_requires_confirmed_fast_closure() {
+        let mut s = Inputs::default();
+        let mut g = Propulsion::default();
+        s.car.speed = 20.;
+        s.radar_current = true;
+        s.radar.lead.status = true;
+        s.radar.lead.radar = true;
+        s.radar.lead.distance = 90.;
+        s.radar.lead.relative_speed = -10.;
+        for _ in 0..24 {
+            assert!(g.limit(true, &s, 1.).0.is_infinite());
+        }
+        assert_eq!(g.limit(true, &s, 1.).0, 0.99);
+        assert_eq!(g.limit(true, &s, -0.5).0, 0.);
+        s.radar_current = false;
+        assert!(g.limit(true, &s, 1.).0.is_infinite());
+    }
+    #[test]
+    fn cap_expires_and_does_not_accept_other_sources() {
+        let mut s = Inputs::default();
+        let mut g = Propulsion::default();
+        s.car.speed = 20.;
+        s.carrot_fresh = true;
+        s.carrot.desired = 72.;
+        s.model_checks = true;
+        s.model.lane_change = true;
+        assert!(g.limit(true, &s, 1.).0.is_infinite());
+        s.model.lane_change = false;
+        s.carrot.desired_source = "route".into();
+        for _ in 0..150 {
+            assert_eq!(g.limit(true, &s, 1.).0, 0.);
+        }
+        assert!(g.limit(true, &s, 1.).0.is_infinite());
+    }
+    #[test]
+    fn lead_stop_requires_valid_recent_input_and_rejects_override() {
+        let mut s = Inputs::default();
+        s.car.can_valid = true;
+        s.stop_object_inputs = true;
+        s.longitudinal.smooth_lead = Some([-0.6, 0.4]);
+        s.plan_age = 0.15;
+        assert!(smooth_target(&s).is_some());
+        s.plan_age = 0.16;
+        assert!(smooth_target(&s).is_none());
+        s.plan_age = 0.;
+        s.car.gas = true;
+        assert!(smooth_target(&s).is_none());
+        s.car.gas = false;
+        s.longitudinal.fcw = true;
+        assert!(smooth_target(&s).is_none());
     }
 }

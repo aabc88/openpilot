@@ -51,6 +51,10 @@ pub struct Selfdrive {
 }
 #[derive(Default)]
 pub struct Model {
+    pub maneuver: bool,
+    pub eof: f64,
+    pub right_x: Vec<f64>,
+    pub edges: [Option<(Vec<f64>, Vec<f64>, f64)>; 2],
     pub desired_curvature: f64,
     pub jetlink_latched: bool,
     pub jetlink: bool,
@@ -81,6 +85,7 @@ pub struct Model {
 }
 #[derive(Default)]
 pub struct LongPlan {
+    pub smooth_lead: Option<[f64; 2]>,
     pub acceleration: f64,
     pub speed: f64,
     pub jerk: f64,
@@ -107,6 +112,7 @@ pub struct LateralPlan {
 }
 #[derive(Default)]
 pub struct Lead {
+    pub probability: f64,
     pub status: bool,
     pub distance: f64,
     pub relative_speed: f64,
@@ -140,6 +146,9 @@ pub struct Pose {
 }
 #[derive(Default)]
 pub struct Inputs {
+    pub now: f64,
+    pub narrow_clear: bool,
+    pub radar_current: bool,
     pub startup: openpilot_control_policy::lateral_readiness::State,
     pub car: CarState,
     pub live: LiveParameters,

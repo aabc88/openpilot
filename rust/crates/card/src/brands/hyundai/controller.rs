@@ -76,7 +76,10 @@ impl Controller {
             ccnc_keys: (false, false),
             front_radar_side: 0,
             stopping: if state.config.flags & f::CANFD != 0 && state.config.longitudinal {
-                Some(CanfdStopping::default())
+                Some(CanfdStopping {
+                    ev4: state.config.candidate == "KIA_EV4",
+                    ..Default::default()
+                })
             } else {
                 None
             },
@@ -168,7 +171,13 @@ impl Controller {
             self.settings.refresh(&state.settings)?;
             if let Some(stopping) = &mut self.stopping {
                 stopping.unheld_brake = self.settings.stop_go_assist >= 1;
+                stopping.final_taper =
+                    stopping.ev4 && state.settings.get_bool("SmoothFinalStop")?;
             }
+        }
+        if let Some(stopping) = &mut self.stopping {
+            stopping.smooth_lead =
+                stopping.ev4 && cc.get_long_active() && cc.get_actuators()?.get_smooth_lead_stop();
         }
         self.settings
             .lane_change(cc.get_hud_control()?.get_model_desire());
