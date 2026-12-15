@@ -1,4 +1,4 @@
-"""Opt-in C4 diagnostics, pose, estimator, support and bench bundles. No control or model processes."""
+"""Opt-in C4 service bundles. Driving model and control processes stay on their existing paths."""
 import hashlib
 import os
 import platform
@@ -42,6 +42,21 @@ SUPPORT = {
 SUPPORT_MANIFEST_SHA256 = "e5cfcb6bd1947f275691146a05cdc78e14c5e717d41b76ae0dd5fe98827c2964"
 GUIDANCE = {"navd": "openpilot-navd", "soundd": "openpilot-soundd"}
 GUIDANCE_MANIFEST_SHA256 = "59d8a37aaf7fa982dcd56e21aa0fbd2bc66d6a7013cb2c9c616b3a8905468ffe"
+# Each optional process has a separate receipt. Keep model files in the checkout,
+# and limit the executable's $ORIGIN/lib search path to the three packaged libraries.
+OPENCV = ("libopencv_dnn.so.413", "libopencv_imgproc.so.413", "libopencv_core.so.413")
+PERIPHERALS = {
+  "obd": ({"obdd": "ssikssik-obdd"}, "efad9132ce3fac53aabe4bd85007f50ab79750ca608f8aeb3c766eb3cc324bdb", ()),
+  "ccnc": ({"ccnc_lane_type": "ssikssik-ccnc-lane-type"}, "bc494e805c531b095c8e64b7f594e1913e02292fc8f6eac9459adf6b6c0006f3", (
+    "openpilot/selfdrive/ssikssik/lane_type/assets/lane_strip_v4.onnx",
+    "openpilot/selfdrive/ssikssik/lane_type/assets/lane_strip_v4.json",
+  )),
+  "xiaoge": ({"xiaoge_data": "openpilot-xiaoge"}, "9e0c11c5511bcfb98023fe77cc1a6d21fa5f5e19768e820cdef75e459fe696d9", (
+    "openpilot/selfdrive/ssikssik/xiaoge/assets/lane.onnx",
+    "openpilot/selfdrive/ssikssik/xiaoge/assets/v_asm_model.onnx",
+    "openpilot/selfdrive/ssikssik/xiaoge/v_asm_web.html",
+  )),
+}
 PROFILES = {"1": {}, "pose": POSE, "estimators": ESTIMATORS, "sensors": SENSORS}
 # The decoder alone does not take ownership of the GPS receiver.
 UBLOX_DECODER_SHA256 = "5a01f62607b3b86db1805045f9cfbbc82e0301ea3057c06bb77bf9091898f24c"
@@ -65,7 +80,7 @@ def _verified_decoder(path: Path) -> bool:
 
 
 def _verified_bundle(root: Path, relative_dir: str, services: dict[str, str],
-                     pin: str | None = None) -> tuple[dict[str, str], str] | None:
+                     pin: str | None = None, vision_assets: tuple[str, ...] = ()) -> tuple[dict[str, str], str] | None:
   directory = root / relative_dir
   manifest = directory / "ssikssik-services.sha256"
   commands = {name: f"{relative_dir}/{binary}" for name, binary in services.items()}
@@ -85,7 +100,15 @@ def _verified_bundle(root: Path, relative_dir: str, services: dict[str, str],
       return None
     expected = data.decode("ascii").splitlines()
     actual = []
-    for relative in (*executables, *SCHEMAS):
+    assets = vision_assets
+    if vision_assets:
+      lib = directory / "lib"
+      if lib.is_symlink() or {p.name for p in lib.iterdir()} != set(OPENCV):
+        return None
+      if any((root / parent).is_symlink() for name in vision_assets for parent in Path(name).parents):
+        return None
+      assets += tuple(f"{relative_dir}/lib/{name}" for name in OPENCV)
+    for relative in (*executables, *assets, *SCHEMAS):
       path = root / relative
       if not path.is_file() or path.is_symlink():
         return None
@@ -120,20 +143,29 @@ def runtime_binaries(root: Path = Path(BASEDIR)) -> dict[str, str]:
   if base is None:
     return {}
   commands, schema = base
-  if mode == "estimators" and variant == "20.8-ssikssik-bt2" and schema in UBLOX_SCHEMA_HASHES:
-    decoder = f"{relative_dir}/openpilot-ubloxd"
-    if _verified_decoder(root / decoder):
-      commands["ubloxd"] = decoder
-      support = _verified_bundle(root, "rust/bin/support", SUPPORT, SUPPORT_MANIFEST_SHA256)
-      if support is not None and support[1] == schema:
-        commands.update(support[0])
-        guidance = _verified_bundle(root, "rust/bin/guidance", GUIDANCE, GUIDANCE_MANIFEST_SHA256)
-        if guidance is not None and guidance[1] == schema:
-          commands.update(guidance[0])
+  if mode != "estimators" or variant != "20.8-ssikssik-bt2" or schema not in UBLOX_SCHEMA_HASHES:
+    return commands
+  decoder = f"{relative_dir}/openpilot-ubloxd"
+  if not _verified_decoder(root / decoder):
+    return commands
+  commands["ubloxd"] = decoder
+
+  # Each stage requires its predecessor. The optional services below are independent.
+  for folder, group, pin in (("support", SUPPORT, SUPPORT_MANIFEST_SHA256), ("guidance", GUIDANCE, GUIDANCE_MANIFEST_SHA256)):
+    stage = _verified_bundle(root, f"rust/bin/{folder}", group, pin)
+    if stage is None or stage[1] != schema:
+      return commands
+    commands.update(stage[0])
+  for folder, (group, pin, assets) in PERIPHERALS.items():
+    bundle = _verified_bundle(root, f"rust/bin/{folder}", group, pin, assets)
+    if bundle is not None and bundle[1] == schema:
+      commands.update(bundle[0])
   return commands
 
 
 def runtime_command(name: str, binary: str) -> list[str]:
+  if name == "xiaoge_data":
+    return [binary, "--root", "."]
   if name == "deleter":
     return [binary, "--whole-segments"]
   if name in ("sensord", "pigeond"):

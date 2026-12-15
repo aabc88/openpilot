@@ -165,24 +165,20 @@ class TestRustDiagnostics(unittest.TestCase):
   def test_support_requires_verified_base_decoder_and_exact_bundle(self):
     paths, child = self.build_profile("estimators", runtime.ESTIMATORS)
     decoder = "rust/bin/estimators/openpilot-ubloxd"
-    directory = self.root / "rust/bin/support"
-    directory.mkdir()
-    extra = {k: f"rust/bin/support/{v}" for k, v in runtime.SUPPORT.items()}
+    extra, support_pin = self.make_bundle("support", runtime.SUPPORT)
     self.assertEqual(set(extra), {"journald", "feedbackd", "micd", "timed", "deleter", "cweb_push", "tombstoned", "pigeond"})
     support_child = f"rust/bin/support/{runtime.CHILD}"
-    for path in (*extra.values(), support_child, decoder):
-      (self.root / path).write_bytes(self.exe.read_bytes())
-      (self.root / path).chmod(0o755)
-    manifest = directory / "ssikssik-services.sha256"
+    (self.root / decoder).write_bytes(self.exe.read_bytes())
+    (self.root / decoder).chmod(0o755)
+    manifest = self.root / "rust/bin/support/ssikssik-services.sha256"
+    record = manifest.read_text()
     schema = "\n".join(f"{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}" for name in runtime.SCHEMAS)
     digest = hashlib.sha256(self.exe.read_bytes()).hexdigest()
-    record = "".join(f"{digest}  {name}\n" for name in (*extra.values(), support_child)) + schema + "\n"
-    manifest.write_text(record)
     base = paths | {"ubloxd": decoder}
     with (patch.object(runtime, "UBLOX_DECODER_SHA256", digest),
           patch.object(runtime, "UBLOX_SCHEMA_HASHES", {hashlib.sha256(schema.encode()).hexdigest()})):
       self.assertEqual(runtime.runtime_binaries(self.root), base)
-      with patch.object(runtime, "SUPPORT_MANIFEST_SHA256", hashlib.sha256(record.encode()).hexdigest()):
+      with patch.object(runtime, "SUPPORT_MANIFEST_SHA256", support_pin):
         self.assertEqual(runtime.runtime_binaries(self.root), base | extra)
         self.check_guidance(base | extra)
         self.assertEqual(runtime.runtime_command("pigeond", extra["pigeond"]), [extra["pigeond"], "--launcher", support_child])
@@ -206,20 +202,12 @@ class TestRustDiagnostics(unittest.TestCase):
         self.assertEqual(runtime.runtime_binaries(self.root), {})
 
   def check_guidance(self, previous):
-    folder = self.root / "rust/bin/guidance"
-    folder.mkdir()
-    paths = {name: f"rust/bin/guidance/{binary}" for name, binary in runtime.GUIDANCE.items()}
+    paths, pin = self.make_bundle("guidance", runtime.GUIDANCE)
     self.assertEqual(set(paths), {"navd", "soundd"})
-    for path in paths.values():
-      target = self.root / path
-      target.write_bytes(self.exe.read_bytes())
-      target.chmod(0o755)
-    manifest = folder / "ssikssik-services.sha256"
-    data = "".join(f"{hashlib.sha256((self.root / key).read_bytes()).hexdigest()}  {key}\n"
-                   for key in (*paths.values(), *runtime.SCHEMAS)).encode()
-    manifest.write_bytes(data)
+    manifest = self.root / "rust/bin/guidance/ssikssik-services.sha256"
+    data = manifest.read_bytes()
     self.assertEqual(runtime.runtime_binaries(self.root), previous)
-    with patch.object(runtime, "GUIDANCE_MANIFEST_SHA256", hashlib.sha256(data).hexdigest()):
+    with patch.object(runtime, "GUIDANCE_MANIFEST_SHA256", pin):
       self.assertEqual(runtime.runtime_binaries(self.root), previous | paths)
       with patch.object(runtime, "SUPPORT_MANIFEST_SHA256", "0" * 64):
         self.assertEqual(runtime.runtime_binaries(self.root), {k: v for k, v in previous.items() if k not in runtime.SUPPORT})
@@ -232,6 +220,85 @@ class TestRustDiagnostics(unittest.TestCase):
       (self.root / paths["soundd"]).unlink()
       (self.root / paths["soundd"]).symlink_to(self.exe)
       self.assertEqual(runtime.runtime_binaries(self.root), previous)
+
+  def make_bundle(self, folder, services, assets=()):
+    directory = f"rust/bin/{folder}"
+    commands = {name: f"{directory}/{exe}" for name, exe in services.items()}
+    files = list(commands.values())
+    if "pigeond" in services:
+      files.append(f"{directory}/{runtime.CHILD}")
+    for name in files:
+      path = self.root / name
+      path.parent.mkdir(parents=True, exist_ok=True)
+      path.write_bytes(self.exe.read_bytes())
+      path.chmod(0o755)
+    if assets:
+      for name in (*assets, *(f"{directory}/lib/{lib}" for lib in runtime.OPENCV)):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+        files.append(name)
+    data = "".join(f"{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}\n"
+                   for name in (*files, *runtime.SCHEMAS)).encode()
+    (self.root / directory / "ssikssik-services.sha256").write_bytes(data)
+    return commands, hashlib.sha256(data).hexdigest()
+
+  def test_peripherals_require_guidance_and_fail_independently(self):
+    base, _ = self.build_profile("estimators", runtime.ESTIMATORS)
+    base["ubloxd"] = "rust/bin/estimators/openpilot-ubloxd"
+    decoder = self.root / base["ubloxd"]
+    decoder.write_bytes(self.exe.read_bytes())
+    decoder.chmod(0o755)
+    schema = "\n".join(f"{hashlib.sha256((self.root / name).read_bytes()).hexdigest()}  {name}" for name in runtime.SCHEMAS)
+    support, support_pin = self.make_bundle("support", runtime.SUPPORT)
+    guidance, guidance_pin = self.make_bundle("guidance", runtime.GUIDANCE)
+    previous = base | support | guidance
+    added, candidates = {}, {}
+    for folder, (services, _, assets) in runtime.PERIPHERALS.items():
+      paths, pin = self.make_bundle(folder, services, assets)
+      added.update(paths)
+      candidates[folder] = (services, pin, assets)
+    self.assertEqual(set(added), {"obdd", "ccnc_lane_type", "xiaoge_data"})
+    for name, binary in added.items():
+      args = ["--root", "."] if name == "xiaoge_data" else []
+      self.assertEqual(runtime.runtime_command(name, binary), [binary, *args])
+    with patch.multiple(runtime, UBLOX_DECODER_SHA256=hashlib.sha256(decoder.read_bytes()).hexdigest(),
+                        UBLOX_SCHEMA_HASHES={hashlib.sha256(schema.encode()).hexdigest()},
+                        SUPPORT_MANIFEST_SHA256=support_pin, GUIDANCE_MANIFEST_SHA256=guidance_pin):
+      self.assertEqual(runtime.runtime_binaries(self.root), previous)
+      with patch.object(runtime, "PERIPHERALS", candidates):
+        all_paths = previous | added
+        self.assertEqual(len(all_paths), 22)
+        self.assertEqual(runtime.runtime_binaries(self.root), all_paths)
+        with patch.object(runtime, "GUIDANCE_MANIFEST_SHA256", "0" * 64):
+          self.assertEqual(runtime.runtime_binaries(self.root), base | support)
+        with patch.object(runtime, "c4_variant", return_value="20.8-ssikssik-bt1"):
+          self.assertEqual(runtime.runtime_binaries(self.root), {k: v for k, v in base.items() if k != "ubloxd"})
+        for folder, (services, _, assets) in candidates.items():
+          expected = {k: v for k, v in all_paths.items() if k not in services}
+          directory = self.root / "rust/bin" / folder
+          for target in (directory / "ssikssik-services.sha256", *(directory / f for f in services.values()),
+                         *(self.root / asset for asset in assets), *(directory / "lib").glob("*")):
+            with self.subTest(file=target):
+              data = target.read_bytes()
+              target.write_bytes(data + b"x")
+              self.assertEqual(runtime.runtime_binaries(self.root), expected)
+              target.write_bytes(data)
+          if assets:
+            unexpected = directory / "lib/libc.so.6"
+            unexpected.touch()
+            self.assertEqual(runtime.runtime_binaries(self.root), expected)
+            unexpected.unlink()
+            for path in (directory / "lib", (self.root / assets[0]).parent):
+              saved = path.rename(path.with_suffix(".saved"))
+              path.symlink_to(saved, target_is_directory=True)
+              self.assertEqual(runtime.runtime_binaries(self.root), expected)
+              path.unlink()
+              saved.rename(path)
+          (directory / "ssikssik-services.sha256").unlink()
+          self.assertEqual(runtime.runtime_binaries(self.root), expected)
+          self.make_bundle(folder, services, assets)
+        self.assertEqual(runtime.runtime_binaries(self.root), all_paths)
 
   def test_extended_profile_is_separate_and_atomic(self):
     paths, child = self.build_profile("sensors", runtime.SENSORS)

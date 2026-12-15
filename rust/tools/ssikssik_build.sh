@@ -8,8 +8,8 @@ mode=${1:-services}
 case "$mode" in
   runtime)
     [[ $# == 2 && ( $2 == cd210 || $2 == cheddar || $2 == dtr6 || $2 == springbock ) ]] || { echo "usage: $0 runtime cd210|cheddar|dtr6|springbock" >&2; exit 2; } ;;
-  services|support|guidance|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|support|guidance|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock]" >&2; exit 2 ;;
+  services|support|guidance|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|support|guidance|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -61,14 +61,32 @@ for dir in "$sdk/capnp/usr/lib/aarch64-linux-gnu" "$sdk/ffmpeg/lib" "$sdk/opencv
 done
 bins=(openpilot-logmessaged openpilot-proclogd-runtime statsd-rs)
 peripheral_bins=(--bin ssikssik-bt2 --bin ssikssik-ccnc-lane-type --bin ssikssik-obdd)
+assets=()
 command=build
 case $mode in
+  obd)
+    bins=(ssikssik-obdd)
+    args=(-p openpilot-ssikssik-services --bin "${bins[0]}") ;;
+  ccnc|xiaoge)
+    command=rustc
+    if [[ $mode == ccnc ]]; then
+      bins=(ssikssik-ccnc-lane-type)
+      args=(-p openpilot-ssikssik-services --features visionipc-ion)
+      assets=(openpilot/selfdrive/ssikssik/lane_type/assets/lane_strip_v4.{onnx,json})
+    else
+      bins=(openpilot-xiaoge)
+      args=(-p openpilot-xiaoge --features native-skip-miri,openpilot-msgq/visionipc-ion)
+      assets=(openpilot/selfdrive/ssikssik/xiaoge/assets/{lane,v_asm_model}.onnx openpilot/selfdrive/ssikssik/xiaoge/v_asm_web.html)
+    fi
+    # Use the private OpenCV copies before any inherited SDK library path.
+    args+=(--bin "${bins[0]}" -- -C 'link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib') ;;
   peripherals)
     args=(-p openpilot-ssikssik-services --bins --features openpilot-ssikssik-services/visionipc-ion) ;;
   peripherals-test)
     # Use shared memory for the simulated camera on the ARM64 build host.
     command=test
-    args=(-p openpilot-ssikssik-services --lib --bins --tests) ;;
+    export OPENCV_TEST_LANE_MODEL="$root/openpilot/selfdrive/ssikssik/xiaoge/assets/lane.onnx"
+    args=(-p openpilot-ssikssik-services -p openpilot-xiaoge --features openpilot-xiaoge/native-skip-miri --lib --bins --tests) ;;
   springbock)
     args=(-p openpilot-model-runtime --features native-skip-miri --bin ssikssik-springbock) ;;
   modeld|modeld-test)
@@ -211,13 +229,23 @@ if [[ $mode == replay ]]; then
 fi
 # The extended opt-in bundle lives separately; no mode overwrites another.
 directory=rust/bin
-if [[ $mode == guidance || $mode == support || $mode == sensors || $mode == estimators || $mode == pose ]]; then directory=rust/bin/$mode; fi
+case $mode in
+  guidance|support|sensors|estimators|pose|obd|ccnc|xiaoge) directory=rust/bin/$mode ;;
+esac
 mkdir -p "$directory"
 rm -f "$directory/ssikssik-services.sha256"
 for bin in "${bins[@]}"; do
   install -m755 "$dest/$bin" "$directory/.$bin.new"
   mv "$directory/.$bin.new" "$directory/$bin"
 done
-sha256sum "${bins[@]/#/$directory/}" openpilot/cereal/{log,custom,deprecated}.capnp \
+if [[ $mode == ccnc || $mode == xiaoge ]]; then
+  mkdir -p "$directory/lib"
+  for lib in libopencv_{dnn,imgproc,core}.so.413; do
+    install -m644 "$sdk/opencv/install/lib/$lib" "$directory/lib/.$lib.new"
+    mv "$directory/lib/.$lib.new" "$directory/lib/$lib"
+    assets+=("$directory/lib/$lib")
+  done
+fi
+sha256sum "${bins[@]/#/$directory/}" "${assets[@]}" openpilot/cereal/{log,custom,deprecated}.capnp \
   opendbc_repo/opendbc/car/car.capnp openpilot/cereal/services.py > "$directory/.services.tmp"
 mv "$directory/.services.tmp" "$directory/ssikssik-services.sha256"
