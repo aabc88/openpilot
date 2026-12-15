@@ -42,6 +42,7 @@ impl Cancel {
     }
 }
 pub struct MobileBackend {
+    pub wifi: Option<crate::wifi::Service>,
     owner: Arc<Session>,
     cable: Option<Arc<MobileCable>>,
     mode: Mode,
@@ -79,6 +80,7 @@ impl MobileBackend {
             selected_tcp: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(Cancel::default()),
             client: None,
+            wifi: None,
             legacy: options.legacy,
             status: options.status,
         }
@@ -153,6 +155,9 @@ impl Backend for MobileBackend {
         } else {
             Client::app(transport, self.cache.clone())
         };
+        if !tcp && !self.legacy && matches!(self.admission_mode, Mode::Auto | Mode::Usb) {
+            client.wifi_service = self.wifi.clone();
+        }
         client.status = Arc::clone(&self.status);
         if !self.legacy {
             client.set_aux(crate::aux::shared());

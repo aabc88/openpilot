@@ -2956,6 +2956,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "capnp",
+ "dbus",
  "libc",
  "openpilot-blink",
  "openpilot-cereal",
@@ -2971,6 +2972,7 @@ dependencies = [
  "openpilot-runtime-core",
  "openpilot-ssikssik",
  "regex",
+ "ring",
  "rustix",
  "rustls-native-certs",
  "serde",

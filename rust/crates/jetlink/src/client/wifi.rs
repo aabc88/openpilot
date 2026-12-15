@@ -1,0 +1,98 @@
+//! Wi-Fi is a parked HELLO extension, never a frame, HUD or background update.
+use super::{Client, Transport};
+use crate::{
+    wifi::{self, Stage},
+    wire, Deadline, Error,
+};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+impl<T: Transport> Client<T> {
+    pub(super) fn wifi_eligible(&self, hello: &Value) -> bool {
+        self.transport.gadget()
+            && self.transport.version() == wire::Version::V3
+            && hello["protocol"].as_u64() == Some(3)
+            && hello["backend"] == "trt"
+            && crate::physical::legacy_usb_peer(hello)
+    }
+
+    // No pick, host metadata, Wi-Fi result or provisioning packet in public status.
+    fn wifi_hello(&mut self, request: Option<(&str, &wifi::Job)>) -> Result<Value, Error> {
+        let nonce = self.client_nonce.as_deref().ok_or(Error::Closed)?;
+        let mut body =
+            json!({"client":{"name":"jetlinkd-rs","nonce":nonce,"ssikssik_n16":1,"ssik_n16":1}});
+        if let Some((packet, _)) = request {
+            if packet.len() > 1024 {
+                return Err(Error::Contract("invalid provisioning data"));
+            }
+            body["client"]["name"] = json!("provision");
+            body["client"]["ssikssik_wifi"] = json!(packet);
+        }
+        let bytes = serde_json::to_vec(&body)?;
+        self.require_setup()?;
+        let seq = {
+            let _permit = match request {
+                Some((_, job)) => match job.authorize() {
+                    Some(guard) => Some(guard),
+                    None => return Ok(Value::Null),
+                },
+                None => None,
+            };
+            self.send(1, &bytes, Deadline::after(Duration::from_millis(500))?)?
+        };
+        self.provisioning = request.is_some();
+        let timeout = if matches!(request, Some(("offer", _))) {
+            4
+        } else {
+            1
+        };
+        let reply = self.expect_setup(2, seq, Deadline::after(Duration::from_secs(timeout))?)?;
+        let hello: Value = serde_json::from_slice(&reply.payload)
+            .map_err(|_| Error::Contract("invalid provisioning HELLO"))?;
+        if !self.wifi_eligible(&hello) {
+            return Err(Error::Contract("USB peer changed"));
+        }
+        if let Some(session) = &self.session {
+            crate::selection::check_loaded(&session.spec, &hello)?;
+        }
+        Ok(hello)
+    }
+
+    pub(super) fn resume_owner(&mut self) -> Result<(), Error> {
+        if self.provisioning {
+            self.wifi_hello(None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll_wifi(&mut self) -> Result<(), Error> {
+        let Some(mut session) = self.wifi.take() else {
+            return Ok(());
+        };
+        let mut failed = false;
+        session.poll(
+            |packet, job| {
+                let hello = self.wifi_hello(Some((packet, job))).map_err(|_| {
+                    failed = true;
+                    Stage::Failed
+                })?;
+                if hello["ssikssik_wifi"].as_u64() != Some(1) {
+                    return Err(Stage::Upgrade);
+                }
+                Ok(hello["ssikssik_wifi_result"].clone())
+            },
+            wifi::prepare,
+        );
+        let preparing = session.preparing();
+        self.wifi = Some(session);
+        // An incomplete transport exchange leaves the stream unusable. The
+        // usual owner teardown handles it, without retaining a pending send.
+        if failed {
+            return Err(Error::Contract("USB provisioning exchange interrupted"));
+        }
+        if !preparing {
+            self.resume_owner()?;
+        }
+        Ok(())
+    }
+}

@@ -29,6 +29,8 @@ rustix = { version = "1", features = ["time", "thread", "fs", "mm", "net", "proc
 tempfile = "3"
 regex = "1"
 sha2 = "0.10"
+ring = "=0.17.14"
+dbus = { version = "=0.9.12", features = ["vendored"] }
 ureq = { version = "=3.4.2", features = ["rustls"] }
 rustls-native-certs = "=0.8.4"
 openpilot-http-transport = { path = "../http-transport" }

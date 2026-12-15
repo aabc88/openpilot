@@ -139,6 +139,7 @@ fn setup_gadget(mode: TransportMode) -> Result<(), Error> {
     setup_plain_gadget()
 }
 struct Link {
+    wifi: Option<openpilot_jetlink::wifi::Service>,
     session: Arc<Session>,
     cable: Option<Arc<MobileCable>>,
     server: Option<Server>,
@@ -155,7 +156,9 @@ impl Link {
             Err(error) => return Err(error.into()),
         }
         options.status = Arc::clone(&self.status);
-        let backend = MobileBackend::new(Arc::clone(&self.session), self.cable.clone(), options);
+        let mut backend =
+            MobileBackend::new(Arc::clone(&self.session), self.cable.clone(), options);
+        backend.wifi = self.wifi.clone();
         self.hello = Arc::clone(&backend.hello_complete);
         self.tcp = Arc::clone(&backend.selected_tcp);
         self.cancel = Some(Arc::clone(&backend.cancel));
@@ -380,6 +383,18 @@ fn run() -> Result<(), EntryError> {
         }
         protocol = openpilot_jetlink::protocol_choice::ProtocolChoice::parse("3")?;
     }
+    // The process lock above covers this adjacent, owner-only socket too.
+    let wifi =
+        if !legacy_native && matches!(transport_mode, TransportMode::Auto | TransportMode::Usb) {
+            openpilot_jetlink::wifi::Service::bind(
+                &socket.with_extension("wifi.sock"),
+                (*params).clone(),
+            )
+            .map_err(|_| eprintln!("Jetlink Wi-Fi approval unavailable"))
+            .ok()
+        } else {
+            None
+        };
     let mut effective_transport = transport_mode;
     let mut reconnect_at = Instant::now();
     let mut owner = GadgetOwner::default();
@@ -512,6 +527,7 @@ fn run() -> Result<(), EntryError> {
                         Path::new("/sys/class/udc"),
                     )?;
                     let mut candidate = Link {
+                        wifi: wifi.clone(),
                         session,
                         cable: None,
                         server: None,

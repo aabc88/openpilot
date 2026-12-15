@@ -2,6 +2,15 @@
 use crate::Error;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+mod approval;
+mod local;
+mod provision;
+
+pub use approval::{Action, Fault, Request, Service, Stage, View};
+pub(crate) use approval::{Job, Session};
+pub use local::{request, SOCKET};
+pub(crate) use provision::prepare;
+
 mod publisher;
 mod worker;
 pub use publisher::Publisher;

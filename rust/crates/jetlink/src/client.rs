@@ -12,6 +12,7 @@ use std::{fs::File, io::Read, time::Duration};
 mod boot;
 mod model_cache;
 mod upload;
+mod wifi;
 
 pub struct Message {
     pub header: Header,
@@ -75,6 +76,9 @@ pub struct Client<T: Transport> {
     hud: Option<crate::hud::Hud>,
     app_request_pending: bool,
     client_nonce: Option<String>,
+    pub(crate) wifi_service: Option<crate::wifi::Service>,
+    wifi: Option<crate::wifi::Session>,
+    provisioning: bool,
     /// Carrot's auxiliary vision (`crate::aux`): set when this link may carry it.
     aux: Option<std::sync::Arc<crate::aux::Hub>>,
     /// The App said `carrot_aux_v1` and the session is up: the hub is live.
@@ -176,6 +180,9 @@ impl<T: Transport> Client<T> {
             hud: None,
             app_request_pending: false,
             client_nonce: None,
+            wifi_service: None,
+            wifi: None,
+            provisioning: false,
             aux: None,
             aux_live: false,
             pick_checked_at: 0,
@@ -259,6 +266,7 @@ impl<T: Transport> Client<T> {
         result
     }
     fn idle_inner(&mut self) -> Result<(), Error> {
+        self.poll_wifi()?;
         if self.ready {
             self.publish_hud(Deadline::after(Duration::from_secs(1))?)?;
         }
@@ -396,6 +404,10 @@ impl<T: Transport> Client<T> {
     /// while parked (daemon.py `if not requested: ... ensure_engine`). Runs
     /// outside every frame deadline.
     pub fn session_start(&mut self) -> Result<(), Error> {
+        if let Some(session) = &mut self.wifi {
+            session.pause();
+        }
+        self.resume_owner()?;
         if !self.ready || !self.app.as_ref().is_some_and(|app| app.released) {
             return Ok(());
         }
@@ -648,8 +660,8 @@ impl<T: Transport> Client<T> {
         if let Some(check) = &self.hello_check {
             check(&hello)?;
         }
-        // The legacy v1 capability does not prove local consent or pinned
-        // peer identity. Only the existing paired Python integration may sync.
+        // A peer capability by itself never requests or authorizes sharing.
+        let wifi_eligible = self.wifi_eligible(&hello);
         self.boot_update(&hello)?;
         self.start_hud(&hello);
         let aux_offered = hello[crate::aux::CAPABILITY] == true;
@@ -946,6 +958,11 @@ impl<T: Transport> Client<T> {
         }
         // Held until the device is parked; see idle_inner.
         self.app_request_pending = follows_app;
+        if wifi_eligible {
+            if let (Some(service), Some(app)) = (&self.wifi_service, &self.app) {
+                self.wifi = Some(service.session(app.connected.clone()));
+            }
+        }
         if aux_offered {
             if let Some(hub) = &self.aux {
                 hub.set_link(true, aux_compact);
@@ -1268,6 +1285,7 @@ impl<T: Transport> Backend for Client<T> {
         self.dead
     }
     fn close(&mut self) {
+        self.wifi = None;
         if self.aux_live {
             self.aux_live = false;
             if let Some(hub) = &self.aux {
@@ -1757,6 +1775,88 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn wifi_offer_uses_only_an_idle_usb_owner_and_restores_the_model_identity() {
+        use crate::wifi::{Action, Request, Service, Stage};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let root = tempfile::tempdir().unwrap();
+        let params = openpilot_params::Params::open(root.path(), "d").unwrap();
+        for key in [openpilot_ssikssik::USB, "IsOffroad"] {
+            params.put_bool(key, true).unwrap();
+        }
+        params.put_bool("IsOnroad", false).unwrap();
+        let service = Service::bind(&root.path().join("control.sock"), params).unwrap();
+        let request = |action, peer| service.test_request(Request { action, peer }).unwrap();
+        let cache = root.path().join("models");
+        crate::jetson_pick::save(&cache, "n16-kr-t6w5").unwrap();
+        let spec = crate::jetson_pick::resolve(&cache).unwrap().unwrap().spec;
+        let hello = json!({"protocol":3,"backend":"trt","device":"Orin-sm87",
+            "ssikssik_n16":1,"loaded":spec.sha256,"carrot_wifi_v1":true});
+        let mut wire = AppWire {
+            version: wire::Version::V3,
+            replies: [
+                json_reply(2, 1, hello.clone()),
+                json_reply(4, 2, json!({"state":"ready","spec":spec})),
+            ]
+            .into(),
+            sent: vec![],
+            closed: false,
+        };
+        for frame in 0..10 {
+            wire.replies
+                .push_back(reply(3 + frame, frame, 0, &vec![0.; 2213]));
+        }
+        let mut client = Client::app(wire, cache);
+        client.wifi_service = Some(service.clone());
+        client.n16_image = || Some(vec![7; 65536]);
+        client.connect().unwrap();
+        client.idle().unwrap();
+        assert_eq!(client.transport.sent.len(), 12);
+        assert_eq!(request(Action::View, None).state, Stage::Off);
+        let mut offered = hello.clone();
+        offered["ssikssik_wifi"] = json!(1);
+        offered["ssikssik_wifi_result"] = json!({"key":STANDARD.encode([8;32]),"challenge":"bf".repeat(16),"extra":"NO_PUBLIC_COPY"});
+        client
+            .transport
+            .replies
+            .push_back(json_reply(2, 13, offered));
+        client.transport.replies.push_back(json_reply(2, 14, hello));
+        request(Action::Find, None);
+        client.idle().unwrap();
+        let candidate = request(Action::View, None);
+        assert_eq!(candidate.state, Stage::Confirm);
+        let packet = |i: usize| {
+            let bytes = &client.transport.sent[i];
+            let header =
+                Header::decode_version(bytes[..32].try_into().unwrap(), wire::Version::V3).unwrap();
+            serde_json::from_slice::<Value>(&bytes[32..32 + header.length as usize]).unwrap()
+                ["client"]
+                .clone()
+        };
+        assert_eq!(packet(12)["name"], "provision");
+        assert_eq!(packet(12)["ssikssik_wifi"], "offer");
+        assert_eq!(packet(13)["name"], "jetlinkd-rs");
+        assert_eq!(packet(12)["nonce"], packet(13)["nonce"]);
+        assert!(packet(13).get("ssikssik_wifi").is_none());
+        assert!(!client
+            .status
+            .lock()
+            .unwrap()
+            .to_string()
+            .contains("NO_PUBLIC_COPY"));
+        assert_eq!(
+            request(Action::Trust, candidate.peer.clone()).state,
+            Stage::Paired
+        );
+        client.idle().unwrap();
+        assert_eq!(client.transport.sent.len(), 14);
+        request(Action::Sync, candidate.peer);
+        client.session_start().unwrap();
+        assert_eq!(request(Action::View, None).state, Stage::Disconnected);
+        client.idle().unwrap();
+        assert_eq!(client.transport.sent.len(), 14);
+    }
+
     #[test]
     fn t6w5_v3_negotiates_map_and_restores_aux_after_hidden_state() {
         let cache = tempfile::tempdir().unwrap();
