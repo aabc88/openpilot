@@ -87,7 +87,7 @@ pub(crate) async fn dispatch(
     }
     if crate::egpu_model::matches(&path) {
         let files = Arc::clone(&app.egpu_model);
-        return Ok(crate::egpu_model::handle(&request, app, files, &path).await);
+        return Ok(crate::egpu_model::handle(request, app, files, &path).await);
     }
     if crate::popular_values::matches(&path) {
         let service = Arc::clone(&app.popular_values);
