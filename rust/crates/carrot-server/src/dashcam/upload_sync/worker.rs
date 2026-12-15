@@ -1,5 +1,5 @@
 use super::{owner::Config, state, SyncState};
-use crate::{Error, Value};
+use crate::{dashcam::upload_http_parse::Upload, Error, Value};
 use openpilot_dashcam_upload::worker::{Event, Packet, Request};
 use std::{os::unix::process::CommandExt, process::Stdio, sync::Arc};
 use tokio::{
@@ -71,7 +71,7 @@ async fn packets(child: &mut Child, request: Request) -> Result<Value, Error> {
 pub(super) async fn run(
     config: Arc<Config>,
     segments: Vec<String>,
-    include_all_files: bool,
+    upload: &Upload,
     mut stopped: watch::Receiver<SyncState>,
 ) -> Result<Value, Error> {
     if stopped.borrow().phase == state::Phase::Force {
@@ -97,11 +97,11 @@ pub(super) async fn run(
     };
     let request = Request {
         parent_pid: std::process::id(),
-        include_all_files,
+        include_all_files: upload.include_all_files,
         root: config.root.clone(),
         id: uuid::Uuid::new_v4().simple().to_string(),
         segments,
-        settings: config.settings.clone(),
+        settings: upload.settings.clone(),
     };
     let result = tokio::select! {
         result = packets(&mut child, request) => result,

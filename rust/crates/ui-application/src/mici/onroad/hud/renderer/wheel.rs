@@ -32,7 +32,9 @@ impl Hud {
             width: math::float(width + margin * 2.0),
             height: math::float(height + margin * 2.0),
         });
-        self.turn.render(frame, draw)?;
+        if !self.status_timer_visible {
+            self.turn.render(frame, draw)?;
+        }
         let alpha = math::byte(self.wheel_alpha.x)?;
         let tint = if self.context.ui.borrow().lat_active {
             hsv::blend(
@@ -86,8 +88,9 @@ impl Hud {
                     origin: Point::default(),
                 },
             )?;
-        } else if self.debug_speed
-            || messages::controls_state(&messages.state)?.get_active_lane_line()
+        } else if !self.status_timer_visible
+            && (self.debug_speed
+                || messages::controls_state(&messages.state)?.get_active_lane_line())
         {
             paint::image(
                 draw,
@@ -106,6 +109,9 @@ impl Hud {
             )?;
         }
         drop(messages);
-        self.side(draw, wheel, [x, y])
+        if !self.status_timer_visible {
+            self.side(draw, wheel, [x, y])?;
+        }
+        Ok(())
     }
 }

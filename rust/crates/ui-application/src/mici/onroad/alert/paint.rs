@@ -2,9 +2,12 @@ use super::{icons::Layout, Alerts};
 use crate::{onroad::alert::Alert, paint::color};
 use num_traits::ToPrimitive;
 use openpilot_ui_framework::{
+    assets::Texture,
     draw::Draw,
     geometry::Rect,
-    text_layout::{float, Horizontal},
+    text::Font,
+    text_layout::{float, Horizontal, Vertical},
+    unified_label::UnifiedLabel,
     widget::{Frame, Widget},
     Error,
 };
@@ -128,6 +131,87 @@ impl Alerts {
             });
             self.subtitle.render(frame, draw)?;
         }
+        Ok(())
+    }
+}
+
+pub(super) struct TimerRenderer {
+    icons: [Texture; 2],
+    label: UnifiedLabel,
+}
+
+impl TimerRenderer {
+    pub(super) fn new(icons: [Texture; 2]) -> Self {
+        let mut label = UnifiedLabel::new("");
+        label.font = Font::Display;
+        label.vertical = Vertical::Middle;
+        label.elide = false;
+        Self { icons, label }
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        frame: &Frame<'_>,
+        draw: &mut dyn Draw,
+        timer: super::status_timers::Display,
+        rect: Rect,
+        top: f64,
+        alpha: f64,
+    ) -> Result<(), Error> {
+        use super::status_timers::Kind;
+        use openpilot_ui_framework::{geometry::Point, text_layout::measure};
+
+        let icon = self.icons[usize::from(timer.kind == Kind::Hold)];
+        let text = timer.text();
+        let measured = measure(draw, Font::Display, &text, 62., 0.);
+        // Leave the two 64px blind-spot strips clear even for very long stops.
+        let available = (f64::from(rect.width - icon.width) - 18. - 128.).max(1.);
+        let size = (62. * available / f64::from(measured.x).max(1.))
+            .trunc()
+            .clamp(1., 62.);
+        let measured = measure(draw, Font::Display, &text, size, 0.);
+        let x = f64::from(rect.x) + (f64::from(rect.width - icon.width - measured.x) - 18.) / 2.;
+        let y = top + f64::from(rect.height) / 2.;
+        let alpha = alpha.clamp(0., 1.);
+        let opacity = |value: f64| (value * alpha).round_ties_even() as u8;
+
+        if timer.kind == Kind::Hold {
+            let center = color(0, 0, 0, opacity(170.));
+            let half = (rect.height / 2.).trunc().min(75.);
+            let band = Rect {
+                x: rect.x.trunc(),
+                y: float(y).trunc(),
+                width: rect.width.trunc(),
+                height: half,
+            };
+            draw.gradient(
+                Rect {
+                    y: (float(y) - half).trunc(),
+                    ..band
+                },
+                [0, center, center, 0],
+            )?;
+            draw.gradient(band, [center, 0, 0, center])?;
+        }
+        icon.draw(
+            draw,
+            Point {
+                x: float(x),
+                y: float(y) - icon.height / 2.,
+            },
+            1.,
+            color(255, 255, 255, opacity(255.)),
+        )?;
+        self.label.text = text.into();
+        self.label.size = size;
+        self.label.color = color(255, 255, 255, opacity(255. * 0.9));
+        self.label.set_rect(Rect {
+            x: float(x) + icon.width + 18.,
+            y: float(y) - measured.y / 2.,
+            width: measured.x + 2.,
+            height: measured.y,
+        });
+        self.label.render(frame, draw)?;
         Ok(())
     }
 }

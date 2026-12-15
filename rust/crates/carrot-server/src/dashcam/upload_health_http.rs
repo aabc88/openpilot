@@ -40,10 +40,7 @@ pub async fn handle(request: Request<RequestBody>, service: Arc<UploadHealth>) -
             .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
         return response;
     }
-    let result = tokio::task::spawn_blocking(move || service.test())
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|result| result.map_err(|error| error.to_string()));
+    let result = service.test().await.map_err(|error| error.to_string());
     let (status, payload) = match result {
         Ok(result) => result,
         Err(error) => (

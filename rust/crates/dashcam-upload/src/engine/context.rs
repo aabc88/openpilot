@@ -43,6 +43,7 @@ impl Transfer {
 }
 pub(super) struct Context {
     pub(super) settings: Settings,
+    pub(super) note: Value,
     pub(super) webdav: Option<openpilot_web_upload::WebDav>,
     pub(super) segments: Vec<String>,
     pub(super) include_all_files: bool,
@@ -88,7 +89,8 @@ impl Context {
     pub(super) fn cancel_result(&self) -> Result<Finish, Error> {
         let results = lock(&self.transfer)?.results();
         let uploaded = results.iter().filter(|item| item["ok"] == true).count();
-        let mut result = json!({"ok":false,"canceled":true,"uploaded":uploaded,"total":self.segments.len(),"uploadedAt":chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),"target":self.target(),"remoteBasePath":self.remote,"meta":self.settings.metadata,"results":results,"message":format!("Canceled {uploaded}/{}",self.segments.len()),"error":"upload canceled"});
+        let mut result = json!({"ok":false,"canceled":true,"uploaded":uploaded,"total":self.segments.len(),"uploadedAt":report::uploaded_at(),"target":self.target(),"remoteBasePath":self.remote,"meta":self.settings.metadata,"results":results,"message":format!("Canceled {uploaded}/{}",self.segments.len()),"error":"upload canceled"});
+        result["note"] = self.note.clone();
         result["shareText"] = json!(report::share_text(&result));
         self.append("CANCELED".into())?;
         self.progress(Progress {

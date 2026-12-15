@@ -51,7 +51,13 @@ impl Service {
                 pipe.read_to_end(&mut bytes).await?;
                 Ok::<_, std::io::Error>(bytes)
             });
-            let completed = tokio::time::timeout(Duration::from_secs(20), async {
+            // Starting the radio includes firmware attachment and HCI startup.
+            let seconds = if args[0] == "systemctl" && args[1] == "start" {
+                65
+            } else {
+                20
+            };
+            let completed = tokio::time::timeout(Duration::from_secs(seconds), async {
                 let status = child.wait().await?;
                 let bytes = (&mut reader).await.map_err(std::io::Error::other)??;
                 Ok::<_, std::io::Error>((status, bytes))

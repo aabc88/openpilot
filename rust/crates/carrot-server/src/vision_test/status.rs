@@ -26,6 +26,21 @@ pub(super) fn port(config: &Config) -> bool {
     )
     .is_ok()
 }
+
+fn device_status(config: &Config) -> Option<Value> {
+    let params = config.params().ok()?;
+    let bytes = params.get("CarrotVisionEnabled").ok()?.unwrap_or_default();
+    let enabled = openpilot_beepd::integer(&bytes).ok()?;
+    Some(Value::object([
+        ("carrot_vision_enabled", Value::integer(enabled)),
+        (
+            "is_offroad",
+            Value::Bool(params.get_bool("IsOffroad").ok()?),
+        ),
+        ("is_onroad", Value::Bool(params.get_bool("IsOnroad").ok()?)),
+    ]))
+}
+
 pub fn get(config: &Config) -> Result<Value, Error> {
     let mut state = storage::read(config);
     let runner = pid(state.get("runner_pid"))?;
@@ -71,32 +86,13 @@ pub fn get(config: &Config) -> Result<Value, Error> {
         "log_path",
         Value::text(&config.log.to_string_lossy()),
     )?;
-    let device = match config.params() {
-        Ok(params) => {
-            let bytes = params.get("DisableDM").ok().flatten().unwrap_or_default();
-            let disable = match openpilot_beepd::integer(&bytes) {
-                Ok(value) => value,
-                Err(error) => crate::param_native::fatal("DisableDM", &error),
-            };
-            let boolean = |name| {
-                params
-                    .get(name)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|bytes| bytes == b"1")
-            };
-            Value::object([
-                ("disable_dm", Value::integer(disable)),
-                ("is_offroad", Value::Bool(boolean("IsOffroad"))),
-                ("is_onroad", Value::Bool(boolean("IsOnroad"))),
-            ])
-        }
-        Err(_) => Value::object([
-            ("disable_dm", Value::Null),
+    let device = device_status(config).unwrap_or_else(|| {
+        Value::object([
+            ("carrot_vision_enabled", Value::Null),
             ("is_offroad", Value::Null),
             ("is_onroad", Value::Null),
-        ]),
-    };
+        ])
+    });
     set(&mut state, "device", device)?;
     Ok(state)
 }
@@ -166,4 +162,45 @@ fn shown_pid(value: &Value) -> Result<String, Error> {
     } else {
         "-".into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn web_device_status_uses_vision_setting_and_tolerates_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            state: dir.path().join("state.json"),
+            params_root: Some(dir.path().join("params")),
+            port: 0,
+            ..Config::original().unwrap()
+        };
+        let params = config.params().unwrap();
+        let device = || {
+            let status = get(&config).unwrap().encode().unwrap();
+            serde_json::from_str::<serde_json::Value>(&status).unwrap()["device"].clone()
+        };
+        params.put_bool("DisableDM", true).unwrap();
+        params.put_bool("IsOffroad", true).unwrap();
+        assert_eq!(
+            device(),
+            json!({"carrot_vision_enabled": 0, "is_offroad": true, "is_onroad": false})
+        );
+        params.put_bool("DisableDM", false).unwrap();
+        params.put("CarrotVisionEnabled", b"1").unwrap();
+        params.put_bool("IsOffroad", false).unwrap();
+        params.put_bool("IsOnroad", true).unwrap();
+        assert_eq!(
+            device(),
+            json!({"carrot_vision_enabled": 1, "is_offroad": false, "is_onroad": true})
+        );
+        params.put("CarrotVisionEnabled", b"invalid").unwrap();
+        assert_eq!(
+            device(),
+            json!({"carrot_vision_enabled": null, "is_offroad": null, "is_onroad": null})
+        );
+    }
 }

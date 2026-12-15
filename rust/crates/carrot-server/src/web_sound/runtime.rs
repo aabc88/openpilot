@@ -55,11 +55,16 @@ async fn sender(sink: socket::Sink, params: Option<Params>, tizi: bool) -> Resul
         let state = wire::snapshot(&sm.state)?;
         let settings = if policy.params_due(state.now) {
             let params = params.clone();
-            Some(
-                tokio::task::spawn_blocking(move || Settings::read(&params))
-                    .await
-                    .map_err(|error| Error::Source(error.to_string()))?,
-            )
+            let (settings, packs) = tokio::task::spawn_blocking(move || {
+                (
+                    Settings::read(&params),
+                    super::settings::Packs::read(&params),
+                )
+            })
+            .await
+            .map_err(|error| Error::Source(error.to_string()))?;
+            policy.packs = packs;
+            Some(settings)
         } else {
             None
         };

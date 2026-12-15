@@ -19,6 +19,7 @@ pub struct Service {
     pub(super) root: PathBuf,
     pub catalog: Catalog,
     pub(super) read_state: ReadState,
+    pub(super) shares: Arc<super::share::Shares>,
     cached: Mutex<Cached>,
     monotonic: Mutex<Option<f64>>,
     wall: Option<i64>,
@@ -41,6 +42,7 @@ impl Service {
         Arc::new(Self {
             catalog: Catalog::new(root.clone()),
             root,
+            shares: super::share::Shares::new(state.with_file_name("clip_shares.json")),
             read_state: ReadState::new(state),
             cached: Mutex::new(Cached {
                 signature: None,

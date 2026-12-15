@@ -2,7 +2,7 @@ mod owner;
 mod state;
 mod worker;
 
-use super::{Failure, Service};
+use super::{upload_http_parse as parse, Failure, Service};
 use crate::{Error, Value};
 use openpilot_dashcam_upload::worker::Settings;
 pub(super) use state::Admission;
@@ -26,6 +26,7 @@ enum Owner {
 }
 pub struct SyncUploads {
     owner: Owner,
+    settings: Option<Settings>,
     state: watch::Sender<SyncState>,
     queued: Mutex<JoinSet<()>>,
 }
@@ -40,11 +41,7 @@ impl SyncUploads {
     pub fn for_test(root: PathBuf, executable: PathBuf, settings: Option<Settings>) -> Arc<Self> {
         let state = state::channel();
         let stopped = state.subscribe();
-        let config = Arc::new(owner::Config {
-            root,
-            executable,
-            settings,
-        });
+        let config = Arc::new(owner::Config { root, executable });
         let (commands, receiver) = mpsc::channel(16);
         let owner = match thread::Builder::new()
             .name("dashcam-sync-upload-owner".into())
@@ -65,6 +62,7 @@ impl SyncUploads {
         };
         Arc::new(Self {
             owner,
+            settings,
             state,
             queued: Mutex::new(JoinSet::new()),
         })
@@ -78,9 +76,9 @@ impl SyncUploads {
     pub(super) async fn upload(
         &self,
         admission: Admission,
-        segments: Vec<String>,
-        include_all_files: bool,
+        body: &Value,
     ) -> Result<Value, Failure> {
+        let upload = parse::upload(body, self.settings.as_ref()).await?;
         let commands = match &self.owner {
             Owner::Running { commands, .. } => commands.clone(),
             Owner::Unavailable(error) => return Err(Error::Source(error.clone()).into()),
@@ -100,8 +98,7 @@ impl SyncUploads {
                 if let Err(error) = commands
                     .send(owner::Start {
                         admission,
-                        segments,
-                        include_all_files,
+                        upload,
                         response,
                     })
                     .await

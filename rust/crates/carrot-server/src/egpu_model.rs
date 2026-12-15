@@ -1,4 +1,7 @@
 pub mod diagnostics;
+mod rejection;
+#[cfg(test)]
+mod tests;
 use crate::{http::Application, http_response, params::Backend, Error, Value};
 use hyper::{header, Method, Request, Response, StatusCode};
 use num_traits::{ToPrimitive, Zero};
@@ -16,6 +19,7 @@ use std::{
 
 const STATUS_ROUTE: &str = "/api/egpu/model";
 const DIAGNOSTICS_ROUTE: &str = "/api/egpu/model/diagnostics";
+const RETRY_ROUTE: &str = "/api/egpu/model/retry-verification";
 const RESTART_ROUTE: &str = "/api/egpu/model/compile-restart";
 const DEFAULT_MANIFEST_URL: &str = model::DEFAULT_MANIFEST_URL;
 const STATES: [&str; 11] = [
@@ -57,7 +61,10 @@ pub struct ModelFiles {
 }
 
 pub fn matches(path: &str) -> bool {
-    matches!(path, STATUS_ROUTE | RESTART_ROUTE | DIAGNOSTICS_ROUTE)
+    matches!(
+        path,
+        STATUS_ROUTE | RESTART_ROUTE | DIAGNOSTICS_ROUTE | RETRY_ROUTE
+    )
 }
 
 fn stored_status(cache: &Path) -> Value {
@@ -240,10 +247,15 @@ impl ModelFiles {
     }
 
     pub fn status(&self, params: &Backend) -> Result<Value, Error> {
-        let hardware_seen = params
-            .native_params()
-            .is_some_and(|params| params.get_bool("UsbGpuHardwareSeen").unwrap_or(false));
-        if !hardware_seen {
+        self.status_with(|key| {
+            Ok(params
+                .native_params()
+                .is_some_and(|p| p.get_bool(key).unwrap_or(false)))
+        })
+    }
+
+    fn status_with(&self, boolean: impl Fn(&str) -> Result<bool, Error>) -> Result<Value, Error> {
+        if !boolean("UsbGpuHardwareSeen")? {
             return Ok(Value::object([
                 ("ok", Value::Bool(true)),
                 ("available", Value::Bool(false)),
@@ -256,7 +268,7 @@ impl ModelFiles {
             .is_some_and(|model| !status.truth() || status.get("sha256").text_eq(&model.sha256));
         let phase = status.get("state");
         let updating = UPDATING.iter().any(|state| phase.text_eq(state));
-        let compiled =
+        let mut compiled =
             same_model && !updating && model::active_compiled_path(&self.paths).is_some();
         let mut state = if updating {
             phase.clone()
@@ -309,9 +321,7 @@ impl ModelFiles {
         } else {
             Value::Null
         };
-        let engaged = params
-            .native_params()
-            .is_some_and(|params| params.get_bool("IsEngaged").unwrap_or(false));
+        let engaged = boolean("IsEngaged")?;
         let identity = |key: &str| {
             if status.truth() {
                 status.get(key).clone()
@@ -328,12 +338,8 @@ impl ModelFiles {
                     .unwrap_or(Value::Null)
             }
         };
-        let boolean = |key| {
-            params
-                .native_params()
-                .is_some_and(|params| params.get_bool(key).unwrap_or(false))
-        };
-        let active = boolean("UsbGpuActive") && !boolean("UsbGpuLoading");
+        let loading = boolean("UsbGpuLoading")?;
+        let active = boolean("UsbGpuActive")? && !loading;
         let mut error_code = status.get("error_code").clone();
         let mut detail = status.get("detail").clone();
         let blocked = manifest.as_ref().is_some_and(|manifest| {
@@ -344,7 +350,7 @@ impl ModelFiles {
                 .join("rejected")
                 .exists()
         });
-        if boolean("UsbGpuStartupFailed") && !active {
+        if boolean("UsbGpuStartupFailed")? && !active {
             let failure = manifest.as_ref().map_or_else(
                 || Value::Object(Vec::new()),
                 |manifest| {
@@ -374,10 +380,10 @@ impl ModelFiles {
         } else {
             self.telemetry.recovery()?
         };
-        if ["waiting", "recovering", "ready"]
+        let recovering = ["waiting", "recovering", "ready"]
             .iter()
-            .any(|phase| recovery.get("state").text_eq(phase))
-        {
+            .any(|phase| recovery.get("state").text_eq(phase));
+        if recovering {
             state = Value::text(if recovery.get("state").text_eq("ready") {
                 "recovery_ready"
             } else {
@@ -390,6 +396,32 @@ impl ModelFiles {
             error_code = Value::Null;
             detail = Value::Null;
         }
+        let rejection = if let Some(model) = manifest.as_ref().filter(|_| blocked && same_model) {
+            let allowed = !active
+                && !engaged
+                && !loading
+                && !recovering
+                && !BUSY.iter().any(|s| phase.text_eq(s))
+                && boolean("IsOffroad")?
+                && !boolean("IsOnroad")?;
+            let info = rejection::status(
+                &self.paths.cache.join("precompiled").join(&model.sha256),
+                &self.telemetry.boot_id,
+                allowed,
+            )?;
+            if !active {
+                compiled = false;
+                state = Value::text("error");
+                error_code = Value::text("rejected");
+                detail = info.get("error").clone();
+            }
+            info
+        } else {
+            Value::object([
+                ("blocked", Value::Bool(false)),
+                ("can_request", Value::Bool(false)),
+            ])
+        };
         let can_restart = !blocked
             && !error_code.text_eq("rejected")
             && !recovery.truth()
@@ -426,6 +458,7 @@ impl ModelFiles {
             ),
             ("active", Value::Bool(active)),
             ("recovery", recovery),
+            ("rejection", rejection),
             ("started_at", status.get("started_at").clone()),
             ("updated_at", status.get("updated_at").clone()),
             ("compiled", Value::Bool(compiled)),
@@ -593,16 +626,17 @@ impl ModelFiles {
     }
 }
 
-pub async fn handle<T>(
-    request: &Request<T>,
+pub async fn handle(
+    request: Request<crate::http::RequestBody>,
     app: Arc<Application>,
     files: Arc<ModelFiles>,
     path: &str,
 ) -> Response<crate::http::Body> {
     let head = request.method() == Method::HEAD;
     let restart = path == RESTART_ROUTE;
+    let retry = path == RETRY_ROUTE;
     let diagnostic = path == DIAGNOSTICS_ROUTE;
-    if if restart {
+    if if restart || retry {
         request.method() != Method::POST
     } else {
         !matches!(request.method(), &Method::GET | &Method::HEAD)
@@ -614,16 +648,23 @@ pub async fn handle<T>(
         );
         response.headers_mut().insert(
             header::ALLOW,
-            header::HeaderValue::from_static(if restart { "POST" } else { "GET,HEAD" }),
+            header::HeaderValue::from_static(if restart || retry { "POST" } else { "GET,HEAD" }),
         );
         return response;
     }
+    let body = if retry {
+        Some(crate::http_request::read_json_detailed(request).await)
+    } else {
+        None
+    };
     let result = tokio::task::spawn_blocking(move || {
         let mut params = app
             .params
             .lock()
             .map_err(|_| Error::Source("Params lock poisoned".into()))?;
-        if restart {
+        if let Some(body) = body {
+            files.retry(&params, body)
+        } else if restart {
             files.restart(&mut params)
         } else if diagnostic {
             files.diagnostics()

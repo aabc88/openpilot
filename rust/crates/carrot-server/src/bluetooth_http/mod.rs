@@ -1,9 +1,12 @@
-//! Stationary-only HTTP setup from server/features/bluetooth.py; input remains daemon-owned.
+//! HTTP setup requires a live input service. Only the daemon handles button events.
 mod commands;
 mod http;
 mod mutate;
 mod state;
 mod status;
+mod support;
+#[cfg(test)]
+mod tests;
 
 use crate::{Error, Value};
 pub use http::{handle, matches};
@@ -21,14 +24,23 @@ pub struct Service {
     runtime: PathBuf,
     command: PathBuf,
     timestamp: Option<f64>,
+    params: Option<openpilot_params::Params>,
+    support: support::Support,
+    #[cfg(test)]
+    devices: Option<Vec<openpilot_bluetooth::bluez::Device>>,
     /// The Carrot-B1 monitor (only the device service runs one).
     b1: Option<Arc<crate::b1::Shared>>,
 }
 
 impl Service {
     pub fn original() -> Arc<Self> {
+        Self::with_params(None)
+    }
+
+    pub(crate) fn with_params(params: Option<openpilot_params::Params>) -> Arc<Self> {
         Arc::new(Self {
             b1: Some(crate::b1::start()),
+            params,
             ..Self::fields(
                 "/data/carrot/bluetooth.json".into(),
                 "/dev/shm/carrot-bluetooth".into(),
@@ -64,6 +76,10 @@ impl Service {
             runtime,
             command,
             timestamp,
+            params: None,
+            support: support::Support::at(std::path::Path::new("/")),
+            #[cfg(test)]
+            devices: None,
             b1: None,
         }
     }
@@ -91,6 +107,15 @@ impl Service {
     }
 
     async fn snapshot(&self) -> Result<openpilot_bluetooth::bluez::Snapshot, Failure> {
+        #[cfg(test)]
+        if let Some(devices) = &self.devices {
+            return Ok(openpilot_bluetooth::bluez::Snapshot {
+                adapters: vec![],
+                devices: devices.clone(),
+                pair: Default::default(),
+                prompt: None,
+            });
+        }
         let reader = if let Some(reader) = self.cached_reader()? {
             reader
         } else {
@@ -126,6 +151,8 @@ enum Failure {
     Config(#[from] openpilot_bluetooth::ConfigError),
     #[error(transparent)]
     Files(#[from] openpilot_bluetooth::Error),
+    #[error(transparent)]
+    Params(#[from] openpilot_params::Error),
     #[error(transparent)]
     Json(#[from] openpilot_carrot_navi::Error),
     #[error(transparent)]

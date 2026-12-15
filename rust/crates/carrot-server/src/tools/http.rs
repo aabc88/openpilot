@@ -8,6 +8,15 @@ use hyper::{header, Method, Request, Response, StatusCode};
 use num_traits::ToPrimitive;
 use std::sync::Arc;
 
+fn history_hash(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/tools/git_commit/").filter(|hash| {
+        (4..=40).contains(&hash.len())
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 pub fn matches(path: &str) -> bool {
     matches!(
         path,
@@ -17,7 +26,7 @@ pub fn matches(path: &str) -> bool {
             | "/api/tools/jobs"
             | "/api/tools/jobs/notice"
             | "/api/tools/device_info"
-    )
+    ) || history_hash(path).is_some()
 }
 fn internal(head: bool) -> Response<Body> {
     let mut response = text(
@@ -55,7 +64,9 @@ pub async fn handle(request: Request<RequestBody>, service: Arc<Service>) -> Res
     let path = percent_encoding::percent_decode_str(request.uri().path())
         .decode_utf8_lossy()
         .into_owned();
+    let commit = history_hash(&path);
     let allow = match path.as_str() {
+        _ if commit.is_some() => "GET,HEAD",
         "/api/tools/jobs" => "DELETE,GET,HEAD",
         "/api/tools/job" | "/api/tools/device_info" => "GET,HEAD",
         _ => "POST",
@@ -75,6 +86,20 @@ pub async fn handle(request: Request<RequestBody>, service: Arc<Service>) -> Res
             .headers_mut()
             .insert(header::ALLOW, header::HeaderValue::from_static(allow));
         return response;
+    }
+    if let Some(hash) = commit {
+        return match service.history_commit(hash).await {
+            Some(value) => {
+                let mut response = json_response(StatusCode::OK, value, head, "")
+                    .unwrap_or_else(|_| internal(head));
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                response
+            }
+            None => text(StatusCode::NOT_FOUND, "404: Not Found", head),
+        };
     }
     let reply = match path.as_str() {
         "/api/tools/job" => {

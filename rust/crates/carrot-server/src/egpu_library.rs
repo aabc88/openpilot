@@ -1,5 +1,6 @@
 //! Model library API and offroad maintenance from carrot's
 //! `server/features/egpu_model.py` (`api_library`, `library_maintenance`).
+mod server_version;
 use crate::http::{Body, RequestBody};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, StatusCode};
@@ -127,10 +128,32 @@ fn select_internal(key: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn server_version_path() -> Option<std::path::PathBuf> {
+    // jetlink_adapter.model_root() is separate from the eGPU and App caches.
+    let root = if openpilot_hardware_info::paths::Platform::detect().agnos {
+        std::path::PathBuf::from("/data")
+    } else {
+        openpilot_hardware_info::paths::Paths::default()
+            .comma_home()
+            .ok()?
+            .into()
+    };
+    Some(root.join("media/0/models/jetlink/server-version.json"))
+}
+
+fn add_server_version(value: &mut serde_json::Value, path: Option<&Path>) {
+    if value["orin_enabled"] == true {
+        value["orin_server"] = server_version::read(path);
+    } else if let Some(fields) = value.as_object_mut() {
+        fields.remove("orin_server");
+    }
+}
+
 fn orin_status(value: &mut serde_json::Value) {
     let params = openpilot_params::Params::for_runtime();
     if let Ok(p) = params {
         if openpilot_ssikssik::library(&p, value, openpilot_jetlink::park::in_park()).is_ok() {
+            add_server_version(value, server_version_path().as_deref());
             return;
         }
     }

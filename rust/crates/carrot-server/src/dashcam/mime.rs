@@ -18,7 +18,7 @@ const KNOWN_FILES: [&str; 9] = [
 ];
 pub(super) struct DownloadMime {
     files: Vec<PathBuf>,
-    loaded: Mutex<Option<[String; 3]>>,
+    loaded: Mutex<Option<[String; 4]>>,
 }
 impl DownloadMime {
     pub(super) fn original() -> Self {
@@ -40,6 +40,7 @@ impl DownloadMime {
                 "application/octet-stream".into(),
                 "video/mp4".into(),
                 "application/octet-stream".into(),
+                "application/octet-stream".into(),
             ];
             for path in &self.files {
                 if !path.is_file() {
@@ -59,7 +60,7 @@ impl DownloadMime {
                         continue;
                     };
                     for extension in extensions {
-                        if let Some(index) = ["ts", "mp4", "zst"]
+                        if let Some(index) = ["ts", "mp4", "zst", "hevc"]
                             .iter()
                             .position(|value| value == extension)
                         {
@@ -74,6 +75,7 @@ impl DownloadMime {
             Some("ts") => Some(0),
             Some("mp4") => Some(1),
             Some("zst") => Some(2),
+            Some("hevc") => Some(3),
             _ => None,
         };
         Ok(index

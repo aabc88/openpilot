@@ -21,7 +21,7 @@ pub(crate) async fn dispatch(
     ) {
         return Ok(app.obd.handle(request, &path).await);
     }
-    if crate::vision_diag::http::matches(&path) {
+    if crate::vision_diag::http::matches(request.uri().path()) {
         return Ok(crate::vision_diag::http::handle(request, app).await);
     }
     if path == "/stream" {
@@ -87,7 +87,7 @@ pub(crate) async fn dispatch(
     }
     if crate::egpu_model::matches(&path) {
         let files = Arc::clone(&app.egpu_model);
-        return Ok(crate::egpu_model::handle(&request, app, files, &path).await);
+        return Ok(crate::egpu_model::handle(request, app, files, &path).await);
     }
     if crate::popular_values::matches(&path) {
         let service = Arc::clone(&app.popular_values);
@@ -104,6 +104,9 @@ pub(crate) async fn dispatch(
     if crate::screenrecord::matches(request.uri().path()) {
         let service = Arc::clone(&app.screenrecord);
         return Ok(crate::screenrecord::handle(request, service).await);
+    }
+    if crate::dashcam::share::matches(request.uri().path()) {
+        return Ok(crate::dashcam::share::handle(request, app).await);
     }
     if crate::dashcam::matches(request.uri().path()) {
         return Ok(crate::dashcam::handle(request, Arc::clone(&app.dashcam)).await);
