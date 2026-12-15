@@ -283,6 +283,12 @@ impl CarrotServ {
             turn_distance: self.nav.x_turn_distance,
             ego_kph: car.map_or(0., cluster_kph),
         });
+        // Capture the active bump before a rear-camera hold can replace SDI.
+        let bump = if legacy && self.nav.speed_type == 22 {
+            (sdi_speed, "bump")
+        } else {
+            (vehicle_bump, "hda_bump")
+        };
         let rear_holding = rear_speed < 250. && rear_speed <= sdi_speed;
         sdi_speed = sdi_speed.min(rear_speed);
         if rear_holding {
@@ -317,6 +323,7 @@ impl CarrotServ {
             (atc.desired, "atc"),
             (next_atc.desired, "atc2"),
             (sdi_speed, sdi_source),
+            (section, "hda_section"),
             (vehicle_camera, "hda"),
             (vehicle_bump, "hda_bump"),
             (
@@ -328,7 +335,6 @@ impl CarrotServ {
                 },
             ),
             (school, "school"),
-            (section, "hda_section"),
             (limit_speed, "road"),
             (gap, "gap"),
             (vision_cap, "vturn"),
@@ -347,7 +353,8 @@ impl CarrotServ {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .unwrap_or((250., "none"));
         let (desired_speed, source) = if let Some(car) = car {
-            self.gas_floor(car, desired, source, road_changed, input.now)
+            let target = self.gas_floor(car, desired, source, road_changed, input.now);
+            Self::resume_bump(car, target, bump)
         } else {
             (desired, source.into())
         };

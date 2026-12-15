@@ -5,6 +5,7 @@ use super::{CarState, CarrotServ};
 const TURN_GAS_RATIO: f64 = 1.3;
 /// Distance to the turn point from which that holds.
 const TURN_GAS_DIST_M: f64 = 150.;
+const BUMP_GAS_FLOOR_RESUME_MAX_KPH: f64 = 60.;
 
 impl CarrotServ {
     /// One press of the pedal under a curve cap keeps that speed as the floor
@@ -15,7 +16,7 @@ impl CarrotServ {
     /// Once the pedal is released, the floor there follows the cap down and
     /// stays down for the rest of that cap.
     fn hold_gas_floor_to_turn(&mut self, car: &CarState, desired: f64, source: &str) {
-        let curve = matches!(source, "route" | "vturn" | "atc" | "atc2");
+        let curve = matches!(source, "vturn" | "atc" | "atc2");
         // left, right, U-turn
         let turn = matches!(self.nav.turn_info, 1 | 2 | 7)
             && self.nav.x_turn_distance > 0.
@@ -83,6 +84,22 @@ impl CarrotServ {
                 (desired, source.into())
             };
         }
+        if source == "route" {
+            // One route can span multiple bends. A press on the previous
+            // approach must not cancel the next spatial speed ceiling.
+            self.speed.gas_override = if car.gas_pressed && !car.brake_pressed && car.v_ego >= 0.1 {
+                ego_kph
+            } else {
+                0.
+            };
+            self.speed.gas_pressed_state = car.gas_pressed;
+            self.speed.last_source = source.into();
+            return if desired < self.speed.gas_override {
+                (self.speed.gas_override, "gas".into())
+            } else {
+                (desired, source.into())
+            };
+        }
         if source != self.speed.last_source {
             self.speed.gas_override = 0.;
             self.speed.gas_pressed_state = car.gas_pressed;
@@ -115,6 +132,27 @@ impl CarrotServ {
             (desired, source.into())
         }
     }
+
+    // A retained gas floor can mask a bump even if the selected source
+    // was a turn. Only resume it at local-road speeds after pedal release.
+    pub(super) fn resume_bump(
+        car: &CarState,
+        target: (f64, String),
+        bump: (f64, &str),
+    ) -> (f64, String) {
+        if target.1 == "gas"
+            && !car.gas_pressed
+            && bump.0 < target.0
+            && car.v_ego <= BUMP_GAS_FLOOR_RESUME_MAX_KPH / 3.6
+            && !car.navi_motorway
+            && !car.vehicle_navi_controlled_access_road
+            && !car.vehicle_navi_curve_road_allowed
+        {
+            (bump.0, bump.1.into())
+        } else {
+            target
+        }
+    }
 }
 
 #[cfg(test)]
@@ -135,10 +173,10 @@ mod tests {
             gas_pressed: gas,
             ..CarState::default()
         };
-        s.gas_floor(&car, cap, "route", false, 0.)
+        s.gas_floor(&car, cap, "vturn", false, 0.)
     }
 
-    /// 58 km/h under a route cap: the pedal pressed once, then released.
+    /// 58 km/h under a vision cap: the pedal pressed once, then released.
     fn pressed(turn_info: i64, distance: f64) -> CarrotServ {
         let mut s = serv(turn_info, distance);
         at(&mut s, 58., false, 57.);

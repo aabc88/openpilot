@@ -268,6 +268,44 @@ mod tests {
     use crate::{point::TrackId, selection::Identity};
 
     #[test]
+    fn only_measured_points_within_the_model_time_window_are_reprojected() {
+        let radar: Controller = Controller::new(Options {
+            front_radar_measurement_delay_s: 0.05,
+            corner_radar_measurement_delay_s: 0.10,
+            ..Options::default()
+        });
+        let point = |source: &str, measured| Point {
+            source: source.into(),
+            track_id: TrackId(7),
+            d_rel: 20.,
+            y_rel: 3.,
+            v_rel: -4.,
+            yv_rel: -1.,
+            measured,
+            ..Point::default()
+        };
+        let scan = [
+            point("frontRadar", true),
+            point("corner235", true),
+            point("scc", false),
+        ];
+        for skew in [0.150_001, -0.150_001, f64::NAN, f64::INFINITY] {
+            assert!(radar.points_at_model_time(&scan, 15., skew).is_empty());
+        }
+        let recovered = radar.points_at_model_time(&scan, 15., 0.15);
+        assert_eq!(recovered.len(), 2);
+        for (p, source, d, y) in [
+            (&recovered[0], "frontRadar", 19.2, 2.8),
+            (&recovered[1], "corner235", 19., 2.75),
+        ] {
+            assert_eq!(p.source, source);
+            assert_eq!(p.track_id, TrackId(7));
+            assert!((p.d_rel - d).abs() < 1e-9 && (p.y_rel - y).abs() < 1e-9);
+            assert_eq!((p.v_rel, p.v_lead), (-4., 11.));
+        }
+    }
+
+    #[test]
     fn missing_path_breaks_associations_observation_age_and_cut_in_suppression() {
         let mut radar: Controller = Controller::new(Options::default());
         let point = |source: &str, d_rel| Point {

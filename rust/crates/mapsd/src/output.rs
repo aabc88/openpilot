@@ -108,6 +108,53 @@ fn changed_at(path: &Path, last_render: &mut Option<u64>, now_ns: u64) -> Option
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_lost_or_invalid_route_is_cleared_once_per_model_connection() {
+        use super::{changed_at, write, Map, MAP_BYTES};
+        let path = std::env::temp_dir().join(format!("nav-retry-{}", std::process::id()));
+        let mut last = None;
+        let mut map = Map {
+            route_id: 1,
+            rendered_ns: 1_000_000_000,
+            valid: true,
+            image: vec![3; MAP_BYTES],
+        };
+        let blank = vec![0; MAP_BYTES];
+        write(&path, &map).unwrap();
+        assert_eq!(
+            changed_at(&path, &mut last, 1_499_999_999),
+            Some(map.image.clone())
+        );
+        assert_eq!(
+            changed_at(&path, &mut last, 1_500_000_000),
+            Some(blank.clone())
+        );
+        assert!(changed_at(&path, &mut last, 1_500_000_001).is_none());
+
+        map.route_id = 2;
+        map.rendered_ns = 1_600_000_000;
+        map.image.fill(5);
+        write(&path, &map).unwrap();
+        assert_eq!(
+            changed_at(&path, &mut last, map.rendered_ns),
+            Some(map.image.clone())
+        );
+        // A reconnect must receive the current image even without another render.
+        assert_eq!(
+            changed_at(&path, &mut None, map.rendered_ns),
+            Some(map.image.clone())
+        );
+        map.valid = false;
+        write(&path, &map).unwrap();
+        assert_eq!(
+            changed_at(&path, &mut last, map.rendered_ns),
+            Some(blank.clone())
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(changed_at(&path, &mut last, map.rendered_ns).is_none());
+        assert_eq!(changed_at(&path, &mut None, map.rendered_ns), Some(blank));
+    }
+
+    #[test]
     fn unchanged_maps_expire_once_and_recover_after_a_new_render() {
         use super::{changed_at, write, Map, MAP_BYTES};
 

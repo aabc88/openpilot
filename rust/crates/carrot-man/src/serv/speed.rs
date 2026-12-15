@@ -391,6 +391,124 @@ mod vehicle_curve_tests {
         s
     }
 
+    fn frame(tick: u32, car: CarState) -> crate::serv::TickInput {
+        crate::serv::TickInput {
+            now: 1. + f64::from(tick) * 0.05,
+            car: Some(car),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+        }
+    }
+
+    #[test]
+    fn successive_route_caps_resume_on_the_first_released_frame() {
+        let mut s = navigation();
+        s.settings.turn_speed_mode = 3;
+        for (i, (gas, brake, cap, target, source)) in [
+            (false, false, 58., 58., "route"),
+            (true, false, 50., 65., "gas"),
+            (true, false, 42., 65., "gas"),
+            (false, false, 35., 35., "route"),
+            (true, true, 30., 30., "route"),
+            (false, false, 55., 55., "route"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut input = frame(
+                i as u32,
+                CarState {
+                    v_ego: 65. / 3.6,
+                    gas_pressed: gas,
+                    brake_pressed: brake,
+                    ..CarState::default()
+                },
+            );
+            input.route_speed = cap;
+            let d = s.tick(input);
+            assert_eq!(
+                (d.source.as_str(), d.desired_speed),
+                (source, target),
+                "frame {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn bump_after_gas_release_obeys_source_speed_and_road_class() {
+        for external in [false, true] {
+            for road in 0..5 {
+                let mut s = navigation();
+                s.settings.bump_speed = 30.;
+                s.settings.bump_time = 5.;
+                if external {
+                    s.nav.active_count = 6;
+                    s.nav.active_sdi_count = 6;
+                    s.nav.speed_type = 22;
+                    s.nav.speed_limit = 30.;
+                    s.nav.speed_distance = 20.;
+                }
+                let kph = if road == 4 { 61. } else { 60. };
+                let mut car = CarState {
+                    v_ego: kph / 3.6,
+                    speed_bump_distance: 20.,
+                    navi_motorway: road == 1,
+                    vehicle_navi_controlled_access_road: road == 2,
+                    vehicle_navi_curve_road_allowed: road == 3,
+                    ..CarState::default()
+                };
+                let label = if external { "bump" } else { "hda_bump" };
+                assert_eq!(s.tick(frame(0, car.clone())).source, label);
+                car.gas_pressed = true;
+                assert_eq!(s.tick(frame(1, car.clone())).source, "gas");
+                car.gas_pressed = false;
+                let d = s.tick(frame(2, car));
+                let expected = if road == 0 {
+                    (label, 30.)
+                } else {
+                    ("gas", kph)
+                };
+                assert_eq!(d.source, expected.0, "external={external} road={road}");
+                assert!((d.desired_speed - expected.1).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn recalc_and_external_session_expiry_reset_stock_candidates() {
+        let mut s = navigation();
+        s.settings.vehicle_curve_control_end = 2.;
+        s.settings.vehicle_curve_speed_factor = 1.;
+        let mut car = curve_car(false, 2, true);
+        car.vehicle_navi_curve_distance = 30.;
+        let ramp = s.tick(frame(0, car.clone()));
+        assert_eq!(
+            (ramp.source.as_str(), ramp.desired_speed),
+            ("hda_ramp", 70.)
+        );
+        car.vehicle_navi_curve_is_ramp = false;
+        assert_ne!(s.tick(frame(1, car.clone())).source, "hda_curve");
+        car.vehicle_navi_section_active = true;
+        car.vehicle_navi_speed = 50.;
+        car.speed_limit = 50.;
+        car.speed_limit_distance = 1.;
+        s.settings.control_end = 2.;
+        s.nav.active_count = 2;
+        s.nav.active_kisa_count = 20;
+        s.off_route = true;
+        assert!(s.tick(frame(2, car.clone())).desired_speed > 50.);
+        let restored = s.tick(frame(3, car));
+        assert_eq!(
+            (restored.source.as_str(), restored.desired_speed),
+            ("hda_section", 50.)
+        );
+    }
+
     #[test]
     fn a_connected_source_owns_even_an_empty_or_off_route_interval() {
         let car = CarState {
