@@ -6,6 +6,7 @@ pub mod car_frame;
 pub mod config;
 mod diagnostics;
 pub mod effects;
+mod ev4_cruise;
 mod health_events;
 mod impact;
 mod initialization;
@@ -66,6 +67,8 @@ pub struct Controller {
     pub(crate) config: Config,
     pub(crate) mode: Mode,
     pub(crate) car_events: CarSpecificEvents,
+    #[serde(skip)]
+    ev4_cruise: Option<ev4_cruise::Ev4CruiseGate>,
     pub(crate) pose_calibrator: PoseCalibrator,
     pub(crate) calibrated_pose: Option<Pose>,
     pub(crate) excessive_actuation_check: ExcessiveActuationCheck,

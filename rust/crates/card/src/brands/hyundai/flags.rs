@@ -75,6 +75,9 @@ pub mod safety {
     pub const CANFD_SPAS_BLINKERS: u16 = 4096;
     pub const PEDAL_INTERCEPTOR: u16 = 8192;
     pub const PEDAL_INTERCEPTOR_RAY: u16 = 16384;
+    // The pedal flags above belong to the classic CAN safety model only.
+    pub const CANFD_EV4_ALT2: u16 = 8192;
+    pub const CANFD_EV4_ALWAYS_LATERAL: u16 = 16384;
     /// Observed SPAS + stalk contract on the camera-SCC harness: panda
     /// admits the Kick ids behind stock SPAS frames.
     pub const CANFD_BLINKER_KICK: u16 = 32768;

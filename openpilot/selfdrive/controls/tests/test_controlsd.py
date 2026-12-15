@@ -7,11 +7,13 @@ import pytest
 
 from openpilot.cereal import car
 from openpilot.common.cached_params import CachedParams
+from opendbc.car.hyundai.values import HyundaiSafetyFlags
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 
 
 def run_lateral_gate(*, brand="tesla", supported=True, speed=0.0, stopped=True, min_speed=0.0,
                      active=True, always_lateral=False, lat_enabled=True, temporary_fault=False,
-                     permanent_fault=False, gear="drive", params=None):
+                     permanent_fault=False, gear="drive", params=None, ev4_param=None, alternative=1, **car_state):
   # Execute the production state_control path through its lateral gating call,
   # without starting hardware, IPC, model inference, or actuator controllers.
   path = Path(__file__).parents[1] / "controlsd.py"
@@ -19,6 +21,7 @@ def run_lateral_gate(*, brand="tesla", supported=True, speed=0.0, stopped=True, 
   tree.body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))]
   namespace = {
     "math": math, "car": car, "MIN_LATERAL_CONTROL_SPEED": 0.3,
+    "HyundaiSafetyFlags": HyundaiSafetyFlags, "ALTERNATIVE_EXPERIENCE": ALTERNATIVE_EXPERIENCE,
     "resolve_vehicle_model_steer_ratio": lambda *_args: 15.0,
     "lateral_vehicle_parameters": lambda sm, _cp: sm["liveParameters"],
   }
@@ -26,13 +29,17 @@ def run_lateral_gate(*, brand="tesla", supported=True, speed=0.0, stopped=True, 
   controls = namespace["Controls"].__new__(namespace["Controls"])
   controls.CP = SimpleNamespace(brand=brand, steerAtStandstill=supported, minSteerSpeed=min_speed,
                                lateralTuning=SimpleNamespace(which=lambda: "angle"))
+  if ev4_param is not None:
+    cp = car.CarParams.new_message(carFingerprint="KIA_EV4", alternativeExperience=alternative,
+                                   safetyConfigs=[dict(safetyModel="hyundaiCanfd", safetyParam=ev4_param)])
+    controls.ev4_always_lateral = namespace["ev4_always_lateral_config"](cp.as_reader())
   controls.params = params or SimpleNamespace(get_float=lambda _key: 0.0, get_bool=lambda _key: always_lateral)
   controls.is_vw_meb = False
   controls.lateral_startup = SimpleNamespace(ready=True, update=lambda *_args: True)
   controls.VM = SimpleNamespace(update_geometry=lambda *_args: None, update_params=lambda *_args: None,
                                 calc_curvature=lambda *_args: 0.0)
   state = car.CarState.new_message(vEgo=speed, standstill=stopped, gearShifter=gear, latEnabled=lat_enabled,
-                                   steerFaultTemporary=temporary_fault, steerFaultPermanent=permanent_fault)
+                                   steerFaultTemporary=temporary_fault, steerFaultPermanent=permanent_fault, **car_state)
   controls.sm = {
     "carState": state,
     "liveParameters": SimpleNamespace(stiffnessFactor=1.0, steerRatio=15.0, angleOffsetDeg=0.0, roll=0.0),
@@ -101,3 +108,18 @@ def test_always_lateral_toggle_bypasses_the_settings_cache():
   assert run_lateral_gate(brand="toyota", speed=15.0, stopped=False, active=False, params=params)
   values["AlwaysLateral"] = False
   assert not run_lateral_gate(brand="toyota", speed=15.0, stopped=False, active=False, params=params)
+
+
+@pytest.mark.parametrize("overrides,expected", [
+  ({}, True), ({"ev4_param": 189}, True), ({"ev4_param": 189 | 8192}, False),
+  ({"ev4_param": 189 | 16384}, False), ({"always_lateral": False}, False),
+  ({"brakePressed": True}, False), ({"regenBraking": True}, False),
+  ({"gasPressed": True}, True), ({"gasPressed": True, "alternative": 0}, False),
+  ({"canValid": False}, False), ({"canTimeout": True}, False), ({"gear": "reverse"}, False),
+  ({"lat_enabled": False}, False), ({"temporary_fault": True}, False),
+  ({"active": True, "ev4_param": 189 | 8192, "always_lateral": False}, True),
+])
+def test_ev4_always_lateral_requires_startup_and_live_permission(overrides, expected):
+  options = dict(brand="hyundai", stopped=False, speed=14., active=False, always_lateral=True, canValid=True,
+                 ev4_param=189 | 8192 | 16384)
+  assert run_lateral_gate(**(options | overrides)) == expected

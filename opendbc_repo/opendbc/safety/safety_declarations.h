@@ -175,6 +175,7 @@ typedef struct {
   get_counter_t get_counter;
   get_quality_flag_valid_t get_quality_flag_valid;
   rx_tx_hook rx_tx;
+  void (*rx_invalid)(void);  // discard pending inputs on failed RX validation
 } safety_hooks;
 
 bool safety_rx_hook(const CANPacket_t *to_push);

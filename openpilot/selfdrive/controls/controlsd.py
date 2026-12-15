@@ -17,6 +17,8 @@ from collections import deque
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.hyundai.stop_object import signal_stop_object_requested
+from opendbc.car.hyundai.values import HyundaiSafetyFlags
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.car.volkswagen.values import MEB_CURVATURE_PID_KP, MEB_CURVATURE_PID_KI, MEB_CURVATURE_PID_KF, MEB_CURVATURE_MAX
 
 from openpilot.selfdrive.car.voice_indicator import set_lane_change_blinkers
@@ -61,6 +63,15 @@ def lateral_control_allowed(selfdrive_active: bool, always_lateral: bool, lat_en
           ((standstill and steer_at_standstill) or (not standstill and not below_min_speed)))
 
 
+def ev4_always_lateral_config(cp) -> tuple[bool, bool] | None:
+  if cp.carFingerprint == "KIA_EV4" and cp.safetyConfigs:
+    safety = cp.safetyConfigs[-1]
+    mask = HyundaiSafetyFlags.CANFD_EV4_ALT2 | HyundaiSafetyFlags.CANFD_EV4_ALWAYS_LATERAL
+    if safety.safetyModel == car.CarParams.SafetyModel.hyundaiCanfd and safety.safetyParam & mask:
+      return safety.safetyParam & mask == mask, bool(cp.alternativeExperience & ALTERNATIVE_EXPERIENCE.DISABLE_DISENGAGE_ON_GAS)
+  return None
+
+
 # Settings read every 100 Hz frame are reused for this long (about 18 reads per
 # frame at ~27 us each on the device). A changed setting applies within this time.
 SETTINGS_CACHE_TTL = 0.1
@@ -74,6 +85,7 @@ class Controls:
     cloudlog.info("controlsd got CarParams")
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
+    self.ev4_always_lateral = ev4_always_lateral_config(self.CP)
     self.early_route_turn = EarlyRouteTurn() if self.CP.carFingerprint == "KIA_EV4" else None
     self.high_speed_curve = HighSpeedCurve() if self.CP.carFingerprint == "KIA_EV4" else None
     self.narrow_curve = NarrowCurveEntry() if self.CP.carFingerprint == "KIA_EV4" else None
@@ -189,6 +201,11 @@ class Controls:
     # Read directly: the Tesla three-finger gesture toggles this from selfdrived,
     # and turning it off must release steering on the next frame.
     lateral_enabled = driving_gear and getattr(self.params, "raw", self.params).get_bool("AlwaysLateral")
+    # The live switch can withdraw the startup permission, never add it.
+    if lateral_enabled and getattr(self, "ev4_always_lateral", None) is not None:
+      permitted, keep_on_gas = self.ev4_always_lateral
+      lateral_enabled = (permitted and CS.gearShifter == gear.drive and CS.canValid and not CS.canTimeout and
+                         not CS.brakePressed and not CS.regenBraking and (keep_on_gas or not CS.gasPressed))
     #self.soft_hold_active = CS.softHoldActive #car.OnroadEvent.EventName.softHold in [e.name for e in self.sm['onroadEvents']]
 
     # Check which actuators can be enabled

@@ -219,6 +219,8 @@ bool safety_rx_hook(const CANPacket_t *to_push) {
   bool valid = rx_msg_safety_check(to_push, &current_safety_config, current_hooks);
   if (valid) {
     current_hooks->rx(to_push);
+  } else if (current_hooks->rx_invalid != NULL) {
+    current_hooks->rx_invalid();
   }
 
   // reset mismatches on rising edge of controls_allowed to avoid rare race condition

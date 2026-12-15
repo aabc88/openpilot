@@ -21,8 +21,13 @@ pub enum Tuning {
     Torque(Torque),
     Other,
 }
+pub struct Ev4AlwaysLateral {
+    pub permitted: bool,
+    pub keep_on_gas: bool,
+}
 pub struct Config {
     pub fingerprint: String,
+    pub ev4_always_lateral: Option<Ev4AlwaysLateral>,
     pub brand: String,
     pub flags: u32,
     pub ext_flags: u32,
@@ -84,9 +89,24 @@ impl Config {
                 break;
             }
         }
+        let fingerprint = text(cp.get_car_fingerprint()?)?;
+        let configs = cp.get_safety_configs()?;
+        // CAN-FD EV4 ALT2 + AlwaysLateral. Classic CAN uses these bits for pedals.
+        const EV4_MASK: u16 = 8192 | 16384;
+        let ev4_always_lateral = configs.iter().last().and_then(|safety| {
+            let mode = safety.get_safety_param() & EV4_MASK;
+            (fingerprint == "KIA_EV4"
+                && safety.get_safety_model() == Ok(car_params::SafetyModel::HyundaiCanfd)
+                && mode != 0)
+                .then_some(Ev4AlwaysLateral {
+                    permitted: mode == EV4_MASK,
+                    keep_on_gas: cp.get_alternative_experience() & 1 != 0,
+                })
+        });
         Ok(Self {
-            bus_offset: 4 * (cp.get_safety_configs()?.len() as i32 - 1),
-            fingerprint: text(cp.get_car_fingerprint()?)?,
+            bus_offset: 4 * (configs.len() as i32 - 1),
+            fingerprint,
+            ev4_always_lateral,
             brand: text(cp.get_brand()?)?,
             flags: cp.get_flags(),
             ext_flags: cp.get_ext_flags(),

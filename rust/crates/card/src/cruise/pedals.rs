@@ -506,6 +506,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(&root).unwrap();
         CruiseCarrot {
             s: CruiseState::new(0, 0, false, false),
+            ev4_lateral_lock: None,
             params: openpilot_params::Params::open(&root, "d").unwrap(),
             pcm_cruise: false,
             brand: "hyundai".into(),

@@ -63,6 +63,12 @@ pub fn parameters(input: ParamsInput<'_>) -> Result<Builder<HeapAllocator>, Erro
         radar_tracks: setting_int(input.settings, "EnableRadarTracks")?,
         alpha_long: input.alpha_long,
     });
+    if detection.safety_model == SafetyModel::HyundaiCanfd
+        && detection.safety_param & flags::safety::CANFD_EV4_ALT2 != 0
+        && input.settings.get_bool("AlwaysLateral")?
+    {
+        detection.safety_param |= flags::safety::CANFD_EV4_ALWAYS_LATERAL;
+    }
     if detection.flags & flags::CANFD != 0
         && detection.flags & flags::CAMERA_SCC != 0
         && input.settings.get_bool("HyundaiCanfdClusterDirectTx")?
@@ -400,6 +406,65 @@ mod kick_no_stock_tests {
     fn a_car_with_stock_spas_never_takes_the_no_stock_path() {
         let (_, ext, _) = run(&niro(true), true, true);
         assert_eq!(ext & NO_STOCK, 0);
+    }
+}
+
+#[cfg(test)]
+mod ev4_alt2_tests {
+    use super::*;
+
+    fn param(candidate: &str, fp: &Fingerprints, always: bool, camera: i32, hda2: bool) -> u16 {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = Params::open(tmp.path(), "d").unwrap();
+        settings
+            .put("HyundaiCameraSCC", camera.to_string().as_bytes())
+            .unwrap();
+        settings.put_bool("CanfdHDA2", hda2).unwrap();
+        settings.put_bool("AlwaysLateral", always).unwrap();
+        let message = parameters(ParamsInput {
+            candidate,
+            fingerprints: fp,
+            firmware: &[],
+            alpha_long: false,
+            is_release: false,
+            settings: &settings,
+        })
+        .unwrap();
+        let cp = message
+            .get_root_as_reader::<car_params::Reader<'_>>()
+            .unwrap();
+        cp.get_safety_configs().unwrap().get(0).get_safety_param()
+    }
+
+    #[test]
+    fn ev4_alt2_requires_the_camera_harness_and_exact_frames() {
+        let mut fp = vec![
+            (0, vec![(0x35, 32), (0x10b, 16), (0x1aa, 16)]),
+            (1, vec![(0x110, 32)]),
+            (2, vec![(0xcb, 24)]),
+        ];
+        let ev4 = |fp: &Fingerprints| param("KIA_EV4", fp, true, 1, true);
+        let mask = 8192 | 16384;
+        assert_eq!(ev4(&fp), 189 | mask);
+        assert_eq!(param("KIA_EV4", &fp, false, 1, true), 189 | 8192);
+        assert_eq!(param("KIA_EV6", &fp, true, 1, true) & mask, 0);
+        for (camera, hda2) in [(0, true), (3, true), (1, false)] {
+            assert_eq!(param("KIA_EV4", &fp, true, camera, hda2) & mask, 0);
+        }
+        for (bus, index) in [(0, 0), (0, 1), (0, 2), (2, 0)] {
+            let mut bad = fp.clone();
+            bad[bus].1[index].1 = 8;
+            assert_eq!(ev4(&bad) & mask, 0);
+            bad[bus].1.remove(index);
+            assert_eq!(ev4(&bad) & mask, 0);
+        }
+        for message in [(0x1cf, 8), (0x105, 32)] {
+            let mut bad = fp.clone();
+            bad[0].1.push(message);
+            assert_eq!(ev4(&bad) & mask, 0);
+        }
+        fp[1].1.clear();
+        assert_eq!(ev4(&fp), 61 | mask);
     }
 }
 

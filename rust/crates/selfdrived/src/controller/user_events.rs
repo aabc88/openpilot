@@ -78,10 +78,25 @@ impl Controller {
                 previous: CarState::read(self.previous.state()?)?,
                 control: CarControl::read(views.control()?)?,
             };
-            for event in self
+            let mut car_events = self
                 .car_events
-                .update(&inputs, effects, self.events.catalog())?
-            {
+                .update(&inputs, effects, self.events.catalog())?;
+            if let Some(gate) = &mut self.ev4_cruise {
+                let now = if self.mode.replay {
+                    self.car_state_time_s
+                } else {
+                    effects.monotonic()
+                };
+                gate.filter_events(
+                    &mut car_events,
+                    &inputs.current,
+                    cs.get_regen_braking(),
+                    state,
+                    self.car_state_time_s,
+                    now,
+                )?;
+            }
+            for event in car_events {
                 self.events.add(event, false);
             }
             if self.config.not_car && state.frame() > 200 && self.initialized {
@@ -101,6 +116,8 @@ impl Controller {
             if cs.get_lat_enabled() != previous.get_lat_enabled() {
                 self.events.add(E::AudioPrompt, false);
             }
+        } else if let Some(gate) = &mut self.ev4_cruise {
+            gate.invalidate(self.car_state_time_s);
         }
         self.hardware_events(state)?;
         self.calibration_events(cs, state, effects)?;

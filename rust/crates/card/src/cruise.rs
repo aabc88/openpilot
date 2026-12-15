@@ -7,11 +7,12 @@ mod pedals;
 mod state;
 pub mod toyota_pcm;
 use crate::{
-    brands::hyundai::{parameters::setting_int, settings_float},
+    brands::hyundai::{flags::safety, parameters::setting_int, settings_float},
     core::{Error, StateTail},
 };
 use num_traits::ToPrimitive;
 use number::Number;
+use openpilot_cereal::car_capnp::car_state::button_event::Type as Button;
 use openpilot_cereal::{
     car_capnp::{car_params, car_state},
     log_capnp::event,
@@ -21,8 +22,67 @@ use openpilot_messaging::state::State;
 use openpilot_params::Params;
 use std::path::Path;
 
+/// Mirror physical CANCEL/MAIN. Removing this lock never enables steering by itself.
+#[derive(Default)]
+struct Ev4LateralLock {
+    keep_on_gas: bool,
+    locked: bool,
+    pending: Option<(Button, u64)>,
+    last_stamp: u64,
+}
+
+impl Ev4LateralLock {
+    fn update(&mut self, cs: car_state::Reader<'_>) -> Result<(), Error> {
+        let events = cs.get_button_events()?;
+        if events
+            .iter()
+            .any(|b| matches!(b.get_type(), Ok(Button::Cancel | Button::MainCruise)))
+        {
+            self.locked = true;
+            self.pending = None;
+        }
+        if !self.locked {
+            return Ok(());
+        }
+        let batch = cs.get_radar_input()?;
+        let stamp = batch.get_last_can_mono_time();
+        let previous = std::mem::replace(&mut self.last_stamp, stamp);
+        if !cs.get_can_valid()
+            || cs.get_can_timeout()
+            || cs.get_gear_shifter()? != car_state::GearShifter::Drive
+            || cs.get_brake_pressed()
+            || cs.get_regen_braking()
+            || (cs.get_gas_pressed() && !self.keep_on_gas)
+            || batch.get_can_packet_count() == 0
+            || batch.get_receive_mono_time().wrapping_sub(stamp) >= 120_000_000
+            || !(1..120_000_000).contains(&stamp.wrapping_sub(previous))
+        {
+            self.pending = None;
+        } else if !events.is_empty() {
+            let event = events.get(0);
+            let kind = event.get_type()?;
+            if events.len() != 1
+                || !matches!(
+                    kind,
+                    Button::AccelCruise | Button::DecelCruise | Button::LfaButton
+                )
+            {
+                self.pending = None;
+            } else if event.get_pressed() {
+                self.pending = Some((kind, stamp));
+            } else if self.pending.take().is_some_and(|(button, start)| {
+                button == kind && (1..3_000_000_000).contains(&stamp.wrapping_sub(start))
+            }) {
+                self.locked = false;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct CruiseCarrot {
     s: state::CruiseState,
+    ev4_lateral_lock: Option<Ev4LateralLock>,
     params: Params,
     pcm_cruise: bool,
     brand: String,
@@ -48,8 +108,17 @@ impl CruiseCarrot {
             params.get_bool("DisengageOnAccelerator")?,
             params.get_bool("SoftHoldOnCancel")?,
         );
+        let ev4_alt2 = cp.get_car_fingerprint()?.to_str()? == "KIA_EV4"
+            && cp.get_safety_configs()?.iter().any(|cfg| {
+                cfg.get_safety_model() == Ok(car_params::SafetyModel::HyundaiCanfd)
+                    && cfg.get_safety_param() & safety::CANFD_EV4_ALT2 != 0
+            });
         Ok(Self {
             s,
+            ev4_lateral_lock: ev4_alt2.then_some(Ev4LateralLock {
+                keep_on_gas: cp.get_alternative_experience() & 1 != 0,
+                ..Ev4LateralLock::default()
+            }),
             params,
             pcm_cruise: cp.get_pcm_cruise(),
             brand: cp.get_brand()?.to_str()?.to_owned(),
@@ -193,6 +262,9 @@ impl CruiseCarrot {
             self.s._cruise_ready = false;
         }
         let previous_lat_enabled = self.s._lat_enabled;
+        if let Some(lock) = &mut self.ev4_lateral_lock {
+            lock.update(cs)?;
+        }
         let mut speed = self.update_buttons(cs, cc.get_enabled(), self.s.v_cruise_kph, now)?;
         if self.assistant_speed.active() {
             // A speed request must not enable lateral control.
@@ -257,6 +329,13 @@ impl CruiseCarrot {
         } else {
             self.s.v_cruise_kph = speed.clip(self.s._cruise_speed_min, self.s._cruise_speed_max);
             self.s.v_cruise_cluster_kph = self.s.v_cruise_kph;
+        }
+        if self
+            .ev4_lateral_lock
+            .as_ref()
+            .is_some_and(|lock| lock.locked)
+        {
+            self.s._lat_enabled = false;
         }
         self.s.cruise_state_available_last = cruise.get_available();
         self.s.enabled_last = cc.get_enabled();
@@ -404,5 +483,44 @@ impl StateTail for CruiseCarrot {
     }
     fn take_param_writes(&mut self) -> Vec<(String, Vec<u8>)> {
         self.take_param_writes()
+    }
+}
+
+#[cfg(test)]
+mod ev4_lateral_tests {
+    use super::*;
+
+    #[test]
+    fn physical_cancel_and_main_need_a_fresh_paired_release() {
+        for cancel in [Button::Cancel, Button::MainCruise] {
+            for resume in [Button::AccelCruise, Button::DecelCruise, Button::LfaButton] {
+                let mut lock = Ev4LateralLock::default();
+                let mut tick = |ms: u64, kind, pressed, brake| {
+                    let mut msg = capnp::message::Builder::new_default();
+                    let mut cs = msg.init_root::<car_state::Builder<'_>>();
+                    cs.set_can_valid(true);
+                    cs.set_gear_shifter(car_state::GearShifter::Drive);
+                    cs.set_brake_pressed(brake);
+                    let mut batch = cs.reborrow().init_radar_input();
+                    batch.set_can_packet_count(1);
+                    batch.set_last_can_mono_time(ms * 1_000_000);
+                    batch.set_receive_mono_time(ms * 1_000_000 + 1);
+                    let mut event = cs.reborrow().init_button_events(1).get(0);
+                    event.set_type(kind);
+                    event.set_pressed(pressed);
+                    lock.update(cs.reborrow_as_reader()).unwrap();
+                    lock.locked
+                };
+                assert!(tick(10, cancel, true, false));
+                assert!(tick(50, cancel, false, false));
+                assert!(tick(90, resume, false, false));
+                assert!(tick(130, resume, true, false));
+                assert!(tick(250, resume, false, false)); // missing CAN batches
+                assert!(tick(290, resume, true, false));
+                assert!(tick(330, resume, false, true));
+                assert!(tick(370, resume, true, false));
+                assert!(!tick(410, resume, false, false));
+            }
+        }
     }
 }

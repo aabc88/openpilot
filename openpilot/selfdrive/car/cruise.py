@@ -12,6 +12,8 @@ from openpilot.selfdrive.car.toyota_pcm_speed import ToyotaPcmSetSpeedSync
 from openpilot.selfdrive.ssikssik.signal_road_policy import signal_detection_suspended
 
 from opendbc.car import structs
+from opendbc.car.hyundai.values import HyundaiSafetyFlags
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 GearShifter = structs.CarState.GearShifter
 
 
@@ -44,6 +46,41 @@ CRUISE_INTERVAL_SIGN = {
 
 def is_hold_interlock_active(CS) -> bool:
   return CS.brakeHoldActive or CS.parkingBrake
+
+
+class EV4LateralLock:
+  """Mirror a physical CANCEL/MAIN without granting lateral control."""
+  def __init__(self, cp):
+    self.keep_on_gas = bool(cp.alternativeExperience & ALTERNATIVE_EXPERIENCE.DISABLE_DISENGAGE_ON_GAS)
+    self.locked = False
+    self.pending = None
+    self.last_stamp = 0
+
+  def update(self, cs):
+    # Only original CarState events, before any remote button substitution.
+    events = cs.buttonEvents
+    if any(b.type in (ButtonType.cancel, ButtonType.mainCruise) for b in events):
+      self.locked = True
+      self.pending = None
+    if not self.locked:
+      return
+    batch = cs.radarInput
+    stamp = batch.lastCanMonoTime
+    previous, self.last_stamp = self.last_stamp, stamp
+    if (not cs.canValid or cs.canTimeout or cs.gearShifter != GearShifter.drive or cs.brakePressed or
+        cs.regenBraking or (cs.gasPressed and not self.keep_on_gas) or not batch.canPacketCount or
+        not 0 <= batch.receiveMonoTime - stamp < 120_000_000 or not 0 < stamp - previous < 120_000_000):
+      self.pending = None
+    elif events:
+      event = events[0]
+      if len(events) != 1 or event.type not in (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.lfaButton):
+        self.pending = None
+      elif event.pressed:
+        self.pending = (event.type.raw, stamp)
+      else:
+        if self.pending and event.type.raw == self.pending[0] and 0 < stamp - self.pending[1] < 3_000_000_000:
+          self.locked = False
+        self.pending = None
 
 
 class VCruiseHelper:
@@ -164,6 +201,10 @@ from openpilot.common.params import Params
 class VCruiseSsikssik:
   def __init__(self, CP):
     self.CP = CP
+    ev4_alt2 = getattr(CP, "carFingerprint", "") == "KIA_EV4" and any(
+      cfg.safetyModel == car.CarParams.SafetyModel.hyundaiCanfd and cfg.safetyParam & HyundaiSafetyFlags.CANFD_EV4_ALT2
+      for cfg in CP.safetyConfigs)
+    self.ev4_lateral_lock = EV4LateralLock(CP) if ev4_alt2 else None
     self.bluetooth_commands = CommandReader('cruise')
     self.assistant_speed = AssistantSpeed()
     self.assistant_speed_valid = False
@@ -375,6 +416,8 @@ class VCruiseSsikssik:
     if CC.enabled:
       self._cruise_ready = False
     previous_lat_enabled = self._lat_enabled
+    if self.ev4_lateral_lock is not None:
+      self.ev4_lateral_lock.update(CS)
     buttons_start, buttons_cpu_start = time.monotonic_ns(), time.thread_time_ns()
     v_cruise_kph = self._update_cruise_buttons(CS, CC, self.v_cruise_kph)
     buttons_end, buttons_cpu_end = time.monotonic_ns(), time.thread_time_ns()
@@ -420,6 +463,8 @@ class VCruiseSsikssik:
       #if self.cruise_state_available_last: # 최초 한번이라도 cruiseState.available이 True였다면
       #  self._lat_enabled = False
 
+    if self.ev4_lateral_lock is not None and self.ev4_lateral_lock.locked:
+      self._lat_enabled = False
     self.cruise_state_available_last = CS.cruiseState.available
     self.enabled_last = CC.enabled
     if CC.enabled and not self._paddle_decel_active:

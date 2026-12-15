@@ -182,6 +182,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         fault_permanent: car.get_steer_fault_permanent(),
         standstill: car.get_standstill(),
         brake: car.get_brake_pressed(),
+        regen_braking: car.get_regen_braking(),
         gas: car.get_gas_pressed(),
         soft_hold: car.get_soft_hold_active() > 0,
         carrot_cruise: car.get_carrot_cruise() != 0,

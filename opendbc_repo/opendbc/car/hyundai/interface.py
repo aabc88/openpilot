@@ -282,6 +282,18 @@ class CarInterface(CarInterfaceBase):
     elif ret.flags & HyundaiFlags.FCEV:
       ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.FCEV_GAS.value
 
+    # Select the physical button source once. Never switch between coexisting
+    # button streams at runtime, or infer angle control from the name alone.
+    ev4_flags = (HyundaiFlags.CANFD | HyundaiFlags.EV | HyundaiFlags.ANGLE_CONTROL |
+                 HyundaiFlags.CAMERA_SCC | HyundaiFlags.CANFD_HDA2 | HyundaiFlags.CANFD_ALT_BUTTONS)
+    if (candidate == CAR.KIA_EV4 and ret.flags & ev4_flags == ev4_flags and
+        not ret.flags & HyundaiFlags.HYBRID and ret.openpilotLongitudinalControl and
+        0x1CF not in fingerprint[CAN.ECAN] and fingerprint[CAN.CAM].get(0xCB) == 24 and
+        all(fingerprint[CAN.ECAN].get(addr) == size for addr, size in ((0x35, 32), (0x10B, 16), (0x1AA, 16)))):
+      ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_EV4_ALT2.value
+      if params.get_bool("AlwaysLateral"):
+        ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_EV4_ALWAYS_LATERAL.value
+
     # Only explicitly configured, ACC-less classic-CAN adapters use the new
     # protocol. The toggle leaves all existing vehicle paths unchanged otherwise.
     pedal_interceptor_params = PEDAL_INTERCEPTOR_PARAMS.get(candidate)

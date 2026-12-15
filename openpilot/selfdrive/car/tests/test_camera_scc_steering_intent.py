@@ -12,14 +12,14 @@ from opendbc.car.hyundai.values import Buttons, HyundaiFlags
 
 @pytest.fixture
 def setup_driver(monkeypatch):
-  def setup(auto_engage=0):
+  def setup(auto_engage=0, ev4_mode=0):
     class Settings:
       def __init__(self, *args):
         pass
 
       def get_int(self, key):
         return {"AutoEngage": auto_engage, "CruiseButtonLongDelay": 40,
-                "CruiseSpeedUnit": 10, "CruiseSpeedUnitBasic": 1, "CancelButtonMode": 1}.get(key, 0)
+                "CruiseSpeedUnit": 10, "CruiseSpeedUnitBasic": 1, "CancelButtonMode": 0 if ev4_mode else 1}.get(key, 0)
 
       def get_float(self, key):
         return float(self.get_int(key))
@@ -31,6 +31,9 @@ def setup_driver(monkeypatch):
     monkeypatch.setattr(cruise, "CommandReader", lambda *args: SimpleNamespace(read=lambda **kwargs: None))
     cp = car.CarParams(brand="hyundai", flags=int(HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC),
                        openpilotLongitudinalControl=True, pcmCruise=False)
+    if ev4_mode:
+      cp.carFingerprint = "KIA_EV4"
+      cp.safetyConfigs = [dict(safetyModel="hyundaiCanfd", safetyParam=ev4_mode)]
     state = CarState.__new__(CarState)
     state.CP = cp
     state.main_enabled = auto_engage == 2
@@ -43,6 +46,9 @@ def setup_driver(monkeypatch):
       carControl=car.CarControl(enabled=False, latActive=False, longActive=False))
 
     def tick(stock_main, *, main_release=False, button=Buttons.NONE, event=None):
+      cs.radarInput.lastCanMonoTime += 10_000_000
+      cs.radarInput.receiveMonoTime = cs.radarInput.lastCanMonoTime + 500_000
+      cs.radarInput.canPacketCount = 1
       state.MainMode_ACC = stock_main
       state._update_canfd_main_enabled(button, main_release)
       cs.cruiseState.available = state.main_enabled  # Initialized/ready card path.
@@ -53,6 +59,48 @@ def setup_driver(monkeypatch):
 
     return state, helper, tick
   return setup
+
+
+@pytest.mark.parametrize("cancel", ["cancel", "mainCruise"])
+@pytest.mark.parametrize("resume", ["accelCruise", "decelCruise", "lfaButton"])
+def test_ev4_cancel_lock_needs_a_paired_driver_action(setup_driver, cancel, resume):
+  _, helper, tick = setup_driver(auto_engage=1, ev4_mode=189 | 8192 | 16384)
+  assert tick(False).latEnabled
+  assert not tick(False, event=(cancel, True)).latEnabled
+  assert not tick(False, event=(cancel, False), main_release=cancel == "mainCruise").latEnabled
+  helper._lat_enabled = True  # An automatic or remote request cannot release the lock.
+  assert not tick(True).latEnabled
+  assert not tick(True, event=(resume, False)).latEnabled
+  assert not tick(True, event=(resume, True)).latEnabled
+  assert tick(True, event=(resume, False)).latEnabled
+  tick(True, event=("lfaButton", True))
+  assert not tick(True, event=("lfaButton", False)).latEnabled
+
+
+@pytest.mark.parametrize("fault", ["brakePressed", "regenBraking", "gasPressed", "canTimeout", "reverse", "stale", "gap"])
+def test_ev4_lateral_lock_rejects_invalid_release(fault):
+  lock = cruise.EV4LateralLock(car.CarParams())
+  cs = car.CarState(canValid=True, gearShifter="drive")
+  cs.radarInput.canPacketCount = 1
+  for stamp, kind, pressed in [(10, "cancel", True), (50, "accelCruise", True), (90, "accelCruise", False)]:
+    cs.radarInput.lastCanMonoTime = stamp * 1_000_000
+    cs.buttonEvents = [dict(type=kind, pressed=pressed)]
+    if not pressed:
+      if fault == "reverse":
+        cs.gearShifter = "reverse"
+      elif fault == "gap":
+        cs.radarInput.lastCanMonoTime += 120_000_000
+      elif fault != "stale":
+        setattr(cs, fault, True)
+    cs.radarInput.receiveMonoTime = cs.radarInput.lastCanMonoTime + (120_000_000 if not pressed and fault == "stale" else 0)
+    lock.update(cs)
+    assert lock.locked
+
+
+def test_ev4_recorded_legacy_mode_preserves_cancel_setting(setup_driver):
+  _, _, tick = setup_driver(auto_engage=1, ev4_mode=189)
+  assert tick(False, event=("cancel", True)).latEnabled
+  assert tick(False, event=("cancel", False)).latEnabled
 
 
 @pytest.mark.parametrize("auto_engage", (0, 1, 2))

@@ -206,6 +206,20 @@ pub fn detect(input: DetectionInput<'_>) -> Detection {
     } else if flags & f::FCEV != 0 {
         safety_param |= safety::FCEV_GAS;
     }
+    // Bind the physical button source once, using the same topology as Python.
+    let ev4 = f::CANFD | f::EV | f::ANGLE_CONTROL | f::CAMERA_SCC | f::HDA2 | f::ALT_BUTTONS;
+    if candidate == "KIA_EV4"
+        && flags & ev4 == ev4
+        && flags & f::HYBRID == 0
+        && longitudinal
+        && !contains(fp, bus.ecan, 0x1cf)
+        && size(fp, bus.cam, 0xcb) == Some(24)
+        && [(0x35, 32), (0x10b, 16), (0x1aa, 16)]
+            .iter()
+            .all(|&(addr, len)| size(fp, bus.ecan, addr) == Some(len))
+    {
+        safety_param |= safety::CANFD_EV4_ALT2;
+    }
     Detection {
         flags,
         ext_flags,

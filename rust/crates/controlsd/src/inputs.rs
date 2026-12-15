@@ -20,6 +20,7 @@ pub struct CarState {
     pub fault_permanent: bool,
     pub standstill: bool,
     pub brake: bool,
+    pub regen_braking: bool,
     pub gas: bool,
     pub soft_hold: bool,
     pub carrot_cruise: bool,

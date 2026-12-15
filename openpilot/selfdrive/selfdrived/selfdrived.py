@@ -22,6 +22,7 @@ from openpilot.selfdrive.selfdrived.camera_config import get_camera_packets
 from openpilot.selfdrive.selfdrived.events import Events, ET, EmptyAlert
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.jetlink_events import jetlink_event
+from openpilot.selfdrive.selfdrived.ev4_cruise import EV4CruiseGate
 from openpilot.selfdrive.selfdrived.ev4_route_notice import EV4RouteNotice
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
@@ -76,6 +77,7 @@ class SelfdriveD:
       self.CP = CP
 
     self.car_events = CarSpecificEvents(self.CP)
+    self.ev4_cruise = EV4CruiseGate(self.CP)
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
     self.excessive_actuation_check = ExcessiveActuationCheck()
@@ -321,6 +323,8 @@ class SelfdriveD:
     # Add car events, ignore if CAN isn't valid
     if CS.canValid:
       car_events = self.car_events.update(CS, self.CS_prev, self.sm['carControl']).to_msg()
+      car_events = self.ev4_cruise.filter_events(car_events, CS, self.sm, self.car_state_time_s,
+                                                 self.car_state_time_s if REPLAY else time.monotonic())
       self.events.add_from_msg(car_events)
 
       if self.CP.notCar:
@@ -337,6 +341,8 @@ class SelfdriveD:
 
       if CS.latEnabled != self.CS_prev.latEnabled:
         self.events.add(EventName.audioPrompt)
+    else:
+      self.ev4_cruise.invalidate(self.car_state_time_s)
 
     # Create events for temperature, disk space, and memory
     if self.sm['deviceState'].thermalStatus >= ThermalStatus.red:

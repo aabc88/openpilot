@@ -54,6 +54,18 @@ fn current_model(input: &Inputs) -> bool {
     input.model_checks && !model.jetlink_latched && model.desired_curvature.is_finite()
 }
 
+fn always_lateral_allowed(config: &Config, cs: &crate::inputs::CarState) -> bool {
+    config.ev4_always_lateral.as_ref().is_none_or(|mode| {
+        mode.permitted
+            && cs.drive
+            && cs.can_valid
+            && !cs.can_timeout
+            && !cs.brake
+            && !cs.regen_braking
+            && (mode.keep_on_gas || !cs.gas)
+    })
+}
+
 // Both the indicator and the optional steering boost consume the cached
 // model. An external adapter may own the lamp on a valid maneuver.
 fn directed_lane_change(input: &Inputs) -> bool {
@@ -261,7 +273,10 @@ impl Controls {
         self.lateral.live(input);
         let jetlink_lost =
             input.model.jetlink_latched || (input.model.jetlink && !input.model_checks);
-        let always = cs.driving_gear && params.boolean("AlwaysLateral")? && !jetlink_lost;
+        let always = cs.driving_gear
+            && params.boolean("AlwaysLateral")?
+            && !jetlink_lost
+            && always_lateral_allowed(&self.config, cs);
         let below = cs.speed.abs() <= maximum(self.config.min_steer_speed, 0.3);
         let standstill = self.config.brand == "tesla" && self.config.standstill_steering;
         let lateral = input.selfdrive.current
@@ -511,6 +526,52 @@ impl Controls {
 mod tests {
     use super::{curvature_seed, keeping_lane, lane_signals, lane_timing, Inputs};
     use openpilot_control_policy::{drive::clip_curvature, math::smooth};
+
+    #[test]
+    fn ev4_always_lateral_checks_startup_permission_and_driver_inputs() {
+        use super::{always_lateral_allowed, Config};
+        use crate::inputs::CarState;
+        use openpilot_cereal::car_capnp::car_params;
+
+        let config = |mode: u16, alternative| {
+            let mut message = capnp::message::Builder::new_default();
+            let mut cp = message.init_root::<car_params::Builder<'_>>();
+            cp.set_car_fingerprint("KIA_EV4");
+            cp.set_alternative_experience(alternative);
+            let mut safety = cp.init_safety_configs(1).get(0);
+            safety.set_safety_model(car_params::SafetyModel::HyundaiCanfd);
+            safety.set_safety_param(189 | mode);
+            Config::decode(&capnp::serialize::write_message_to_words(&message)).unwrap()
+        };
+        let mode = 8192 | 16384;
+        let enabled = config(mode, 1);
+        let mut cs = CarState {
+            drive: true,
+            can_valid: true,
+            ..CarState::default()
+        };
+        assert!(always_lateral_allowed(&config(0, 1), &cs)); // recorded legacy mode
+        assert!(!always_lateral_allowed(&config(8192, 1), &cs));
+        assert!(!always_lateral_allowed(&config(16384, 1), &cs));
+        assert!(always_lateral_allowed(&enabled, &cs));
+        cs.gas = true;
+        assert!(always_lateral_allowed(&enabled, &cs));
+        assert!(!always_lateral_allowed(&config(mode, 0), &cs));
+        cs.brake = true;
+        assert!(!always_lateral_allowed(&enabled, &cs));
+        cs.brake = false;
+        cs.regen_braking = true;
+        assert!(!always_lateral_allowed(&enabled, &cs));
+        cs.regen_braking = false;
+        cs.drive = false;
+        assert!(!always_lateral_allowed(&enabled, &cs));
+        cs.drive = true;
+        cs.can_valid = false;
+        assert!(!always_lateral_allowed(&enabled, &cs));
+        cs.can_valid = true;
+        cs.can_timeout = true;
+        assert!(!always_lateral_allowed(&enabled, &cs));
+    }
 
     #[test]
     fn high_speed_steer_ratio_matches_custom_and_live_scaling() {

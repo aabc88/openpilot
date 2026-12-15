@@ -105,6 +105,9 @@ class HyundaiSafetyFlags(IntFlag):
   CANFD_BLINKER_KICK = 0
   PEDAL_INTERCEPTOR = 8192
   PEDAL_INTERCEPTOR_RAY = 16384
+  # The pedal flags above belong to the classic CAN safety model only.
+  CANFD_EV4_ALT2 = 8192
+  CANFD_EV4_ALWAYS_LATERAL = 16384
 
 
 class HyundaiFlags(IntFlag):

@@ -1,0 +1,143 @@
+#pragma once
+
+// EV4 camera harness only. These bits have separate meanings in classic CAN.
+#define HYUNDAI_PARAM_CANFD_EV4_ALT2 8192U
+#define HYUNDAI_PARAM_CANFD_EV4_ALWAYS_LATERAL 16384U
+#define HYUNDAI_EV4_RX_TIMEOUT_US 120000U  // three ALT2 periods
+#define HYUNDAI_EV4_MAIN 8U
+#define HYUNDAI_EV4_LFA 0x80U
+#define HYUNDAI_EV4_WAIT_NEUTRAL 0xffU
+
+static RxCheck hyundai_ev4_rx_checks[] = {
+  {.msg = {{0x35,  0, 32, .max_counter = 0xffU, .frequency = 100U}}},
+  {.msg = {{0x175, 0, 24, .max_counter = 0xffU, .frequency = 50U}}},
+  {.msg = {{0xa0,  0, 24, .max_counter = 0xffU, .frequency = 100U}}},
+  {.msg = {{0xea,  0, 24, .max_counter = 0xffU, .frequency = 100U}}},
+  HYUNDAI_CANFD_ALT_BUTTONS_ADDR_CHECK(0)  // retain the existing 0x1AA watchdog
+  {.msg = {{0x10b, 0, 16, .max_counter = 0x7fU, .frequency = 25U}}},
+};
+
+typedef struct {
+  bool enabled;
+  bool always_lateral;
+  bool drive;
+  bool angle_pending;
+  bool lateral_cancelled;
+  bool neutral_seen;
+  uint8_t pressed;
+  uint8_t counter;
+  uint32_t button_us;
+} HyundaiEv4;
+static HyundaiEv4 hyundai_ev4;
+
+static void hyundai_ev4_init(uint16_t param) {
+  const bool enabled = GET_FLAG(param, HYUNDAI_PARAM_CANFD_EV4_ALT2) && hyundai_canfd_hda2 && hyundai_camera_scc &&
+                       hyundai_longitudinal && hyundai_canfd_alt_buttons && hyundai_ev_gas_signal;
+  hyundai_ev4 = (HyundaiEv4){
+    .enabled = enabled,
+    .always_lateral = enabled && GET_FLAG(param, HYUNDAI_PARAM_CANFD_EV4_ALWAYS_LATERAL),
+  };
+}
+
+// The 1 Hz watchdog is too slow for a button release or a queued command.
+// Require recent, validated inputs even when longitudinal control is off.
+static bool hyundai_ev4_inputs_fresh(void) {
+  if (relay_malfunction || safety_rx_checks_invalid) {
+    return false;
+  }
+  const uint32_t now = microsecond_timer_get();
+  for (int i = 0; i < current_safety_config.rx_checks_len; i++) {
+    const RxStatus *status = &current_safety_config.rx_checks[i].status;
+    if (!status->msg_seen || !status->valid_checksum || !status->valid_quality_flag || status->lagging ||
+        (status->wrong_counters >= MAX_WRONG_COUNTERS) || (get_ts_elapsed(now, status->last_timestamp) >= HYUNDAI_EV4_RX_TIMEOUT_US)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool hyundai_ev4_inhibited(void) {
+  return !hyundai_ev4.drive || brake_pressed || regen_braking ||
+         (gas_pressed && !GET_FLAG(alternative_experience, ALT_EXP_DISABLE_DISENGAGE_ON_GAS));
+}
+
+static bool hyundai_ev4_ready(void) {
+  return hyundai_ev4.neutral_seen && !hyundai_ev4_inhibited() && hyundai_ev4_inputs_fresh();
+}
+
+// An inactive packet or loss of permission must also retire the last-packet
+// reuse slot. Keep the normal FIFO timing when streaming inactive packets.
+static void hyundai_ev4_drop_angle(void) {
+  if (hyundai_ev4.angle_pending) {
+    CanfdBufferedFwd *angle = canfd_bfwd_find(0xCB, 0);
+    if (angle != NULL) {
+      canfd_bfwd_reset(angle);
+    }
+    hyundai_ev4.angle_pending = false;
+  }
+}
+
+static void hyundai_ev4_revoke(void) {
+  if (hyundai_ev4.enabled) {
+    controls_allowed = false;
+    hyundai_ev4.neutral_seen = false;
+    hyundai_ev4.angle_pending = false;
+    hyundai_ev4.pressed = 0U;
+    hyundai_canfd_reset_commands();
+  }
+}
+
+// Only the original ECAN RX reaches here. Host ALT2 intent and the forwarded
+// copy are never input to this state machine. A held button at startup, a gap,
+// or a transition between buttons cannot stand in for a press and release.
+static void hyundai_ev4_buttons(const CANPacket_t *pkt) {
+  const uint32_t now = microsecond_timer_get();
+  const uint8_t counter = hyundai_canfd_get_counter(pkt);
+  const uint8_t button = GET_BYTE(pkt, 10) & 0x8fU;
+  if ((counter != ((hyundai_ev4.counter + 1U) & 0x7fU)) ||
+      (get_ts_elapsed(now, hyundai_ev4.button_us) >= HYUNDAI_EV4_RX_TIMEOUT_US)) {
+    hyundai_ev4_revoke();
+  }
+  hyundai_ev4.counter = counter;
+  hyundai_ev4.button_us = now;
+  if (((button & 0xfU) == HYUNDAI_BTN_CANCEL) || ((button & 0xfU) == HYUNDAI_EV4_MAIN)) {
+    hyundai_ev4.lateral_cancelled = true;
+    hyundai_ev4_revoke();
+  } else if (button == HYUNDAI_BTN_NONE) {
+    const uint8_t released = hyundai_ev4.pressed;
+    hyundai_ev4.pressed = 0U;
+    hyundai_ev4.neutral_seen = true;
+    if ((released != 0U) && (released != HYUNDAI_EV4_WAIT_NEUTRAL) && hyundai_ev4_ready()) {
+      hyundai_ev4.lateral_cancelled = false;
+      if ((released == HYUNDAI_BTN_RESUME) || (released == HYUNDAI_BTN_SET)) {
+        controls_allowed = true;
+      }
+    }
+  } else if (((button == HYUNDAI_BTN_RESUME) || (button == HYUNDAI_BTN_SET) || (button == HYUNDAI_EV4_LFA)) &&
+             ((hyundai_ev4.pressed == 0U) || (hyundai_ev4.pressed == button)) && hyundai_ev4_ready()) {
+    hyundai_ev4.pressed = button;
+  } else {
+    // GAP, a chord or a changed press cannot request a new grant. Keep the
+    // existing authority intact while the driver adjusts following distance.
+    hyundai_ev4.pressed = HYUNDAI_EV4_WAIT_NEUTRAL;
+  }
+}
+
+static void hyundai_ev4_check_interlocks(void) {
+  // A brake or shift lasting less than one button period also invalidates
+  // a pending release. Coming to rest does not cancel normal SCC hold.
+  if (hyundai_ev4_inhibited()) {
+    controls_allowed = false;
+    if (hyundai_ev4.pressed != 0U) {
+      hyundai_ev4.pressed = HYUNDAI_EV4_WAIT_NEUTRAL;
+    }
+    hyundai_ev4_drop_angle();
+  } else if (!vehicle_moving) {
+    hyundai_ev4_drop_angle();
+  }
+}
+
+static bool hyundai_ev4_angle_allowed(void) {
+  return (controls_allowed || (hyundai_ev4.always_lateral && !hyundai_ev4.lateral_cancelled)) &&
+         vehicle_moving && hyundai_ev4_ready();
+}

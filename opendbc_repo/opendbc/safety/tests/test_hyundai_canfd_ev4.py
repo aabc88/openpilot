@@ -1,0 +1,200 @@
+"""Exercise EV4 permissions with the real Panda RX, TX and camera FIFO hooks."""
+from collections import Counter
+
+import pytest
+
+from opendbc.car.hyundai.values import HyundaiSafetyFlags
+from opendbc.car.structs import CarParams
+from opendbc.safety.tests.libsafety.libsafety_py import ffi, libsafety as panda, make_CANPacket
+from opendbc.safety.tests.test_hyundai_canfd_cluster import checksum
+
+# libsafety's legacy forwarding wrapper takes only an address. Use its underlying
+# packet hook to check the contents of the frame forwarded to the vehicle.
+ffi.cdef("int safety_fwd_hook_packet(CANPacket_t *pkt);")
+EV4 = 189 | HyundaiSafetyFlags.CANFD_EV4_ALT2
+ALWAYS = HyundaiSafetyFlags.CANFD_EV4_ALWAYS_LATERAL
+LENGTHS = {0x35: 32, 0x175: 24, 0xA0: 24, 0xEA: 24, 0x1AA: 16, 0x10B: 16}
+
+
+def tx_angle(angle=100, active=2):
+  data = bytearray(24)
+  data[3] = active << 4
+  data[4:6] = (angle & 0x3FFF).to_bytes(2, "little")
+  data[6] = 40 if active == 2 else 0
+  return panda.safety_tx_hook(make_CANPacket(0xCB, 0, data))
+
+
+def tx_scc():
+  data = bytearray(32)
+  data[8] = 1 << 4
+  data[16:19] = (1024 | (1024 << 12)).to_bytes(3, "little")
+  return panda.safety_tx_hook(make_CANPacket(0x1A0, 0, data))
+
+
+def forwarded_active():
+  packet = make_CANPacket(0xCB, 2, bytes(24))
+  assert panda.safety_fwd_hook_packet(packet) == 0
+  return (packet[0].data[3] >> 4) & 3 == 2
+
+
+class Inputs:
+  def __init__(self, param=EV4 | ALWAYS, alt=1):
+    assert panda.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, param) == 0
+    panda.init_tests()
+    panda.set_alternative_experience(alt)
+    self.counters = Counter()
+    self.now = 0
+
+  def rx(self, addr, *, button=0, brake=False, moving=True, gas=False, gear=5, bus=0, corrupt=False,
+         extended=False, size=None, legacy=0, step=1):
+    self.counters[addr] += step
+    data = bytearray(LENGTHS[addr])
+    data[2] = self.counters[addr] & 255
+    if addr == 0x10B:
+      data[2] = ((data[2] << 1) | 1) & 255
+      data[10] = button
+    if addr == 0x1AA:
+      data[4] = legacy << 4
+    if addr == 0x35:
+      data[5], data[24] = int(gas), gear
+    if addr == 0xA0 and moving:
+      data[8:16] = b"\x00\x05" * 4
+    if addr == 0x175:
+      data[10] = int(brake) << 1
+    packet = make_CANPacket(addr, bus, checksum(addr, data)[:size])
+    packet[0].extended = int(extended)
+    packet[0].data[0] ^= int(corrupt)
+    return panda.safety_rx_hook(packet)
+
+  def tick(self, button=0, omit=None, dt=40000, **kwargs):
+    self.now = (self.now + dt) & 0xffffffff
+    panda.set_timer(self.now)
+    for addr in LENGTHS:
+      if addr != omit:
+        assert self.rx(addr, button=button, **kwargs)
+
+
+@pytest.mark.parametrize("button", [1, 2])
+@pytest.mark.parametrize("always", [0, ALWAYS])
+def test_separate_steering_and_cruise_grants(button, always):
+  stream = Inputs(EV4 | always)
+  assert not tx_angle()
+  stream.tick()
+  assert tx_angle() == bool(always)
+  assert not tx_scc() and not panda.get_controls_allowed()
+  stream.tick(button)
+  assert not panda.get_controls_allowed()
+  stream.tick()
+  assert panda.get_controls_allowed() and tx_scc() and tx_angle()
+  for _ in range(130):  # also cross the 7-bit sequence rollover
+    stream.tick(3)
+    assert tx_angle() and tx_scc()
+
+
+@pytest.mark.parametrize("button", [4, 8, 0x84, 0x88])
+def test_cancel_and_main_clear_both_queues_until_new_intent(button):
+  stream = Inputs()
+  for b in [0, 1, 0]:
+    stream.tick(b)
+  assert tx_angle() and tx_angle() and forwarded_active() and tx_scc()
+  stream.tick(button)
+  stream.tick()
+  assert not panda.get_controls_allowed() and not tx_angle() and not tx_scc()
+  assert not forwarded_active()
+  stream.tick(0x80)
+  stream.tick()
+  assert not forwarded_active() and tx_angle() and not tx_scc()
+
+
+@pytest.mark.parametrize("buttons", [[1, 0], [0, 1, 2, 0], [0, 2, 3, 0], [0, 1, 0x80, 0], [0, 0x81, 0], [0, 8, 0], [0, 0x80, 0]])
+def test_unpaired_or_unrelated_buttons_do_not_engage(buttons):
+  stream = Inputs()
+  for b in buttons:
+    stream.tick(b)
+    assert not panda.get_controls_allowed() and not tx_scc()
+
+
+def test_legacy_buttons_and_host_overlay_are_not_physical_inputs():
+  stream = Inputs()
+  stream.tick(legacy=1)
+  stream.tick()
+  for button in [2, 0]:
+    data = bytearray(16)
+    data[10] = button
+    assert panda.safety_tx_hook(make_CANPacket(0x10B, 2, checksum(0x10B, data)))
+    original = bytearray(16)
+    original[2] = 7 if button else 9
+    copy = make_CANPacket(0x10B, 0, checksum(0x10B, original))
+    assert panda.safety_fwd_hook_packet(copy) == 2
+    assert copy[0].data[10] == button
+    assert stream.rx(0x10B)
+    assert not panda.get_controls_allowed() and not tx_scc()
+
+
+@pytest.mark.parametrize("fault", [dict(corrupt=True), dict(extended=True), dict(size=8), dict(step=0), dict(step=2)])
+def test_malformed_or_skipped_release_is_not_recoverable(fault):
+  stream = Inputs()
+  stream.tick()
+  stream.tick(1)
+  stream.rx(0x10B, **fault)
+  stream.tick()
+  assert not panda.get_controls_allowed() and not tx_scc()
+
+
+@pytest.mark.parametrize("addr", list(LENGTHS))
+def test_loss_clears_authority_and_pending_commands(addr):
+  stream = Inputs()
+  for b in [0, 1, 0]:
+    stream.tick(b)
+  assert tx_angle() and tx_angle() and tx_scc()
+  for _ in range(5):
+    stream.tick(omit=addr)
+  assert not tx_angle() and not forwarded_active() and not tx_scc()
+  stream.tick()
+  stream.tick()
+  assert tx_angle() and not tx_scc() and not panda.get_controls_allowed()
+
+
+@pytest.mark.parametrize("gear", [0, 6, 7, 3])
+def test_no_grant_outside_drive(gear):
+  stream = Inputs()
+  for b in [0, 1, 0]:
+    stream.tick(b, gear=gear)
+    assert not tx_angle() and not tx_scc() and not panda.get_controls_allowed()
+
+
+def test_inactive_packet_and_brake_clear_pending_angles():
+  stream = Inputs()
+  stream.tick()
+  assert tx_angle() and tx_angle() and tx_angle(active=1)
+  assert not forwarded_active()
+  stream.tick(2)
+  stream.rx(0x175, brake=True)
+  assert not tx_angle()
+  stream.rx(0x175)
+  stream.tick()
+  assert not tx_scc() and tx_angle()
+  stream.tick(moving=False)
+  assert not tx_angle() and not forwarded_active()
+
+
+def test_gas_policy_relay_fault_and_bounds_apply_without_cruise():
+  for alt in (0, 1):
+    stream = Inputs(alt=alt)
+    stream.tick(gas=True)
+    assert tx_angle() == bool(alt)
+    assert not tx_scc()
+    stream.tick()
+    for angle in (-1751, -1750, 1750, 1751):
+      assert tx_angle(angle) == (abs(angle) <= 1750)
+    assert not panda.safety_tx_hook(make_CANPacket(0x12A, 0, bytes(16)))
+    panda.set_relay_malfunction(True)
+    assert not tx_angle() and not tx_scc()
+
+
+def test_missing_profile_or_config_reset_does_not_retain_grants():
+  for param in (EV4 | ALWAYS, 189, 189 | ALWAYS, (EV4 | ALWAYS) & ~8):
+    stream = Inputs(param)
+    stream.tick()
+    assert tx_angle() == (param == EV4 | ALWAYS)
+    assert not panda.get_controls_allowed()
