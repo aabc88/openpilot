@@ -128,15 +128,32 @@ class TestRustDiagnostics(unittest.TestCase):
     os.environ["SSIKSSIK_RUST"] = "sensors"
     self.assertEqual(runtime.runtime_binaries(self.root), {})
 
-  def test_ublox_supports_current_and_previous_verified_schemas(self):
-    root = Path(__file__).resolve().parents[4]
-    schema = "\n".join(f"{hashlib.sha256((root / path).read_bytes()).hexdigest()}  {path}" for path in runtime.SCHEMAS)
-    key = hashlib.sha256(schema.encode()).hexdigest()
+  def test_ublox_verified_release_schemas(self):
+    key = "82edae91d916e780c8521719fd6216a1e7a7a5f10cc8dc672d05270fdeeb7c92"  # 6e278fea1d
     self.assertIn(key, runtime.PULL_RELEASES)
+    self.assertIn(key, runtime.UBLOX_SCHEMA_HASHES)
     self.assertEqual(set(runtime.PULL_ADDONS[key]), runtime.PERIPHERALS.keys() | runtime.OFFLINE.keys())
     for digest in (*runtime.PULL_RELEASES[key], *runtime.PULL_ADDONS[key].values()):
       self.assertRegex(digest, r"^[0-9a-f]{64}$")
     self.assertIn("b2e4114dd81aeab76db5c136b0944730abca831b0cd2828498dac6a5874875f3", runtime.UBLOX_SCHEMA_HASHES)
+
+  def test_current_unverified_schema_stops_at_estimators(self):
+    # Revisit this expectation with the next verified ARM64 release or schema change.
+    for path in runtime.SCHEMAS:
+      (self.root / path).write_bytes((Path(runtime.BASEDIR) / path).read_bytes())
+    schema = "\n".join(f"{hashlib.sha256((self.root / path).read_bytes()).hexdigest()}  {path}" for path in runtime.SCHEMAS)
+    key = hashlib.sha256(schema.encode()).hexdigest()
+    self.assertEqual(key, "6185ef3fb9ef5bafa4c46b04280e15eaaa1ec86b176f76b58d73f8cf887881ff")
+    self.assertNotIn(key, runtime.UBLOX_SCHEMA_HASHES)
+    self.assertNotIn(key, runtime.PULL_RELEASES)
+    self.assertNotIn(key, runtime.PULL_ADDONS)
+    paths, _ = self.build_profile("estimators", runtime.ESTIMATORS)
+    decoder = self.root / "rust/bin/estimators/openpilot-ubloxd"
+    decoder.write_bytes(self.exe.read_bytes())
+    decoder.chmod(0o755)
+    with patch.object(runtime, "_verified_decoder", return_value=True) as verify:
+      self.assertEqual(runtime.runtime_binaries(self.root), paths)
+      verify.assert_not_called()
 
   def test_optional_ublox_decoder_is_pinned_and_preserves_legacy_profile(self):
     paths, child = self.build_profile("estimators", runtime.ESTIMATORS)
@@ -283,6 +300,7 @@ class TestRustDiagnostics(unittest.TestCase):
       pins = {folder: group[1] for folder, group in candidates.items()} | {folder: addon.pin for folder, addon in offline.items()}
       with patch.object(runtime, "PULL_ADDONS", {key: pins}):
         self.assertEqual(runtime.runtime_binaries(self.root), previous | added | extra)
+        self.check_startup_recovery(base, support, guidance, added | extra)
         for folder, name in (("obd", "obdd"), ("receiver", "ssikssik_navi")):
           with patch.dict(pins, {folder: "0" * 64}):
             self.assertEqual(runtime.runtime_binaries(self.root), {k: v for k, v in (previous | added | extra).items() if k != name})
@@ -330,6 +348,39 @@ class TestRustDiagnostics(unittest.TestCase):
           self.assertEqual(runtime.runtime_binaries(self.root), expected)
           self.make_bundle(folder, services, assets)
         self.assertEqual(runtime.runtime_binaries(self.root), all_paths)
+
+  def check_startup_recovery(self, base, support, guidance, optional):
+    from rust.tools import ssikssik_manager as manager
+
+    complete = base | support | guidance | optional
+    self.assertEqual(len(complete), 29)
+    standalone = manager.full_commands(self.root, self.root / "bin")
+    entries = manager.python_plan(next(manager.cases()))["entries"]
+    self.assertFalse(complete.keys() & standalone.keys())
+    self.assertCountEqual((name for name, _, _ in entries), [*complete, *standalone])
+    # Re-resolve on each simulated manager start, including after repair.
+    estimators = {name: path for name, path in base.items() if name != "ubloxd"}
+    webrtc = {"webrtcd", "ssikssik_webrtcd"}
+    for name, binary in complete.items():
+      if name in estimators:
+        expected = {}
+      elif name == "ubloxd":
+        expected = estimators
+      elif name in support:
+        expected = base
+      elif name in guidance:
+        expected = base | support
+      else:
+        excluded = webrtc if name in webrtc else {name}
+        expected = {key: path for key, path in complete.items() if key not in excluded}
+      with self.subTest(unavailable=name):
+        target = self.root / binary
+        target.chmod(0o644)
+        try:
+          self.assertEqual(runtime.runtime_binaries(self.root), expected)
+        finally:
+          target.chmod(0o755)
+        self.assertEqual(runtime.runtime_binaries(self.root), complete)
 
   def test_offline_receipts_and_loader_paths(self):
     names = set()
