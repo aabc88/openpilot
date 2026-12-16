@@ -667,6 +667,14 @@ impl AprkBlinkers {
         self.spas_assist_sending
     }
 
+    pub fn remote_blinker(&self) -> u8 {
+        self.remote_blinker
+    }
+
+    pub fn set_remote_blinker(&mut self, value: u8) {
+        self.remote_blinker = value;
+    }
+
     pub fn refresh(
         &mut self,
         frame: u32,
@@ -1708,5 +1716,82 @@ mod tests {
             )
             .unwrap();
         assert!(aprk.spas_assist_active());
+    }
+
+    #[test]
+    fn remote_blinker_press_blinks_in_park_without_kick_and_consumes_once() {
+        let mut writer = test_writer();
+        let bus = test_bus();
+        let flags = f::CANFD | f::HDA2 | f::CAMERA_SCC;
+        let rx = AprkRxState::default();
+
+        let mut cc_msg = Builder::new_default();
+        cc_msg.init_root::<car_control::Builder<'_>>();
+        let mut cs_msg = Builder::new_default();
+        {
+            let mut cs = cs_msg.init_root::<car_state::Builder<'_>>();
+            cs.set_gear_shifter(GearShifter::Park);
+            cs.set_can_valid(true);
+        }
+
+        for (code, expected_byte16) in [(3u8, 3u8 << 5), (4u8, 4u8 << 5)] {
+            let mut aprk = AprkBlinkers::default();
+            aprk.set_remote_blinker(code);
+            assert_eq!(aprk.remote_blinker(), code);
+            assert!(aprk.should_run(flags));
+
+            let mut spas2_frames = Vec::new();
+            let mut last_uds = Vec::new();
+            for frame in 0..=260 {
+                let out = aprk
+                    .update(
+                        &mut writer,
+                        UpdateContext {
+                            frame,
+                            candidate: "KIA_EV4",
+                            flags,
+                            bus,
+                            steer_threshold: 250.0,
+                            angle_max: 175.0,
+                            rx: &rx,
+                            has_adrv_1ea: true,
+                            spas2_template: None,
+                            cc: cc_msg.get_root_as_reader().unwrap(),
+                            cs: cs_msg.get_root_as_reader().unwrap(),
+                            model: None,
+                            kick_output_ready: false,
+                        },
+                    )
+                    .unwrap();
+                if frame == 0 {
+                    // Consumed once on the first kick_pulse tick.
+                    assert_eq!(aprk.remote_blinker(), 0);
+                    assert_eq!(out.len(), 2);
+                    assert_eq!(
+                        (out[0].bus, out[0].address, out[0].data.as_slice()),
+                        (0, 0x7b1, &APRK_EXT_SESSION[..])
+                    );
+                }
+                for msg in out {
+                    if msg.address == 0x16a {
+                        spas2_frames.push(msg);
+                    } else if msg.address == 0x7b1 {
+                        last_uds.push((msg.bus, msg.data));
+                    }
+                }
+            }
+            let expected_len = (REMOTE_FLASHES * MODEL_FLASH_FRAMES) as usize;
+            assert!(
+                (expected_len - 5..=expected_len).contains(&spas2_frames.len()),
+                "code={code} sent={}",
+                spas2_frames.len()
+            );
+            assert!(spas2_frames.iter().all(|m| m.data[16] == expected_byte16));
+            let tail = &last_uds[last_uds.len() - 2..];
+            assert_eq!(tail[0], (0, APRK_DEFAULT_SESSION.to_vec()));
+            assert_eq!(tail[1], (1, APRK_DEFAULT_SESSION.to_vec()));
+            assert_eq!(aprk.remote_blinker(), 0);
+            assert!(!aprk.should_run(flags));
+        }
     }
 }

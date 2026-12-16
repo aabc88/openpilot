@@ -155,10 +155,27 @@ impl Inputs {
         }
     }
 
+    /// EV4 stock ADAS_DRV ECU retransmits identical frames (dc=0) followed by
+    /// dc=+2 across camera-bus messages (`carstate.py`: `cam_ignore_counter`).
+    /// Detected from EV4's exclusive PT registration so external test `Inputs`
+    /// struct literals stay unchanged.
+    fn cam_ignore_counter(&self) -> bool {
+        self.pt
+            .dbc
+            .names
+            .get("EV4_DISPLAY_POWER_ESTIMATE")
+            .is_some_and(|address| self.pt.states.contains_key(address))
+    }
+
     pub fn update(&mut self, packets: &[Packet]) -> Result<(), Error> {
         self.diagnostics.seen((&self.pt, Channel::Pt), packets)?;
         self.pt.update(packets)?;
         self.diagnostics.retain_warnings(&mut self.pt);
+        if self.cam_ignore_counter() {
+            for state in self.cam.states.values_mut() {
+                state.ignore_counter = true;
+            }
+        }
         self.diagnostics.seen((&self.cam, Channel::Cam), packets)?;
         self.cam.update(packets)?;
         self.diagnostics.retain_warnings(&mut self.cam);
@@ -180,7 +197,15 @@ impl Inputs {
         signal: &str,
         now: u64,
     ) -> Result<f64, Error> {
-        Ok(self.parser_mut(channel)?.signal_lazy(name, signal, now)?)
+        let ignore_counter = channel == Channel::Cam && self.cam_ignore_counter();
+        let parser = self.parser_mut(channel)?;
+        if ignore_counter {
+            let address = parser.dbc.message(name)?.address;
+            if !parser.states.contains_key(&address) {
+                parser.add_address(address, None, true, now)?;
+            }
+        }
+        Ok(parser.signal_lazy(name, signal, now)?)
     }
 
     pub fn all(
@@ -190,7 +215,14 @@ impl Inputs {
         signal: &str,
         now: u64,
     ) -> Result<Vec<f64>, Error> {
+        let ignore_counter = channel == Channel::Cam && self.cam_ignore_counter();
         let parser = self.parser_mut(channel)?;
+        if ignore_counter {
+            let address = parser.dbc.message(name)?.address;
+            if !parser.states.contains_key(&address) {
+                parser.add_address(address, None, true, now)?;
+            }
+        }
         parser.signal_lazy(name, signal, now)?;
         let message = parser.dbc.message(name)?;
         let index = message
@@ -317,6 +349,8 @@ impl Inputs {
         now: u64,
     ) -> Result<bool, Error> {
         let (channel, name, key) = input;
+        let ignore_counter =
+            ignore_counter || (channel == Channel::Cam && self.cam_ignore_counter());
         let parser = self.parser_mut(channel)?;
         let Some(address) = parser.dbc.names.get(name).copied() else {
             self.diagnostics.prints.push(format!("{name} not in DBC"));
@@ -324,6 +358,10 @@ impl Inputs {
         };
         if parser.seen_addresses.contains(&address) && !parser.states.contains_key(&address) {
             parser.add(name, None, ignore_counter, now)?;
+        } else if ignore_counter {
+            if let Some(state) = parser.states.get_mut(&address) {
+                state.ignore_counter = true;
+            }
         }
         if parser.states.contains_key(&address) {
             self.captures.insert(key, (channel, name));
@@ -536,5 +574,106 @@ mod tests {
         let inputs = Inputs::new(&current, &canfd("HYUNDAI_TUCSON_4TH_GEN"), 0).unwrap();
         assert!(inputs.pt.states.contains_key(&0x4BA));
         assert!(inputs.pt.states.contains_key(&0x4B7));
+    }
+
+    #[test]
+    fn ev4_cam_parser_ignores_retransmit_counter_bursts_unlike_other_cars() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        for candidate in ["KIA_EV4", "KIA_PV5"] {
+            let ev4 = candidate == "KIA_EV4";
+            let mut inputs = Inputs::new(&path, &canfd(candidate), 1_000_000_000).unwrap();
+            inputs.cam.controls_ready = true;
+            let mut packer = openpilot_can::packer::Packer::new(Arc::clone(&inputs.cam.dbc));
+            let scc_addr = inputs.cam.dbc.names["SCC_CONTROL"];
+            let lfa_addr = inputs.cam.dbc.names["LFA_ALT"];
+            let bsm_addr = inputs.cam.dbc.names["BLINDSPOTS_REAR_CORNERS"];
+
+            // Observe addresses on bus 2 so capture() registers SCC_CONTROL.
+            let seed = Packet {
+                mono_time: 1_000_000_000,
+                frames: vec![
+                    openpilot_can::Frame {
+                        address: scc_addr,
+                        bus: 2,
+                        data: packer.pack("SCC_CONTROL", &[("COUNTER", 0.)], None).unwrap(),
+                    },
+                    openpilot_can::Frame {
+                        address: lfa_addr,
+                        bus: 2,
+                        data: packer.pack("LFA_ALT", &[("COUNTER", 0.)], None).unwrap(),
+                    },
+                ],
+            };
+            inputs.update(&[seed]).unwrap();
+            assert!(inputs
+                .capture((Channel::Cam, "SCC_CONTROL", "scc_control"), false, 1_000_000_000)
+                .unwrap());
+            // Mirror monitor::discover_camera_templates adding LFA_ALT directly to inputs.cam.
+            inputs.cam.add("LFA_ALT", None, false, 1_000_000_000).unwrap();
+            let _ = inputs
+                .signal(Channel::Cam, "BLINDSPOTS_REAR_CORNERS", "LEFT_BLOCKED", 1_000_000_000)
+                .unwrap();
+            assert_eq!(inputs.cam.states[&scc_addr].ignore_counter, ev4);
+            assert_eq!(inputs.cam.states[&bsm_addr].ignore_counter, ev4);
+
+            // Repeated EV4 ADAS_DRV burst: dc=0 followed by dc=+2 trips MAX_BAD_COUNTER=5.
+            let burst = [1u8, 1, 3, 3, 5, 5, 7, 7];
+            for (idx, &counter) in burst.iter().enumerate() {
+                let now = 1_000_000_000 + (idx as u64 + 1) * 10_000_000;
+                let packet = Packet {
+                    mono_time: now,
+                    frames: vec![
+                        openpilot_can::Frame {
+                            address: scc_addr,
+                            bus: 2,
+                            data: packer
+                                .pack("SCC_CONTROL", &[("COUNTER", f64::from(counter))], None)
+                                .unwrap(),
+                        },
+                        openpilot_can::Frame {
+                            address: lfa_addr,
+                            bus: 2,
+                            data: packer
+                                .pack("LFA_ALT", &[("COUNTER", f64::from(counter))], None)
+                                .unwrap(),
+                        },
+                    ],
+                };
+                inputs.update(&[packet]).unwrap();
+            }
+
+            assert_eq!(inputs.cam.states[&lfa_addr].ignore_counter, ev4);
+            assert!(!inputs.cam.states[&scc_addr].ignore_checksum);
+            assert!(!inputs.cam.states[&lfa_addr].ignore_checksum);
+            if ev4 {
+                assert_eq!(inputs.cam.states[&scc_addr].counter_fail, 0);
+                assert_eq!(inputs.cam.states[&lfa_addr].counter_fail, 0);
+                assert!(inputs.cam.can_valid());
+                assert_eq!(inputs.cam.signal("SCC_CONTROL", "COUNTER").unwrap(), 7.);
+                assert_eq!(inputs.cam.signal("LFA_ALT", "COUNTER").unwrap(), 7.);
+
+                // Checksum validation still rejects corrupted frames on EV4 cam bus.
+                let mut corrupt = packer
+                    .pack("SCC_CONTROL", &[("COUNTER", 9.)], None)
+                    .unwrap();
+                corrupt[0] ^= 1;
+                inputs
+                    .update(&[Packet {
+                        mono_time: 1_090_000_000,
+                        frames: vec![openpilot_can::Frame {
+                            address: scc_addr,
+                            bus: 2,
+                            data: corrupt,
+                        }],
+                    }])
+                    .unwrap();
+                assert_eq!(inputs.cam.signal("SCC_CONTROL", "COUNTER").unwrap(), 7.);
+            } else {
+                assert_eq!(inputs.cam.states[&scc_addr].counter_fail, 5);
+                assert_eq!(inputs.cam.states[&lfa_addr].counter_fail, 5);
+                assert!(!inputs.cam.can_valid());
+            }
+        }
     }
 }

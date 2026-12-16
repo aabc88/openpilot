@@ -10,7 +10,11 @@ use capnp::message::{Builder, HeapAllocator};
 use openpilot_can::Packet;
 use openpilot_cereal::car_capnp::car_state;
 use openpilot_params::Params;
-use std::path::Path;
+use std::{
+    collections::VecDeque,
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub struct Setup<'a> {
     pub params_bytes: &'a [u8],
@@ -32,6 +36,8 @@ pub struct Hyundai {
     cgw_logged: (&'static str, u8),
     /// Recent matching EV4 SPAS2 city pre-signal `(send_ns, request)` (`card._city_signal_sent`).
     city_signal_sent: (u64, u64),
+    /// Bluetooth `'blinker'` journal reader (`card.py`: `remote_blinker`).
+    remote_blinker: RemoteBlinkerSource,
 }
 
 impl Hyundai {
@@ -80,6 +86,7 @@ impl Hyundai {
             cgw,
             cgw_logged: ("idle", 0),
             city_signal_sent: (0, 0),
+            remote_blinker: RemoteBlinkerSource::LiveDefault(setup.now_ns as f64 * 1e-9),
         })
     }
 
@@ -274,6 +281,7 @@ impl Hyundai {
             .model
             .and_then(|model| model.get_meta().ok())
             .map(|meta| meta.get_indicator_isolation_mask());
+        self.poll_remote_blinker_for_apply(input.subscribers.is_some(), send_ns as f64 * 1e-9)?;
         let mut output = self.controller.apply(&mut self.state, input)?;
         if !spas_sends.is_empty() {
             spas_sends.append(&mut output.can);
@@ -374,6 +382,51 @@ impl Hyundai {
     pub fn set_soft_hold(&mut self, active: i16) {
         self.state.soft_hold = active;
     }
+    pub fn remote_blinker(&self) -> u8 {
+        self.controller.remote_blinker()
+    }
+    pub fn set_remote_blinker(&mut self, value: u8) {
+        self.controller.set_remote_blinker(value);
+    }
+    /// Override or disable the Bluetooth `'blinker'` journal root.
+    /// Pass `Some(dir)` for an isolated root in tests/harnesses or `None` to disable.
+    pub fn set_remote_blinker_root(&mut self, root: Option<&Path>, started: f64) {
+        self.remote_blinker = match root {
+            Some(root) => RemoteBlinkerSource::Custom(RemoteBlinkerReader::new(root, started)),
+            None => RemoteBlinkerSource::Disabled,
+        };
+    }
+    /// Poll a configured Bluetooth `'blinker'` journal once at `now_s` (monotonic seconds).
+    pub fn poll_remote_blinker(&mut self, now_s: f64) -> Result<(), Error> {
+        self.poll_remote_blinker_for_apply(false, now_s)
+    }
+    fn poll_remote_blinker_for_apply(
+        &mut self,
+        has_subscribers: bool,
+        now_s: f64,
+    ) -> Result<(), Error> {
+        let action = match &mut self.remote_blinker {
+            RemoteBlinkerSource::LiveDefault(started) if has_subscribers => {
+                let root = std::env::var_os("CARROT_COMMAND_ROOT")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(openpilot_blink::remote::RUNTIME));
+                let mut reader = RemoteBlinkerReader::new(&root, *started);
+                let action = reader.read(now_s);
+                self.remote_blinker = RemoteBlinkerSource::Live(reader);
+                action
+            }
+            RemoteBlinkerSource::Live(reader) if has_subscribers => reader.read(now_s),
+            RemoteBlinkerSource::Custom(reader) => reader.read(now_s),
+            RemoteBlinkerSource::LiveDefault(_)
+            | RemoteBlinkerSource::Live(_)
+            | RemoteBlinkerSource::Disabled => None,
+        };
+        if let Some(action) = action {
+            apply_remote_blinker_action(action, &mut self.controller, &self.state.settings)?;
+        }
+        Ok(())
+    }
     pub fn commit_state(&mut self, state: car_state::Reader<'_>) -> Result<(), Error> {
         self.state.commit(state)
     }
@@ -393,6 +446,212 @@ impl Hyundai {
             warnings.append(&mut stopping.warnings);
         }
         warnings
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteBlinkerAction {
+    Left,
+    Right,
+    Hazard,
+    HazardFast,
+}
+
+#[cfg(unix)]
+type FileStamp = (u64, u64, i64, i64, u64);
+#[cfg(not(unix))]
+type FileStamp = (Option<std::time::SystemTime>, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.len(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((meta.modified().ok(), meta.len()))
+    }
+}
+
+/// Port of `openpilot.selfdrive.ssikssik.bluetooth.model.CommandReader('blinker')`.
+struct RemoteBlinkerReader {
+    path: PathBuf,
+    started: f64,
+    seen: VecDeque<String>,
+    last_check: Option<f64>,
+    stamp: Option<FileStamp>,
+}
+
+impl RemoteBlinkerReader {
+    fn new(root: &Path, started: f64) -> Self {
+        Self {
+            path: root.join("blinker.json"),
+            started,
+            seen: VecDeque::with_capacity(128),
+            last_check: None,
+            stamp: None,
+        }
+    }
+
+    fn read(&mut self, now: f64) -> Option<RemoteBlinkerAction> {
+        if !now.is_finite() {
+            return None;
+        }
+        if self.last_check.is_some_and(|prev| now - prev < 0.02) {
+            return None;
+        }
+        self.last_check = Some(now);
+        let stamp = file_stamp(&self.path)?;
+        if self.stamp == Some(stamp) {
+            return None;
+        }
+        self.stamp = None;
+        let payload = read_json(&self.path)?;
+        if !payload.is_object() {
+            return None;
+        }
+        let messages: &[serde_json::Value] = match payload.get("events") {
+            Some(serde_json::Value::Array(values)) => values.as_slice(),
+            Some(_) => return None,
+            None => std::slice::from_ref(&payload),
+        };
+        let root = self.path.parent()?;
+        let learning = read_json(&root.join("learn.json"));
+        let cancelled = read_json(&root.join("cancelled.json"));
+        for message in messages.iter().skip(messages.len().saturating_sub(64)) {
+            if let Some(action) =
+                self.consume(message, now, learning.as_ref(), cancelled.as_ref())
+            {
+                return Some(action);
+            }
+        }
+        self.stamp = Some(stamp);
+        None
+    }
+
+    fn consume(
+        &mut self,
+        message: &serde_json::Value,
+        now: f64,
+        learning: Option<&serde_json::Value>,
+        cancelled: Option<&serde_json::Value>,
+    ) -> Option<RemoteBlinkerAction> {
+        let object = message.as_object()?;
+        let id = object.get("id")?.as_str()?;
+        if self.seen.iter().any(|seen| seen.as_str() == id) {
+            return None;
+        }
+        if self.seen.len() == 128 {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(id.to_owned());
+        let created = match object.get("time") {
+            Some(value) => json_number(value)?,
+            None => 0.0,
+        };
+        if !(self.started <= created && created <= now) || now - created > 0.4 {
+            return None;
+        }
+        let address = object.get("address");
+        let cutoff = cancelled
+            .and_then(serde_json::Value::as_object)
+            .and_then(|map| {
+                address
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|key| map.get(key))
+            })
+            .and_then(json_number)
+            .unwrap_or(0.0);
+        if created <= cutoff {
+            return None;
+        }
+        if learning.is_some_and(|learning| {
+            learning.is_object()
+                && same_address(learning.get("address"), address)
+                && learning
+                    .get("until")
+                    .and_then(json_number)
+                    .is_some_and(|until| until > now)
+        }) {
+            return None;
+        }
+        match object.get("action").and_then(serde_json::Value::as_str)? {
+            "blinkerLeft" => Some(RemoteBlinkerAction::Left),
+            "blinkerRight" => Some(RemoteBlinkerAction::Right),
+            "hazard" => Some(RemoteBlinkerAction::Hazard),
+            "hazardFast" => Some(RemoteBlinkerAction::HazardFast),
+            _ => None,
+        }
+    }
+}
+
+enum RemoteBlinkerSource {
+    /// Live runtime: lazily open `/dev/shm/carrot-bluetooth` (or `CARROT_COMMAND_ROOT`)
+    /// on the first live `apply` (`input.subscribers.is_some()`). Offline replay passes
+    /// `subscribers: None` and never touches `/dev/shm`.
+    LiveDefault(f64),
+    /// Active reader opened for live runtime; only polls when `input.subscribers.is_some()`.
+    Live(RemoteBlinkerReader),
+    /// Explicit isolated reader (tests/harnesses).
+    Custom(RemoteBlinkerReader),
+    /// Explicitly disabled.
+    Disabled,
+}
+
+fn apply_remote_blinker_action(
+    action: RemoteBlinkerAction,
+    controller: &mut Controller,
+    settings: &Params,
+) -> Result<(), Error> {
+    match action {
+        RemoteBlinkerAction::Left => controller.set_remote_blinker(3),
+        RemoteBlinkerAction::Right => controller.set_remote_blinker(4),
+        RemoteBlinkerAction::Hazard => toggle_canfd_hazard_test(settings, 1)?,
+        RemoteBlinkerAction::HazardFast => toggle_canfd_hazard_test(settings, 2)?,
+    }
+    Ok(())
+}
+
+fn toggle_canfd_hazard_test(settings: &Params, mode: i32) -> Result<(), Error> {
+    let current = super::parameters::setting_int(settings, "CanfdHazardTest")?;
+    let next = if current == mode { 0 } else { mode };
+    settings.put("CanfdHazardTest", next.to_string().as_bytes())?;
+    Ok(())
+}
+
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn json_number(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_f64().filter(|v| v.is_finite()),
+        serde_json::Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
+        _ => None,
+    }
+}
+
+fn same_address(
+    left: Option<&serde_json::Value>,
+    right: Option<&serde_json::Value>,
+) -> bool {
+    match (left, right) {
+        (None | Some(serde_json::Value::Null), None | Some(serde_json::Value::Null)) => true,
+        (Some(serde_json::Value::String(l)), Some(serde_json::Value::String(r))) => l == r,
+        _ => left
+            .and_then(json_number)
+            .zip(right.and_then(json_number))
+            .is_some_and(|(l, r)| l == r),
     }
 }
 
@@ -470,5 +729,180 @@ mod tests {
             city_signal_sent_request((1_000_000_000, 0), 1_010_000_000, true, 0),
             None
         );
+    }
+
+    fn test_hyundai_ev4(params_dir: &Path) -> Hyundai {
+        let settings = Params::open(params_dir, "d").unwrap();
+        let params_msg = Hyundai::parameters(super::super::ParamsInput {
+            candidate: "KIA_EV4",
+            fingerprints: &[],
+            firmware: &[],
+            alpha_long: false,
+            is_release: false,
+            settings: &settings,
+        })
+        .unwrap();
+        let params_bytes = capnp::serialize::write_message_to_words(&params_msg);
+        let dbc_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../opendbc_repo/opendbc/dbc");
+        Hyundai::new(Setup {
+            params_bytes: &params_bytes,
+            dbc_root: &dbc_root,
+            settings: Params::open(params_dir, "d").unwrap(),
+            fingerprints: &[],
+            now_ns: 9_000_000_000,
+        })
+        .unwrap()
+    }
+
+    fn write_blinker_json(dir: &Path, seq: u32, body: &str) {
+        let tmp = dir.join(format!("blinker.{seq}.tmp"));
+        fs::write(&tmp, body).unwrap();
+        fs::rename(&tmp, dir.join("blinker.json")).unwrap();
+    }
+
+    #[test]
+    fn remote_blinker_actions_update_controller_and_toggle_canfd_hazard_test() {
+        let params_dir = tempfile::tempdir().unwrap();
+        let cmd_dir = tempfile::tempdir().unwrap();
+        let mut hyundai = test_hyundai_ev4(params_dir.path());
+        hyundai.set_remote_blinker_root(Some(cmd_dir.path()), 9.0);
+        let hazard = |h: &Hyundai| {
+            super::super::parameters::setting_int(&h.state.settings, "CanfdHazardTest").unwrap()
+        };
+
+        // blinkerLeft -> 3, blinkerRight -> 4, CanfdHazardTest stays 0.
+        write_blinker_json(
+            cmd_dir.path(),
+            1,
+            r#"{"events": [
+                {"id": "e1", "time": 10.0, "action": "blinkerLeft"},
+                {"id": "e2", "time": 10.0, "action": "blinkerRight"}
+            ]}"#,
+        );
+        hyundai.poll_remote_blinker(10.05).unwrap();
+        assert_eq!(hyundai.remote_blinker(), 3);
+        assert_eq!(hazard(&hyundai), 0);
+
+        hyundai.poll_remote_blinker(10.08).unwrap();
+        assert_eq!(hyundai.remote_blinker(), 4);
+        assert_eq!(hazard(&hyundai), 0);
+        hyundai.set_remote_blinker(0);
+
+        // hazard toggle: 0 -> 1 -> (idle poll stays 1) -> 0.
+        write_blinker_json(
+            cmd_dir.path(),
+            2,
+            r#"{"events": [{"id": "h1", "time": 11.0, "action": "hazard"}]}"#,
+        );
+        hyundai.poll_remote_blinker(11.05).unwrap();
+        assert_eq!(hazard(&hyundai), 1);
+        assert_eq!(hyundai.remote_blinker(), 0);
+        hyundai.poll_remote_blinker(11.10).unwrap();
+        assert_eq!(hazard(&hyundai), 1);
+
+        write_blinker_json(
+            cmd_dir.path(),
+            3,
+            r#"{"events": [{"id": "h2", "time": 11.2, "action": "hazard"}]}"#,
+        );
+        hyundai.poll_remote_blinker(11.25).unwrap();
+        assert_eq!(hazard(&hyundai), 0);
+
+        // hazardFast toggle: 0 -> 2 -> 0.
+        write_blinker_json(
+            cmd_dir.path(),
+            4,
+            r#"{"events": [
+                {"id": "f1", "time": 12.0, "action": "hazardFast"},
+                {"id": "f2", "time": 12.0, "action": "hazardFast"}
+            ]}"#,
+        );
+        hyundai.poll_remote_blinker(12.05).unwrap();
+        assert_eq!(hazard(&hyundai), 2);
+        hyundai.poll_remote_blinker(12.08).unwrap();
+        assert_eq!(hazard(&hyundai), 0);
+
+        // Switch hazard -> hazardFast -> hazard -> hazard (0 -> 1 -> 2 -> 1 -> 0).
+        write_blinker_json(
+            cmd_dir.path(),
+            5,
+            r#"{"events": [
+                {"id": "s1", "time": 13.0, "action": "hazard"},
+                {"id": "s2", "time": 13.0, "action": "hazardFast"},
+                {"id": "s3", "time": 13.0, "action": "hazard"},
+                {"id": "s4", "time": 13.0, "action": "hazard"}
+            ]}"#,
+        );
+        hyundai.poll_remote_blinker(13.05).unwrap();
+        assert_eq!(hazard(&hyundai), 1);
+        hyundai.poll_remote_blinker(13.08).unwrap();
+        assert_eq!(hazard(&hyundai), 2);
+        hyundai.poll_remote_blinker(13.11).unwrap();
+        assert_eq!(hazard(&hyundai), 1);
+        hyundai.poll_remote_blinker(13.14).unwrap();
+        assert_eq!(hazard(&hyundai), 0);
+    }
+
+    #[test]
+    fn remote_blinker_reader_filters_startup_expired_cancelled_and_learning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mac = "AA:BB:CC:DD:EE:FF";
+        fs::write(dir.path().join("cancelled.json"), format!(r#"{{"{mac}": 10.05}}"#)).unwrap();
+        fs::write(
+            dir.path().join("learn.json"),
+            r#"{"address": "11:22:33:44:55:66", "until": 10.5}"#,
+        )
+        .unwrap();
+        write_blinker_json(
+            dir.path(),
+            1,
+            &format!(
+                r#"{{"events": [
+                    {{"id": "startup", "time": 8.9, "action": "blinkerLeft"}},
+                    {{"id": "expired", "time": 9.5, "action": "blinkerLeft"}},
+                    {{"id": "cancelled", "time": 10.05, "address": "{mac}", "action": "blinkerLeft"}},
+                    {{"id": "learning", "time": 10.1, "address": "11:22:33:44:55:66", "action": "blinkerRight"}},
+                    {{"id": "good1", "time": 10.1, "address": "{mac}", "action": "blinkerLeft"}},
+                    {{"id": "good2", "time": 10.1, "address": "{mac}", "action": "hazardFast"}}
+                ]}}"#
+            ),
+        );
+        let mut reader = RemoteBlinkerReader::new(dir.path(), 9.0);
+        assert_eq!(reader.read(10.2), Some(RemoteBlinkerAction::Left));
+        // Inside 20 ms throttle window, returns None.
+        assert_eq!(reader.read(10.21), None);
+        assert_eq!(reader.read(10.23), Some(RemoteBlinkerAction::HazardFast));
+        // Exhausted: duplicate IDs never fire again.
+        assert_eq!(reader.read(10.26), None);
+    }
+
+    #[test]
+    fn offline_apply_without_subscribers_never_opens_live_remote_blinker() {
+        let params_dir = tempfile::tempdir().unwrap();
+        let mut hyundai = test_hyundai_ev4(params_dir.path());
+        assert!(matches!(
+            hyundai.remote_blinker,
+            RemoteBlinkerSource::LiveDefault(_)
+        ));
+        hyundai.poll_remote_blinker_for_apply(false, 10.1).unwrap();
+        assert!(matches!(
+            hyundai.remote_blinker,
+            RemoteBlinkerSource::LiveDefault(_)
+        ));
+        assert_eq!(hyundai.remote_blinker(), 0);
+        assert_eq!(
+            super::super::parameters::setting_int(&hyundai.state.settings, "CanfdHazardTest")
+                .unwrap(),
+            0
+        );
+
+        hyundai.set_remote_blinker_root(None, 9.0);
+        assert!(matches!(
+            hyundai.remote_blinker,
+            RemoteBlinkerSource::Disabled
+        ));
+        hyundai.poll_remote_blinker_for_apply(true, 10.2).unwrap();
+        assert_eq!(hyundai.remote_blinker(), 0);
     }
 }

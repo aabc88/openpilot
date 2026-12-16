@@ -109,6 +109,14 @@ impl Controller {
         self.aprk.blinker_side()
     }
 
+    pub fn remote_blinker(&self) -> u8 {
+        self.aprk.remote_blinker()
+    }
+
+    pub fn set_remote_blinker(&mut self, value: u8) {
+        self.aprk.set_remote_blinker(value);
+    }
+
     pub fn jerk(
         &mut self,
         input: (car_control::Reader<'_>, &State),
