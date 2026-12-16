@@ -36,6 +36,7 @@ pub struct Application {
     pub dashcam: Arc<crate::dashcam::Service>,
     pub dashcam_metadata: Arc<crate::dashcam::MetadataFiles>,
     pub dashcam_media: Arc<crate::dashcam::Media>,
+    pub dashcam_replay: Arc<crate::dashcam::Replay>,
     pub dashcam_uploads: Arc<crate::dashcam::Uploads>,
     pub dashcam_upload_health: Arc<crate::dashcam::UploadHealth>,
     pub dashcam_sync_uploads: Arc<crate::dashcam::SyncUploads>,
@@ -103,6 +104,7 @@ impl Application {
         let dashcam = crate::dashcam::Service::original(&config);
         let dashcam_metadata = crate::dashcam::MetadataFiles::original(Arc::clone(&dashcam));
         let dashcam_media = crate::dashcam::Media::original(&dashcam, &config);
+        let dashcam_replay = crate::dashcam::Replay::original(&dashcam, &config);
         let dashcam_uploads = crate::dashcam::Uploads::original(&dashcam);
         let dashcam_sync_uploads = crate::dashcam::SyncUploads::original(&dashcam);
         let dashcam_upload_health =
@@ -152,6 +154,7 @@ impl Application {
             dashcam,
             dashcam_metadata,
             dashcam_media,
+            dashcam_replay,
             dashcam_uploads,
             dashcam_upload_health,
             dashcam_sync_uploads,

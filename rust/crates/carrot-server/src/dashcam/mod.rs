@@ -14,6 +14,7 @@ mod pages;
 pub mod paths;
 mod raw_files;
 pub mod read_state;
+pub mod replay;
 mod report;
 mod report_http;
 mod selectors;
@@ -31,6 +32,10 @@ pub use file_routes::{handle as metadata_handle, matches as metadata_matches, Me
 pub use http::{handle, matches};
 pub use media::Media;
 pub use media_http::{handle as media_handle, matches as media_matches};
+pub use replay::{
+    http::{handle as replay_handle, matches as replay_matches},
+    Replay,
+};
 pub use report::build as build_report;
 pub use report_http::{handle as report_handle, matches as report_matches};
 pub use upload_health::UploadHealth;
