@@ -102,7 +102,9 @@ fn sample(reader: &impl Reader, decoder: &mut Decoder, counts: &mut [u64; 4]) ->
 }
 
 // A second reader can consume frames intended for the running daemon.
-// Linux truncates comm to 15 bytes. Check again during the observation.
+// Linux truncates comm to 15 bytes, and Python daemons show up as `python3` or
+// `openpilot.selfd` in comm, so inspect both comm and NUL-delimited cmdline.
+// Check again during the observation.
 fn competing(name: &str) -> bool {
     [
         "manager",
@@ -112,8 +114,10 @@ fn competing(name: &str) -> bool {
         "_pandad",
         "pandad.py",
         "openpilot-pandad",
+        "openpilot-pandad-supervisor",
         "obdd",
         "openpilot-obdd",
+        "ssikssik-obdd",
         "card",
         "openpilot-card",
         "ssikssik_observe",
@@ -122,23 +126,86 @@ fn competing(name: &str) -> bool {
     .any(|s| name == *s || name == &s[..s.len().min(15)])
 }
 
-fn require_idle() -> Result<()> {
-    for entry in fs::read_dir("/proc")? {
+fn competing_cmdline_target(token: &str) -> bool {
+    matches!(
+        token,
+        "manager.py"
+            | "pandad.py"
+            | "card.py"
+            | "obdd.py"
+            | "openpilot.system.manager.manager"
+            | "openpilot.selfdrive.pandad.pandad"
+            | "openpilot.selfdrive.car.card"
+            | "openpilot.selfdrive.ssikssik.obd.obdd"
+            | "openpilot-manager"
+            | "openpilot-pandad"
+            | "openpilot-pandad-supervisor"
+            | "openpilot-card"
+            | "openpilot-obdd"
+            | "ssikssik-obdd"
+            | "ssikssik_observe"
+    )
+}
+
+fn competing_cmdline(cmdline: &[u8]) -> bool {
+    let mut args = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(String::from_utf8_lossy);
+    let Some(first) = args.next() else {
+        return false;
+    };
+    let first_base = first.rsplit('/').next().unwrap_or(first.as_ref());
+    if competing(first_base) || competing_cmdline_target(first_base) {
+        return true;
+    }
+    args.any(|arg| {
+        let base = arg.rsplit('/').next().unwrap_or(arg.as_ref());
+        competing_cmdline_target(base)
+    })
+}
+
+fn competing_process(comm: &str, cmdline: &[u8]) -> bool {
+    competing(comm.trim_end()) || competing_cmdline(cmdline)
+}
+
+fn read_proc_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn require_idle_in(proc_root: &Path, self_pid: u32) -> Result<()> {
+    for entry in fs::read_dir(proc_root)? {
         let entry = entry?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        if pid == std::process::id() {
+        if pid == self_pid {
             continue;
         }
-        match fs::read_to_string(entry.path().join("comm")) {
-            Ok(s) if competing(s.trim_end()) => return Err("another board user is running".into()),
-            Ok(_) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+        let proc_dir = entry.path();
+        let Some(comm_bytes) = read_proc_file(&proc_dir.join("comm"))? else {
+            continue;
+        };
+        let comm = String::from_utf8_lossy(&comm_bytes);
+        let cmdline = read_proc_file(&proc_dir.join("cmdline"))?.unwrap_or_default();
+        if competing_process(&comm, &cmdline) {
+            return Err("another board user is running".into());
         }
     }
     Ok(())
+}
+
+fn require_idle() -> Result<()> {
+    require_idle_in(Path::new("/proc"), std::process::id())
 }
 
 fn main() -> Result<()> {
@@ -205,6 +272,128 @@ mod tests {
             assert!(competing(name));
         }
         assert!(!competing("systemd"));
+    }
+
+    #[test]
+    fn reject_python_and_setproctitle_board_users_by_cmdline() {
+        for (comm, cmdline) in [
+            (
+                "python3\n",
+                &b"python3\0/data/openpilot/system/manager/manager.py\0"[..],
+            ),
+            (
+                "python3\n",
+                &b"/usr/bin/python3\0openpilot/selfdrive/pandad/pandad.py\0"[..],
+            ),
+            (
+                "python3\n",
+                &b"python3\0-m\0openpilot.selfdrive.pandad.pandad\0"[..],
+            ),
+            (
+                "openpilot.selfd\n",
+                &b"openpilot.selfdrive.pandad.pandad\0"[..],
+            ),
+            (
+                "openpilot.selfd\n",
+                &b"openpilot.selfdrive.car.card\0"[..],
+            ),
+            (
+                "openpilot.selfd\n",
+                &b"openpilot.selfdrive.ssikssik.obd.obdd\0"[..],
+            ),
+        ] {
+            assert!(
+                competing_process(comm, cmdline),
+                "expected competing process for comm={comm:?} cmdline={:?}",
+                String::from_utf8_lossy(cmdline)
+            );
+        }
+
+        for (comm, cmdline) in [
+            ("systemd\n", &b"/sbin/init\0"[..]),
+            ("python3\n", &b"python3\0-m\0http.server\0"[..]),
+            (
+                "openpilot.selfd\n",
+                &b"openpilot.selfdrive.locationd.locationd\0"[..],
+            ),
+            ("ls\n", &b"ls\0openpilot/selfdrive/pandad\0"[..]),
+        ] {
+            assert!(
+                !competing_process(comm, cmdline),
+                "expected unrelated process to be allowed for comm={comm:?} cmdline={:?}",
+                String::from_utf8_lossy(cmdline)
+            );
+        }
+    }
+
+    struct TempProc(std::path::PathBuf);
+    impl TempProc {
+        fn new(name: &str) -> Result<Self> {
+            let path =
+                std::env::temp_dir().join(format!("ssikssik_observe_{}_{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+
+        fn write_proc(&self, pid: u32, comm: &str, cmdline: &[u8]) -> Result<()> {
+            let dir = self.0.join(pid.to_string());
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("comm"), comm)?;
+            fs::write(dir.join("cmdline"), cmdline)?;
+            Ok(())
+        }
+    }
+    impl Drop for TempProc {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn require_idle_in_rejects_python_daemons_and_skips_self() -> Result<()> {
+        let proc_root = TempProc::new("require_idle")?;
+        fs::create_dir_all(proc_root.0.join("self"))?;
+        proc_root.write_proc(
+            100,
+            "ssikssik_observ\n",
+            b"/usr/local/bin/ssikssik_observe\0--observe-only\0fw\0",
+        )?;
+        proc_root.write_proc(101, "systemd\n", b"/sbin/init\0")?;
+        proc_root.write_proc(
+            102,
+            "openpilot.selfd\n",
+            b"openpilot.selfdrive.locationd.locationd\0",
+        )?;
+        require_idle_in(&proc_root.0, 100)?;
+
+        for (comm, cmdline) in [
+            (
+                "python3\n",
+                &b"python3\0/data/openpilot/system/manager/manager.py\0"[..],
+            ),
+            (
+                "python3\n",
+                &b"python3\0openpilot/selfdrive/pandad/pandad.py\0"[..],
+            ),
+            (
+                "openpilot.selfd\n",
+                &b"openpilot.selfdrive.pandad.pandad\0"[..],
+            ),
+            ("openpilot.selfd\n", &b"openpilot.selfdrive.car.card\0"[..]),
+            (
+                "openpilot.selfd\n",
+                &b"openpilot.selfdrive.ssikssik.obd.obdd\0"[..],
+            ),
+        ] {
+            proc_root.write_proc(103, comm, cmdline)?;
+            assert!(
+                require_idle_in(&proc_root.0, 100).is_err(),
+                "expected require_idle_in to reject comm={comm:?} cmdline={:?}",
+                String::from_utf8_lossy(cmdline)
+            );
+        }
+        Ok(())
     }
 
     struct Fake(u8, u8, [u8; 6]);

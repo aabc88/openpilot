@@ -1,6 +1,10 @@
 use crate::health::{CanHealth, Health};
 use serde::{Deserialize, Serialize};
 
+const SERIAL_CHUNK_SIZE: usize = 64;
+const SERIAL_READ_MAX_BYTES: usize = 0x400;
+const SERIAL_READ_MAX_CHUNKS: usize = SERIAL_READ_MAX_BYTES / SERIAL_CHUNK_SIZE;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Control {
     pub request: u8,
@@ -116,17 +120,20 @@ impl<T: Transport> Device<T> {
 
     pub fn serial_read(&self, port: u16) -> Result<Vec<u8>, Error<T::Error>> {
         let mut result = Vec::new();
-        loop {
-            let (count, bytes) = self.read::<64>(Control::new(0xe0, port, 0))?;
+        // At most one Panda debug ring (0x400 bytes / 16 chunks) per call so a
+        // flooding serial stream cannot starve the 10 Hz heartbeat loop.
+        for _ in 0..SERIAL_READ_MAX_CHUNKS {
+            let (count, bytes) = self.read::<SERIAL_CHUNK_SIZE>(Control::new(0xe0, port, 0))?;
             if count <= 0 {
-                return Ok(result);
+                break;
             }
             let length = usize::try_from(count).map_err(|_| Error::ReadLength {
                 returned: count,
-                capacity: 64,
+                capacity: SERIAL_CHUNK_SIZE,
             })?;
             result.extend_from_slice(&bytes[..length]);
         }
+        Ok(result)
     }
 
     pub fn firmware_signature(&self) -> Result<Option<[u8; 128]>, Error<T::Error>> {
@@ -169,5 +176,105 @@ impl<T: Transport> Device<T> {
             return Err(Error::FirmwareOutdated);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+    };
+
+    struct MockTransport {
+        serial_reads: Cell<usize>,
+        last_port: Cell<Option<u16>>,
+        chunks: RefCell<Option<VecDeque<Vec<u8>>>>,
+    }
+
+    impl MockTransport {
+        fn endless() -> Self {
+            Self {
+                serial_reads: Cell::new(0),
+                last_port: Cell::new(None),
+                chunks: RefCell::new(None),
+            }
+        }
+
+        fn scripted(chunks: impl IntoIterator<Item = Vec<u8>>) -> Self {
+            Self {
+                serial_reads: Cell::new(0),
+                last_port: Cell::new(None),
+                chunks: RefCell::new(Some(chunks.into_iter().collect())),
+            }
+        }
+    }
+
+    impl Transport for MockTransport {
+        type Error = &'static str;
+
+        fn control_read(&self, command: Control, output: &mut [u8]) -> Result<i32, Self::Error> {
+            match command.request {
+                0xc1 => {
+                    output[0] = 7;
+                    Ok(1)
+                }
+                0xe0 => {
+                    let read_index = self.serial_reads.get();
+                    self.serial_reads.set(read_index + 1);
+                    self.last_port.set(Some(command.value));
+                    let mut scripted = self.chunks.borrow_mut();
+                    match scripted.as_mut() {
+                        None => {
+                            output.fill(read_index as u8);
+                            Ok(output.len() as i32)
+                        }
+                        Some(queue) => match queue.pop_front() {
+                            Some(chunk) => {
+                                output[..chunk.len()].copy_from_slice(&chunk);
+                                Ok(chunk.len() as i32)
+                            }
+                            None => Ok(0),
+                        },
+                    }
+                }
+                _ => Err("unexpected control_read"),
+            }
+        }
+
+        fn control_write(&self, command: Control) -> Result<i32, Self::Error> {
+            match command.request {
+                0xc0 => Ok(0),
+                _ => Err("unexpected control_write"),
+            }
+        }
+    }
+
+    #[test]
+    fn serial_read_caps_at_sixteen_chunks_when_stream_never_ends() {
+        let device = Device::connect(MockTransport::endless(), 0).unwrap();
+        let data = device.serial_read(0).unwrap();
+        assert_eq!(device.transport().serial_reads.get(), 16);
+        assert_eq!(device.transport().last_port.get(), Some(0));
+        assert_eq!(data.len(), 1024);
+        for (chunk_index, chunk) in data.chunks_exact(64).enumerate() {
+            assert!(chunk.iter().all(|byte| *byte == chunk_index as u8));
+        }
+    }
+
+    #[test]
+    fn serial_read_stops_early_on_zero_byte_read() {
+        let transport = MockTransport::scripted([
+            b"hello".to_vec(),
+            b" world".to_vec(),
+            Vec::new(),
+            b"unreachable".to_vec(),
+        ]);
+        let device = Device::connect(transport, 0).unwrap();
+        let data = device.serial_read(2).unwrap();
+        assert_eq!(data, b"hello world");
+        assert_eq!(device.transport().serial_reads.get(), 3);
+        assert_eq!(device.transport().last_port.get(), Some(2));
     }
 }

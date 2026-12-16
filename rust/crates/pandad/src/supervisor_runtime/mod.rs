@@ -105,8 +105,8 @@ impl NativeBackend {
     }
 
     fn flush_interrupts(&mut self) -> Result<(), Fault> {
-        for _ in 0..self.children.take_interrupts().map_err(fault)? {
-            self.emit(Log::Info("Caught signal 2, exiting".into()))?;
+        for signal in self.children.take_interrupts().map_err(fault)? {
+            self.emit(Log::Info(format!("Caught signal {signal}, exiting")))?;
         }
         Ok(())
     }
@@ -180,10 +180,10 @@ impl Backend for NativeBackend {
         self.command.argv.extend(serials.iter().map(Into::into));
         let logger = &mut self.logger;
         self.children
-            .run(&self.command, || {
+            .run(&self.command, |signal| {
                 logger.emit(
                     log_site!(),
-                    record(Log::Info("Caught signal 2, exiting".into()))?,
+                    record(Log::Info(format!("Caught signal {signal}, exiting")))?,
                 )?;
                 Ok(())
             })

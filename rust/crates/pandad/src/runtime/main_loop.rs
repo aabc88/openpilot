@@ -178,13 +178,116 @@ pub fn run(shared: &Shared, frames: Option<u64>) -> Result<(), Error> {
         }
         Ok(())
     })();
-    result?;
+    close_relays_and_finish(
+        onroad,
+        engaged,
+        result,
+        &shared.pandas,
+        |panda| panda.transport().connected(),
+        |panda| panda.control(Control::new(0xdc, u16::from(SafetyModel::NoOutput), 0)),
+    )
+}
+
+fn close_relays_and_finish<P, E>(
+    onroad: bool,
+    engaged: bool,
+    result: Result<(), Error>,
+    pandas: &[P],
+    mut connected: impl FnMut(&P) -> bool,
+    mut set_no_output: impl FnMut(&P) -> Result<(), E>,
+) -> Result<(), Error>
+where
+    Error: From<E>,
+{
+    let mut close_error = None;
     if onroad && !engaged {
-        for panda in &shared.pandas {
-            if panda.transport().connected() {
-                panda.control(Control::new(0xdc, u16::from(SafetyModel::NoOutput), 0))?;
+        for panda in pandas {
+            if connected(panda) {
+                if let Err(error) = set_no_output(panda) {
+                    if close_error.is_none() {
+                        close_error = Some(Error::from(error));
+                    }
+                }
             }
         }
     }
+    result?;
+    if let Some(error) = close_error {
+        return Err(error);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closes_connected_relays_before_propagating_error() {
+        let pandas = [(0, true), (1, false), (2, true)];
+        let mut closed = Vec::new();
+        let err = close_relays_and_finish(
+            true,
+            false,
+            Err(Error::Contract("loop failed")),
+            &pandas,
+            |(_, is_connected)| *is_connected,
+            |(id, _)| {
+                closed.push(*id);
+                if *id == 0 {
+                    Err(std::io::Error::other("secondary close failure"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(closed, vec![0, 2]);
+        assert!(matches!(err, Error::Contract("loop failed")));
+    }
+
+    #[test]
+    fn skips_relay_close_when_offroad_or_engaged() {
+        let pandas = [(0, true)];
+        for (onroad, engaged) in [(false, false), (true, true), (false, true)] {
+            let mut closed = Vec::new();
+            let result = close_relays_and_finish(
+                onroad,
+                engaged,
+                Ok(()),
+                &pandas,
+                |(_, is_connected)| *is_connected,
+                |(id, _)| -> Result<(), std::io::Error> {
+                    closed.push(*id);
+                    Ok(())
+                },
+            );
+            assert!(result.is_ok());
+            assert!(closed.is_empty());
+        }
+    }
+
+    #[test]
+    fn returns_relay_close_error_after_attempting_all_connected_pandas() {
+        let pandas = [(0, true), (1, true)];
+        let mut closed = Vec::new();
+        let err = close_relays_and_finish(
+            true,
+            false,
+            Ok(()),
+            &pandas,
+            |(_, is_connected)| *is_connected,
+            |(id, _)| {
+                closed.push(*id);
+                if *id == 0 {
+                    Err(std::io::Error::other("relay write failed"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(closed, vec![0, 1]);
+        assert!(matches!(err, Error::Io(_)));
+    }
 }
