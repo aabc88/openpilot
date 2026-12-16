@@ -107,3 +107,56 @@ impl PowerMonitoring {
         (shutdown || input.force) && (input.started_seen || input.now > 3600.)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voltage_gap_resets_usage_without_integrating_disconnected_time() {
+        let mut power = PowerMonitoring::new(5e6);
+        let voltage = Some(12000.);
+        assert_eq!(power.calculate(1., voltage, false, 9.), (None, None));
+        assert_eq!(
+            power.calculate(11., voltage, false, 9.),
+            (Some(5_000_000), None)
+        );
+        assert_eq!((power.used, power.capacity), (25_000., 4_975_000.));
+        power.calculate(12., None, false, 9.);
+        assert_eq!((power.used, power.last_measurement), (0., None));
+        power.calculate(100., voltage, false, 9.);
+        assert_eq!(power.capacity, 4_975_000.);
+        power.calculate(102., voltage, true, 9.);
+        assert_eq!((power.used, power.capacity), (0., 5_000_000.));
+    }
+
+    #[test]
+    fn low_voltage_shutdown_requires_offroad_delay_and_vehicle_power() {
+        let mut power = PowerMonitoring::new(5e6);
+        let mut input = Shutdown {
+            now: 310.,
+            ignition: false,
+            in_car: true,
+            off_ts: Some(10.),
+            started_seen: true,
+            max_offroad_minutes: 60,
+            disable: false,
+            force: false,
+        };
+        power.voltage = 11799.;
+        assert!(!power.should_shutdown(&input));
+        input.now += 0.5;
+        assert!(power.should_shutdown(&input));
+        input.ignition = true;
+        assert!(!power.should_shutdown(&input));
+        input.ignition = false;
+        input.in_car = false;
+        assert!(!power.should_shutdown(&input));
+        input.in_car = true;
+        input.disable = true;
+        assert!(!power.should_shutdown(&input));
+        input.disable = false;
+        power.voltage = 11800.;
+        assert!(!power.should_shutdown(&input));
+    }
+}

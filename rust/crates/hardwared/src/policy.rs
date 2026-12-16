@@ -196,6 +196,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pmic_overheat_stops_at_danger_and_restarts_only_below_red() {
+        let mut policy = Policy::new("mici");
+        let mut input = Input {
+            frame: 10,
+            now: 1.,
+            panda_present: true,
+            panda_updated: true,
+            ignition: true,
+            booted: true,
+            offroad_temperature: 35.,
+            ..Input::default()
+        };
+        let mut sample = |pmic| {
+            input.pmic_temperature = pmic;
+            assert!(policy.poll(&input).0);
+            let out = policy.step(&input);
+            input.frame += 5;
+            input.now += 0.5;
+            out
+        };
+
+        let initial = sample(75.);
+        assert!(initial.started && initial.rising_edge);
+        let mut transitions = vec![];
+        let mut previous = initial.thermal;
+        for temperature in [115., 35.] {
+            for _ in 0..60 {
+                let out = sample(temperature);
+                assert!(!out.power_save && out.fan >= 30);
+                assert_eq!(out.temperature_alert, out.thermal >= 2);
+                if out.thermal != previous {
+                    transitions.push((out.thermal, out.started, out.reset_engaged, out.rising_edge));
+                    previous = out.thermal;
+                }
+            }
+        }
+        assert_eq!(
+            transitions,
+            [
+                (2, true, false, false),
+                (3, false, true, false),
+                (2, false, false, false),
+                (1, true, true, true),
+                (0, true, false, false),
+            ]
+        );
+    }
+
+    #[test]
     fn thermal_stop_cooldown_and_panda_loss() {
         let mut policy = Policy::new("mici");
         let mut input = Input {
