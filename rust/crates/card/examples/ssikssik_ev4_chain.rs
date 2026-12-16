@@ -10,8 +10,12 @@
 //! to availability at the card subscriber. --before-high-speed-curve replays
 //! the pre-feature policy. --before-ev4-transition selects speed feedback
 //! before db903b2817. No legacy option is allowed with --require-match.
+//! --diagnose-window accepts one partial stamped recording. Prefix counter
+//! synchronization is diagnostic only and cannot be used with --require-match.
 #[path = "ev4_chain/audit.rs"]
 mod audit;
+#[path = "ev4_chain/window.rs"]
+mod window;
 use audit::{CanAudit, Clocks, Differences};
 use capnp::{dynamic_value, message::ReaderOptions, serialize};
 use openpilot_can::{Frame, Packet};
@@ -137,6 +141,8 @@ fn unique_receipt(
 
 #[derive(Default, serde::Serialize)]
 struct Stats {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic_window: Option<window::Window>,
     control_audit: audit::ControlAudit,
     can_audit: CanAudit,
     can_valid: Differences,
@@ -236,7 +242,8 @@ struct Stats {
 
 impl Stats {
     fn require_match(&self) -> Result<()> {
-        if self.applied == 0
+        if self.diagnostic_window.is_some()
+            || self.applied == 0
             || self.can_audit.ticks != self.applied
             || self.last_apply_unstamped
             || self.missing_apply_receipts > 0
@@ -429,6 +436,8 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let strict = args.first().is_some_and(|a| a == "--require-match");
     let args = &args[usize::from(strict)..];
+    let diagnose = args.first().is_some_and(|a| a == "--diagnose-window");
+    let args = &args[usize::from(diagnose)..];
     let recorded_control = args.first().is_some_and(|a| a == "--recorded-control");
     let args = &args[usize::from(recorded_control)..];
     let before_high_speed_curve = args
@@ -456,6 +465,15 @@ fn main() -> Result<()> {
     let [root, first, rest @ ..] = &args[usize::from(delay.is_some())..] else {
         return Err("expected standalone package root and rlog.zst".into());
     };
+    if diagnose
+        && (strict
+            || !rest.is_empty()
+            || before_high_speed_curve
+            || before_ev4_transition
+            || delay.is_some())
+    {
+        return Err("window diagnosis requires a single non-strict stamped segment".into());
+    }
     let root = Path::new(root);
     let tmp = tempfile::tempdir()?;
     let mut p = Params::open(tmp.path(), "d")?;
@@ -470,6 +488,7 @@ fn main() -> Result<()> {
     }
 
     let mut stats = Stats {
+        diagnostic_window: diagnose.then(window::Window::default),
         recorded_control,
         model_delay_us,
         before_high_speed_curve,
@@ -516,9 +535,17 @@ fn main() -> Result<()> {
     let mut prior_end = None;
     for (index, segment) in std::iter::once(first).chain(rest).enumerate() {
         let mut data = vec![];
-        zstd::Decoder::new(File::open(segment)?)?
+        let read = zstd::Decoder::new(File::open(segment)?)?
             .take(256 << 20)
-            .read_to_end(&mut data)?;
+            .read_to_end(&mut data);
+        match (&mut stats.diagnostic_window, read) {
+            (Some(w), Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                w.truncated_zstd = true
+            }
+            (_, out) => {
+                out?;
+            }
+        }
         if data.len() == 256 << 20 {
             return Err("oversized segment".into());
         }
@@ -529,7 +556,26 @@ fn main() -> Result<()> {
         let mut markers = Vec::new();
         while !stream.is_empty() {
             let start = stream;
-            let msg = serialize::read_message_from_flat_slice(&mut stream, ReaderOptions::new())?;
+            let msg =
+                match serialize::read_message_from_flat_slice(&mut stream, ReaderOptions::new()) {
+                    Err(e)
+                        if stats
+                            .diagnostic_window
+                            .as_ref()
+                            .is_some_and(|w| w.truncated_zstd)
+                            && matches!(
+                                e.kind,
+                                capnp::ErrorKind::PrematureEndOfFile
+                                    | capnp::ErrorKind::MessageEndsPrematurely(..)
+                            ) =>
+                    {
+                        if let Some(w) = &mut stats.diagnostic_window {
+                            w.tail_bytes = start.len();
+                        }
+                        break;
+                    }
+                    result => result?,
+                };
             let ev = msg.get_root::<event::Reader>()?;
             let dynamic_value::Reader::Struct(d) = ev.into() else {
                 unreachable!()
@@ -620,7 +666,7 @@ fn main() -> Result<()> {
             {
                 // Different publishers interleave. Check each individual stream
                 // before sorting, or a reversed frame could look well ordered.
-                if strict {
+                if strict || diagnose {
                     clocks.publish(name, ev.get_log_mono_time())?;
                 }
                 events.push((
@@ -771,7 +817,7 @@ fn main() -> Result<()> {
                             t.get_onroad_events(),
                         ];
                         let now = t.get_evaluation();
-                        if strict {
+                        if strict || diagnose {
                             clocks.publish("EV4 evaluation", now)?;
                         }
                         if now == 0
@@ -808,7 +854,7 @@ fn main() -> Result<()> {
                     let command = o.get_car_control_mono_time();
                     let model_time = o.get_model_mono_time();
                     let radar_time = o.get_radar_state_mono_time();
-                    if strict {
+                    if strict || diagnose {
                         clocks.poll(ns, [command, model_time, radar_time])?;
                     }
                     stats.orphan_apply_receipts +=
@@ -942,6 +988,23 @@ fn main() -> Result<()> {
                     if ns - stamp > 100_000_000 || mt > stamp || lt > stamp {
                         return Err("invalid controller timestamps".into());
                     }
+                    if let Some(w) = &mut stats.diagnostic_window {
+                        let (sensor, other, _, _) =
+                            times.ok_or("window requires stamped controls")?;
+                        let available = |q: &Stream, t: u64| {
+                            t != 0 && (t == q.consumed || q.pending.iter().any(|v| v.0 == t))
+                        };
+                        let complete = available(&model_queue, mt)
+                            && available(&plan_queue, lt)
+                            && queues.iter().zip(other).all(|(q, t)| available(q, t))
+                            && [&sensors.cars, &sensors.live]
+                                .into_iter()
+                                .zip(sensor)
+                                .all(|(q, t)| t != 0 && q.0.iter().any(|v| v.0 == t));
+                        if !w.complete_input(complete, stats.aligned > 0)? {
+                            continue;
+                        }
+                    }
                     stats.deferred_model +=
                         usize::from(model_queue.pending.back().is_some_and(|v| v.0 > mt));
                     stats.deferred_plan +=
@@ -1068,6 +1131,9 @@ fn main() -> Result<()> {
                     };
                     let cc = cc?;
                     let reference = original?;
+                    if let Some(w) = &mut stats.diagnostic_window {
+                        w.command(cc, reference)?;
+                    }
                     stats.control_audit.command(
                         stats.steps + 1,
                         &input,
@@ -1142,6 +1208,9 @@ fn main() -> Result<()> {
                         Some((control_ns, original, recomputed)),
                     ) = (snapshot.take(), card_state.take(), latched.take())
                     else {
+                        if diagnose && stats.applied != 0 {
+                            return Err("missing card input inside EV4 window".into());
+                        }
                         stats.stale += 1;
                         continue;
                     };
@@ -1151,6 +1220,9 @@ fn main() -> Result<()> {
                         && ns - control_ns <= 100_000_000
                         && ns - cs_ns <= 100_000_000)
                     {
+                        if diagnose && stats.applied != 0 {
+                            return Err("missing card input inside EV4 window".into());
+                        }
                         stats.stale += 1;
                         continue;
                     }
@@ -1217,19 +1289,31 @@ fn main() -> Result<()> {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    let timing = audit::Window {
+                        received: cs.get_radar_input()?.get_receive_mono_time(),
+                        output: out_ns,
+                        latest,
+                        legacy,
+                        applied: apply_time.is_some(),
+                        reused,
+                    };
                     stats.can_audit.compare_window(
                         &expected,
                         &output.can,
                         &vehicle.state.inputs.pt.dbc,
-                        audit::Window {
-                            received: cs.get_radar_input()?.get_receive_mono_time(),
-                            output: out_ns,
-                            latest,
-                            legacy,
-                            applied: apply_time.is_some(),
-                            reused,
-                        },
+                        timing,
                     )?;
+                    if let Some(w) = &mut stats.diagnostic_window {
+                        let c = &mut vehicle.controller;
+                        w.observe(
+                            &mut c.writer.packer,
+                            &mut c.frame,
+                            f64::from(cs.get_steering_torque()),
+                            &expected,
+                            &output.can,
+                            timing,
+                        )?;
+                    }
                     stats.frames += output.can.len();
                     if let Some(ApplyReceipt { authority, .. }) = receipt {
                         stats.control_audit.authority.record(
@@ -1345,6 +1429,20 @@ fn main() -> Result<()> {
     stats.accel_extra = stats.accel_frames - stats.accel_compared;
     stats.steering_extra = stats.steering - stats.compared;
     println!("{}", serde_json::to_string(&stats)?);
+    if let Some(w) = &stats.diagnostic_window {
+        if !w.agrees()
+            || stats.paddle_violations != 0
+            || stats.violations != 0
+            || stats.unanchored != 0
+            || stats.missing_control != 0
+            || stats.input_stamps != stats.steps
+            || stats.apply_stamps != stats.applied
+            || stats.stamped_ticks != stats.applied
+        {
+            return Err("incomplete or differing EV4 diagnostic suffix".into());
+        }
+        return Err("partial recording diagnosis only, not a strict match".into());
+    }
     if stats.lateral_decision_diff != 0 || stats.longitudinal_decision_diff != 0 {
         return Err("activation decisions differ".into());
     }
@@ -1423,6 +1521,7 @@ mod tests {
         };
         assert!(valid().require_match().is_ok());
         let faults: &[fn(&mut Stats)] = &[
+            |s| s.diagnostic_window = Some(window::Window::default()),
             |s| s.stamped_ticks = 0,
             |s| s.last_apply_unstamped = true,
             |s| s.missing_control = 1,
