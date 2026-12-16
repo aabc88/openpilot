@@ -75,6 +75,26 @@ class Device:
     with _directory(self.data) as data, _directory("media", data) as media, _directory("0", media) as zero, _directory("realdata", zero) as root:
       yield root
 
+  @staticmethod
+  def _cap_prm(process: Path) -> int | None:
+    try:
+      for line in (process / "status").read_text().splitlines():
+        if line.startswith("CapPrm:"):
+          return int(line.split(":", 1)[1].strip(), 16)
+    except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+      return None
+    return None
+
+  def _unreadable_process_allowed(self, process: Path) -> bool:
+    me = os.geteuid()
+    if process.lstat().st_uid != me:
+      return True
+    if (process / "fd").lstat().st_uid != me:
+      return True
+    my_caps = self._cap_prm(self.proc / "self")
+    proc_caps = self._cap_prm(process)
+    return my_caps is not None and proc_caps is not None and bool(proc_caps & ~my_caps)
+
   def _busy(self):
     """Collect open route paths once per inspection, never per transfer block."""
     busy = set()
@@ -96,11 +116,14 @@ class Device:
       except (FileNotFoundError, ProcessLookupError):
         continue
       except PermissionError:
-        # Some other users' descriptors cannot be inspected by the comma user.
+        # Other users' descriptors and non-dumpable or elevated-capability
+        # login/session helpers (e.g. sshd, sd-pam, systemd --user) cannot be
+        # inspected by the unprivileged worker; still fail closed on ordinary
+        # same-UID processes such as openpilot/loggerd.
         try:
-          if process.stat().st_uid == os.geteuid():
+          if not self._unreadable_process_allowed(process):
             raise
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
           continue
     return busy
 

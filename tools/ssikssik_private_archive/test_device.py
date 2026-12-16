@@ -4,6 +4,8 @@ import tempfile
 import time
 import unittest  # noqa: TID251 - the standalone tool also runs on hosts without pytest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock  # noqa: TID251
 
 if __package__:
   from .device import Device
@@ -202,6 +204,55 @@ class DeviceTest(Fixture, unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "digest mismatch"):
       self.remove()
     self.assertEqual(set(self.snapshot), set(os.listdir(self.segment)))
+
+  def test_busy_skips_restricted_helpers_but_fails_closed_on_normal_process(self):
+    (self.proc / "self").mkdir(exist_ok=True)
+    (self.proc / "self/status").write_text("CapPrm:\t0000000000000000\n")
+    helper = self.proc / "2222"
+    (helper / "fd").mkdir(parents=True)
+    (helper / "fd/0").symlink_to(self.base / "helper-fd")
+    (helper / "status").write_text("CapPrm:\t0000000800000000\n")
+
+    real_readlink = os.readlink
+
+    def guarded_readlink(path):
+      if Path(path) == helper / "fd/0":
+        raise PermissionError(13, "Permission denied", str(path))
+      return real_readlink(path)
+
+    with mock.patch("os.readlink", side_effect=guarded_readlink):
+      self.assertEqual(self.device.listing(self.owner, self.session), [SEGMENT])
+      # Readable openpilot processes are still inspected even when a helper is skipped.
+      (self.fds / "4").symlink_to(self.segment / "rlog.zst")
+      self.assertEqual(self.device.listing(self.owner, self.session), [])
+      (self.fds / "4").unlink()
+      # Ordinary same-UID processes without extra capabilities still fail closed.
+      (helper / "status").write_text("CapPrm:\t0000000000000000\n")
+      with self.assertRaises(PermissionError):
+        self.device.listing(self.owner, self.session)
+      (helper / "status").unlink()
+      with self.assertRaises(PermissionError):
+        self.device.listing(self.owner, self.session)
+
+    # Non-dumpable same-UID helpers (e.g. sshd, sd-pam, sftp-server) expose /proc/<pid>/fd owned by root.
+    real_iterdir = Path.iterdir
+    real_lstat = Path.lstat
+
+    def guarded_iterdir(path):
+      if path == helper / "fd":
+        raise PermissionError(13, "Permission denied", str(path))
+      return real_iterdir(path)
+
+    def non_dumpable_lstat(path):
+      if path == helper / "fd":
+        return SimpleNamespace(st_uid=os.geteuid() + 1)
+      return real_lstat(path)
+
+    with mock.patch.object(Path, "iterdir", autospec=True, side_effect=guarded_iterdir):
+      with mock.patch.object(Path, "lstat", autospec=True, side_effect=non_dumpable_lstat):
+        self.assertEqual(self.device.listing(self.owner, self.session), [SEGMENT])
+      with self.assertRaises(PermissionError):
+        self.device.listing(self.owner, self.session)
 
 
 if __name__ == "__main__":
