@@ -4,8 +4,10 @@
 //! order, never by searching for matching objects or the closest timestamp.
 //! Optional --first-processing-delay-ns N before rust/bin injects one startup
 //! delay for a separate fault-recovery experiment. --first-processing-timeout
-//! is shorthand for the first nanosecond past the limit. Never infer timing
-//! from recorded outputs or change the comparison criteria.
+//! is shorthand for the first nanosecond past the limit. Optional
+//! --startup-clock-ns N sets the initial monotonic clock at engine entry so
+//! initial stale carState backlog frames drop as StaleEgoState. Never infer
+//! timing from recorded outputs or change the comparison criteria.
 use capnp::{
     message::{Builder, ReaderOptions},
     serialize,
@@ -16,7 +18,7 @@ use openpilot_cereal::{
     log_capnp::event,
 };
 use openpilot_radarcan::{
-    batch::{Ego, MAX_AGE_NS},
+    batch::{Ego, Reason as BatchReason, MAX_AGE_NS},
     data::Data,
     databases::Databases,
     decoder::{hyundai::Environment, Config, Interface},
@@ -55,6 +57,7 @@ struct Offline {
     first_delay_ns: Option<u64>,
     expect_timeout: bool,
     timeout_seen: bool,
+    allow_startup_stale: bool,
     actual: VecDeque<Vec<u8>>,
 }
 impl Io for Offline {
@@ -109,6 +112,9 @@ impl Io for Offline {
             self.timeout_seen = true;
             return Ok(());
         }
+        if self.allow_startup_stale && reason == Reason::Batch(BatchReason::StaleEgoState) {
+            return Ok(());
+        }
         Err(Error::Contract("incomplete CAN batch or timeout"))
     }
 }
@@ -117,6 +123,8 @@ impl Io for Offline {
 struct Audit {
     #[serde(skip_serializing_if = "Option::is_none")]
     first_processing_delay_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    startup_clock_ns: Option<u64>,
     injected_startup_timeout: bool,
     batches: usize,
     packets: usize,
@@ -241,9 +249,39 @@ fn first_delay(
     Ok(None)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Options {
+    first_delay_ns: Option<u64>,
+    startup_clock_ns: Option<u64>,
+}
+
+fn parse_options(
+    args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
+) -> Result<Options> {
+    let mut options = Options::default();
+    loop {
+        if let Some(delay) = first_delay(args)? {
+            if options.first_delay_ns.replace(delay).is_some() {
+                return Err("duplicate first processing delay".into());
+            }
+        } else if args.next_if(|s| s == "--startup-clock-ns").is_some() {
+            let value = args.next().ok_or("missing startup clock in ns")?;
+            let parsed = value.to_str().ok_or("invalid startup clock")?.parse()?;
+            if options.startup_clock_ns.replace(parsed).is_some() {
+                return Err("duplicate startup clock".into());
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(options)
+}
+
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
-    let first_delay_ns = first_delay(&mut args)?;
+    let options = parse_options(&mut args)?;
+    let first_delay_ns = options.first_delay_ns;
+    let startup_clock_ns = options.startup_clock_ns;
     let bin = PathBuf::from(args.next().ok_or("missing rust/bin")?);
     let mut io = Offline {
         db: Databases::new(bin.join("radarcan-dbc")),
@@ -253,6 +291,7 @@ fn main() -> Result<()> {
         first_delay_ns,
         expect_timeout: first_delay_ns.is_some_and(|ns| ns > MAX_AGE_NS),
         timeout_seen: false,
+        allow_startup_stale: false,
         actual: VecDeque::new(),
     };
     let mut config: Option<Config> = None;
@@ -262,6 +301,7 @@ fn main() -> Result<()> {
     let mut refs = VecDeque::new();
     let mut audit = Audit {
         first_processing_delay_ns: first_delay_ns,
+        startup_clock_ns,
         ..Audit::default()
     };
     let (mut last_state, mut last_track, mut last_can) = (0, 0, 0);
@@ -343,11 +383,12 @@ fn main() -> Result<()> {
             }
         }
         if engine.is_none() {
-            io.now = batches.front().ok_or("no first ego state")?.receive_ns;
+            let first_receive = batches.front().ok_or("no first ego state")?.receive_ns;
+            io.now = startup_clock_ns.unwrap_or(first_receive);
             engine = Some(Engine::new(
                 config.clone().ok_or("first segment needs carParams")?,
                 &mut io,
-                first_delay_ns.is_none(),
+                first_delay_ns.is_none() && startup_clock_ns.is_none(),
             )?);
         }
         let state = engine.as_mut().unwrap();
@@ -358,9 +399,22 @@ fn main() -> Result<()> {
             while can.front().is_some_and(|p| p.mono_time <= ego.last_can_ns) {
                 state.batches.add_can(can.pop_front());
             }
+            let startup_backlog = audit.batches == 0
+                && startup_clock_ns.is_some_and(|start| {
+                    ego.receive_ns < start && start - ego.receive_ns > MAX_AGE_NS
+                });
+            io.allow_startup_stale = startup_backlog;
             io.now = io.now.max(ego.receive_ns);
             state.add_state(ego);
             let metrics = state.process(&mut io)?;
+            io.allow_startup_stale = false;
+            if startup_backlog && metrics.processed_batches == 0 && metrics.pending_states == 0 {
+                batches.pop_front();
+                while !refs.is_empty() && !io.actual.is_empty() {
+                    audit.compare(&refs.pop_front().unwrap(), &io.actual.pop_front().unwrap())?;
+                }
+                continue;
+            }
             if audit.batches == 0 && io.expect_timeout != io.timeout_seen {
                 return Err("unexpected startup processing timeout result".into());
             }
@@ -430,6 +484,60 @@ mod tests {
                 .map(Into::into)
                 .peekable();
             assert!(first_delay(&mut args).is_err());
+        }
+    }
+
+    #[test]
+    fn startup_clock_option_parses_and_preserves_binary_path() {
+        for (options, expected) in [
+            (vec![], Options::default()),
+            (
+                vec!["--startup-clock-ns", "500000000"],
+                Options {
+                    first_delay_ns: None,
+                    startup_clock_ns: Some(500_000_000),
+                },
+            ),
+            (
+                vec![
+                    "--startup-clock-ns",
+                    "500000000",
+                    "--first-processing-timeout",
+                ],
+                Options {
+                    first_delay_ns: Some(MAX_AGE_NS + 1),
+                    startup_clock_ns: Some(500_000_000),
+                },
+            ),
+            (
+                vec![
+                    "--first-processing-delay-ns",
+                    "42",
+                    "--startup-clock-ns",
+                    "900000000",
+                ],
+                Options {
+                    first_delay_ns: Some(42),
+                    startup_clock_ns: Some(900_000_000),
+                },
+            ),
+        ] {
+            let mut args = options
+                .into_iter()
+                .chain(["rust/bin"])
+                .map(Into::into)
+                .peekable();
+            assert_eq!(parse_options(&mut args).unwrap(), expected);
+            assert_eq!(args.next().unwrap(), "rust/bin");
+        }
+        for invalid in [
+            vec!["--startup-clock-ns"],
+            vec!["--startup-clock-ns", "-1"],
+            vec!["--startup-clock-ns", "18446744073709551616"],
+            vec!["--startup-clock-ns", "1", "--startup-clock-ns", "2"],
+        ] {
+            let mut args = invalid.into_iter().map(Into::into).peekable();
+            assert!(parse_options(&mut args).is_err());
         }
     }
 

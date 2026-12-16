@@ -52,6 +52,9 @@ impl Matcher {
             if holding && !held {
                 continue;
             }
+            if !held && self.fresh_stationary_blocked(point) {
+                continue;
+            }
             if !(0.5 < point.d_rel && point.d_rel < 180.) {
                 continue;
             }
@@ -127,6 +130,88 @@ impl Matcher {
         } else {
             0
         };
+        if let Some(time_s) = self._match_time_s {
+            self._moving_selected = Some((time_s, selected.point.clone()));
+        }
         Some(selected)
+    }
+
+    pub(super) fn fresh_stationary_blocked(&self, point: &Point) -> bool {
+        point.v_lead.abs() <= FRESH_STATIONARY_GATE_MAX_ABS_VLEAD_MPS
+            && self._fresh_stationary_shield_d_rel.is_some_and(|shield| {
+                point.d_rel + STATIONARY_CLOSER_THAN_MOVING_MIN_DREL_GAIN_M < shield
+                    && shield <= point.d_rel + MOVING_LEAD_SHIELD_MAX_GAP_M
+            })
+            && !self.continues_last_selection(point)
+    }
+
+    pub(super) fn continues_last_selection(&self, point: &Point) -> bool {
+        let (Some((last_s, last)), Some(match_time_s)) =
+            (self._moving_selected.as_ref(), self._match_time_s)
+        else {
+            return false;
+        };
+        let dt = match_time_s - *last_s;
+        0.0 < dt
+            && dt <= VISION_LEAD_MAX_GAP_S
+            && (point.d_rel - (last.d_rel + last.v_rel * dt)).abs()
+                <= VISION_LEAD_MAX_POSITION_JUMP_M
+            && (point.y_rel - last.y_rel).abs() <= MOVING_LEAD_SHIELD_MAX_DPATH_M
+            && (point.v_lead - last.v_lead).abs() <= VISION_LEAD_MAX_SPEED_JUMP_MPS
+    }
+
+    pub(super) fn vision_jumped(
+        &self,
+        vision: Option<VisionLead>,
+        time_s: Option<f64>,
+        v_ego: Option<f64>,
+    ) -> bool {
+        let (Some(vision), Some(time_s), Some((last_s, last))) =
+            (vision, time_s, self._vision_previous)
+        else {
+            return false;
+        };
+        let dt = time_s - last_s;
+        if !(0.0 < dt && dt <= VISION_LEAD_MAX_GAP_S) {
+            return true;
+        }
+        let position_ok = v_ego.is_none_or(|v_ego| {
+            (vision.d_rel - (last.d_rel + (last.velocity - v_ego) * dt)).abs()
+                <= VISION_LEAD_MAX_POSITION_JUMP_M
+        });
+        !position_ok || (vision.velocity - last.velocity).abs() > VISION_LEAD_MAX_SPEED_JUMP_MPS
+    }
+
+    pub(super) fn fresh_stationary_shield(
+        &self,
+        points: &[Point],
+        path: &Path,
+        time_s: Option<f64>,
+    ) -> Option<f64> {
+        let time_s = time_s?;
+        let mut shield: Option<f64> = None;
+        for point in points {
+            let observed_since = self
+                ._observed_since_s
+                .get(&point.identity())
+                .copied()
+                .unwrap_or(time_s);
+            if point.source != "frontRadar"
+                || !point.measured
+                || point.radar_track_state < STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+                || !(0.5 < point.d_rel && point.d_rel < 180.0)
+                || point.v_lead <= STATIONARY_MAX_ABS_VLEAD_MPS
+                || time_s - observed_since < VISION_CORROBORATED_MIN_OBSERVED_S
+                || path.project(point.d_rel, point.y_rel).d_path.abs()
+                    > MOVING_LEAD_SHIELD_MAX_DPATH_M
+            {
+                continue;
+            }
+            shield = Some(match shield {
+                None => point.d_rel,
+                Some(current) => minimum(current, point.d_rel),
+            });
+        }
+        shield
     }
 }

@@ -14,6 +14,11 @@ impl Matcher {
         self.reset_rejected_moving();
         self._vision_fallback = None;
         self._vision_fallback_hold_frames = 0;
+        self._fresh_stationary_shield_d_rel = None;
+        self._match_time_s = None;
+        self._vision_previous = None;
+        self._vision_continuous_frames = 0;
+        self._moving_selected = None;
         self._observed_since_s.clear();
         self._observed_last_s.clear();
         self._stationary_front_evidence.clear();

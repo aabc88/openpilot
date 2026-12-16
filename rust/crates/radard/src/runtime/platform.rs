@@ -18,7 +18,7 @@ pub(super) fn configure() -> io::Result<()> {
     if Path::new("/TICI").is_file() {
         fifo(libc::sched_setscheduler)?;
         let mut cores = rustix::thread::CpuSet::new();
-        cores.set(5);
+        cores.set(4);
         rustix::thread::sched_setaffinity(None, &cores).map_err(io::Error::from)?;
     }
     Ok(())

@@ -979,10 +979,27 @@ impl Provider {
     pub fn debug_snapshot(&self) -> serde_json::Value {
         use serde_json::json;
         if self.debug.timeout {
-            return json!({"bus":self.config.bus,"timeout":true,"last_scan_timestamp_ns":self.last_scan_timestamp_ns,"objects":[],"slot_to_ids":{}});
+            return json!({
+                "bus": self.config.bus,
+                "timeout": true,
+                "last_scan_timestamp_ns": self.last_scan_timestamp_ns,
+                "skipped_incomplete_count": self.skipped_incomplete_count,
+                "last_incomplete_ns": self.last_incomplete_ns,
+                "objects": [],
+                "slot_to_ids": {},
+            });
         }
         if self.debug.phase_ns.is_none() {
-            return json!({});
+            if self.skipped_incomplete_count == 0 && self.last_incomplete_ns.is_none() {
+                return json!({});
+            }
+            return json!({
+                "bus": self.config.bus,
+                "can_error": self.can_error,
+                "wrong_config": self.wrong_config,
+                "skipped_incomplete_count": self.skipped_incomplete_count,
+                "last_incomplete_ns": self.last_incomplete_ns,
+            });
         }
         let mut result = serde_json::Map::new();
         result.extend(json!({
@@ -1001,5 +1018,66 @@ impl Provider {
          "objects":self.debug.objects.iter().map(|o|json!({"physicalTrackId":o.physical_track_id,"rawTrackIds":o.members.iter().map(|m|m.raw_track_id).collect::<Vec<_>>(),"slots":o.members.iter().map(|m|m.detection.slot).collect::<Vec<_>>(),"measurement_ns":o.members.iter().map(|m|m.detection.timestamp_ns).collect::<Vec<_>>(),"representative_rawTrackId":o.representative_raw_track_id,"representative_slot":o.members.iter().find(|m|m.raw_track_id==o.representative_raw_track_id).map(|m|m.detection.slot),"oem_selected":o.oem_selected})).collect::<Vec<_>>()
         }).as_object().expect("static debug map").clone());
         serde_json::Value::Object(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn debug_snapshot_reports_incomplete_telemetry_before_phase_and_on_timeout() {
+        let mut provider = Provider::new(Config {
+            bus: 1,
+            ..Config::default()
+        })
+        .expect("default Bosch provider config");
+
+        assert_eq!(provider.debug_snapshot(), json!({}));
+
+        provider.can_error = true;
+        provider.wrong_config = false;
+        provider.skipped_incomplete_count = 1;
+        provider.last_incomplete_ns = Some(42_000_000);
+        assert_eq!(
+            provider.debug_snapshot(),
+            json!({
+                "bus": 1,
+                "can_error": true,
+                "wrong_config": false,
+                "skipped_incomplete_count": 1,
+                "last_incomplete_ns": 42_000_000,
+            })
+        );
+
+        provider.skipped_incomplete_count = 0;
+        provider.last_incomplete_ns = Some(42_000_000);
+        assert_eq!(
+            provider.debug_snapshot(),
+            json!({
+                "bus": 1,
+                "can_error": true,
+                "wrong_config": false,
+                "skipped_incomplete_count": 0,
+                "last_incomplete_ns": 42_000_000,
+            })
+        );
+
+        provider.debug.timeout = true;
+        provider.last_scan_timestamp_ns = Some(100_000_000);
+        provider.skipped_incomplete_count = 2;
+        assert_eq!(
+            provider.debug_snapshot(),
+            json!({
+                "bus": 1,
+                "timeout": true,
+                "last_scan_timestamp_ns": 100_000_000,
+                "skipped_incomplete_count": 2,
+                "last_incomplete_ns": 42_000_000,
+                "objects": [],
+                "slot_to_ids": {},
+            })
+        );
     }
 }

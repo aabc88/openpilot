@@ -77,6 +77,7 @@ struct Summary {
     left: Comparison,
     right: Comparison,
     cut_in: Comparison,
+    closing_merge_diff: usize,
 }
 
 type Samples = BTreeMap<u64, Vec<u8>>;
@@ -239,6 +240,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 a.get_lead_cut_in_risk()?,
                 b.get_lead_cut_in_risk()?,
             );
+            counts.closing_merge_diff +=
+                usize::from(a.get_closing_merge() != b.get_closing_merge());
         }
         for samples in &mut history {
             if let Some((&last, _)) = samples.last_key_value() {

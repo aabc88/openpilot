@@ -482,26 +482,25 @@ pub fn evaluate(state: &mut Track, input: Evaluation<'_, '_>) -> Result<Estimate
     let mut front_entry_ahead = false;
     let mut stationary_alias = false;
     let mut front_pair_motion = None;
+    let mut front_projection: Option<Projection> = None;
     if let Some(front) = cross.filter(|_| point.corner()) {
-        let front_projection = frame.path.project(front.d_rel, front.y_rel);
-        let mut front_inward = reported_inward(front, front_projection, frame.yaw_rate);
+        let proj = frame.path.project(front.d_rel, front.y_rel);
+        front_projection = Some(proj);
+        let mut front_inward = reported_inward(front, proj, frame.yaw_rate);
         let front_motion = motion(&state.front_observations, LONG_MOTION_WINDOW_S, |value| {
             value.d_path
         });
-        front_pair_motion = Some((front_projection, front_motion));
+        front_pair_motion = Some((proj, front_motion));
         if state.front_observations.len() >= 3
             && front_motion.inward_progress >= 0.75 * front_noise(front.d_rel)
             && front_motion.consistency >= 0.75
         {
             front_inward = maximum(
                 front_inward,
-                -1_f64.copysign(front_projection.d_path) * front_motion.rate,
+                -1_f64.copysign(proj.d_path) * front_motion.rate,
             );
         }
-        let front_clearance = maximum(
-            0.,
-            front_projection.d_path.abs() - PATH_OVERLAP_HALF_WIDTH_M,
-        );
+        let front_clearance = maximum(0., proj.d_path.abs() - PATH_OVERLAP_HALF_WIDTH_M);
         if front_clearance == 0. {
             front_entry_ahead = front.d_rel > 0.5;
         } else if front_inward >= MIN_INWARD_RATE_MPS {
@@ -519,6 +518,24 @@ pub fn evaluate(state: &mut Track, input: Evaluation<'_, '_>) -> Result<Estimate
             && long.inward_rate - reported > 0.75;
     }
     common = common && !stationary_alias;
+    // A grazing front reflection can predict entry on its own while the
+    // corner sees a parallel body that we will already have passed. Keep
+    // a clear front overlap or independently observed inward motion.
+    if front_entry_ahead
+        && !vision_supported
+        && !current_overlap
+        && point.d_rel <= 8.0
+        && point.v_rel < -MIN_MOVING_VLEAD_MPS
+        && point.d_rel / -point.v_rel <= 1.5
+        && front_projection.is_some_and(|front_proj| {
+            front_proj.d_path.abs() > PATH_OVERLAP_HALF_WIDTH_M - front_noise(point.d_rel)
+        })
+        && projection.d_path.abs() > PATH_OVERLAP_HALF_WIDTH_M + OUTSIDE_HISTORY_MARGIN_M
+        && overlap_time.is_some_and(|t| point.d_rel + point.v_rel * t < -TARGET_HALF_WIDTH_M)
+        && clearance > maximum(0.0, reported) * (point.d_rel / -point.v_rel + 0.30)
+    {
+        front_entry_ahead = false;
+    }
     let entry_ahead = current_overlap || (ahead_at_overlap && paired_ahead) || front_entry_ahead;
     close_entry = close_entry && entry_ahead;
     let bracket_support = vision_brackets(point, cross, vision, frame.primary, frame.path)
@@ -908,6 +925,93 @@ mod tests {
                     motion == "merge",
                     "side={side} motion={motion}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grazing_front_return_vetoes_parallel_pass_while_preserving_genuine_cutin()
+    -> Result<(), Error> {
+        let path = Path::new(&[[0., 0.], [20., 0.], [50., 0.], [100., 0.]])?;
+        let model = Model {
+            position: Position {
+                x: vec![0., 20., 50., 100.],
+                y: vec![0., 0., 0., 0.],
+            },
+            velocity: vec![11.5],
+            lane_probabilities: vec![0.9, 0.9, 0.9, 0.9],
+            ..Model::default()
+        };
+
+        for side in [-1.0_f64, 1.0] {
+            for grazing in [true, false] {
+                let mut detector = Detector::new(3);
+                let front_start_y = if grazing { 2.23 } else { 1.60 };
+                let mut rejected = false;
+                let mut confirmed = false;
+
+                for frame in 0..18 {
+                    let t = f64::from(frame) * 0.05;
+                    let distance = 9.5 - 5.8 * t;
+                    let corner = Point {
+                        track_id: TrackId(1301),
+                        source: "corner235".into(),
+                        d_rel: distance,
+                        y_rel: side * (2.65 - 0.25 * t),
+                        v_rel: -5.8,
+                        yv_rel: -side * 0.15,
+                        v_lead: 5.7,
+                        measured: true,
+                        radar_track_state: 2,
+                        ..Point::default()
+                    };
+                    let front = Point {
+                        track_id: TrackId(37),
+                        source: "frontRadar".into(),
+                        d_rel: distance + 0.5,
+                        y_rel: side * (front_start_y - 0.38 * t),
+                        v_rel: -5.8,
+                        yv_rel: -side * 0.40,
+                        v_lead: 5.7,
+                        measured: true,
+                        ..Point::default()
+                    };
+                    let matches = Matches::from([(corner.identity(), front)]);
+                    let estimates = detector.update(Frame {
+                        ev4_corner_ns: None,
+                        time_s: t,
+                        v_ego: 11.5,
+                        points: &[corner],
+                        path: &path,
+                        model: &model,
+                        yaw_rate: 0.0,
+                        vision_required_front: false,
+                        primary: None,
+                        matches: Some(&matches),
+                    })?;
+                    let estimate = estimates
+                        .iter()
+                        .find(|e| e.point.track_id == TrackId(1301))
+                        .expect("corner track estimate");
+                    if grazing {
+                        assert!(
+                            !estimate.raw_cutin && !estimate.confirmed_cutin,
+                            "grazing front reflection promoted at frame {frame} side={side}"
+                        );
+                        if distance <= 7.0 {
+                            rejected |= estimate.passing_before_overlap;
+                        }
+                    } else if estimate.confirmed_cutin {
+                        assert!(!estimate.passing_before_overlap);
+                        confirmed = true;
+                    }
+                }
+                if grazing {
+                    assert!(rejected, "expected grazing pass rejection side={side}");
+                } else {
+                    assert!(confirmed, "expected genuine cut-in confirmation side={side}");
+                }
             }
         }
         Ok(())
