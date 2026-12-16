@@ -1,6 +1,6 @@
 use super::{
     fd_stopping::apply_stopping,
-    stopping::{CanfdStopping, ENTRY_SPEED},
+    stopping::{CanfdStopping, ENTRY_SPEED, SCC_STOP_JERK_UPPER},
     wire::{boolean, get, set, values, CanWriter, Values},
     Error,
 };
@@ -140,7 +140,7 @@ pub fn camera_acc(
         _ => {}
     }
     let jerk_u = if input.stopping || soft_hold {
-        2.
+        SCC_STOP_JERK_UPPER
     } else {
         input.jerk_u
     };
@@ -203,7 +203,13 @@ pub fn camera_acc(
     apply_stopping(
         &mut data,
         state,
-        (controller.as_deref_mut(), &stopping_input, jerk_u, false),
+        (
+            controller.as_deref_mut(),
+            &stopping_input,
+            jerk_u,
+            false,
+            input.carrot_cruise == 0,
+        ),
     )?;
     if let Some(controller) = controller {
         // OEM SCC_ObjSta=2 denotes an object controllable longitudinally. During
@@ -278,7 +284,11 @@ pub fn acc(
         ),
         ("ZEROS_7", 0.),
     ]);
-    apply_stopping(&mut data, state, (controller, input, input.jerk_u, true))?;
+    apply_stopping(
+        &mut data,
+        state,
+        (controller, input, input.jerk_u, true, false),
+    )?;
     let value = get(&data, "aReqValue")?;
     Ok((writer.frame("SCC_CONTROL", input.bus, &data, None)?, value))
 }

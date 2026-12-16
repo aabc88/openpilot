@@ -17,7 +17,7 @@ use super::{
 use openpilot_can::Frame;
 use openpilot_cereal::{
     car_capnp::{car_control, car_state},
-    log_capnp::model_data_v2,
+    log_capnp::{model_data_v2, radar_state},
 };
 use std::collections::BTreeMap;
 
@@ -27,11 +27,13 @@ pub fn messages(
         car_control::Reader<'_>,
         &State,
         Option<model_data_v2::Reader<'_>>,
+        Option<radar_state::Reader<'_>>,
+        u64,
     ),
-    context: (&Command, &Model, &BTreeMap<&str, Values>),
+    context: (&Command, &Model, &BTreeMap<&str, Values>, bool),
 ) -> Result<Vec<Frame>, Error> {
-    let (cc, state, raw_model) = input;
-    let (command, model, captures) = context;
+    let (cc, state, raw_model, raw_radar, now_ns) = input;
+    let (command, model, captures, spas_owns_steering) = context;
     let config = &state.config;
     let camera = config.flags & f::CAMERA_SCC != 0;
     let hda2 = config.flags & f::HDA2 != 0;
@@ -63,7 +65,7 @@ pub fn messages(
         frame: c.frame,
         enabled: cc.get_enabled(),
         lat_active: command.request,
-        cc_lat_active: cc.get_lat_active(),
+        cc_lat_active: cc.get_lat_active() && !spas_owns_steering,
         longitudinal: config.longitudinal,
         torque: command.torque,
         angle: command.angle,
@@ -219,6 +221,14 @@ pub fn messages(
         } else {
             0
         };
+        let lane_change_double = raw_model
+            .and_then(|m| m.get_meta().ok())
+            .is_some_and(|meta| meta.get_lane_change_double());
+        let hazard_mode = if c.frame.is_multiple_of(5) && captures.contains_key("adrv_0x1ea") {
+            super::parameters::setting_int(&state.settings, "CanfdHazardTest")?
+        } else {
+            0
+        };
         let cluster = ClusterInput {
             bus: config.bus,
             flags: config.flags,
@@ -248,6 +258,9 @@ pub fn messages(
             front_radar_side: c.front_radar_side,
             side_leads: model.sides,
             extras: &extras,
+            tunnel: cs.get_navi_tunnel(),
+            lane_change_double,
+            hazard_mode,
         };
         let source = ClusterMessages {
             lfahda: captures.get("lfahda_cluster"),
@@ -271,6 +284,34 @@ pub fn messages(
             canfd_maintenance::fca_warning(&mut c.writer, (config.bus, config.flags, c.frame))?
         });
         if c.frame.is_multiple_of(2) {
+            if let Some(stopping) = &mut c.stopping {
+                stopping.ev4_motion = state.ev4_stop_motion;
+            }
+            if camera {
+                if let Some(restart) = &mut c.ev4_lead_restart {
+                    if c.jerk.carrot_cruise != 0 || state.stock_adopt.pending {
+                        restart.reset();
+                    } else {
+                        c.jerk.jerk_u = restart.upper_limit(
+                            super::ev4_lead_restart::RestartInput {
+                                cs,
+                                cc,
+                                radar: raw_radar,
+                                plan: state.ev4_departure_plan,
+                                motion: state.ev4_stop_motion,
+                                soft_hold: state.soft_hold,
+                                paddle: state.paddle,
+                                paddle_hold: state.paddle_hold,
+                                has_scc_control: captures.contains_key("scc_control"),
+                                scc_hold: state.scc_hold,
+                                now_ns,
+                                previous: c.value_last,
+                                upper: c.jerk.jerk_u,
+                            },
+                        )?;
+                    }
+                }
+            }
             let wheel = cs.get_wheel_speeds()?;
             let cruise = cs.get_cruise_state()?;
             let scc = SccState {

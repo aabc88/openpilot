@@ -10,9 +10,9 @@ use openpilot_control_policy::math::clip;
 pub fn apply_stopping(
     data: &mut Values,
     state: &SccState<'_>,
-    context: (Option<&mut CanfdStopping>, &AccInput, f64, bool),
+    context: (Option<&mut CanfdStopping>, &AccInput, f64, bool, bool),
 ) -> Result<(), Error> {
-    let (controller, input, jerk_u, numpy_value) = context;
+    let (controller, input, jerk_u, numpy_value, allow_ev4_release) = context;
     let Some(controller) = controller else {
         return Ok(());
     };
@@ -48,7 +48,13 @@ pub fn apply_stopping(
         || state.parking_brake;
     let mode = get(data, "ACCMode")?;
     let previous_phase = controller.phase;
-    let command = controller.update_motion(
+    let smooth_lead_stop = controller.smooth_lead && !soft_hold;
+    let ev4_motion = if soft_hold {
+        None
+    } else {
+        controller.ev4_motion
+    };
+    let command = controller.update_full(
         StopInput {
             active: mode == 1. && !blocked,
             requested: get(data, "StopReq")? != 0.,
@@ -59,8 +65,10 @@ pub fn apply_stopping(
             jerk_u: clip(jerk_u, 0., 5.),
             jerk_l: clip(input.jerk_l, 1., 5.),
         },
-        state.a_ego,
-        soft_hold,
+        Some(state.a_ego),
+        smooth_lead_stop,
+        ev4_motion,
+        allow_ev4_release,
     );
     if blocked || mode != 1. {
         set(
@@ -93,6 +101,9 @@ pub fn apply_stopping(
                 ("AccelLimitBandLower", command.lower),
             ],
         );
+        if let Some(jerk_upper) = command.jerk_upper {
+            data.insert("JerkUpperLimit".into(), jerk_upper);
+        }
     } else {
         data.insert("AccelLimitBandLower".into(), STOP_LOWER_BAND);
     }
@@ -138,4 +149,111 @@ fn source_float(value: f64) -> String {
     let mut text = String::new();
     openpilot_runtime_core::python_float::write_float(value, &mut text).expect("String formatting");
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brands::hyundai::{
+        canfd_signals::Ev4StopMotion,
+        stopping::SCC_STOP_JERK_UPPER,
+        wire::values,
+    };
+
+    #[test]
+    fn ev4_extra_brake_release_sets_scc_stop_jerk_upper() {
+        let mut controller = CanfdStopping {
+            final_taper: true,
+            ev4_motion: Some(Ev4StopMotion {
+                wheel_stamp: 1_000_000_000,
+                reversing: false,
+                stationary: true,
+                forward: false,
+            }),
+            ..Default::default()
+        };
+        let state = SccState {
+            original: None,
+            wheels: [0.03; 4],
+            v_ego: 0.03,
+            v_ego_raw: 0.03,
+            a_ego: 0.0,
+            brake: false,
+            gas: false,
+            brake_hold: false,
+            parking_brake: false,
+            can_valid: true,
+            can_timeout: false,
+            drive: true,
+            available: true,
+            standstill: true,
+            paddle: 0,
+            soft_hold: false,
+            scc_hold: false,
+        };
+        let mut data = values(&[
+            ("ACCMode", 1.),
+            ("StopReq", 1.),
+            ("aReqRaw", -0.5),
+            ("aReqValue", -0.15),
+            ("JerkUpperLimit", 2.),
+            ("JerkLowerLimit", 1.),
+        ]);
+        let stop_input = AccInput {
+            bus: 0,
+            enabled: true,
+            accel_last: -0.15,
+            value_last: -0.15,
+            accel: -0.5,
+            stopping: true,
+            gas_override: false,
+            set_speed: 30.,
+            gap: 2.,
+            jerk_u: 1.,
+            jerk_l: 1.,
+            carrot_cruise: 0,
+            carrot_accel: 0.,
+            lead: [0.; 4],
+            signal_stop_object: false,
+            has_lead: false,
+        };
+        apply_stopping(
+            &mut data,
+            &state,
+            (Some(&mut controller), &stop_input, 2., false, true),
+        )
+        .unwrap();
+        assert_eq!(data["StopReq"], 1.);
+        assert!((data["aReqValue"] - (-0.15)).abs() < 1e-9);
+
+        controller.ev4_motion = Some(Ev4StopMotion {
+            wheel_stamp: 1_020_000_000,
+            reversing: false,
+            stationary: true,
+            forward: false,
+        });
+        let mut depart = values(&[
+            ("ACCMode", 1.),
+            ("StopReq", 0.),
+            ("aReqRaw", 0.3),
+            ("aReqValue", -0.13),
+            ("JerkUpperLimit", 1.),
+            ("JerkLowerLimit", 1.),
+        ]);
+        let depart_input = AccInput {
+            stopping: false,
+            accel: 0.3,
+            value_last: -0.15,
+            ..stop_input
+        };
+        apply_stopping(
+            &mut depart,
+            &state,
+            (Some(&mut controller), &depart_input, 1., false, true),
+        )
+        .unwrap();
+        assert_eq!(depart["StopReq"], 0.);
+        assert!((depart["aReqValue"] - (-0.11)).abs() < 1e-6);
+        assert_eq!(depart["JerkUpperLimit"], SCC_STOP_JERK_UPPER);
+    }
 }

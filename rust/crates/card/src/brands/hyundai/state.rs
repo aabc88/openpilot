@@ -83,6 +83,8 @@ pub struct State {
     pub avh_latched: bool,
     pub avh_grace: u32,
     pub scc_hold: bool,
+    pub ev4_stop_motion: Option<super::canfd_signals::Ev4StopMotion>,
+    pub ev4_departure_plan: Option<super::ev4_lead_restart::DeparturePlan>,
     pub(super) casper_scc: super::casper_scc::Recovery,
     /// Comma Pedal sensor state and OEM cruise blocking (Ray EV adapter).
     pub pedal: super::pedal::State,
@@ -196,6 +198,8 @@ impl State {
             avh_latched: false,
             avh_grace: 0,
             scc_hold: false,
+            ev4_stop_motion: None,
+            ev4_departure_plan: None,
             casper_scc: Default::default(),
             pedal: super::pedal::State::default(),
             pedal_cruise_blocked: true,
@@ -232,6 +236,14 @@ impl State {
         let mut ret = message.init_root::<car_state::Builder>();
         if self.config.flags & f::CANFD != 0 {
             super::state_canfd::update(self, ret.reborrow(), now)?;
+            if self.config.candidate == "KIA_EV4" {
+                let latest = self.inputs.pt.last_update.max(self.inputs.cam.last_update);
+                self.ev4_stop_motion = if ret.reborrow_as_reader().get_v_ego_raw() < 1.0 {
+                    super::canfd_signals::ev4_stop_motion(&self.inputs, latest)
+                } else {
+                    None
+                };
+            }
         } else {
             super::state_legacy::update(self, ret.reborrow(), now)?;
         }

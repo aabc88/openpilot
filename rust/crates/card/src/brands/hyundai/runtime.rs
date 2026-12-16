@@ -30,6 +30,8 @@ pub struct Hyundai {
     /// `ClassicCgwBlinker` (classic CAN only, opt-in test switch).
     pub cgw: super::cgw_kick::CgwKick,
     cgw_logged: (&'static str, u8),
+    /// Recent matching EV4 SPAS2 city pre-signal `(send_ns, request)` (`card._city_signal_sent`).
+    city_signal_sent: (u64, u64),
 }
 
 impl Hyundai {
@@ -77,6 +79,7 @@ impl Hyundai {
             kick_logged: "idle",
             cgw,
             cgw_logged: ("idle", 0),
+            city_signal_sent: (0, 0),
         })
     }
 
@@ -85,7 +88,22 @@ impl Hyundai {
         packets: &[Packet],
         now_ns: u64,
     ) -> Result<Builder<HeapAllocator>, Error> {
+        if self.state.config.candidate == "KIA_EV4" {
+            self.state.ev4_departure_plan = None;
+        }
         let mut message = self.state.update(packets, now_ns)?;
+        if self.state.config.candidate == "KIA_EV4" {
+            let mut cs = message.get_root::<car_state::Builder<'_>>()?;
+            if let Some(request) = city_signal_sent_request(
+                self.city_signal_sent,
+                now_ns,
+                cs.reborrow_as_reader().get_can_valid(),
+                self.controller.city_request(),
+            ) {
+                cs.set_city_signal_sent_request(request);
+                self.state.commit(cs.into_reader())?;
+            }
+        }
         let now = now_ns as f64 * 1e-9;
         self.spas.observe(packets, now);
         if self.kick.configured {
@@ -235,6 +253,23 @@ impl Hyundai {
             }
         }
         let engaged = input.control.get_enabled();
+        let lat_active = input.control.get_lat_active();
+        let send_ns = input.monotonic_ns;
+        if self.state.config.candidate == "KIA_EV4" {
+            if let Some(subscribers) = input.subscribers {
+                let cs = self
+                    .state
+                    .out
+                    .get_root_as_reader::<car_state::Reader<'_>>()?;
+                let sub_now = input.monotonic_ns as f64 * 1e-9;
+                self.state.ev4_departure_plan =
+                    if cs.get_standstill() && input.control.get_long_active() {
+                        super::ev4_lead_restart::restart_plan(subscribers, sub_now)
+                    } else {
+                        None
+                    };
+            }
+        }
         let isolation_mask = input
             .model
             .and_then(|model| model.get_meta().ok())
@@ -265,6 +300,22 @@ impl Hyundai {
             self.cgw.feedback(now, &frames);
             output.can.extend(frames);
             self.log_cgw();
+        }
+        let request = self.controller.city_request();
+        if request != 0 && lat_active {
+            let cs = self
+                .state
+                .out
+                .get_root_as_reader::<car_state::Reader<'_>>()?;
+            if cs.get_can_valid()
+                && matching_city_spas2_sent(
+                    &output.can,
+                    self.state.config.bus.ecan,
+                    self.controller.blinker_side(),
+                )
+            {
+                self.city_signal_sent = (send_ns, request);
+            }
         }
         Ok(output)
     }
@@ -348,4 +399,76 @@ impl Hyundai {
 fn cs_blinkers(state: &State) -> Result<(bool, bool), Error> {
     let cs = state.out.get_root_as_reader::<car_state::Reader<'_>>()?;
     Ok((cs.get_left_blinker(), cs.get_right_blinker()))
+}
+
+const CITY_SIGNAL_SENT_MAX_AGE_NS: u64 = 150_000_000;
+
+fn matching_city_spas2_sent(frames: &[openpilot_can::Frame], ecan: u8, blinker_side: u8) -> bool {
+    frames.iter().any(|frame| {
+        frame.address == 0x16A
+            && frame.bus == ecan
+            && frame.data.len() == 32
+            && (frame.data[16] >> 5) == blinker_side
+    })
+}
+
+fn city_signal_sent_request(
+    sent: (u64, u64),
+    now_ns: u64,
+    can_valid: bool,
+    current_request: u64,
+) -> Option<u64> {
+    let (stamp, request) = sent;
+    (request != 0
+        && can_valid
+        && now_ns >= stamp
+        && now_ns - stamp < CITY_SIGNAL_SENT_MAX_AGE_NS
+        && request == current_request)
+        .then_some(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_can::Frame;
+
+    #[test]
+    fn city_signal_sent_matches_final_spas2_packet_and_freshness_window() {
+        let mut data = vec![0u8; 32];
+        data[16] = 4 << 5; // right blinker (side = 4)
+        let frame = Frame {
+            address: 0x16A,
+            bus: 0,
+            data,
+        };
+        assert!(matching_city_spas2_sent(&[frame.clone()], 0, 4));
+        assert!(!matching_city_spas2_sent(&[frame.clone()], 0, 3));
+        assert!(!matching_city_spas2_sent(&[frame.clone()], 1, 4));
+        let mut short = frame;
+        short.data.pop();
+        assert!(!matching_city_spas2_sent(&[short], 0, 4));
+
+        let sent = (1_000_000_000_u64, 42_u64);
+        assert_eq!(
+            city_signal_sent_request(sent, 1_149_999_999, true, 42),
+            Some(42)
+        );
+        assert_eq!(
+            city_signal_sent_request(sent, 1_150_000_000, true, 42),
+            None
+        );
+        assert_eq!(city_signal_sent_request(sent, 999_999_999, true, 42), None);
+        assert_eq!(
+            city_signal_sent_request(sent, 1_010_000_000, false, 42),
+            None
+        );
+        assert_eq!(
+            city_signal_sent_request(sent, 1_010_000_000, true, 99),
+            None
+        );
+        assert_eq!(
+            city_signal_sent_request((1_000_000_000, 0), 1_010_000_000, true, 0),
+            None
+        );
+    }
 }

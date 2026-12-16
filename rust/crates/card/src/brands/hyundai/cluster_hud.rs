@@ -349,6 +349,39 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
     Ok(())
 }
 
+pub const TUNNEL_REFUSAL_FRAMES: u32 = 200;
+pub const TUNNEL_REFUSAL_FIELD: &str = "ALERTS_4";
+pub const TUNNEL_REFUSAL_VALUE: f64 = 215.;
+
+/// Lane-change refusal text in a no-lane-change tunnel (`ALERTS_4 = 215`),
+/// held for 2 s on checked CCNC clusters (`NON_DBC_CLUSTER_VALUE_CARS`).
+#[derive(Debug, Default)]
+pub struct TunnelRefusal {
+    until: u32,
+}
+
+impl TunnelRefusal {
+    pub fn apply(
+        &mut self,
+        data: &mut Values,
+        hud: &HudInput,
+        tunnel: bool,
+    ) -> Result<(), Error> {
+        if matches!(hud.desire, 3 | 4) {
+            self.until = 0;
+        } else if tunnel && hud.active && hud.blinker[0] != hud.blinker[1] {
+            self.until = hud.frame.saturating_add(TUNNEL_REFUSAL_FRAMES);
+        }
+        if hud.ccnc.non_dbc_car
+            && hud.frame < self.until
+            && super::wire::get(data, TUNNEL_REFUSAL_FIELD)? == 0.
+        {
+            data.insert(TUNNEL_REFUSAL_FIELD.into(), TUNNEL_REFUSAL_VALUE);
+        }
+        Ok(())
+    }
+}
+
 pub fn background(
     enabled: bool,
     active: bool,
@@ -536,5 +569,65 @@ mod recognition_tests {
         assert_eq!(show(1101, reset, EMPTY, false, false), [14., 4.]);
         assert_eq!(show(1102, WHITE, EMPTY, false, false), [8., 4.]);
         assert_eq!(show(1103, reset, EMPTY, false, false), [8., 4.]);
+    }
+
+    #[test]
+    fn tunnel_refusal_sets_alerts4_for_two_seconds_on_non_dbc_cars_only() {
+        let mut refusal = TunnelRefusal::default();
+        let mut input = HudInput {
+            frame: 10,
+            active: true,
+            blinker: [true, false],
+            ..Default::default()
+        };
+        input.ccnc.non_dbc_car = true;
+        let mut data = Values::from([("ALERTS_4".into(), 0.)]);
+        refusal.apply(&mut data, &input, true).unwrap();
+        assert_eq!(data["ALERTS_4"], TUNNEL_REFUSAL_VALUE);
+
+        // Holds for 200 frames even after blinker releases.
+        input.blinker = [false, false];
+        input.frame = 209;
+        let mut held = Values::from([("ALERTS_4".into(), 0.)]);
+        refusal.apply(&mut held, &input, false).unwrap();
+        assert_eq!(held["ALERTS_4"], TUNNEL_REFUSAL_VALUE);
+
+        // Expires at frame 210.
+        input.frame = 210;
+        let mut expired = Values::from([("ALERTS_4".into(), 0.)]);
+        refusal.apply(&mut expired, &input, false).unwrap();
+        assert_eq!(expired["ALERTS_4"], 0.);
+
+        // Active lane-change desire (3/4) clears refusal immediately.
+        input.frame = 300;
+        input.blinker = [false, true];
+        let mut set_again = Values::from([("ALERTS_4".into(), 0.)]);
+        refusal.apply(&mut set_again, &input, true).unwrap();
+        assert_eq!(set_again["ALERTS_4"], TUNNEL_REFUSAL_VALUE);
+        input.frame = 305;
+        input.desire = 4;
+        let mut cleared = Values::from([("ALERTS_4".into(), 0.)]);
+        refusal.apply(&mut cleared, &input, true).unwrap();
+        assert_eq!(cleared["ALERTS_4"], 0.);
+
+        // Existing ALERTS_4 text is never overwritten, and non-checked clusters stay 0.
+        input.desire = 0;
+        input.frame = 400;
+        let mut busy = Values::from([("ALERTS_4".into(), 83.)]);
+        refusal.apply(&mut busy, &input, true).unwrap();
+        assert_eq!(busy["ALERTS_4"], 83.);
+
+        input.ccnc.non_dbc_car = false;
+        let mut other = Values::from([("ALERTS_4".into(), 0.)]);
+        refusal.apply(&mut other, &input, true).unwrap();
+        assert_eq!(other["ALERTS_4"], 0.);
+
+        // Hazards (both blinkers) do not trigger tunnel refusal.
+        let mut hazard_refusal = TunnelRefusal::default();
+        input.ccnc.non_dbc_car = true;
+        input.blinker = [true, true];
+        let mut haz = Values::from([("ALERTS_4".into(), 0.)]);
+        hazard_refusal.apply(&mut haz, &input, true).unwrap();
+        assert_eq!(haz["ALERTS_4"], 0.);
     }
 }

@@ -45,6 +45,15 @@ const HAZARD_FAST_ON: i64 = 20;
 const SPAS_STEER_ASK_FRAMES: i64 = 10;
 const SPAS_STEER_RATE: f64 = 1.0;
 const STEER_ANGLE_TEST_MAX: f64 = 450.0;
+const SPAS_ASSIST_MAX_CONFIG_KPH: f64 = 25.0;
+const SPAS_ASSIST_SPEED_HYST_KPH: f64 = 1.5;
+const SPAS_ASSIST_ACTUAL_ENTER_DEG: f64 = 150.0;
+const SPAS_ASSIST_ENTER_DEG: f64 = 165.0;
+const SPAS_ASSIST_EXIT_DEG: f64 = 150.0;
+const SPAS_ASSIST_RATE: f64 = 1.0;
+const SPAS_ASSIST_OVERRIDE_FRAMES: i64 = 15;
+const SPAS_ASSIST_ECHO_WAIT_FRAMES: i64 = SPAS_STEER_ASK_FRAMES + 5;
+const SPAS_ASSIST_REJECT_COOLDOWN_FRAMES: i64 = 100;
 
 const BLINKER_PULSE_FRAMES: i64 = 100;
 const MODEL_HOLD_GAP_FRAMES: i64 = 20;
@@ -472,6 +481,12 @@ pub struct AprkBlinkers {
     hazard_shot_sent: bool,
     hazard_shot_frame: i64,
     spas_steer_test: i32,
+    spas_steer_assist: i32,
+    spas_assist_active: bool,
+    spas_assist_sending: bool,
+    spas_assist_target: f64,
+    spas_assist_override_frames: i64,
+    spas_assist_cooldown_until: i64,
     spas_angle: f64,
     aprk_state: AprkState,
     aprk_frame: i64,
@@ -512,6 +527,12 @@ impl Default for AprkBlinkers {
             hazard_shot_sent: false,
             hazard_shot_frame: 0,
             spas_steer_test: 0,
+            spas_steer_assist: 0,
+            spas_assist_active: false,
+            spas_assist_sending: false,
+            spas_assist_target: 0.0,
+            spas_assist_override_frames: 0,
+            spas_assist_cooldown_until: 0,
             spas_angle: 0.0,
             aprk_state: AprkState::Idle,
             aprk_frame: 0,
@@ -630,6 +651,22 @@ pub struct UpdateContext<'a> {
 }
 
 impl AprkBlinkers {
+    pub fn city_request(&self) -> u64 {
+        self.city_request
+    }
+
+    pub fn blinker_side(&self) -> u8 {
+        self.blinker_side
+    }
+
+    pub fn spas_assist_active(&self) -> bool {
+        self.spas_assist_active
+    }
+
+    pub fn spas_assist_sending(&self) -> bool {
+        self.spas_assist_sending
+    }
+
     pub fn refresh(
         &mut self,
         frame: u32,
@@ -639,6 +676,7 @@ impl AprkBlinkers {
         let phase = frame % 50;
         if phase == 0 {
             self.spas_steer_test = setting_int(params, "SpasSteerTest")?;
+            self.spas_steer_assist = setting_int(params, "SpasSteerAssist")?;
             self.hazard_test = setting_int(params, "CanfdHazardTest")?;
             if self.hazard_test != 3 {
                 self.hazard_shot_sent = false;
@@ -670,10 +708,88 @@ impl AprkBlinkers {
                 || self.blinker_test != 0
                 || self.aprk_state != AprkState::Idle
                 || self.spas_steer_test != 0
+                || self.spas_assist_active
+                || self.spas_assist_sending
                 || self.remote_blinker != 0
                 || self.remote_pulse
                 || self.hazard_test != 0
                 || self.aprk_no_reply_at != 0)
+    }
+
+    /// Evaluate experimental low-speed D-gear RSPA handoff (`SpasSteerAssist`).
+    /// Returns `true` when SPAS owns steering and LKAS 0xCB must yield.
+    pub fn update_spas_assist(
+        &mut self,
+        frame: u32,
+        flags: u32,
+        cc: car_control::Reader<'_>,
+        cs: car_state::Reader<'_>,
+        mdps_spas_mode: Option<u8>,
+    ) -> Result<bool, Error> {
+        let frame = i64::from(frame);
+        let angle_control = flags & f::ANGLE_CONTROL != 0;
+        let v_kph = f64::from(cs.get_v_ego_raw()) * 3.6;
+        let enter_kph = f64::from(self.spas_steer_assist)
+            .max(0.0)
+            .min(SPAS_ASSIST_MAX_CONFIG_KPH);
+        let exit_kph = enter_kph + SPAS_ASSIST_SPEED_HYST_KPH;
+        if self.spas_assist_active && cs.get_steering_pressed() {
+            self.spas_assist_override_frames += 1;
+        } else {
+            self.spas_assist_override_frames = 0;
+        }
+        let spas_driver_override = if self.spas_assist_active {
+            self.spas_assist_override_frames >= SPAS_ASSIST_OVERRIDE_FRAMES
+        } else {
+            cs.get_steering_pressed()
+        };
+        let spas_eligible = angle_control
+            && enter_kph > 0.0
+            && cc.get_lat_active()
+            && cs.get_gear_shifter()? == GearShifter::Drive
+            && !spas_driver_override
+            && !cs.get_gas_pressed()
+            && flags & f::CANFD_SPAS_BLINKERS == 0
+            && self.spas_steer_test == 0
+            && frame >= self.spas_assist_cooldown_until;
+        self.spas_assist_target = f64::from(cc.get_actuators()?.get_steering_angle_deg());
+        if spas_eligible {
+            if self.spas_assist_active {
+                let spas_age = if self.aprk_state == AprkState::Active {
+                    frame - self.aprk_frame
+                } else {
+                    0
+                };
+                let mdps_rejected = self.aprk_state == AprkState::Active
+                    && mdps_spas_mode.is_some_and(|m| !matches!(m, 4 | 5))
+                    && spas_age > SPAS_ASSIST_ECHO_WAIT_FRAMES;
+                if mdps_rejected {
+                    self.spas_assist_active = false;
+                    self.spas_assist_cooldown_until = frame + SPAS_ASSIST_REJECT_COOLDOWN_FRAMES;
+                } else {
+                    self.spas_assist_active =
+                        v_kph <= exit_kph && self.spas_assist_target.abs() >= SPAS_ASSIST_EXIT_DEG;
+                }
+            } else {
+                let actual_deg = f64::from(cs.get_steering_angle_deg());
+                let near_lkas_limit = actual_deg.abs() >= SPAS_ASSIST_ACTUAL_ENTER_DEG
+                    && actual_deg * self.spas_assist_target > 0.0;
+                self.spas_assist_active = v_kph <= enter_kph
+                    && near_lkas_limit
+                    && self.spas_assist_target.abs() >= SPAS_ASSIST_ENTER_DEG;
+            }
+        } else {
+            self.spas_assist_active = false;
+        }
+        let spas_age = if self.aprk_state == AprkState::Active {
+            frame - self.aprk_frame
+        } else {
+            0
+        };
+        let mdps_confirmed = mdps_spas_mode.is_none_or(|m| matches!(m, 4 | 5));
+        Ok(self.spas_assist_active
+            && self.aprk_state == AprkState::Active
+            && (spas_age <= SPAS_ASSIST_ECHO_WAIT_FRAMES || mdps_confirmed))
     }
 
     pub fn update(
@@ -719,6 +835,7 @@ impl AprkBlinkers {
                 && self.blinker_test == 0
                 && self.hazard_test == 0
                 && self.spas_steer_test == 0
+                && !self.spas_assist_active
                 && md.is_some_and(|m| {
                     m.lc_state == Some(LaneChangeState::PreLaneChange)
                         && m.auto_turn_bit == m.lc_dir_bit
@@ -776,7 +893,8 @@ impl AprkBlinkers {
             && cs.get_gear_shifter()? == GearShifter::Park
             && cs.get_standstill()
             && !cs.get_steering_pressed();
-        let spas = spas_park;
+        let spas_assist = self.spas_assist_active && !spas_park;
+        let spas = spas_park || spas_assist;
         let opposite = if self.blinker_side == 3 {
             cs.get_right_blinker()
         } else {
@@ -843,10 +961,10 @@ impl AprkBlinkers {
 
         let mut ret = Vec::new();
         if spas && ctx.candidate == "KIA_EV4" && f64::from(cs.get_steering_angle_deg()).abs() > ctx.angle_max {
-            return Ok(self.give_back(want));
+            return self.give_back(writer, ctx.bus, want);
         }
         if !want {
-            return Ok(self.give_back(want));
+            return self.give_back(writer, ctx.bus, want);
         }
         if self.aprk_state != AprkState::Idle && spas2_only != self.aprk_spas2_only {
             for &bus in &self.aprk_buses {
@@ -908,14 +1026,16 @@ impl AprkBlinkers {
                     self.aprk_state = AprkState::WaitQuiet;
                     self.aprk_frame = frame;
                 } else if frame - self.aprk_frame >= APRK_REPLY_FRAMES {
-                    if spas_park || self.blinker_kick_mode == 0 {
-                        return Ok(self.give_back(want));
+                    if spas_park || (!spas_assist && self.blinker_kick_mode == 0) {
+                        return self.give_back(writer, ctx.bus, want);
                     }
                     self.aprk_state = AprkState::Active;
                     self.aprk_frame = frame;
                     self.aprk_nanos = now;
                     self.aprk_acked = false;
-                    if pulse && !matches!(self.blinker_test, 1 | 2) {
+                    if spas_assist {
+                        self.spas_angle = f64::from(cs.get_steering_angle_deg());
+                    } else if pulse && !matches!(self.blinker_test, 1 | 2) {
                         self.restart_pulse(frame);
                     }
                     if (0..APRK_QUIET_NANOS).contains(&stock_age) {
@@ -935,12 +1055,12 @@ impl AprkBlinkers {
                         self.restart_pulse(frame);
                     }
                 } else if frame - self.aprk_frame >= APRK_REPLY_FRAMES {
-                    return Ok(self.give_back(want));
+                    return self.give_back(writer, ctx.bus, want);
                 }
             }
             AprkState::Active => {
                 if self.aprk_acked && stock > self.aprk_nanos {
-                    return Ok(self.give_back(want));
+                    return self.give_back(writer, ctx.bus, want);
                 }
                 if frame.rem_euclid(100) == 0 {
                     for &bus in &self.aprk_buses {
@@ -957,12 +1077,28 @@ impl AprkBlinkers {
                     } else {
                         5
                     };
-                    let target =
-                        f64::from(self.spas_steer_test).clamp(-STEER_ANGLE_TEST_MAX, STEER_ANGLE_TEST_MAX);
-                    self.spas_angle = target.clamp(
-                        self.spas_angle - SPAS_STEER_RATE,
-                        self.spas_angle + SPAS_STEER_RATE,
-                    );
+                    if spas_assist {
+                        let target = self
+                            .spas_assist_target
+                            .clamp(-STEER_ANGLE_TEST_MAX, STEER_ANGLE_TEST_MAX);
+                        if mode == 4 {
+                            // Hold actual wheel angle during mode 4 handshake so mode 5 starts with 0 deg step error.
+                            self.spas_angle = f64::from(cs.get_steering_angle_deg());
+                        } else {
+                            self.spas_angle = target.clamp(
+                                self.spas_angle - SPAS_ASSIST_RATE,
+                                self.spas_angle + SPAS_ASSIST_RATE,
+                            );
+                        }
+                        self.spas_assist_sending = true;
+                    } else {
+                        let target = f64::from(self.spas_steer_test)
+                            .clamp(-STEER_ANGLE_TEST_MAX, STEER_ANGLE_TEST_MAX);
+                        self.spas_angle = target.clamp(
+                            self.spas_angle - SPAS_STEER_RATE,
+                            self.spas_angle + SPAS_STEER_RATE,
+                        );
+                    }
                     if ctx.candidate == "KIA_EV4" {
                         self.spas_angle = self.spas_angle.clamp(-ctx.angle_max, ctx.angle_max);
                     }
@@ -1015,23 +1151,31 @@ impl AprkBlinkers {
         Ok(ret)
     }
 
-    fn give_back(&mut self, want: bool) -> Vec<Frame> {
-        let restore = self
-            .aprk_buses
-            .iter()
-            .map(|&bus| Frame {
+    fn give_back(
+        &mut self,
+        writer: &mut CanWriter,
+        bus: CanBus,
+        want: bool,
+    ) -> Result<Vec<Frame>, Error> {
+        let mut ret = Vec::new();
+        if self.spas_assist_sending {
+            ret.extend(create_spas_steer(writer, bus, 3, 0.0)?);
+            self.spas_assist_sending = false;
+        }
+        for &aprk_bus in &self.aprk_buses {
+            ret.push(Frame {
                 address: APRK_ADDR,
-                bus,
+                bus: aprk_bus,
                 data: APRK_DEFAULT_SESSION.to_vec(),
-            })
-            .collect();
+            });
+        }
         self.aprk_state = if want {
             AprkState::Failed
         } else {
             AprkState::Idle
         };
         self.aprk_buses.clear();
-        restore
+        Ok(ret)
     }
 
     fn restart_pulse(&mut self, frame: i64) {
@@ -1386,5 +1530,183 @@ mod tests {
         assert_eq!(end.len(), 2);
         assert_eq!((end[0].bus, end[0].address, end[0].data.as_slice()), (0, 0x7b1, &APRK_DEFAULT_SESSION[..]));
         assert_eq!((end[1].bus, end[1].address, end[1].data.as_slice()), (1, 0x7b1, &APRK_DEFAULT_SESSION[..]));
+    }
+
+    #[test]
+    fn spas_steer_assist_handoff_yields_lkas_and_sends_mode3_on_exit() {
+        let mut writer = test_writer();
+        let bus = test_bus();
+        let mut aprk = AprkBlinkers::default();
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put("SpasSteerAssist", b"15").unwrap();
+        aprk.refresh(0, "HYUNDAI_IONIQ_5_PE", &params).unwrap();
+
+        let make_cc = |target_deg: f32| {
+            let mut msg = Builder::new_default();
+            {
+                let mut cc = msg.init_root::<car_control::Builder<'_>>();
+                cc.set_lat_active(true);
+                cc.init_actuators().set_steering_angle_deg(target_deg);
+            }
+            msg
+        };
+        let make_cs = |actual_deg: f32, v_kph: f32| {
+            let mut msg = Builder::new_default();
+            {
+                let mut cs = msg.init_root::<car_state::Builder<'_>>();
+                cs.set_gear_shifter(GearShifter::Drive);
+                cs.set_can_valid(true);
+                cs.set_steering_angle_deg(actual_deg);
+                cs.set_v_ego_raw(v_kph / 3.6);
+            }
+            msg
+        };
+
+        let flags = f::CANFD | f::HDA2 | f::CAMERA_SCC | f::ANGLE_CONTROL;
+        let cc_hi = make_cc(170.0);
+        let cs_near = make_cs(155.0, 10.0);
+        let rx = AprkRxState::default();
+
+        // Frame 0: enters spas_assist_active, not yet Active so LKAS does not yield yet.
+        let owns = aprk
+            .update_spas_assist(
+                0,
+                flags,
+                cc_hi.get_root_as_reader().unwrap(),
+                cs_near.get_root_as_reader().unwrap(),
+                Some(3),
+            )
+            .unwrap();
+        assert!(aprk.spas_assist_active());
+        assert!(!owns);
+        assert!(aprk.should_run(flags));
+
+        // Drive APRK handshake through Ask (40 frames) into piggyback Active.
+        for frame in 0..=40 {
+            let _ = aprk
+                .update_spas_assist(
+                    frame,
+                    flags,
+                    cc_hi.get_root_as_reader().unwrap(),
+                    cs_near.get_root_as_reader().unwrap(),
+                    Some(3),
+                )
+                .unwrap();
+            let _ = aprk
+                .update(
+                    &mut writer,
+                    UpdateContext {
+                        frame,
+                        candidate: "HYUNDAI_IONIQ_5_PE",
+                        flags,
+                        bus,
+                        steer_threshold: 250.0,
+                        angle_max: 175.0,
+                        rx: &rx,
+                        has_adrv_1ea: true,
+                        spas2_template: None,
+                        cc: cc_hi.get_root_as_reader().unwrap(),
+                        cs: cs_near.get_root_as_reader().unwrap(),
+                        model: None,
+                        kick_output_ready: false,
+                    },
+                )
+                .unwrap();
+        }
+        // Frame 41: Active inside echo wait window -> LKAS yields and SPAS1 mode 4 is sent.
+        let owns = aprk
+            .update_spas_assist(
+                41,
+                flags,
+                cc_hi.get_root_as_reader().unwrap(),
+                cs_near.get_root_as_reader().unwrap(),
+                Some(4),
+            )
+            .unwrap();
+        assert!(owns);
+        let f41 = aprk
+            .update(
+                &mut writer,
+                UpdateContext {
+                    frame: 41,
+                    candidate: "HYUNDAI_IONIQ_5_PE",
+                    flags,
+                    bus,
+                    steer_threshold: 250.0,
+                    angle_max: 175.0,
+                    rx: &rx,
+                    has_adrv_1ea: true,
+                    spas2_template: None,
+                    cc: cc_hi.get_root_as_reader().unwrap(),
+                    cs: cs_near.get_root_as_reader().unwrap(),
+                    model: None,
+                    kick_output_ready: false,
+                },
+            )
+            .unwrap();
+        assert!(aprk.spas_assist_sending());
+        assert!(f41.iter().any(|f| f.address == 0x165 && f.bus == bus.ecan));
+
+        // Frame 56 (age 16 > SPAS_ASSIST_ECHO_WAIT_FRAMES=15) with MDPS mode=3 -> rejected + cooldown.
+        let owns_reject = aprk
+            .update_spas_assist(
+                56,
+                flags,
+                cc_hi.get_root_as_reader().unwrap(),
+                cs_near.get_root_as_reader().unwrap(),
+                Some(3),
+            )
+            .unwrap();
+        assert!(!owns_reject);
+        assert!(!aprk.spas_assist_active());
+        assert!(aprk.should_run(flags));
+        let exit_frames = aprk
+            .update(
+                &mut writer,
+                UpdateContext {
+                    frame: 56,
+                    candidate: "HYUNDAI_IONIQ_5_PE",
+                    flags,
+                    bus,
+                    steer_threshold: 250.0,
+                    angle_max: 175.0,
+                    rx: &rx,
+                    has_adrv_1ea: true,
+                    spas2_template: None,
+                    cc: cc_hi.get_root_as_reader().unwrap(),
+                    cs: cs_near.get_root_as_reader().unwrap(),
+                    model: None,
+                    kick_output_ready: false,
+                },
+            )
+            .unwrap();
+        assert!(!aprk.spas_assist_sending());
+        // Emits SPAS1 mode 3 exit frame followed by 0x7b1 default session on ECAN + ACAN.
+        assert_eq!(exit_frames.len(), 3);
+        assert_eq!(exit_frames[0].address, 0x165);
+        assert_eq!(exit_frames[1].address, 0x7b1);
+        assert_eq!(exit_frames[2].address, 0x7b1);
+        // Cooldown blocks re-entry until frame 156.
+        let _ = aprk
+            .update_spas_assist(
+                100,
+                flags,
+                cc_hi.get_root_as_reader().unwrap(),
+                cs_near.get_root_as_reader().unwrap(),
+                Some(4),
+            )
+            .unwrap();
+        assert!(!aprk.spas_assist_active());
+        let _ = aprk
+            .update_spas_assist(
+                156,
+                flags,
+                cc_hi.get_root_as_reader().unwrap(),
+                cs_near.get_root_as_reader().unwrap(),
+                Some(4),
+            )
+            .unwrap();
+        assert!(aprk.spas_assist_active());
     }
 }

@@ -22,11 +22,21 @@ pub struct ClusterMessages<'a> {
     pub scc: Option<&'a Values>,
 }
 
+pub const HAZARD_REQUEST_BIT: usize = 104;
+const HAZARD_FAST_PERIOD: u32 = 30;
+const HAZARD_FAST_ON: u32 = 20;
+
+/// `CanfdHazardTest` 1: held on; 2: fast flash (20 frames on / 10 off at 100 Hz).
+pub fn hazard_request(mode: i32, frame: u32) -> bool {
+    mode == 1 || (mode == 2 && frame % HAZARD_FAST_PERIOD < HAZARD_FAST_ON)
+}
+
 /// Cluster state carrot keeps on `create_ccnc_messages`.
 #[derive(Default)]
 pub struct ClusterState {
     pub sync: CameraSync,
     pub display: super::ccnc_display::CcncDisplay,
+    pub tunnel_refusal: cluster_hud::TunnelRefusal,
     pub side_radar: super::side_radar::SideRadar,
     pub extras: super::cluster_extras::Extras,
 }
@@ -58,6 +68,12 @@ pub struct ClusterInput<'a> {
     pub side_leads: [Option<super::side_radar::SideLead>; 2],
     /// CcncClusterDisplay extras and the CanfdDebug probe.
     pub extras: &'a super::cluster_extras::ExtrasInput,
+    /// `carState.naviTunnel`: show `TUNNEL_REFUSAL_TEXT` on 0x161 when blinker is active.
+    pub tunnel: bool,
+    /// `modelV2.meta.laneChangeDouble`: queued second lane change -> 0x1ea `AUTOLANECHANGE_MSG = 3`.
+    pub lane_change_double: bool,
+    /// `CanfdHazardTest`: 1 held / 2 fast flash -> 0x1ea bit 104.
+    pub hazard_mode: i32,
 }
 
 /// The camera's SCC output is replaced only with openpilot longitudinal control.
@@ -181,6 +197,7 @@ pub fn messages(
             let mut data = original.clone();
             let counter = remove_counter(&mut data)?;
             cluster_hud::hud(&mut data, &i.hud, &mut state.display)?;
+            state.tunnel_refusal.apply(&mut data, &i.hud, i.tunnel)?;
             super::cluster_extras::adrv161(&mut data, i.extras)?;
             result.push(writer.frame("ADRV_0x161", i.bus.ecan, &data, counter)?);
         }
@@ -211,7 +228,14 @@ pub fn messages(
                 (i.hud.steering_angle, i.hud.active, i.hud.desire),
             );
             cluster_fields::normalize_corner(&mut data, false)?;
-            result.push(writer.frame("ADRV_0x1ea", i.bus.ecan, &data, counter)?);
+            if i.lane_change_double {
+                data.insert("AUTOLANECHANGE_MSG".into(), 3.);
+            }
+            let mut message = writer.frame("ADRV_0x1ea", i.bus.ecan, &data, counter)?;
+            if hazard_request(i.hazard_mode, frame) {
+                super::ccnc_display::set_raw_bits(&mut message, &[HAZARD_REQUEST_BIT], 1);
+            }
+            result.push(message);
         }
         if let Some(original) = source.ccnc162 {
             let mut data = original.clone();
@@ -373,4 +397,119 @@ pub fn lfa_icon(
         &data,
         counter,
     )?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brands::hyundai::cluster_extras::ExtrasInput;
+    use std::path::Path;
+
+    fn writer() -> CanWriter {
+        let dbc = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        CanWriter::new(&dbc).unwrap()
+    }
+
+    fn zero_msg(writer: &CanWriter, name: &str) -> Values {
+        writer
+            .packer
+            .dbc
+            .message(name)
+            .unwrap()
+            .signals
+            .iter()
+            .map(|signal| (std::sync::Arc::<str>::from(signal.name.as_str()), 0.))
+            .collect()
+    }
+
+    fn signal_val(writer: &CanWriter, frame: &Frame, msg: &str, name: &str) -> f64 {
+        let message = writer.packer.dbc.message(msg).unwrap();
+        let signal = message.signals.iter().find(|s| s.name == name).unwrap();
+        signal.physical(&signal.raw(&frame.data).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn adrv_1ea_encodes_lane_change_double_and_hazard_bit_104() {
+        let mut writer = writer();
+        let mut state = ClusterState::default();
+        let adrv1ea = zero_msg(&writer, "ADRV_0x1ea");
+        let extras = ExtrasInput {
+            display: false,
+            probe: None,
+            nav: None,
+            v_ego_kph: 0.,
+            set_kph: 0.,
+            cruise: false,
+            fcw: false,
+            lane_y: None,
+            lane_probs: None,
+            lane_change: false,
+            second_lead: None,
+        };
+        let source = ClusterMessages {
+            adrv1ea: Some(&adrv1ea),
+            ..Default::default()
+        };
+        let mut input = ClusterInput {
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            flags: f::CANFD | f::CAMERA_SCC,
+            hud: HudInput {
+                frame: 5,
+                ..Default::default()
+            },
+            main_mode: false,
+            acc_mode: 0.,
+            speed: 10.,
+            stopping: false,
+            interlock: false,
+            button_name: "CRUISE_BUTTONS",
+            lane_changing: 0,
+            corner_radar: 0,
+            debug: 0,
+            leads: &[],
+            path: (&[], &[]),
+            hud_lateral: None,
+            lane_warnings: [false; 2],
+            scc_main_ready: false,
+            set_kph: 0.,
+            v_ego_cluster: 10.,
+            metric: true,
+            front_radar_side: 0,
+            side_leads: [None, None],
+            extras: &extras,
+            tunnel: false,
+            lane_change_double: true,
+            hazard_mode: 1,
+        };
+
+        let frames = messages(&mut writer, &mut state, &input, &source).unwrap();
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(frame.address, 0x1ea);
+        assert_eq!(
+            signal_val(&writer, frame, "ADRV_0x1ea", "AUTOLANECHANGE_MSG"),
+            3.
+        );
+        // Bit 104 = byte 13 bit 0, and checksum bytes 0..2 match hkg_can_fd_checksum.
+        assert_eq!(frame.data[HAZARD_REQUEST_BIT / 8] & 1, 1);
+        let expected_crc =
+            super::super::cluster_buttons::checksum(frame.address, &frame.data).to_le_bytes();
+        assert_eq!(&frame.data[..2], &expected_crc);
+
+        // Mode 2 fast flash: on at frame 5 (5 % 30 < 20), off at frame 20 (20 % 30 >= 20).
+        input.lane_change_double = false;
+        input.hazard_mode = 2;
+        input.hud.frame = 20;
+        let off = messages(&mut writer, &mut state, &input, &source).unwrap();
+        assert_eq!(
+            signal_val(&writer, &off[0], "ADRV_0x1ea", "AUTOLANECHANGE_MSG"),
+            0.
+        );
+        assert_eq!(off[0].data[HAZARD_REQUEST_BIT / 8] & 1, 0);
+    }
 }
