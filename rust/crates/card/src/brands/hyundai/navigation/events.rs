@@ -47,6 +47,7 @@ impl Navigation {
             0.
         };
         let section = range > 0. && range <= 255.;
+        self.curve.total_distance = self.total_distance;
         self.update_route(input)?;
         let curve_reset = self
             .route_reset_timestamp
@@ -91,17 +92,28 @@ impl Navigation {
                 );
             }
         }
-        if let Some(stub) = input.stub {
-            self.curve
-                .consume_stub(stub, input.stub_timestamp, curve_reset, self.total_distance);
+        if self.ev4 {
+            // EV4 evaluates ramp/curve outputs in state_navigation after ev4_guidance
+            // populates 0x2A3 TBT and after consuming the full 0x09A stub burst.
+            output.curve.route_active = self.curve.route_active;
+            output.curve.route_state = self.curve.route_state;
+        } else {
+            if let Some(stub) = input.stub {
+                self.curve.consume_stub(
+                    stub,
+                    input.stub_timestamp,
+                    curve_reset,
+                    self.total_distance,
+                );
+            }
+            output.curve = self.curve.update_outputs(
+                self.total_distance,
+                input.hda,
+                input.hda_timestamp,
+                input.last_update,
+                input.blinkers,
+            );
         }
-        output.curve = self.curve.update_outputs(
-            self.total_distance,
-            input.hda,
-            input.hda_timestamp,
-            input.last_update,
-            input.blinkers,
-        );
         let controlled_access = self.controlled_access(input);
         if controlled_access {
             self.clear_school();
