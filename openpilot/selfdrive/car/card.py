@@ -520,7 +520,7 @@ class Car:
                                                  turn_hold_allowed=turn_hold_allowed, lamp_intent=lamp_intent))
       apply_done_ns = time.monotonic_ns()
       self.apply_timing.mark('apply_signals')
-      self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
+      self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid, apply_mono_time=now_nanos))
       sendcan_done_ns = time.monotonic_ns()
       self.apply_timing.mark('apply_sendcan')
       request = getattr(self.CI.CC, "city_request", 0)

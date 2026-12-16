@@ -40,7 +40,7 @@ python -m rust.tools.ssikssik_compare original.txt < result.jsonl
 python -m rust.tools.ssikssik_ev4_receipts 0/rlog.zst 1/rlog.zst
 ```
 
-각 파일을 독립적으로 읽는다. 현재 carOutput의 명령·모델·레이더 입력 시각을 해당 메시지와 정확히 연결한다. **바로 다음 carOutput**의 previousApplyMonoTime이 현재 carState와 sendcan 사이에 있어야 한다. 중복 묶음, 100ms를 넘은 명령, 누락된 입력은 유효 표본에서 제외한다. 시작 전후의 다른 파일에서 시각을 빌려 오지 않는다. 손상 여부와 마지막 불완전 메시지의 바이트 수를 별도로 표시한다. 이 도구는 재생 일치 여부를 판정하지 않는다.
+각 파일을 독립적으로 읽는다. 현재 carOutput의 명령·모델·레이더 입력 시각을 해당 메시지와 정확히 연결한다. 새 로그의 `sendcanApplyMonoTime`은 해당 송신의 제어 계산에 전달한 단조 시각(ns)이다. 실제 버스 도착 시각은 측정하지 않는다. 현재 carState와 sendcan의 발행 시각 사이에 있어야 한다. 다음 carOutput이 있으면 previousApplyMonoTime과 대조하고, 다르면 거부한다. 새 필드가 0인 기존 로그는 바로 다음 carOutput의 시각만 사용한다. 마지막 송신으로 끝나면 직접 기록된 시각으로만 검증한다. 이 경우 다음 액추에이터 출력값은 추정하지 않는다. 중복 묶음, 100ms를 넘은 명령, 누락된 입력은 유효 표본에서 제외한다. 시작 전후의 다른 파일에서 시각을 빌려 오지 않는다. 손상 여부와 마지막 불완전 메시지의 바이트 수를 별도로 표시한다. 이 도구는 재생 일치 여부를 판정하지 않는다.
 
 - 로컬 EV4 기록 228개 중 226개는 현재 입력 시각 세 개가 모두 기록된 프레임이 없었다. 이 중 173개에서 종방향 활성 명령을 확인했다.
 - 나머지 2개는 압축 스트림이 도중에 끊겼다. 완전한 carOutput 6,884개 중 3개는 참조 입력이 없고 2개는 다음 carOutput이 없었다. 6,879개에서 유효한 입력과 적용을 연결했다. 종방향 활성 명령은 0건이었다. SCC_CONTROL 3,442건 모두 aReqValue가 0이었다. 한 파일에는 carParams도 없었다.

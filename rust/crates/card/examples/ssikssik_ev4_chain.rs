@@ -457,6 +457,19 @@ fn replay_used_clamp(bytes: &[u8]) -> Result<bool> {
     Ok(cs.get_ev4_inputs()?.get_clamp() != 0)
 }
 
+// A final send can be the last complete event. Never substitute its
+// publication time for an apply, or silently choose between conflicting clocks.
+fn apply_stamp(direct: u64, next: Option<ApplyReceipt>) -> Result<Option<u64>> {
+    let following = next.and_then(|receipt| receipt.stamp);
+    if direct == 0 {
+        return Ok(following);
+    }
+    if next.is_some() && following != Some(direct) {
+        return Err("sendcan and carOutput apply clocks disagree".into());
+    }
+    Ok(Some(direct))
+}
+
 fn apply_clock(stamp: Option<u64>, state: u64, send: u64) -> Result<u64> {
     match stamp {
         None => Ok(state),
@@ -1069,7 +1082,8 @@ fn replay(
                 continue;
             }
             let msg = serialize::read_message_from_flat_slice(&mut bytes, ReaderOptions::new())?;
-            match msg.get_root::<event::Reader>()?.which()? {
+            let root = msg.get_root::<event::Reader>()?;
+            match root.which()? {
                 event::Can(list) => {
                     let mut frames = vec![];
                     for f in list?.iter() {
@@ -1373,7 +1387,7 @@ fn replay(
                     let cc = recomputed;
                     let reference = original;
                     let applied = if recorded_control { reference } else { cc };
-                    let apply_time = receipt.and_then(|value| value.stamp);
+                    let apply_time = apply_stamp(root.get_sendcan_apply_mono_time(), receipt)?;
                     stats.apply_stamps += usize::from(apply_time.is_some());
                     stats.missing_apply_receipts += usize::from(apply_time.is_none());
                     stats.last_apply_unstamped = apply_time.is_none();
@@ -1776,6 +1790,27 @@ mod tests {
         assert!(!matches_cap(234.5, 234));
         assert!(matches_cap(234.499, 234));
         assert!(!matches_cap(f32::NAN, 0));
+    }
+
+    #[test]
+    fn direct_apply_survives_eof_and_cross_checks_following_output() {
+        let next = Some(ApplyReceipt {
+            stamp: Some(105),
+            authority: 0.,
+        });
+        assert_eq!(apply_stamp(105, None).unwrap(), Some(105));
+        assert_eq!(apply_stamp(105, next).unwrap(), Some(105));
+        assert_eq!(apply_stamp(0, next).unwrap(), Some(105));
+        assert_eq!(apply_stamp(0, None).unwrap(), None);
+        assert!(apply_stamp(106, next).is_err());
+        assert!(apply_stamp(
+            105,
+            Some(ApplyReceipt {
+                stamp: None,
+                authority: 0.
+            })
+        )
+        .is_err());
     }
 
     #[test]

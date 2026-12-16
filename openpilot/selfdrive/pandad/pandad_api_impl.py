@@ -26,13 +26,14 @@ def _get_writer_fields(schema):
   return _cached_writer_fields
 
 
-def can_list_to_can_capnp(can_msgs, msgtype='can', valid=True):
+def can_list_to_can_capnp(can_msgs, msgtype='can', valid=True, *, apply_mono_time=0):
   """Convert list of CAN messages to Cap'n Proto serialized bytes.
 
   Args:
     can_msgs: List of tuples [(address, data_bytes, src), ...]
     msgtype: 'can' or 'sendcan'
     valid: Whether the event is valid
+    apply_mono_time: Clock passed to the successful apply, in ns (sendcan only).
 
   Returns:
     Cap'n Proto serialized bytes
@@ -40,6 +41,8 @@ def can_list_to_can_capnp(can_msgs, msgtype='can', valid=True):
   global _cached_writer_fields
 
   dat = log.Event.new_message(valid=valid, logMonoTime=int(time.monotonic() * 1e9))
+  if msgtype == 'sendcan' and apply_mono_time:
+    dat.sendcanApplyMonoTime = apply_mono_time
   can_data = dat.init(msgtype, len(can_msgs))
 
   # Cache schema fields on first call

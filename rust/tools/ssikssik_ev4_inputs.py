@@ -123,6 +123,7 @@ def scan(paths, proc):
   parked_since = inactive_since = None
   counts, frames, profiles, settings = Counter(), Counter(), Counter(), Counter()
   peaks = {}
+  apply_stamps = set()
   dtc = Parked()
   for path in paths:
     data = decompress(path)
@@ -167,6 +168,8 @@ def scan(paths, proc):
         inactive_since = stamp if e.valid and not enabled and not e.carControl.latActive else None
       elif name == "sendcan":
         counts["sendcan"] += 1
+        if e.sendcanApplyMonoTime:
+          apply_stamps.add(e.sendcanApplyMonoTime)
         requests = []
         for f in e.sendcan:
           key = (f.src, f.address)
@@ -178,7 +181,8 @@ def scan(paths, proc):
         dtc.observe(counts["sendcan"], requests, all(t is not None and 0 <= stamp - t < 200_000_000 for t in (parked_since, inactive_since)))
       elif name == "carOutput":
         counts["outputs"] += 1
-        counts["apply_stamps"] += bool(e.carOutput.previousApplyMonoTime)
+        if e.carOutput.previousApplyMonoTime:
+          apply_stamps.add(e.carOutput.previousApplyMonoTime)
         if radar is None or model is None:
           counts["waiting_inputs"] += 1
           continue
@@ -197,6 +201,8 @@ def scan(paths, proc):
         compare_tick(receive(), stamp, expected, peaks)
         counts["paired"] += 1
     counts["segments"] += 1
+  # Count a clock only once even when both the send and the next poll carry it.
+  counts["apply_stamps"] = len(apply_stamps)
   if not counts["paired"] or not counts["front_paired"]:
     raise ValueError("missing lead or camera comparison samples")
   return {"counts": counts, "lead_max_abs_error": peaks, "recorded_frames": frames, "profiles": profiles,

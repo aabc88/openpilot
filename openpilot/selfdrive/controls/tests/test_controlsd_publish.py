@@ -151,3 +151,16 @@ def test_card_publishes_previous_apply_once_and_current_receipts_every_tick():
     output = sent['carOutput'].carOutput
     assert output.previousApplyMonoTime == expected
     assert (output.carControlMonoTime, output.modelMonoTime, output.radarStateMonoTime) == (200, 300, 400)
+
+
+def test_sendcan_apply_clock_survives_without_next_output(monkeypatch):
+  from openpilot.selfdrive.pandad import pandad_api_impl as wire
+
+  monkeypatch.setattr(wire, "time", NS(monotonic=lambda: 2.0))
+  frames = [(123, b"abc", 2)]
+  for kind, clock, expected in (("sendcan", 1_998_765_432, 1_998_765_432), ("sendcan", 0, 0), ("can", 17, 0)):
+    packet = wire.can_list_to_can_capnp(frames, kind, False, apply_mono_time=clock)
+    with log.Event.from_bytes(packet) as event:
+      assert event.sendcanApplyMonoTime == expected
+      assert event.logMonoTime == 2_000_000_000 and not event.valid
+    assert wire.can_capnp_to_list([packet], kind) == [(2_000_000_000, frames)]

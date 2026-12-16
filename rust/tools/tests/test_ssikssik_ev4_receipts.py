@@ -15,7 +15,7 @@ def batch(accel=0.2, active=True, apply=70):
     (30, "carControl", True, (active, accel, False)),
     (40, "carOutput", True, (30, 10, 20, 5)),
     (50, "carState", True, None),
-    (80, "sendcan", True, 0),
+    (80, "sendcan", True, (0, 0)),
     (90, "carOutput", True, (30, 10, 20, apply)),
   ]
 
@@ -39,7 +39,7 @@ def test_no_fallback_or_skipping_intervening_receipt():
   events = batch()
   events[1] = (11, "modelV2", True, None)
   assert coverage(events)["missing_input"] == 1
-  assert coverage([*batch(), (72, "sendcan", True, 1)])["ambiguous_batch"] == 1
+  assert coverage([*batch(), (72, "sendcan", True, (1, 0))])["ambiguous_batch"] == 1
   assert coverage([*batch(), (85, "carOutput", True, (30, 10, 20, 0))])["matched"] == 0
   assert coverage(batch(math.nan))["valid"] == 0
   assert coverage(batch()[:-1])["matched"] == 0
@@ -127,6 +127,7 @@ def test_serialized_active_command_and_scc():
     ts, kind, valid, value = row
     event = log.Event.new_message(logMonoTime=ts, valid=valid)
     if kind == "sendcan":
+      event.sendcanApplyMonoTime = value[1]
       frame = event.init(kind, 1)[0]
       frame.src, frame.address = 0, 0x1a0
       data = bytearray(32)
@@ -147,6 +148,13 @@ def test_serialized_active_command_and_scc():
   result = audit(io.BytesIO(compress(b"".join(map(message, events)))))
   assert result["active"] == result["negative"] == result["active_scc"] == result["nonzero_scc"] == 1
   assert not result["positive"] and not result["truncated_zstd"]
+  # A log ending on the send itself still contains the true apply clock.
+  events[-2] = (80, "sendcan", True, (0, 70))
+  terminal = audit(io.BytesIO(compress(b"".join(map(message, events[:-1])))))
+  assert terminal["terminal_apply_receipts"] == terminal["valid"] == 1
+  assert terminal["terminal_sends_without_receipt"] == 0
+  full = audit(io.BytesIO(compress(b"".join(map(message, events)))))
+  assert full["matched"] == full["valid"] == 1
   with pytest.raises(ValueError, match="SCC_CONTROL"):
     audit(io.BytesIO(compress(message(events[-2], 24))))
 
@@ -229,7 +237,7 @@ def test_terminal_send_and_missing_adjacent_apply_are_distinct():
 
 
 def test_card_may_reuse_but_not_rewind_a_selected_input():
-  rows = [*batch(), (100, "carState", True, None), (120, "sendcan", True, None),
+  rows = [*batch(), (100, "carState", True, None), (120, "sendcan", True, (None, 0)),
           (130, "carOutput", True, (30, 10, 20, 110))]
   assert coverage(rows)["matched"] == 2
   rows[7] = (90, "carOutput", True, (30, 9, 20, 70))
@@ -246,3 +254,30 @@ def test_duplicate_slew_time_cannot_certify_two_active_commands():
                (35, "controlsState", True, (28, 29, refs)), (36, "carControl", True, (True, 0.1, True))])
   result = coverage(rows)
   assert result["paired_commands"] == result["invalid_control_clock"] == 1
+
+
+@pytest.mark.parametrize("stamp", [49, 81, 100])
+def test_terminal_stamp_outside_apply_window_is_not_accepted(stamp):
+  rows = batch()[:-1]
+  rows[-1] = (80, "sendcan", True, (0, stamp))
+  result = coverage(rows)
+  assert result["invalid_clock"] == 1 and result["valid"] == 0
+
+
+@pytest.mark.parametrize("following", [0, 71])
+def test_direct_apply_must_agree_with_next_output(following):
+  rows = batch(apply=following)
+  rows[-2] = (80, "sendcan", True, (0, 70))
+  result = coverage(rows)
+  assert result["conflicting_apply_receipts"] == result["invalid_clock"] == 1
+  assert result["matched"] == 0
+
+
+def test_direct_terminal_receipt_does_not_invent_an_actuator_snapshot():
+  rows = [row for row in stamped_batch() if row[0] != 90]
+  rows[6] = (80, "sendcan", True, (0, 70))
+  pairs = []
+  result = coverage(rows, on_apply=lambda *pair: pairs.append(pair))
+  assert result["paired_applies"] == result["terminal_apply_receipts"] == 1
+  assert not pairs
+  assert coverage([*rows, rows[6]])["ambiguous_batch"] == 1

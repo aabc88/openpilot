@@ -271,8 +271,12 @@ impl Card {
                 vehicle.emit_diagnostics(io)?;
                 let applied = io.monotonic_ns();
                 let state = message.get_root_as_reader::<car_state::Reader>()?;
-                let bytes =
-                    can_wire::sendcan(&can, state.get_can_valid(), publication::event_time(io)?)?;
+                let bytes = can_wire::encode_sendcan(
+                    &can,
+                    state.get_can_valid(),
+                    publication::event_time(io)?,
+                    now_ns,
+                )?;
                 io.publish("sendcan", &bytes)?;
                 let sent = io.monotonic_ns();
                 if let (Some(voice), Some(copy)) = (&mut self.native_voice, &applied_control) {

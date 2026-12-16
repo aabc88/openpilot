@@ -141,6 +141,7 @@ def test_final_card_boundary_uses_gated_control_and_fresh_intent(gate, suspend_n
   cc = car.CarControl.new_message(enabled=True, latActive=not stopped_turn)
   ns["controls_update"](card, cs.as_reader(), cc.as_reader())
   with log.Event.from_bytes(sent[-1][1]) as event:
+    assert event.sendcanApplyMonoTime == card.previous_apply_ns == applied[-1][1] == N - suspend_ns
     assert len(event.sendcan) == (1 if gate == "ready" or stopped_turn else 0)
     if stopped_turn:
       assert event.sendcan[0].dat[1] & 3 == (1 if gate == "ready" else 3)

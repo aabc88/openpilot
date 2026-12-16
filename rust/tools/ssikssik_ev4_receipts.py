@@ -90,8 +90,8 @@ def extract(data):
         frames = [frame.dat for frame in event.sendcan if frame.src == 0 and frame.address == 0x1a0]
         if len(frames) > 1 or (frames and len(frames[0]) != 32):
           raise ValueError("ambiguous or malformed SCC_CONTROL")
-        if frames:
-          value = (int.from_bytes(frames[0][16:18], "little") & 0x7ff) - 1023
+        scc = (int.from_bytes(frames[0][16:18], "little") & 0x7ff) - 1023 if frames else None
+        value = (scc, event.sendcanApplyMonoTime)
       rows.append((ns, kind, event.valid, value))
   return rows, len(data) - start
 
@@ -165,6 +165,53 @@ def coverage(rows, *, on_apply=None):
   prior = None
   last_inputs = (0, 0, 0)
   states, sends = [], []
+
+  def finish(after, following, output_valid):
+    # Only EOF may omit the following carOutput. Its actuator snapshot is
+    # still required by numerical recovery, even with a direct send clock.
+    stamp, ok, (cmd, model, radar, _), reversed_prior = prior
+    if len(states) != 1 or len(sends) != 1:
+      counts["ambiguous_batch"] += 1
+      return
+    send, send_valid, scc, direct = sends[0]
+    if after is not None and direct and following != direct:
+      counts["conflicting_apply_receipts"] += 1
+      counts["invalid_clock"] += 1
+      return
+    apply = direct or following
+    if after is not None and not apply:
+      counts["missing_apply_receipts"] += 1
+    if (reversed_prior or not (0 < cmd <= stamp <= states[0][0] <= apply <= send and send - cmd <= 100_000_000 and
+                               0 < model <= stamp and 0 < radar <= stamp) or
+        (after is not None and not (send < after <= stamp + 100_000_000))):
+      counts["invalid_clock"] += 1
+      return
+    keys = (("carControl", cmd), ("modelV2", model), ("radarState", radar))
+    if not all(key in inputs for key in keys):
+      counts["missing_input"] += 1
+      return
+    counts["matched"] += 1
+    active, accel, _ = inputs["carControl", cmd][1]
+    if not (ok and output_valid and states[0][1] and send_valid and all(inputs[key][0] for key in keys) and math.isfinite(accel)):
+      return
+    counts["valid"] += 1
+    if after is None:
+      counts["terminal_apply_receipts"] += 1
+    elif on_apply is not None:
+      on_apply(stamp, after, apply, cmd, model, states[0][0], send)
+    if cmd in paired:
+      counts["paired_applies"] += 1
+      if active:
+        counts["paired_active"] += 1
+        counts["paired_positive"] += int(accel > 0)
+        counts["paired_negative"] += int(accel < 0)
+        counts["paired_active_scc"] += int(scc is not None)
+    if active:
+      counts["active"] += 1
+      counts["active_scc"] += int(scc is not None)
+      counts["positive"] += int(accel > 0)
+      counts["negative"] += int(accel < 0)
+
   for ns, kind, valid, value in rows:
     if kind in ("modelV2", "radarState", "carControl"):
       inputs[kind, ns] = (valid, value)
@@ -175,9 +222,12 @@ def coverage(rows, *, on_apply=None):
     elif kind == "carState":
       states.append((ns, valid))
     elif kind == "sendcan":
-      sends.append((ns, valid, value))
-      counts["scc"] += int(value is not None)
-      counts["nonzero_scc"] += int(value not in (0, None))
+      scc, direct = value
+      sends.append((ns, valid, scc, direct))
+      counts["scc"] += int(scc is not None)
+      counts["nonzero_scc"] += int(scc not in (0, None))
+      if direct:
+        counts["sendcan_apply_stamps"] += 1
     elif kind == "carOutput":
       counts["outputs"] += 1
       counts["stamped"] += int(all(value[:3]))
@@ -186,44 +236,15 @@ def coverage(rows, *, on_apply=None):
         counts["reversed_card_inputs"] += 1
       last_inputs = tuple(max(t, last) for t, last in zip(value[:3], last_inputs, strict=True))
       if prior is not None:
-        stamp, ok, (cmd, model, radar, _), reversed_prior = prior
-        apply = value[3]
-        keys = (("carControl", cmd), ("modelV2", model), ("radarState", radar))
-        if sends and not apply:
-          counts["missing_apply_receipts"] += 1
-        if len(states) != 1 or len(sends) != 1:
-          counts["ambiguous_batch"] += 1
-        elif reversed_prior or not (0 < cmd <= stamp <= states[0][0] <= apply <= sends[0][0] < ns and
-                                    ns - stamp <= 100_000_000 and sends[0][0] - cmd <= 100_000_000 and
-                                    0 < model <= stamp and 0 < radar <= stamp):
-          counts["invalid_clock"] += 1
-        elif not all(key in inputs for key in keys):
-          counts["missing_input"] += 1
-        else:
-          counts["matched"] += 1
-          active, accel, _ = inputs["carControl", cmd][1]
-          if ok and valid and states[0][1] and sends[0][1] and all(inputs[key][0] for key in keys) and math.isfinite(accel):
-            counts["valid"] += 1
-            if on_apply is not None:
-              on_apply(stamp, ns, apply, cmd, model, states[0][0], sends[0][0])
-            if cmd in paired:
-              counts["paired_applies"] += 1
-              if active:
-                counts["paired_active"] += 1
-                counts["paired_positive"] += int(accel > 0)
-                counts["paired_negative"] += int(accel < 0)
-                counts["paired_active_scc"] += int(sends[0][2] is not None)
-            if active:
-              counts["active"] += 1
-              counts["positive"] += int(accel > 0)
-              counts["negative"] += int(accel < 0)
-              counts["active_scc"] += int(sends[0][2] is not None)
+        finish(ns, value[3], valid)
       prior = (ns, valid, value, reversed_inputs)
       states.clear()
       sends.clear()
   counts["no_next_receipt"] = int(prior is not None)
   # A final poll without a send is not evidence of a lost apply.
-  counts["terminal_sends_without_receipt"] = len(sends) if prior is not None else 0
+  counts["terminal_sends_without_receipt"] = sum(not send[3] for send in sends) if prior is not None else 0
+  if prior is not None and any(send[3] for send in sends):
+    finish(None, 0, True)
   return dict(counts)
 
 

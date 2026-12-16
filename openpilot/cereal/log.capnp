@@ -2729,6 +2729,9 @@ struct Touch {
 struct Event {
   logMonoTime @0 :UInt64;  # nanoseconds
   valid @67 :Bool = true;
+  # Only for sendcan from a successful card apply. Same clock as the next
+  # carOutput.previousApplyMonoTime. Zero for other events and older logs.
+  sendcanApplyMonoTime @157 :UInt64;
 
   union {
     # *********** log metadata ***********
