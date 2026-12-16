@@ -25,35 +25,51 @@ export function musicView(media, serverNowMs) {
 export function createMusicFeed(target, { pollMs = MUSIC_POLL_MS } = {}) {
   let timer = 0, running = false, view = null, art = null, artHash = '', localAt = 0, generation = 0;
   const doc = target.document;
-  async function loadArt(hash) {
+  async function loadArt(hash, mine) {
+    const wanted = () => mine === generation && artHash === hash;
     try {
       const r = await target.fetch('/phone/media', { cache: 'no-store' });
-      const m = r.ok ? (await r.json())?.media : null;
-      if (!m?.artBase64 || m.artHash !== hash) return;
+      if (!wanted() || !r.ok) return;
+      const m = (await r.json())?.media;
+      if (!wanted() || !m?.artBase64 || m.artHash !== hash) return;
       const img = new (doc.defaultView?.Image || target.Image)();
       img.src = `data:${m.artMime || 'image/jpeg'};base64,${m.artBase64}`;
       if (img.decode) await img.decode();
-      if (artHash === hash) art = img;
+      if (wanted()) art = img;
     } catch (_) { /* keep the placeholder */ }
   }
-  async function poll() {
+  async function poll(mine) {
+    if (mine !== generation) return;
     timer = 0;
-    const mine = generation;
     try {
       const r = await target.fetch('/phone/media?art=0', { cache: 'no-store' });
+      if (mine !== generation) return;
       if (r.ok) {
         const date = Date.parse(r.headers.get('date') || '');
-        view = musicView((await r.json())?.media, Number.isFinite(date) ? date : NaN);
+        const media = (await r.json())?.media;
+        if (mine !== generation) return;
+        view = musicView(media, date);
         localAt = target.performance?.now?.() ?? Date.now();
         const hash = view?.artHash || '';
-        if (hash !== artHash) { artHash = hash; art = null; if (hash) void loadArt(hash); }
+        if (hash !== artHash) { artHash = hash; art = null; if (hash) void loadArt(hash, mine); }
       } else view = null;
-    } catch (_) { view = null; }
-    if (running && mine === generation) timer = target.setTimeout(poll, pollMs);
+    } catch (_) {
+      if (mine !== generation) return;
+      view = null;
+    }
+    timer = target.setTimeout(() => poll(mine), pollMs);
   }
   return {
-    start() { if (running) return; running = true; generation += 1; void poll(); },
-    stop() { running = false; generation += 1; if (timer) target.clearTimeout(timer); timer = 0; },
+    start() { if (running) return; running = true; generation += 1; void poll(generation); },
+    stop() {
+      running = false;
+      generation += 1;
+      if (timer) target.clearTimeout(timer);
+      timer = 0;
+      view = null;
+      // Keep only a decoded cover. A pending load belongs to the previous view.
+      if (!art) artHash = '';
+    },
     /** { title, artist, playing, progress 0..1|null, art } or null */
     current() {
       if (!view) return null;

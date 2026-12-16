@@ -30,6 +30,95 @@ test('Tools commands are bounded, hidden pages do not execute, local credentials
   assert.equal(calls.length, 2);
 });
 
+function mockGlobal(t, key, value) {
+  const before = Object.getOwnPropertyDescriptor(globalThis, key);
+  Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  t.after(() => { if (before) Object.defineProperty(globalThis, key, before); else delete globalThis[key]; });
+}
+
+for (const [scenario, delay, expected] of [
+  ['just before expiry', 999, 'opened'],
+  ['at expiry', 1000, 'failed'],
+  ['after expiry', 1001, 'failed'],
+  ['tab hidden', 10, 'failed'],
+  ['dialog opened', 10, 'failed'],
+  ['expired during focus', 10, 'failed'],
+  ['manual panel', 10, 'needs_input'],
+  ['already running', 1001, 'running'],
+]) {
+  test(`Tools response after waiting: ${scenario}`, async t => {
+    const start = 1_750_000_000_000;
+    let now = start, requests = 0, pages = 0, clicks = 0, dialog = false;
+    t.mock.method(Date, 'now', () => now);
+    const running = scenario === 'already running';
+    const action = running ? 'git_pull' : scenario === 'manual panel' ? 'copy_settings' : 'bluetooth';
+    const command = { id: 'q'.repeat(43), operation: running ? 'commit' : 'open', action, expires_at: start + 1000 };
+    const button = {
+      hidden: false, disabled: false, closest: () => null, scrollIntoView() {},
+      focus() { if (scenario === 'expired during focus') now = command.expires_at; },
+      click() { clicks++; dialog = true; },
+    };
+    const doc = {
+      hidden: false, querySelector: () => dialog ? {} : null,
+      getElementById: id => id === 'pageTools' ? { hidden: false } : button,
+    };
+    mockGlobal(t, 'document', doc);
+    mockGlobal(t, 'localStorage', { getItem: () => 'test-only' });
+    mockGlobal(t, 'showPage', () => { pages++; });
+    mockGlobal(t, 'fetch', async () => {
+      requests++;
+      return { ok: true, json: async () => {
+        now += delay;
+        doc.hidden = scenario === 'tab hidden';
+        dialog = scenario === 'dialog opened';
+        return { ok: true, status: running ? 'running' : 'open_requested', action };
+      } };
+    });
+    const { executeToolsCommand } = await import(`../src/features/tools/assistant_tools.js?case=${scenario}`);
+    const first = executeToolsCommand(command);
+    const duplicate = !running && executeToolsCommand(command);
+    const result = await first;
+    assert.equal(result.result.status, expected);
+    if (duplicate) assert.deepEqual(await duplicate, result);
+    if (expected === 'opened') assert.deepEqual(await executeToolsCommand(command), result);
+    assert.equal(requests, 1);
+    assert.equal(pages, Number(['just before expiry', 'manual panel', 'expired during focus'].includes(scenario)));
+    assert.equal(clicks, Number(expected === 'opened'));
+  });
+}
+
+for (const scenario of ['interleaved panel requests', 'revoked while waiting']) {
+  test(`Tools ignores duplicate or obsolete panel opens: ${scenario}`, async t => {
+    let opens = 0, calls = 0, release;
+    mockGlobal(t, 'document', { hidden: false, querySelector: () => null, getElementById: () => ({ hidden: false }) });
+    mockGlobal(t, 'localStorage', { getItem: () => 'test-only', removeItem() {} });
+    mockGlobal(t, 'showPage', () => { opens++; });
+    mockGlobal(t, 'fetch', async url => {
+      if (url.endsWith('/disable')) return { ok: true, json: async () => ({ ok: true }) };
+      calls++;
+      if (scenario === 'revoked while waiting') await new Promise(resolve => { release = resolve; });
+      return { ok: true, json: async () => ({ ok: true, status: 'open_requested', action: 'tools' }) };
+    });
+    const { executeToolsCommand, revokeToolsAccess } = await import(`../src/features/tools/assistant_tools.js?case=${scenario}`);
+    const a = { id: 'a'.repeat(43), operation: 'open', action: 'tools', expires_at: Date.now() + 20000 };
+    const first = executeToolsCommand(a);
+    if (scenario === 'revoked while waiting') {
+      await revokeToolsAccess();
+      release();
+      assert.equal((await first).result.status, 'failed');
+      assert.equal(opens, 0);
+      assert.equal(calls, 1);
+    } else {
+      const result = await first;
+      assert.equal(result.result.status, 'opened');
+      await executeToolsCommand({ ...a, id: 'b'.repeat(43) });
+      assert.deepEqual(await executeToolsCommand(a), result);
+      assert.equal(calls, 2);
+      assert.equal(opens, 2);
+    }
+  });
+}
+
 test('manual-only panels do not synthesize destructive clicks and an unrelated open dialog is preserved', async () => {
   const module = await import('../src/features/tools/assistant_tools.js');
   let clicks = 0, existing = false;

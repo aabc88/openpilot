@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
 
+import { createMusicFeed, musicView } from "../src/features/drive/contents/traverse_live/pretty_feeds.js";
 import * as M from "../src/features/drive/contents/traverse_live/pretty_model.js";
 import { prettyInput } from "../src/features/drive/contents/traverse_live/pretty_view.js";
 import { LiveState } from "../src/features/drive/contents/traverse_live/state.js";
@@ -262,7 +264,6 @@ test("without a radar lead the model's own lead is drawn, with hysteresis and a 
 });
 
 test("music comes from the phone's media answer, judged by the comma's clock, the picture fetched once per track", async () => {
-  const { musicView, createMusicFeed } = await import("../src/features/drive/contents/traverse_live/pretty_feeds.js");
   const now = 1_700_000_000_000;
   const media = { title: "밤양갱", artist: "비비", isPlaying: true, durationMs: 146000, positionMs: 30000, receivedAtMs: now - 4000, artHash: "a1" };
   const v = musicView(media, now);
@@ -283,13 +284,91 @@ test("music comes from the phone's media answer, judged by the comma's clock, th
   };
   const feed = createMusicFeed(target);
   feed.start();
-  await new Promise((r) => setTimeout(r, 10));
+  await flush();
   assert.deepEqual(calls, ["/phone/media?art=0", "/phone/media"]);
   const cur = feed.current();
   assert.equal(cur.title, "밤양갱");
   assert.ok(cur.progress > 0.2 && cur.progress < 0.25);
   assert.ok(cur.art, "album art decoded");
   feed.stop();
+});
+
+function musicHarness(t, decode = async () => {}) {
+  const requests = [], timers = new Set();
+  const feed = createMusicFeed({
+    document: { defaultView: { Image: class { decode() { return decode(); } } } },
+    fetch: (url) => new Promise((resolve, reject) => requests.push({ url, resolve, reject })),
+    setTimeout(fn) { timers.add(fn); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  t.after(() => feed.stop());
+  feed.start();
+  async function reply(index, title, full = false) {
+    assert.equal(requests[index].url, full ? "/phone/media" : "/phone/media?art=0");
+    const media = { title, artHash: "shared", ...(full && { artBase64: "AAAA" }) };
+    requests[index].resolve({ ok: true, headers: new Headers(), json: async () => ({ media }) });
+    await flush();
+  }
+  return { feed, requests, timers, reply };
+}
+
+for (const late of ["success", "HTTP error", "rejection", "JSON"]) {
+  test(`music ignores an earlier poll after reopening: ${late}`, async (t) => {
+    const { feed, requests, timers, reply } = musicHarness(t);
+    const old = requests[0];
+    let finish;
+    if (late === "JSON") {
+      old.resolve({ ok: true, headers: new Headers(), json: () => new Promise((resolve) => { finish = resolve; }) });
+      await flush();
+    }
+    feed.stop();
+    feed.start();
+    await reply(1, "B");
+    await reply(2, "B", true);
+    const current = feed.current();
+    assert.ok(current.art);
+    if (late === "success") await reply(0, "A");
+    if (late === "HTTP error") old.resolve({ ok: false });
+    if (late === "rejection") old.reject(new Error("offline"));
+    if (late === "JSON") finish({ media: { title: "A" } });
+    await flush();
+    assert.equal(feed.current().title, "B");
+    assert.equal(feed.current().art, current.art);
+    assert.equal(timers.size, 1);
+    const [tick] = timers;
+    timers.delete(tick);
+    tick();
+    await reply(3, "B");
+    assert.equal(requests.length, 4, "same cover is fetched once");
+    assert.equal(timers.size, 1);
+  });
+}
+
+test("music ignores a late track after closing without requesting art or polling", async (t) => {
+  const { feed, requests, timers, reply } = musicHarness(t);
+  feed.stop();
+  await reply(0, "A");
+  assert.equal(feed.current(), null);
+  assert.equal(requests.length, 1);
+  assert.equal(timers.size, 0);
+});
+
+test("reopening retries a pending cover and ignores the old decode even with the same hash", async (t) => {
+  let finish;
+  const { feed, reply, timers } = musicHarness(t, () => finish ? undefined : new Promise((resolve) => { finish = resolve; }));
+  await reply(0, "A");
+  await reply(1, "A", true);
+  feed.stop();
+  assert.equal(feed.current(), null);
+  feed.start();
+  await reply(2, "B");
+  await reply(3, "B", true);
+  const cover = feed.current().art;
+  assert.ok(cover);
+  finish();
+  await flush();
+  assert.equal(feed.current().art, cover);
+  assert.equal(timers.size, 1);
 });
 
 test("the map is cropped around our position marker, found in the picture; without one it stays central", () => {

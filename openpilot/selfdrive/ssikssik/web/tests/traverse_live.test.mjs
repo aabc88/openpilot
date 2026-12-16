@@ -74,6 +74,8 @@ test("one /ws/viz socket; falls back to raw_multiplex + viz_can when the comma h
   viz.onmessage({ data: frame("vizCan", vizCanBatch([{ bus: 1, addr: 0x420, ageMs: 0, data: [0] }])) });
   assert.deepEqual(seen, [["carState", true], ["modelV2", false], ["can", 1]]);
   link.stop();
+  assert.equal(link.isOpen(), false);
+  assert.deepEqual(link.stat, { viz: "idle" });
 
   FakeSocket.all = [];
   const legacy = new TraverseLiveLink({}, { base: "ws://c:7000", WebSocket: FakeSocket, decoder: () => decoder });
@@ -81,7 +83,88 @@ test("one /ws/viz socket; falls back to raw_multiplex + viz_can when the comma h
   FakeSocket.all[0].onclose();   // closed before it ever opened: old comma build
   assert.deepEqual(FakeSocket.all.slice(1).map((s) => s.url.split("?")[0]), ["ws://c:7000/ws/raw_multiplex", "ws://c:7000/ws/viz_can"]);
   assert.equal(legacy.legacy, true);
+  FakeSocket.all[2].onopen();
+  assert.equal(legacy.isOpen(), false);
+  FakeSocket.all[1].onopen();
+  assert.equal(legacy.isOpen(), true);
   legacy.stop();
+  assert.equal(legacy.isOpen(), false);
+  assert.equal(legacy.legacy, false);
+  assert.deepEqual(legacy.stat, { viz: "idle" });
+});
+
+test("stopped viz callbacks cannot affect a new connection or duplicate a retry", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  FakeSocket.all = [];
+  const statuses = [];
+  const link = new TraverseLiveLink({ status: (s) => statuses.push({ ...s }) },
+    { WebSocket: FakeSocket, base: "ws://example.invalid", navi: true });
+  t.after(() => link.stop());
+  link.start();
+  const { onopen, onmessage, onclose, onerror } = FakeSocket.all[0];
+  link.stop();
+  assert.deepEqual(statuses.at(-1), { viz: "idle" });
+  link.start();
+  link.start();
+  onopen();
+  onmessage({ data: new ArrayBuffer(4) });
+  onerror();
+  onclose();
+  assert.equal(link.bytes, 0);
+  assert.equal(link.isOpen(), false);
+  assert.equal(FakeSocket.all.length, 2);
+  assert.equal(link.timers.size, 0);
+  const next = FakeSocket.all[1];
+  assert.equal(next.url, "ws://example.invalid/ws/viz?navi=1");
+  next.onopen();
+  onclose();
+  assert.equal(link.isOpen(), true);
+  next.onclose();
+  next.onclose();
+  assert.equal(link.isOpen(), false);
+  assert.equal(link.timers.size, 1);
+  t.mock.timers.tick(1000);
+  next.onopen();
+  assert.equal(link.isOpen(), false);
+  assert.equal(link.timers.size, 0);
+  assert.equal(FakeSocket.all.length, 3);
+  assert.equal(FakeSocket.all[2].url, next.url);
+  FakeSocket.all[2].onopen();
+  assert.equal(link.isOpen(), true);
+});
+
+test("legacy mode reconnects only the missing socket and cancels both retries on stop", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  FakeSocket.all = [];
+  const link = new TraverseLiveLink({}, { WebSocket: FakeSocket, base: "ws://example.invalid" });
+  t.after(() => link.stop());
+  link.start();
+  FakeSocket.all[0].onclose();
+  const [, raw, can] = FakeSocket.all;
+  raw.onopen();
+  assert.equal(link.isOpen(), false);
+  can.onopen();
+  assert.equal(link.isOpen(), true);
+  raw.onclose();
+  assert.equal(link.isOpen(), false);
+  t.mock.timers.tick(1000);
+  const retry = FakeSocket.all[3];
+  assert.equal(retry.url, raw.url);
+  raw.onopen();
+  assert.equal(link.isOpen(), false);
+  retry.onopen();
+  assert.equal(link.isOpen(), true);
+  retry.onclose();
+  can.onclose();
+  assert.equal(link.timers.size, 2);
+  link.stop();
+  assert.equal(link.timers.size, 0);
+  assert.equal(link.sockets.length, 0);
+  link.start();
+  t.mock.timers.tick(2000);
+  assert.equal(FakeSocket.all.length, 5);
+  assert.equal(link.sockets.length, 1);
+  assert.equal(link.sockets[0].url, "ws://example.invalid/ws/viz");
 });
 
 test("live state follows carState, CAN frames and the lead-car lamps like the app", () => {
