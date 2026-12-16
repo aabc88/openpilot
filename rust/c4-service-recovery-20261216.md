@@ -8,7 +8,19 @@
 
 - Linux ARM64에서 업데이트용 경로 정규화 옵션으로 8개 빌드 구성을 실행했다. 서비스용 29개와 자식 실행기 2개 모두 [업데이트 검사](tools/ssikssik_update.py)의 `ldd -r` 의존성 검사와 기동 전 파일 검사를 통과했다.
 - 기기 버전 판독만 `20.8-ssikssik-bt2`로 모의했다. 검증값을 반영한 뒤 실제 빌드 파일을 하나씩 분리하고 기동 경로를 다시 선택했다. 29개 경우 모두 아래 표대로 선택 범위가 줄었고 각 파일을 복원하자 **매번 29개 선택이 복구됐다**. 새 묶음이 설치되지 않았거나 이전 검증 목록과 현재 메시지가 다르면 29개 선택은 보장되지 않는다.
-- 이어서 콤마 4 자체의 20.8-ssikssik-bt2 환경에서 기기 판독을 모의하지 않고 별도 시험 디렉터리의 동일 파일을 검사했다. 31개 의존성과 기동 전 검사, 29개 개별 파일 분리 및 복원 후 선택 회복이 모두 통과했다. 이 시험은 기존 운영 경로와 설정을 유지했다. 혼합 서비스 29개 동시 기동과 실행 중 장애 복구는 추가 검증이 필요하다.
+- 이어서 콤마 4 자체의 20.8-ssikssik-bt2 환경에서 기기 판독을 모의하지 않고 별도 시험 디렉터리의 동일 파일을 검사했다. 31개 의존성과 기동 전 검사, 29개 개별 파일 분리 및 복원 후 선택 회복이 모두 통과했다. 이 시험은 기존 운영 경로와 설정을 유지했다.
+
+## 2026년 12월 16일 콤마 4 격리 동시 실행 검증
+
+`de664cdd83` 기준 혼합 실행 파일 31개와 매니저 코드를 단독전원(5.07~5.10 V), 차량 하네스·젯슨 미연결, `IsOffroad=1`, `noOutput`, `green` 상태의 콤마 4(AGNOS 20.8)에서 읽기 전용 overlayfs와 별도 마운트·네트워크 네임스페이스, 격리된 `/dev/shm`·설정·로그 경로(`NOBOARD=1`, `USE_WEBCAM=1`, 가상 직렬 포트 `/dev/ttyHS0`)로 분리해 실행했다. 기존 운영 경로와 설정은 변경하지 않았다.
+
+- **29개 동시 기동·상호 배타·대기 복귀**: 오프라인 회귀 시험([test_ssikssik_mixed_modes.py](tools/tests/test_ssikssik_mixed_modes.py))에서 확인한 5단계 전환(`idle` 8 → `vehicle` 27 → `stop` 8 → `noncar` 27 → `return` 8, 합집합 29개)을 기기에서 2회 수행했다.
+  - 1차(오디오 입력 장치 없음): `idle` 8개 유지, `vehicle` 27개 기동 중 `micd`만 오디오 입력 장치 부재로 재시도 후 종료(exit 1)해 26개 60초 유지, `stop` 8개 복귀, `noncar` 27개 60초 동일 PID 유지, `return` 8개 복귀 후 `ssikssik_navi` 강제 종료 시 새 PID(동일 Rust 실행 경로)로 재기동·4초 유지와 정상 종료(`RESTART ok`, `DONE`)까지 통과했다.
+  - 2차(합성 무음 ALSA 입력 추가): `idle` 8개, `vehicle` **27개 전체**(정착 8초 후 60초 동일 PID 유지, `micd` 포함, `bridge`·`webrtcd` 미기동), `stop` 8개, `noncar` **27개 전체**(정착 8초 후 60초 동일 PID 유지, `micd`·`ssikssik_webrtcd` 미기동), `return` 8개 복귀까지 모두 종료·중복 없이 통과했다. `ccnc_lane_type`·`obdd`·`xiaoge_data`는 기동 2초 시점에 exec 전환 중이었으나 5초·8초 정착 이후 60초 동안 실제 Rust 실행 경로와 동일 PID를 유지했다. `ssikssik_navi` 강제 종료 뒤 새 프로세스 시작 로그(`0.0.0.0:7714`)까지 기록된 직후 로그가 끊겨 `RESTART ok`와 `DONE`은 남지 않았다.
+- **입력 처리와 단순 기동의 구분(2차 `rlog` 4개 세그먼트 분석)**: 전 구간 `logMonoTime` 역전은 0건이었다.
+  - 실제 장치·합성 입력 처리 및 메시지 발행: `sensord`(실제 `/dev/i2c-1` IMU·온도: `accelerometer` 7,499/7,484건, `gyroscope` 7,499/7,484건, `temperatureSensor` 148/147건, 모두 `valid=true`), `webcamerad`(합성 영상: `roadCameraState` 643/654건, `frameId` 1..643 / 1..654), `micd`(`vehicle` 전용, 합성 무음 ALSA: `soundPressure` 743건 발행·`noncar` 0건; 단, 합성 무음 `file`+`null` 입력에서 `soundPressureWeightedDb=0.0`, `soundPressure`/`soundPressureWeighted=nan`), `xiaoge_data`(`roadCameraState` 수신 후 `customReservedRawData0` 58/59건 발행·포트 7711/8082 리슨, `OnnxBsdEnabled` 꺼짐으로 ONNX 미적재), `loggerd`(`rlog.zst`/`qlog.zst` 기록 및 60초 세그먼트 회전), `logmessaged`(`logMessage` 238/250건, `errorLogMessage` 12/12건 — 모두 예상 조건인 ublox 무응답 10, `OnnxBsdEnabled` 꺼짐 1, 카메라 패킷 없음 자동 회전 1), `proclogd`(`procLog` 37/37건), `timed`(`clocks` 74/74건), `ssikssik_navi`(`carrotNavi` 148/148건 · UDP 7714), `navd`(`navRouteNavd` 13/13건 `valid=true`, `navInstruction` 74건 `valid=false`), `obdd`(`obdData` 71/71건 `error:no dongle selected`), `calibrationd`(`liveCalibration` 148건 `valid=false`), `lagd`(`liveDelay` 15건 `valid=false`), `soundd`(48 kHz null 출력 스트림 유지), `ssikssik_webrtcd`/`webrtcd`(각 모드 `0.0.0.0:5001` 리슨).
+  - 프로세스 기동·생존만 확인(외부 입력·네트워크·차량·하드웨어 미연결): `locationd`, `paramsd`, `ubloxd`, `pigeond`(가상 PTY 무응답·GPIO 읽기 전용), `ccnc_lane_type`, `bridge`, `ssikssik_bluetooth`, `cweb_push`(`no_ip`), `deleter`, `tombstoned`, `statsd`, `journald`, `feedbackd`.
+- **남은 제한과 미검증 범위**: 2차 시험의 `RESTART ok`·`DONE` 단일 완주는 미확인이며, 후속 확인 시점에 콤마 4가 차량 하네스에 연결돼 단독전원 재실행과 기기 임시 시험 디렉터리 정리는 보류했다. 또한 이번 시험은 `de664cdd83` 기준 빌드여서 이후 `ssikssik-rust`(`3c0ec8e603`)에서 변경된 `sensord`·`timed`·`ublox`·`ssikssik` 재빌드·단독전원 재시험과 운영 경로 일괄 전환 검증이 남아 있다.
 
 ## 기동 조건과 장애 범위
 
