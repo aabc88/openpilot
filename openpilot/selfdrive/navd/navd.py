@@ -55,8 +55,10 @@ class RouteEngine:
     self.params = Params()
     self.params_memory = Params('/dev/shm/params')
 
-    # Get last gps position from params
-    self.last_position,_ = coordinate_from_param("LastGPSPosition", self.params)
+    # Get last gps position from live memory params first, then persistent params
+    self.last_position, _ = coordinate_from_param("LastGPSPosition", self.params_memory)
+    if self.last_position is None:
+      self.last_position, _ = coordinate_from_param("LastGPSPosition", self.params)
     self.last_bearing = None
 
     self.gps_ok = False

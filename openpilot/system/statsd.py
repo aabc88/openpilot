@@ -60,6 +60,41 @@ class StatLog:
     self._send(f"{name}:{value}|{METRIC_TYPE.SAMPLE}")
 
 
+def _prune_stats_dir(stats_dir: str, limit: int) -> int:
+  entries = list(os.scandir(stats_dir))
+  total = len(entries)
+  if total < limit:
+    return total
+
+  target = max(limit - 1, 0)
+  excess = total - target
+  candidates = []
+  for entry in entries:
+    if entry.name.startswith("tmp"):
+      continue
+    try:
+      if not entry.is_file(follow_symlinks=False):
+        continue
+      mtime_ns = entry.stat(follow_symlinks=False).st_mtime_ns
+    except OSError:
+      continue
+    candidates.append((mtime_ns, entry.name, entry.path))
+
+  candidates.sort()
+  removed = 0
+  for _, _, path in candidates:
+    if removed >= excess:
+      break
+    try:
+      os.unlink(path)
+      removed += 1
+    except FileNotFoundError:
+      removed += 1
+    except OSError:
+      continue
+  return total - removed
+
+
 def main() -> NoReturn:
   dongle_id = Params().get("DongleId")
   def get_influxdb_line(measurement: str, value: float | dict[str, float],  timestamp: datetime, tags: dict) -> str:
@@ -164,7 +199,7 @@ def main() -> NoReturn:
         last_flush_time = time.monotonic()
 
         # check that we aren't filling up the drive
-        if len(os.listdir(STATS_DIR)) < STATS_DIR_FILE_LIMIT:
+        if _prune_stats_dir(STATS_DIR, STATS_DIR_FILE_LIMIT) < STATS_DIR_FILE_LIMIT:
           if len(result) > 0:
             stats_path = os.path.join(STATS_DIR, f"{boot_uid}_{idx}")
             with atomic_write(stats_path) as f:

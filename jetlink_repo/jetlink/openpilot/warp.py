@@ -46,9 +46,12 @@ def init_device(log) -> None:
   """
   try:
     # modeld never needs the pool (engine/worker.py), and its PARALLEL idle
-    # interpreters' handler threads would inherit FIFO 54 on core 7
-    from tinygrad.helpers import PARALLEL
-    PARALLEL.value = 0
+    # interpreters' handler threads would inherit FIFO 54 on core 7.
+    # Older/custom tinygrad builds without PARALLEL have no compile pool to disable.
+    from importlib import import_module
+    parallel = getattr(import_module('tinygrad.helpers'), 'PARALLEL', None)
+    if parallel is not None:
+      parallel.value = 0
   except Exception:
     log.exception("jetlink: could not turn tinygrad's compile pool off")
   try:

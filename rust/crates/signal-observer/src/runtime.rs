@@ -109,6 +109,8 @@ fn run_classical_selected(
         .ok_or("missing signal source identity")?;
     let comparison_selection = flag(config, "daytime_comparison_enabled")?;
     let mut last_file = 0.;
+    let mut last_shadow_sig: Option<(String, String, bool, String, bool, bool)> = None;
+    let mut last_shadow_log = 0.;
     let mut tracker = Process::default();
     let mut brake_observer = crate::lead_brake::runtime::Runtime::default();
     let mut identity = session();
@@ -192,7 +194,14 @@ fn run_classical_selected(
         let cpu_ms = (cpu() - cpu_start) * 1000.;
         let start_guard_transport = observation_requested(config, "start_guard_enabled", mode)?;
         let record = json!({"mode":"tracking_observation","algorithm_sha256":algorithm,"stream":"road","frame_id":meta.frame_id,"frame_gap":gap,"timestamp_eof":meta.timestamp_eof,"recorded_monotonic_ns":recorded_monotonic_ns,"reference_width":1344,"reference_height":760,"input_age_ms":(i128::from(input_now)-i128::from(meta.timestamp_eof)) as f64/1e6,"result_age_ms":(i128::from(result_now)-i128::from(meta.timestamp_eof)) as f64/1e6,"work_ms":work_ms,"cpu_ms":cpu_ms,"tracks":result["tracks"],"daytime_comparison":true,"start_guard_transport":start_guard_transport,"assist_transport":false,"revalidated":true,"single_tracker":true,"verified_lamps":true,"session":identity,"prediction":if fresh{result["state"].clone()}else{json!("unknown")},"fresh":fresh,"reason":if fresh{result["reason"].clone()}else{json!("stale_result")},"control_permission":false});
-        event("signalTrackingShadow", record.clone())?;
+        let log_now = now();
+        let (log_shadow, next_sig) =
+            should_log_shadow(&record, last_shadow_sig.as_ref(), last_shadow_log, log_now);
+        last_shadow_sig = Some(next_sig);
+        if log_shadow {
+            event("signalTrackingShadow", record.clone())?;
+            last_shadow_log = log_now;
+        }
         publish_classical(config, &record, mode, event)?;
         if now() - last_file >= 1. {
             let temp = config.directory.join("tracking_latest.tmp");
@@ -218,6 +227,31 @@ fn run_classical_selected(
         )));
     }
     Ok(())
+}
+
+pub fn should_log_shadow(
+    record: &Value,
+    last_sig: Option<&(String, String, bool, String, bool, bool)>,
+    last_log_time: f64,
+    now: f64,
+) -> (bool, (String, String, bool, String, bool, bool)) {
+    const SHADOW_LOG_INTERVAL_S: f64 = 1.0;
+    let sig = (
+        record["session"].as_str().unwrap_or_default().to_owned(),
+        record["prediction"].as_str().unwrap_or_default().to_owned(),
+        record["fresh"].as_bool().unwrap_or(false),
+        record["reason"].as_str().unwrap_or_default().to_owned(),
+        record["assist_transport"].as_bool().unwrap_or(false),
+        record["start_guard_transport"].as_bool().unwrap_or(false),
+    );
+    let has_tracks = record["tracks"]
+        .as_array()
+        .is_some_and(|tracks| !tracks.is_empty());
+    let emit = last_sig.is_none()
+        || has_tracks
+        || last_sig != Some(&sig)
+        || (now - last_log_time) >= SHADOW_LOG_INTERVAL_S;
+    (emit, sig)
 }
 
 /// Production enable override; isolated paths retain their source file flags.
@@ -276,4 +310,53 @@ pub fn publish_classical(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_log_shadow;
+    use serde_json::json;
+
+    #[test]
+    fn throttles_unchanged_empty_shadow_frames_and_logs_changes_tracks_and_heartbeats() {
+        let idle = json!({
+            "session": "s1",
+            "prediction": "unknown",
+            "fresh": true,
+            "reason": "conflict_or_unconfirmed",
+            "assist_transport": false,
+            "start_guard_transport": true,
+            "tracks": [],
+        });
+        let (emit1, sig1) = should_log_shadow(&idle, None, 0.0, 10.0);
+        assert!(emit1);
+        let (emit2, sig2) = should_log_shadow(&idle, Some(&sig1), 10.0, 10.1);
+        assert!(!emit2);
+        let (emit3, _) = should_log_shadow(&idle, Some(&sig2), 10.0, 11.0);
+        assert!(emit3);
+
+        let with_track = json!({
+            "session": "s1",
+            "prediction": "unknown",
+            "fresh": true,
+            "reason": "conflict_or_unconfirmed",
+            "assist_transport": false,
+            "start_guard_transport": true,
+            "tracks": [{"id": 1}],
+        });
+        let (emit_track, _) = should_log_shadow(&with_track, Some(&sig2), 10.0, 10.1);
+        assert!(emit_track);
+
+        let changed = json!({
+            "session": "s1",
+            "prediction": "green",
+            "fresh": true,
+            "reason": "confirmed",
+            "assist_transport": false,
+            "start_guard_transport": true,
+            "tracks": [],
+        });
+        let (emit_change, _) = should_log_shadow(&changed, Some(&sig2), 10.0, 10.1);
+        assert!(emit_change);
+    }
 }

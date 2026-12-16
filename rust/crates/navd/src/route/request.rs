@@ -63,12 +63,17 @@ pub fn coordinate_from(value: Option<String>) -> Result<(Option<Endpoint>, Optio
     let Some(value) = value else {
         return Ok((None, None));
     };
-    let value: Value = serde_json::from_str(&value)?;
+    let Ok(value) = serde_json::from_str::<Value>(&value) else {
+        return Ok((None, None));
+    };
     if value.get("latitude").is_none() || value.get("longitude").is_none() {
         return Ok((None, None));
     }
+    let Ok(endpoint) = Endpoint::from_json(&value) else {
+        return Ok((None, None));
+    };
     Ok((
-        Some(Endpoint::from_json(&value)?),
+        Some(endpoint),
         value
             .get("place_name")
             .cloned()

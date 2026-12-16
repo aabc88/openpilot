@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 from openpilot.common.constants import CV
@@ -109,6 +110,18 @@ def distance_along_geometry(geometry: List[Coordinate], pos: Coordinate) -> floa
 def coordinate_from_param(param: str, params: Optional[Params] = None) -> Tuple[Optional[Coordinate], Optional[str]]:
   if params is None:
     params = Params()
+
+  # Guard against legacy binary bytes stored in STRING params (e.g. old LastGPSPosition)
+  # before Params.get() attempts UTF-8 decoding and logs a spurious cast warning.
+  if hasattr(params, 'get_param_path'):
+    try:
+      param_path = Path(params.get_param_path(param))
+      if param_path.is_file():
+        param_path.read_bytes().decode('utf-8')
+    except UnicodeDecodeError:
+      return None, None
+    except (OSError, TypeError, ValueError):
+      pass
 
   json_str = params.get(param)
   if not json_str:

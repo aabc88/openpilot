@@ -201,3 +201,24 @@ def test_worker_modes_select_engines_and_bound_transport(monkeypatch, tmp_path, 
   assert all(r['revalidated'] == revalidated for r in records.values())
   assert displays[0]['start_guard_transport'] == start_enabled
   assert (tmp_path / 'daytime_comparison_latest.json').exists() == (comparison and not single)
+
+
+def test_should_log_shadow_throttles_idle_and_emits_changes_tracks_and_heartbeats():
+  from openpilot.selfdrive.modeld.signal_tracking_shadow import should_log_shadow
+
+  idle = {
+    'session': 's1', 'prediction': 'unknown', 'fresh': True, 'reason': 'conflict_or_unconfirmed',
+    'assist_transport': False, 'start_guard_transport': True, 'tracks': [],
+  }
+  emit, sig = should_log_shadow(idle, None, 0.0, 10.0)
+  assert emit is True
+  emit2, sig2 = should_log_shadow(idle, sig, 10.0, 10.1)
+  assert emit2 is False
+  emit3, _ = should_log_shadow(idle, sig2, 10.0, 11.0)
+  assert emit3 is True
+
+  with_tracks = {**idle, 'tracks': [{'id': 1}]}
+  assert should_log_shadow(with_tracks, sig2, 10.0, 10.1)[0] is True
+
+  changed = {**idle, 'prediction': 'green', 'reason': 'confirmed'}
+  assert should_log_shadow(changed, sig2, 10.0, 10.1)[0] is True

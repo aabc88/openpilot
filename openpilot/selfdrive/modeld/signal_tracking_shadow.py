@@ -10,6 +10,21 @@ from openpilot.selfdrive.modeld.signal_color_shadow import DIRECTORY, configure_
 REFERENCE_SIZE = (1344, 760)
 MAX_INPUT_AGE_MS = 150
 MAX_RESULT_AGE_MS = 200
+SHADOW_LOG_INTERVAL_S = 1.0
+
+
+def should_log_shadow(record, last_sig, last_log_time, now, interval_s=SHADOW_LOG_INTERVAL_S):
+  sig = (
+    record.get('session'),
+    record.get('prediction'),
+    record.get('fresh'),
+    record.get('reason'),
+    record.get('assist_transport'),
+    record.get('start_guard_transport'),
+  )
+  if last_sig is None or bool(record.get('tracks')) or sig != last_sig or (now - last_log_time) >= interval_s:
+    return True, sig
+  return False, last_sig
 
 
 def tracking_requested(directory=DIRECTORY):
@@ -131,6 +146,8 @@ def run(directory=DIRECTORY, duration=None, comparison_override=None):
                    single_tracker=single, verified_lamps=single)
     previous_id = None
     last_file = 0.
+    last_shadow_sig = None
+    last_shadow_log = 0.
     while (requested(directory) and tracking_requested(directory) and comparison_requested(directory) == comparison_selection
            and (single or revalidated_requested(directory) == revalidated)
            and (duration is None or time.monotonic() - start < duration)):
@@ -183,7 +200,11 @@ def run(directory=DIRECTORY, duration=None, comparison_override=None):
                                     comparison=comparison, publisher=publish_observation)
       except (OSError, ValueError):
         cloudlog.exception('signalObservationPublishFailed')
-      cloudlog.event('signalTrackingShadow', **record)
+      log_now = time.monotonic()
+      log_shadow, last_shadow_sig = should_log_shadow(record, last_shadow_sig, last_shadow_log, log_now)
+      if log_shadow:
+        cloudlog.event('signalTrackingShadow', **record)
+        last_shadow_log = log_now
       comparison_record = None
       if daytime_tracker is not None:
         candidate_start, candidate_cpu = time.monotonic(), time.process_time()

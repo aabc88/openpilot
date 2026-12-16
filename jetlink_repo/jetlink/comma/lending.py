@@ -589,7 +589,10 @@ class Lender:
       # None is only the poll coming round again; the lease ends on EOF, which
       # is what a modeld that manager stopped or SIGKILLed sends
       if msg is not None:
-        self._answer(conn, msg)
+        try:
+          self._answer(conn, msg)
+        except (BrokenPipeError, ConnectionResetError):
+          return   # the borrower closed the socket before reading the reply
 
   def _answer(self, conn: socket.socket, msg: dict) -> None:
     op = msg.get('op')

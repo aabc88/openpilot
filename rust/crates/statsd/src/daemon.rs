@@ -166,20 +166,60 @@ pub struct Storage {
     directory: PathBuf,
     boot_uid: String,
     index: u64,
+    file_limit: usize,
 }
 impl Storage {
     pub fn new(directory: PathBuf) -> Self {
+        Self::with_limit(directory, FILE_LIMIT)
+    }
+    pub fn with_limit(directory: PathBuf, file_limit: usize) -> Self {
         Self {
             directory,
             boot_uid: uuid::Uuid::new_v4().to_string()[..8].into(),
             index: 0,
+            file_limit,
         }
     }
+    fn prune_if_full(&self) -> Result<usize, Error> {
+        let entries = fs::read_dir(&self.directory)?.collect::<Result<Vec<_>, _>>()?;
+        let total = entries.len();
+        if total < self.file_limit {
+            return Ok(total);
+        }
+        let target = self.file_limit.saturating_sub(1);
+        let excess = total.saturating_sub(target);
+        let mut candidates = Vec::new();
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("tmp") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            candidates.push((modified, name, path));
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut removed = 0usize;
+        for (_, _, path) in candidates {
+            if removed >= excess {
+                break;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => removed += 1,
+                Err(_) => continue,
+            }
+        }
+        Ok(total.saturating_sub(removed))
+    }
     pub fn publish(&mut self, output: &[u32]) -> Result<Publication, Error> {
-        let count = fs::read_dir(&self.directory)?
-            .collect::<Result<Vec<_>, _>>()?
-            .len();
-        if count >= FILE_LIMIT {
+        if self.prune_if_full()? >= self.file_limit {
             return Ok(Publication::Full);
         }
         if output.is_empty() {
@@ -212,5 +252,42 @@ impl Storage {
         fs::rename(path, &destination)?;
         self.index += 1;
         Ok(Publication::Written(destination))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn prunes_oldest_files_when_at_limit_and_skips_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let oldest = dir.path().join("boot_0");
+        let newer = dir.path().join("boot_1");
+        let tmp = dir.path().join("tmp_active");
+        fs::write(&oldest, b"old").unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&newer, b"new").unwrap();
+        fs::write(&tmp, b"tmp").unwrap();
+
+        let mut storage = Storage::with_limit(dir.path().to_path_buf(), 3);
+        let output: Vec<u32> = "gauge.test value=1 1\n".chars().map(|c| c as u32).collect();
+        let pub_result = storage.publish(&output).unwrap();
+        assert!(matches!(pub_result, Publication::Written(_)));
+        assert!(!oldest.exists());
+        assert!(newer.exists());
+        assert!(tmp.exists());
+    }
+
+    #[test]
+    fn reports_full_when_only_tmp_files_fill_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("tmp_a"), b"a").unwrap();
+        fs::write(dir.path().join("tmp_b"), b"b").unwrap();
+
+        let mut storage = Storage::with_limit(dir.path().to_path_buf(), 2);
+        let output: Vec<u32> = "gauge.test value=1 1\n".chars().map(|c| c as u32).collect();
+        assert_eq!(storage.publish(&output).unwrap(), Publication::Full);
     }
 }

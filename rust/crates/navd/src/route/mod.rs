@@ -55,7 +55,11 @@ impl RouteEngine {
         ports: &mut P,
         configure: impl FnOnce(&mut P) -> Result<Config, Error>,
     ) -> Result<Self, Error> {
-        let (last_position, _) = parameter_coordinate(ports, "LastGPSPosition")?;
+        let (mut last_position, _) =
+            coordinate_from(ports.memory_parameter("LastGPSPosition")?)?;
+        if last_position.is_none() {
+            (last_position, _) = parameter_coordinate(ports, "LastGPSPosition")?;
+        }
         let config = configure(ports)?;
         Ok(Self {
             last_position,

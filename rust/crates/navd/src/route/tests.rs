@@ -184,3 +184,21 @@ fn bad_waypoints_send_no_request() {
     engine.update(tick(0., false), &mut ports).unwrap();
     assert!(ports.submitted.is_empty());
 }
+
+#[test]
+fn invalid_last_gps_position_does_not_fail_startup_and_memory_takes_precedence() {
+    let mut ports = Fake::default();
+    ports
+        .params
+        .insert("LastGPSPosition".into(), "not-json".into());
+    let engine_corrupt = engine(&mut ports);
+    assert!(engine_corrupt.last_position.is_none());
+
+    ports.memory.insert(
+        "LastGPSPosition".into(),
+        r#"{"latitude": 37.5, "longitude": 127.1}"#.into(),
+    );
+    let engine_mem = engine(&mut ports);
+    let pos = engine_mem.last_position.expect("memory position expected");
+    assert_eq!(pos.to_string(), "Coordinate(37.5, 127.1)");
+}
