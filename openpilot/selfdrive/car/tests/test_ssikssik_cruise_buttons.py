@@ -997,6 +997,7 @@ def test_ev4_only_tags_accepted_brake_release_actions(ev4, expected, hold):
   helper, cs, cc = make_paddle_stop_helper(0. if hold else 10.)
   cc.enabled = False
   helper.ev4_lateral_lock = object() if ev4 else None
+  cs.canValid, cs.standstill = True, hold
   helper._brake_pressed_count = -1
   helper._soft_hold_active = int(hold)
   helper.soft_hold_on_cancel = False
@@ -1011,3 +1012,73 @@ def test_ev4_only_tags_accepted_brake_release_actions(ev4, expected, hold):
   helper.autoCruiseControl = 0
   helper._update_cruise_state(cs, cc, 60.)
   assert not helper._activate_cruise
+
+
+def ev4_soft_hold_case():
+  helper, cs, cc = make_paddle_stop_helper(0., x_state=3, d_rel=5.)
+  helper.ev4_lateral_lock = object()
+  helper.CP = SimpleNamespace(pcmCruise=False)
+  helper.params = SimpleNamespace(get_bool=lambda _: False)
+  helper._soft_hold_count, helper.soft_hold_on_cancel = 0, False
+  helper.enabled_last, helper.v_cruise_kph = False, 60.
+  helper.aTarget, helper.desiredSpeed = 0., 80.
+  cs.gearShifter, cs.cruiseState.available = car.CarState.GearShifter.drive, True
+  cs.standstill, cs.canValid, cs.brakePressed, cc.enabled = True, True, True, False
+  cs.wheelSpeeds.fl = .05
+  for _ in range(61):
+    helper._prepare_brake_gas(cs, cc)
+  assert helper._soft_hold_active == 1
+  return helper, cs, cc
+
+
+@pytest.mark.parametrize("field,value", [
+  ("fl", .086806), ("fr", .060764), ("rl", -.052083), ("rr", float("nan")),
+  ("vEgoRaw", .052083), ("vEgo", float("inf")), ("canTimeout", True), ("canValid", False),
+  ("standstill", False), ("gasPressed", True), ("parkingBrake", True), ("brakeHoldActive", True),
+  ("gearShifter", car.CarState.GearShifter.reverse),
+])
+@pytest.mark.parametrize("on_release", [False, True])
+def test_ev4_soft_hold_requires_continuous_stop_through_release(field, value, on_release):
+  helper, cs, cc = ev4_soft_hold_case()
+  setattr(cs.wheelSpeeds if field in ("fl", "fr", "rl", "rr") else cs, field, value)
+  cs.brakePressed = not on_release
+  helper._prepare_brake_gas(cs, cc)
+  assert (helper._soft_hold_active, helper._soft_hold_count) == (0, 0)
+  if on_release:
+    helper._update_cruise_state(cs, cc, 60.)
+    assert helper._activate_cruise == (-1 if field == "gasPressed" else 0)
+
+
+def test_ev4_soft_hold_restarts_confirmation_after_creep_and_keeps_engaged_hold():
+  helper, cs, cc = ev4_soft_hold_case()
+  cs.wheelSpeeds.fr = .060764
+  helper._prepare_brake_gas(cs, cc)
+  cs.wheelSpeeds.fr = 0.
+  for _ in range(60):
+    helper._prepare_brake_gas(cs, cc)
+    assert helper._soft_hold_active == 0
+  helper._prepare_brake_gas(cs, cc)
+  assert helper._soft_hold_active == 1
+  cs.brakePressed = False
+  helper._prepare_brake_gas(cs, cc)
+  helper._update_cruise_state(cs, cc, 60.)
+  assert (helper._activate_cruise, helper._soft_hold_active) == (2, 2)
+  cs.wheelSpeeds.rr = .08
+  helper._prepare_brake_gas(cs, cc)
+  assert helper._soft_hold_active == 2
+
+
+def test_ev4_rejected_hold_cannot_turn_into_moving_resume_on_the_same_edge():
+  helper, cs, cc = ev4_soft_hold_case()
+  cs.vEgo, cs.standstill, cs.brakePressed = .4, False, False
+  helper.v_ego_kph_set = 1
+  helper._prepare_brake_gas(cs, cc)
+  helper._update_cruise_state(cs, cc, 60.)
+  assert (helper._soft_hold_active, helper._activate_cruise) == (0, 0)
+
+
+def test_ev4_missing_wheels_do_not_confirm_standstill():
+  helper, _, cc = ev4_soft_hold_case()
+  cs = car.CarState(gearShifter="drive", canValid=True, standstill=True, brakePressed=True, cruiseState={"available": True})
+  helper._prepare_brake_gas(cs, cc)
+  assert (helper._soft_hold_active, helper._soft_hold_count) == (0, 0)

@@ -67,7 +67,36 @@ impl CruiseCarrot {
             self.add_log(reason);
         }
     }
+    fn soft_hold_stationary(&self, cs: car_state::Reader<'_>) -> Result<bool, Error> {
+        if self.ev4_lateral_lock.is_none() {
+            return Ok(cs.get_v_ego() < 0.1);
+        }
+        // EV4 standstill can include creep. Match the CAN-FD stopping speed inputs.
+        if !cs.get_can_valid()
+            || cs.get_can_timeout()
+            || !cs.get_standstill()
+            || cs.get_gear_shifter()? != car_state::GearShifter::Drive
+            || cs.get_gas_pressed()
+            || cs.get_parking_brake()
+            || cs.get_brake_hold_active()
+            || !cs.has_wheel_speeds()
+        {
+            return Ok(false);
+        }
+        let wheels = cs.get_wheel_speeds()?;
+        Ok([
+            cs.get_v_ego(),
+            cs.get_v_ego_raw(),
+            wheels.get_fl(),
+            wheels.get_fr(),
+            wheels.get_rl(),
+            wheels.get_rr(),
+        ]
+        .into_iter()
+        .all(|v| v.abs() <= 0.05_f32))
+    }
     pub(super) fn prepare_brake_gas(&mut self, cs: car_state::Reader<'_>) -> Result<(), Error> {
+        self.s.ev4_hold_rejected = false;
         if cs.get_gas_pressed() {
             let start = self.s._gas_pressed_count <= 0;
             let cancel = start && self.s._soft_hold_active > 0 && self.s._cruise_cancel_state;
@@ -128,7 +157,7 @@ impl CruiseCarrot {
                 && self.s.auto_cruise_control_cancel_timer == 0
                 && (!self.s._cruise_cancel_state || self.s.soft_hold_on_cancel);
             self.s._soft_hold_count = if available
-                && cs.get_v_ego() < 0.1
+                && self.soft_hold_stationary(cs)?
                 && cs.get_gear_shifter()? == car_state::GearShifter::Drive
             {
                 self.s._soft_hold_count + 1
@@ -143,6 +172,14 @@ impl CruiseCarrot {
         } else {
             self.s._soft_hold_count = 0;
             self.s._brake_pressed_count = (self.s._brake_pressed_count - 1).min(-1);
+            // Only a pending handoff needs rechecking. Preserve engaged holds.
+            if self.s._soft_hold_active == 1
+                && self.ev4_lateral_lock.is_some()
+                && (!self.soft_hold_stationary(cs)? || self.s._steering_interlock_active)
+            {
+                self.s.ev4_hold_rejected = true;
+                self.s._soft_hold_active = 0;
+            }
         }
         Ok(())
     }
@@ -174,7 +211,9 @@ impl CruiseCarrot {
                 );
             } else if self.params.get_bool("ActivateCruiseAfterBrake")? {
                 self.put("ActivateCruiseAfterBrake", "0".to_owned());
-                self.control(1, CancelTimer::Bypass, "Cruise on (brake)", false, false);
+                if !self.s.ev4_hold_rejected {
+                    self.control(1, CancelTimer::Bypass, "Cruise on (brake)", false, false);
+                }
             } else if self.s.v_cruise_kph.value < ego.value {
                 self.s.v_cruise_kph = ego;
             }
@@ -252,32 +291,45 @@ impl CruiseCarrot {
             }
         } else if self.s._brake_pressed_count == -1 && self.s._soft_hold_active == 0 {
             if !cs.get_left_blinker() && !cs.get_right_blinker() {
+                // Preserve the set-speed update even when the EV4 release cannot engage.
+                let allow_resume = self.ev4_lateral_lock.is_none()
+                    || (!self.s.ev4_hold_rejected
+                        && !cs.get_gas_pressed()
+                        && !cs.get_standstill()
+                        && cs.get_can_valid()
+                        && !cs.get_can_timeout()
+                        && v.is_finite()
+                        && v > 0.3);
                 if ego.value > self.s.auto_gas_tok_speed {
                     speed = ego;
-                    self.control(
-                        brake_request,
-                        if self.s.a_target > 0. {
-                            CancelTimer::Bypass
-                        } else {
-                            CancelTimer::Immediate
-                        },
-                        "Cruise on (speed)",
-                        false,
-                        false,
-                    );
+                    if allow_resume {
+                        self.control(
+                            brake_request,
+                            if self.s.a_target > 0. {
+                                CancelTimer::Bypass
+                            } else {
+                                CancelTimer::Immediate
+                            },
+                            "Cruise on (speed)",
+                            false,
+                            false,
+                        );
+                    }
                 } else if cs.get_steering_angle_deg().abs() < 20. {
                     if [3, 5].contains(&self.s.x_state) {
                         if self.s.x_state == 3 {
                             speed = ego;
                         }
-                        self.control(
-                            1,
-                            CancelTimer::Immediate,
-                            "Cruise on (traffic sign)",
-                            false,
-                            false,
-                        );
-                    } else if 0. < self.s.d_rel && self.s.d_rel < 20. {
+                        if allow_resume {
+                            self.control(
+                                1,
+                                CancelTimer::Immediate,
+                                "Cruise on (traffic sign)",
+                                false,
+                                false,
+                            );
+                        }
+                    } else if allow_resume && 0. < self.s.d_rel && self.s.d_rel < 20. {
                         self.control(
                             1,
                             if ego.value < 1. {
@@ -546,6 +598,9 @@ pub(super) mod tests {
                 cs.reborrow().init_cruise_state().set_available(true);
                 cs.set_gear_shifter(car_state::GearShifter::Drive);
                 cs.set_v_ego(if stopped { 0. } else { 11.4 });
+                cs.set_standstill(stopped);
+                cs.set_can_valid(true);
+                cs.reborrow().init_wheel_speeds().set_fl(0.05);
                 cs.set_brake_pressed(true);
                 for _ in 0..61 {
                     c.prepare_brake_gas(cs.reborrow_as_reader()).unwrap();
@@ -564,6 +619,77 @@ pub(super) mod tests {
                 c.prepare_brake_gas(output).unwrap();
                 c.update_cruise_state(output, false, speed).unwrap();
                 assert_eq!(c.s._activate_cruise, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ev4_soft_hold_rechecks_all_wheels_and_restarts_after_creep() {
+        for at_release in [false, true] {
+            for fault in 0..14 {
+                let mut c = cruise();
+                c.ev4_lateral_lock = Some(Ev4LateralLock::default());
+                c.s.auto_cruise_control = 1.;
+                c.s._cruise_available = true;
+                c.s.x_state = 3;
+                c.s.d_rel = 5.;
+                let mut message = capnp::message::Builder::new_default();
+                let mut cs = message.init_root::<car_state::Builder<'_>>();
+                cs.reborrow().init_cruise_state().set_available(true);
+                cs.set_gear_shifter(car_state::GearShifter::Drive);
+                cs.set_standstill(true);
+                cs.set_can_valid(true);
+                cs.set_brake_pressed(true);
+                assert!(!c.soft_hold_stationary(cs.reborrow_as_reader()).unwrap());
+                cs.reborrow().init_wheel_speeds().set_fl(0.05);
+                for _ in 0..61 {
+                    c.prepare_brake_gas(cs.reborrow_as_reader()).unwrap();
+                }
+                assert_eq!(c.s._soft_hold_active, 1);
+                cs.set_brake_pressed(!at_release);
+                match fault {
+                    0 => cs.reborrow().get_wheel_speeds().unwrap().set_fl(0.086806),
+                    1 => cs.reborrow().get_wheel_speeds().unwrap().set_fr(0.060764),
+                    2 => cs.reborrow().get_wheel_speeds().unwrap().set_rl(-0.052083),
+                    3 => cs.reborrow().get_wheel_speeds().unwrap().set_rr(f32::NAN),
+                    4 => cs.set_v_ego_raw(0.052083),
+                    5 => cs.set_v_ego(f32::INFINITY),
+                    6 => cs.set_can_timeout(true),
+                    7 => cs.set_can_valid(false),
+                    8 => cs.set_standstill(false),
+                    9 => cs.set_gas_pressed(true),
+                    10 => cs.set_parking_brake(true),
+                    11 => cs.set_brake_hold_active(true),
+                    12 => cs.set_gear_shifter(car_state::GearShifter::Reverse),
+                    _ => {
+                        cs.set_v_ego(0.4);
+                        cs.set_standstill(false);
+                        c.s.v_ego_kph_set = 1.;
+                    }
+                }
+                c.prepare_brake_gas(cs.reborrow_as_reader()).unwrap();
+                assert_eq!((c.s._soft_hold_active, c.s._soft_hold_count), (0, 0));
+                if at_release {
+                    c.update_cruise_state(cs.reborrow_as_reader(), false, Number::int(60.))
+                        .unwrap();
+                    assert_eq!(c.s._activate_cruise, if fault == 9 { -1 } else { 0 });
+                } else if fault == 1 {
+                    cs.reborrow().get_wheel_speeds().unwrap().set_fr(0.);
+                    for _ in 0..60 {
+                        c.prepare_brake_gas(cs.reborrow_as_reader()).unwrap();
+                        assert_eq!(c.s._soft_hold_active, 0);
+                    }
+                    c.prepare_brake_gas(cs.reborrow_as_reader()).unwrap();
+                    assert_eq!(c.s._soft_hold_active, 1);
+                    cs.set_brake_pressed(false);
+                    c.prepare_brake_gas(cs.reborrow_as_reader()).unwrap();
+                    c.update_cruise_state(cs.reborrow_as_reader(), false, Number::int(60.))
+                        .unwrap();
+                    assert_eq!((c.s._activate_cruise, c.s._soft_hold_active), (2, 2));
+                    cs.reborrow().get_wheel_speeds().unwrap().set_rr(0.08);
+                    c.prepare_brake_gas(cs.reborrow_as_reader()).unwrap();
+                    assert_eq!(c.s._soft_hold_active, 2);
+                }
             }
         }
     }

@@ -31,6 +31,7 @@ ButtonEvent = car.CarState.ButtonEvent
 ButtonType = car.CarState.ButtonEvent.Type
 CRUISE_LONG_PRESS = 50
 GAS_TAP_MIN_KPH = 0
+EV4_SOFT_HOLD_STOP_SPEED = float(np.float32(0.05))  # m/s, same precision as CarState
 # Keep automatic re-engagement out of parking/full-lock turns. Hyundai EPS
 # fault avoidance begins at 85 degrees, so leave margin below that boundary.
 AUTO_CRUISE_MAX_STEERING_ANGLE = 70.0
@@ -245,6 +246,7 @@ class VCruiseSsikssik:
     self.speedcam_gas_tok_consumed = False  # set by card when carstate spent this tap on a camera skip
     self._brake_pressed_count = 0
     self._soft_hold_count = 0
+    self._ev4_hold_rejected = False
     self._soft_hold_active = 0
     self.soft_hold_on_cancel = self.params.get_bool("SoftHoldOnCancel")
     self._cruise_ready = False
@@ -1002,7 +1004,8 @@ class VCruiseSsikssik:
       # GM: autoResume
       elif self.params.get_bool("ActivateCruiseAfterBrake"):
         self.params.put_bool_nonblocking("ActivateCruiseAfterBrake", False)
-        self._cruise_control(1, -1, "Cruise on (brake)")
+        if not getattr(self, "_ev4_hold_rejected", False):
+          self._cruise_control(1, -1, "Cruise on (brake)")
       elif self.v_cruise_kph < self.v_ego_kph_set:
         self.v_cruise_kph = self.v_ego_kph_set
 
@@ -1036,17 +1039,23 @@ class VCruiseSsikssik:
         v_cruise_kph = min(self.v_ego_kph_set, v_cruise_kph)
         self._cruise_control(1, -1 if self.aTarget > 0.0 else 0, "Cruise on (gas pressed)")
     elif self._brake_pressed_count == -1 and self._soft_hold_active == 0:
+      # Preserve the set-speed update even when the EV4 release cannot engage.
+      allow_resume = (getattr(self, "ev4_lateral_lock", None) is None or
+                      (not getattr(self, "_ev4_hold_rejected", False) and not CS.standstill and not CS.gasPressed and
+                       CS.canValid and not CS.canTimeout and math.isfinite(CS.vEgo) and CS.vEgo > 0.3))
       if CS.leftBlinker or CS.rightBlinker:
         pass
       elif self.v_ego_kph_set > GAS_TAP_MIN_KPH:
         v_cruise_kph = self.v_ego_kph_set
-        self._cruise_control(self._brake_release_action(), -1 if self.aTarget > 0.0 else 0, "Cruise on (speed)")
+        if allow_resume:
+          self._cruise_control(self._brake_release_action(), -1 if self.aTarget > 0.0 else 0, "Cruise on (speed)")
       elif abs(CS.steeringAngleDeg) < 20:
         if self.xState in [3, 5]:
           if self.xState == 3:  # 감속중
             v_cruise_kph = self.v_ego_kph_set
-          self._cruise_control(1, 0, "Cruise on (traffic sign)")
-        elif 0 < self.d_rel < 20: 
+          if allow_resume:
+            self._cruise_control(1, 0, "Cruise on (traffic sign)")
+        elif allow_resume and 0 < self.d_rel < 20:
           # v_cruise_kph = self.v_ego_kph_set # 전방에 차가 가까이 있을때, 기존속도 유지
           self._cruise_control(1, -1 if self.v_ego_kph_set < 1 else 0, "Cruise on (lead car)")
 
@@ -1109,7 +1118,19 @@ class VCruiseSsikssik:
 
     return self._auto_speed_up(v_cruise_kph)
 
+  def _soft_hold_stationary(self, CS):
+    if getattr(self, "ev4_lateral_lock", None) is None:
+      return CS.vEgo < 0.1
+    # EV4 standstill alone can include creep. Check the same six speed
+    # sources as CAN-FD stopping before handing off from the driver's brake.
+    if not (CS.canValid and not CS.canTimeout and CS.standstill and CS.gearShifter == GearShifter.drive and
+            not CS.gasPressed and not is_hold_interlock_active(CS) and CS._has("wheelSpeeds")):
+      return False
+    wheels = CS.wheelSpeeds
+    return all(abs(v) <= EV4_SOFT_HOLD_STOP_SPEED for v in (CS.vEgo, CS.vEgoRaw, wheels.fl, wheels.fr, wheels.rl, wheels.rr))
+
   def _prepare_brake_gas(self, CS, CC):
+    self._ev4_hold_rejected = False
     if CS.gasPressed:
       gas_pressed_start = self._gas_pressed_count <= 0
       cancel_soft_hold = gas_pressed_start and self._soft_hold_active > 0 and self._cruise_cancel_state
@@ -1146,7 +1167,8 @@ class VCruiseSsikssik:
       soft_hold_available = CS.cruiseState.available and self.autoCruiseControl != 0 and not self.CP.pcmCruise and \
                             self.autoCruiseControl_cancel_timer == 0 and \
                             (not self._cruise_cancel_state or self.soft_hold_on_cancel)
-      self._soft_hold_count = self._soft_hold_count + 1 if soft_hold_available and CS.vEgo < 0.1 and CS.gearShifter == GearShifter.drive else 0
+      preparing = soft_hold_available and CS.gearShifter == GearShifter.drive and self._soft_hold_stationary(CS)
+      self._soft_hold_count = self._soft_hold_count + 1 if preparing else 0
       if not soft_hold_available:
         self._soft_hold_active = 0
       else:
@@ -1154,3 +1176,8 @@ class VCruiseSsikssik:
     else:
       self._soft_hold_count = 0
       self._brake_pressed_count = min(-1, self._brake_pressed_count - 1)
+      # Recheck the release edge. Motion alone must never drop an engaged hold.
+      if (self._soft_hold_active == 1 and getattr(self, "ev4_lateral_lock", None) is not None and
+          (not self._soft_hold_stationary(CS) or self._steering_interlock_active)):
+        self._ev4_hold_rejected = True  # Never reuse this edge for moving resume.
+        self._soft_hold_active = 0
