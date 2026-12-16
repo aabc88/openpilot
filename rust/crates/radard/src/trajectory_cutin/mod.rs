@@ -60,6 +60,7 @@ pub struct Estimate {
     pub entry_withdrawn: bool,
     pub paired_body_entry: bool,
     pub stationary_pair_alias: bool,
+    pub closing_merge: bool,
 }
 
 impl Estimate {

@@ -309,6 +309,7 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
         let active = self.lead_two_tracker.active_identity.clone();
         let mut candidates = Vec::new();
         let mut confirmed_leads = Vec::new();
+        let mut closing_merge = false;
         let mut risk_leads = Vec::new();
         self._same_row_suppressed_until
             .retain(|_, until| time <= *until);
@@ -371,6 +372,9 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
                     horizon: estimate.time_to_overlap_s,
                 },
             );
+            if self.cut_in_sensitivity > 0 && compete && estimate.closing_merge {
+                closing_merge = true;
+            }
             let detected = self.cut_in_sensitivity > 0 && estimate.confirmed_cutin && compete;
             if detected {
                 confirmed_leads.push(lead);
@@ -603,6 +607,7 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
             leads_right,
             leads_cutin: confirmed_leads,
             lead_cutin_risk,
+            closing_merge,
         })
     }
 }

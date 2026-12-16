@@ -11,6 +11,7 @@ pub struct MessageState {
     pub ignore_alive: bool,
     pub ignore_checksum: bool,
     pub ignore_counter: bool,
+    pub enforce_size: bool,
     pub frequency: f64,
     pub timeout_threshold: f64,
     pub values: Vec<f64>,
@@ -30,6 +31,7 @@ impl MessageState {
             ignore_alive: frequency.is_some_and(f64::is_nan),
             ignore_checksum: false,
             ignore_counter: false,
+            enforce_size: false,
             frequency: frequency.filter(|f| *f > 0.).unwrap_or(0.),
             timeout_threshold: (1e9 / frequency.filter(|f| *f > 0.).unwrap_or(1.)) * 10.,
             values: Vec::new(),
@@ -54,6 +56,9 @@ impl MessageState {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<bool, Error> {
         let (nanos, data) = packet;
+        if self.enforce_size && data.len() != message.size {
+            return Ok(false);
+        }
         if self.first_seen == 0 {
             self.first_seen = nanos;
         }
@@ -174,5 +179,61 @@ mod tests {
         assert!(!state.valid(registered + 2_000_000_000));
         assert!(!MessageState::new(&msg, Some(10.), 0).valid(1));
         assert!(MessageState::new(&msg, Some(f64::NAN), registered).valid(0));
+    }
+
+    #[test]
+    fn enforce_size_rejects_mismatched_dlc_without_touching_state() {
+        let msg = Message {
+            name: "CORNER_RADAR_235_OBJECTS_235".into(),
+            address: 0x235,
+            size: 32,
+            signals: vec![crate::signal::Signal {
+                name: "OBJ_QUAL_LEVEL".into(),
+                start_bit: 24,
+                msb: 30,
+                lsb: 24,
+                size: 7,
+                signed: false,
+                factor: 1.,
+                offset: 0.,
+                little_endian: true,
+                kind: crate::checksum::Kind::Default,
+            }],
+        };
+        let mut diagnostics = Vec::new();
+        let mut enforced = MessageState::new(&msg, Some(33.), 0);
+        enforced.enforce_size = true;
+
+        let mut short = vec![0u8; 8];
+        short[3] = 55;
+        assert!(!enforced
+            .parse(&msg, (1_000_000_000, &short), &mut diagnostics)
+            .unwrap());
+        assert_eq!(enforced.first_seen, 0);
+        assert!(enforced.timestamps.is_empty());
+        assert_eq!(enforced.values[0], 0.);
+
+        let long = vec![0u8; 64];
+        assert!(!enforced
+            .parse(&msg, (1_050_000_000, &long), &mut diagnostics)
+            .unwrap());
+        assert_eq!(enforced.first_seen, 0);
+
+        let mut exact = vec![0u8; 32];
+        exact[3] = 72;
+        assert!(enforced
+            .parse(&msg, (1_100_000_000, &exact), &mut diagnostics)
+            .unwrap());
+        assert_eq!(enforced.first_seen, 1_100_000_000);
+        assert_eq!(enforced.timestamps.len(), 1);
+        assert_eq!(enforced.values[0], 72.);
+
+        // Default (enforce_size = false) preserves backwards compatibility for shorter frames.
+        let mut permissive = MessageState::new(&msg, Some(33.), 0);
+        assert!(!permissive.enforce_size);
+        assert!(permissive
+            .parse(&msg, (1_200_000_000, &short), &mut diagnostics)
+            .unwrap());
+        assert_eq!(permissive.values[0], 55.);
     }
 }

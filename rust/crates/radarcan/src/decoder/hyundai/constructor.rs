@@ -26,8 +26,9 @@ impl<C: FnMut() -> u64, E: FnMut(&str), S: Settings> Environment<'_, C, E, S> {
         required: u32,
         bus: i64,
         frequency: f64,
+        ignore_counter: bool,
     ) -> Result<Reader, Error> {
-        Reader::new(
+        Reader::with_options(
             self.databases,
             name,
             (first..first + count).map(|address| {
@@ -41,6 +42,7 @@ impl<C: FnMut() -> u64, E: FnMut(&str), S: Settings> Environment<'_, C, E, S> {
                 )
             }),
             bus,
+            ignore_counter,
             self.clock,
             self.emit,
         )
@@ -77,7 +79,7 @@ impl<C: FnMut() -> u64, E: FnMut(&str), S: Settings> Environment<'_, C, E, S> {
             return Ok(None);
         }
         let (bus, _, _) = self.buses(config)?;
-        Ok(Some(self.reader(name, first, count, count, bus, 33.)?))
+        Ok(Some(self.reader(name, first, count, count, bus, 33., false)?))
     }
 }
 
@@ -88,6 +90,7 @@ impl Hyundai {
         pt: Option<&str>,
         environment: &mut Environment<'_, C, E, S>,
     ) -> Result<Self, Error> {
+        let ev4 = config.candidate == "KIA_EV4";
         let canfd = config.flags & 8192 != 0;
         let group4 = !canfd && config.ext_flags & (1 << 15) != 0;
         let group1 = canfd && config.ext_flags & (1 << 7) != 0;
@@ -140,11 +143,11 @@ impl Hyundai {
             } else {
                 ("hyundai_kia_mando_front_radar_generated", 1)
             };
-            Some(environment.reader(name, first, count, required, bus, 20.)?)
+            Some(environment.reader(name, first, count, required, bus, 20., false)?)
         } else {
             None
         };
-        let rcp_corner_objects = environment.corner(
+        let mut rcp_corner_objects = environment.corner(
             config,
             corner235,
             "hyundai_canfd_corner_radar_235_generated",
@@ -152,6 +155,11 @@ impl Hyundai {
             20,
             "0x235",
         )?;
+        if ev4 {
+            if let Some(reader) = &mut rcp_corner_objects {
+                reader.parser.set_enforce_size(true);
+            }
+        }
         let rcp_corner_objects_180 = environment.corner(
             config,
             corner180,
@@ -174,6 +182,7 @@ impl Hyundai {
                 1,
                 bus,
                 50.,
+                ev4,
             )?)
         };
         let corners_available = rcp_corner_objects.is_some() || rcp_corner_objects_180.is_some();
@@ -235,9 +244,7 @@ impl Hyundai {
             corner_object_430_tracks: false,
             rcp_tracks,
             rcp_scc,
-            ev4_corner_published_ns: (config.candidate == "KIA_EV4"
-                && rcp_corner_objects.is_some())
-            .then_some(0),
+            ev4_corner_published_ns: (ev4 && rcp_corner_objects.is_some()).then_some(0),
             rcp_corner_objects,
             rcp_corner_objects_180,
             updated_tracks: IntegerSet::default(),
@@ -269,5 +276,169 @@ fn python_bool(value: bool) -> &'static str {
         "True"
     } else {
         "False"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_can::{packer::Packer, Frame, Packet};
+    use std::path::PathBuf;
+
+    struct TestSettings {
+        tracks: i32,
+        corner: i32,
+    }
+
+    impl Settings for TestSettings {
+        fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+            Ok(match key {
+                "EnableRadarTracks" => self.tracks,
+                "EnableCornerRadar" => self.corner,
+                _ => 0,
+            })
+        }
+    }
+
+    fn dbc_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../opendbc_repo/opendbc/dbc")
+    }
+
+    fn build_hyundai(candidate: &str, flags: u32, ext_flags: u32) -> Result<Hyundai, Error> {
+        let mut databases = Databases::new(dbc_dir());
+        let mut clock = || 1_000_000_000_u64;
+        let mut emit = |_: &str| {};
+        let mut settings = TestSettings {
+            tracks: 0,
+            corner: 1,
+        };
+        let mut base = Base::new(0.1, 0.05)?;
+        let config = Config {
+            candidate: candidate.into(),
+            brand: Some("hyundai".into()),
+            delay: 0.1,
+            period: 0.05,
+            unavailable: false,
+            flags,
+            ext_flags,
+            safety_count: 1,
+        };
+        Hyundai::new(
+            &config,
+            &mut base,
+            Some("hyundai_canfd_generated"),
+            &mut Environment {
+                databases: &mut databases,
+                clock: &mut clock,
+                emit: &mut emit,
+                settings: &mut settings,
+            },
+        )
+    }
+
+    #[test]
+    fn ev4_enforces_32_byte_size_on_corner_235_and_ignores_scc_counter() -> Result<(), Error> {
+        let mut ev4 = build_hyundai("KIA_EV4", 8192 | 2048, 1 << 12)?;
+        let corner = ev4
+            .rcp_corner_objects
+            .as_mut()
+            .expect("EV4 0x235 corner reader enabled");
+        assert!(corner.parser.states.values().all(|state| state.enforce_size));
+        assert_eq!(corner.bus, 1);
+
+        // Short 8-byte frame sharing address 0x235 is rejected on EV4.
+        let mut seen = IntegerSet::default();
+        corner.update(
+            &[Packet {
+                mono_time: 1_030_000_000,
+                frames: vec![Frame {
+                    address: 0x235,
+                    data: vec![0u8; 8],
+                    bus: 1,
+                }],
+            }],
+            &mut seen,
+        )?;
+        assert!(seen.is_empty());
+        assert!(corner.parser.successful_addresses().is_empty());
+
+        // Exact 32-byte 0x235 corner object frame is accepted and decoded.
+        let mut corner_packer = Packer::new(std::sync::Arc::clone(&corner.parser.dbc));
+        let frame_32 = corner_packer.pack_address(
+            0x235,
+            &[
+                ("OBJ_QUAL_LEVEL", 80.),
+                ("OBJ_AGE", 10.),
+                ("OBJ_OBJECT_ID", 5.),
+                ("OBJ_REL_POS_X", 24.5),
+                ("OBJ_REL_POS_Y", -3.2),
+                ("OBJ_REL_VEL_X", -4.0),
+                ("OBJ_REL_VEL_Y", 0.5),
+            ],
+            None,
+        )?;
+        assert_eq!(frame_32.len(), 32);
+        corner.update(
+            &[Packet {
+                mono_time: 1_060_000_000,
+                frames: vec![Frame {
+                    address: 0x235,
+                    data: frame_32,
+                    bus: 1,
+                }],
+            }],
+            &mut seen,
+        )?;
+        assert!(seen.contains(0x235));
+        assert!((corner.signal(0x235, "OBJ_REL_POS_X")? - 24.5).abs() < 0.06);
+
+        // EV4 SCC_CONTROL ignores counter jumps while non-EV4 rejects them.
+        let mut non_ev4 = build_hyundai("HYUNDAI_IONIQ_5_PE", 8192, 1 << 12)?;
+        assert!(!non_ev4
+            .rcp_corner_objects
+            .as_ref()
+            .expect("non-EV4 0x235 corner reader enabled")
+            .parser
+            .states[&0x235]
+            .enforce_size);
+
+        let ev4_scc = ev4.rcp_scc.as_mut().expect("EV4 SCC reader");
+        let non_ev4_scc = non_ev4.rcp_scc.as_mut().expect("non-EV4 SCC reader");
+        assert!(ev4_scc.parser.states[&416].ignore_counter);
+        assert!(!non_ev4_scc.parser.states[&416].ignore_counter);
+        let scc_bus = u8::try_from(ev4_scc.bus).expect("valid SCC bus");
+        assert_eq!(ev4_scc.bus, non_ev4_scc.bus);
+
+        let mut scc_packer = Packer::new(std::sync::Arc::clone(&ev4_scc.parser.dbc));
+        let mut ev4_seen = IntegerSet::default();
+        let mut non_ev4_seen = IntegerSet::default();
+        for (idx, counter) in [0.0_f64, 10., 20., 30., 40., 50.].into_iter().enumerate() {
+            let data = scc_packer.pack_address(
+                416,
+                &[
+                    ("COUNTER", counter),
+                    ("ACC_ObjDist", 35.0),
+                    ("ACC_ObjRelSpd", -2.5),
+                ],
+                None,
+            )?;
+            let packet = Packet {
+                mono_time: 1_000_000_000 + (idx as u64 + 1) * 20_000_000,
+                frames: vec![Frame {
+                    address: 416,
+                    data,
+                    bus: scc_bus,
+                }],
+            };
+            ev4_scc.update(std::slice::from_ref(&packet), &mut ev4_seen)?;
+            non_ev4_scc.update(&[packet], &mut non_ev4_seen)?;
+        }
+        assert!(ev4_scc.parser.can_valid());
+        assert_eq!(ev4_scc.parser.states[&416].counter_fail, 0);
+        assert!((ev4_scc.signal(416, "ACC_ObjDist")? - 35.0).abs() < 0.2);
+
+        assert!(!non_ev4_scc.parser.can_valid());
+        assert_eq!(non_ev4_scc.parser.states[&416].counter_fail, 5);
+        Ok(())
     }
 }

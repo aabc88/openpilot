@@ -75,6 +75,12 @@ impl Parser {
         Ok(())
     }
 
+    pub fn set_enforce_size(&mut self, enforce: bool) {
+        for state in self.states.values_mut() {
+            state.enforce_size = enforce;
+        }
+    }
+
     pub fn signal(&self, name: &str, signal: &str) -> Result<f64, Error> {
         let message = self.dbc.message(name)?;
         let index = message
@@ -205,5 +211,97 @@ impl Parser {
             self.last_update = packet.mono_time;
         }
         Ok(updated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Frame;
+
+    const CORNER_DBC: &str = "\
+BO_ 565 CORNER_RADAR_235_OBJECTS_235: 32 RADAR
+ SG_ OBJ_QUAL_LEVEL : 24|7@1+ (1,0) [0|100] \"%\" XXX
+";
+
+    const COUNTER_DBC: &str = "\
+BO_ 416 SCC_CONTROL: 8 ADRV
+ SG_ COUNTER : 0|8@1+ (1,0) [0|255] \"\" XXX
+ SG_ ACC_ObjDist : 8|8@1+ (1,0) [0|255] \"m\" XXX
+";
+
+    #[test]
+    fn parser_enforce_size_filters_wrong_length_frames() -> Result<(), Error> {
+        let dbc = Arc::new(Dbc::parse("corner_test", CORNER_DBC)?);
+        let mut parser = Parser::new(dbc, 1, 1_000_000_000);
+        parser.add_address(0x235, Some(33.), false, 1_000_000_000)?;
+        parser.set_enforce_size(true);
+
+        let mut short = vec![0u8; 8];
+        short[3] = 42;
+        let updated = parser.update(&[Packet {
+            mono_time: 1_030_000_000,
+            frames: vec![Frame {
+                address: 0x235,
+                data: short,
+                bus: 1,
+            }],
+        }])?;
+        assert!(updated.is_empty());
+        assert!(parser.successful_addresses().is_empty());
+        assert!(!parser.raw.contains_key(&0x235));
+
+        let mut full = vec![0u8; 32];
+        full[3] = 88;
+        let updated = parser.update(&[Packet {
+            mono_time: 1_060_000_000,
+            frames: vec![Frame {
+                address: 0x235,
+                data: full,
+                bus: 1,
+            }],
+        }])?;
+        assert!(updated.contains(&0x235));
+        assert_eq!(parser.successful_addresses(), &[0x235]);
+        assert_eq!(
+            parser.signal("CORNER_RADAR_235_OBJECTS_235", "OBJ_QUAL_LEVEL")?,
+            88.
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parser_ignore_counter_controls_counter_jump_acceptance() -> Result<(), Error> {
+        // Use a Hyundai CAN-FD DBC name so COUNTER is classified as Kind::Counter.
+        let dbc = Arc::new(Dbc::parse("hyundai_canfd_generated_test", COUNTER_DBC)?);
+        let mut strict = Parser::new(Arc::clone(&dbc), 0, 1_000_000_000);
+        strict.add_address(416, Some(50.), false, 1_000_000_000)?;
+
+        let mut ignored = Parser::new(dbc, 0, 1_000_000_000);
+        ignored.add_address(416, Some(50.), true, 1_000_000_000)?;
+
+        let jumps = [0u8, 10, 20, 30, 40, 50];
+        for (idx, &counter) in jumps.iter().enumerate() {
+            let packet = Packet {
+                mono_time: 1_000_000_000 + (idx as u64 + 1) * 20_000_000,
+                frames: vec![Frame {
+                    address: 416,
+                    data: vec![counter, 30, 0, 0, 0, 0, 0, 0],
+                    bus: 0,
+                }],
+            };
+            let strict_updated = strict.update(std::slice::from_ref(&packet))?;
+            let ignored_updated = ignored.update(&[packet])?;
+            assert!(ignored_updated.contains(&416));
+            if idx >= 4 {
+                assert!(strict_updated.is_empty());
+            }
+        }
+        assert!(!strict.can_valid());
+        assert_eq!(strict.states[&416].counter_fail, 5);
+        assert!(ignored.can_valid());
+        assert_eq!(ignored.states[&416].counter_fail, 0);
+        assert_eq!(ignored.signal("SCC_CONTROL", "ACC_ObjDist")?, 30.);
+        Ok(())
     }
 }

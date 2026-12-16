@@ -481,12 +481,14 @@ pub fn evaluate(state: &mut Track, input: Evaluation<'_, '_>) -> Result<Estimate
     });
     let mut front_entry_ahead = false;
     let mut stationary_alias = false;
+    let mut front_pair_motion = None;
     if let Some(front) = cross.filter(|_| point.corner()) {
         let front_projection = frame.path.project(front.d_rel, front.y_rel);
         let mut front_inward = reported_inward(front, front_projection, frame.yaw_rate);
         let front_motion = motion(&state.front_observations, LONG_MOTION_WINDOW_S, |value| {
             value.d_path
         });
+        front_pair_motion = Some((front_projection, front_motion));
         if state.front_observations.len() >= 3
             && front_motion.inward_progress >= 0.75 * front_noise(front.d_rel)
             && front_motion.consistency >= 0.75
@@ -647,6 +649,41 @@ pub fn evaluate(state: &mut Track, input: Evaluation<'_, '_>) -> Result<Estimate
                 || bracket_entry
                 || overlap_time.is_some_and(|time| time <= 1.90 && commitment)
         };
+    // At highway speed the two radars can resolve a closing merge before the
+    // camera changes leads. Only request a coast while both bodies converge.
+    let closing_merge = common
+        && !non_entry
+        && !withdrawn
+        && !passing_before
+        && !current_overlap
+        && speed >= 22.
+        && (15. ..=50.).contains(&point.d_rel)
+        && point.v_rel <= -8.
+        && closing_time <= 3.2
+        && point.corner()
+        && point.measured
+        && history_s >= 0.75
+        && recent_abs_yaw_max < 0.025
+        && long.inward_progress >= 0.20
+        && short.inward_progress >= 0.10
+        && long.consistency >= 0.85
+        && reported >= 0.35
+        && point.y_rel.abs() <= 5.
+        && (front_entry_ahead || vision_supported)
+        && overlap_time.is_some_and(|time| time <= closing_time)
+        && cross
+            .zip(front_pair_motion)
+            .is_some_and(|(front, (front_projection, front_motion))| {
+                front.measured
+                    && front.source == "frontRadar"
+                    && front.v_rel <= -8.
+                    && front.v_lead > MIN_MOVING_VLEAD_MPS
+                    && side * front_projection.d_path > 0.
+                    && front.y_rel.abs() <= 5.
+                    && (point.d_rel - front.d_rel).abs() <= 3.
+                    && front_motion.inward_rate >= 0.40
+                    && front_motion.inward_progress >= front_noise(front.d_rel)
+            });
     let raw_risk = common
         && !non_entry
         && front_motion
@@ -773,5 +810,106 @@ pub fn evaluate(state: &mut Track, input: Evaluation<'_, '_>) -> Result<Estimate
         entry_withdrawn: withdrawn,
         paired_body_entry: body_entry,
         stationary_pair_alias: stationary_alias,
+        closing_merge,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Detector, Frame};
+    use crate::{
+        association::Matches,
+        model::{Model, Position},
+        path::Path,
+        point::{Point, TrackId},
+        Error,
+    };
+
+    #[test]
+    fn highway_closing_merge_requires_two_converging_tracks() -> Result<(), Error> {
+        let path = Path::new(&[[0., 0.], [20., 0.], [50., 0.], [100., 0.]])?;
+        let model = Model {
+            position: Position {
+                x: vec![0., 20., 50., 100.],
+                y: vec![0., 0., 0., 0.],
+            },
+            lane_probabilities: vec![0.9, 0.9, 0.9, 0.9],
+            ..Model::default()
+        };
+
+        for side in [-1.0_f64, 1.0] {
+            for motion in [
+                "merge",
+                "parallel",
+                "front_only",
+                "corner_only",
+                "curve",
+                "slow_closure",
+            ] {
+                let mut detector = Detector::new(3);
+                let v_rel = if motion == "slow_closure" { -3.0 } else { -13.0 };
+                let corner_rate = if matches!(motion, "parallel" | "front_only") {
+                    0.0
+                } else {
+                    1.1
+                };
+                let front_rate = if matches!(motion, "parallel" | "corner_only") {
+                    0.0
+                } else {
+                    1.1
+                };
+                let yaw_rate = if motion == "curve" { 0.04 } else { 0.0 };
+
+                let mut triggered = false;
+                for frame in 0..36 {
+                    let t = f64::from(frame) * 0.05;
+                    let distance = 50.0 + v_rel * t;
+                    let corner = Point {
+                        track_id: TrackId(1400),
+                        source: "corner235".into(),
+                        d_rel: distance,
+                        y_rel: side * (4.2 - corner_rate * t),
+                        v_rel,
+                        yv_rel: -side * corner_rate,
+                        v_lead: 29.0 + v_rel,
+                        measured: true,
+                        ..Point::default()
+                    };
+                    let front = Point {
+                        track_id: TrackId(38),
+                        source: "frontRadar".into(),
+                        d_rel: distance + 0.4,
+                        y_rel: side * (4.2 - front_rate * t),
+                        v_rel,
+                        yv_rel: -side * front_rate,
+                        v_lead: 29.0 + v_rel,
+                        measured: true,
+                        ..Point::default()
+                    };
+                    let matches = Matches::from([(corner.identity(), front)]);
+                    let estimates = detector.update(Frame {
+                        ev4_corner_ns: None,
+                        time_s: t,
+                        v_ego: 29.0,
+                        points: &[corner],
+                        path: &path,
+                        model: &model,
+                        yaw_rate,
+                        vision_required_front: false,
+                        primary: None,
+                        matches: Some(&matches),
+                    })?;
+                    if estimates.iter().any(|estimate| estimate.closing_merge) {
+                        triggered = true;
+                    }
+                }
+                assert_eq!(
+                    triggered,
+                    motion == "merge",
+                    "side={side} motion={motion}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

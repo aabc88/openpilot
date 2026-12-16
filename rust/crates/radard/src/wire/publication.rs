@@ -77,6 +77,7 @@ pub fn publication(
         radar.reborrow().init_lead_right(),
         &output.lead_right.unwrap_or_default(),
     )?;
+    radar.set_closing_merge(output.closing_merge);
     lead(
         radar.reborrow().init_lead_cut_in_risk(),
         &output.lead_cutin_risk.unwrap_or_default(),
@@ -116,4 +117,31 @@ pub fn publication(
         &output.leads_right2,
     )?;
     Ok(serialize::write_message_to_words(&message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::message::ReaderOptions;
+
+    #[test]
+    fn publication_serializes_closing_merge_flag() -> Result<(), Error> {
+        let mut errors_msg = Builder::new_default();
+        let _ = errors_msg.init_root::<radar_data::error::Builder<'_>>();
+        let errors = errors_msg.get_root_as_reader::<radar_data::error::Reader<'_>>()?;
+
+        for expected in [false, true] {
+            let output = Output {
+                closing_merge: expected,
+                ..Output::default()
+            };
+            let bytes = publication(&output, errors, 1_000, 2_000, true, 3_000)?;
+            let reader = serialize::read_message(&bytes[..], ReaderOptions::new())?;
+            let event::RadarState(radar) = reader.get_root::<event::Reader<'_>>()?.which()? else {
+                panic!("expected radarState event");
+            };
+            assert_eq!(radar?.get_closing_merge(), expected);
+        }
+        Ok(())
+    }
 }

@@ -71,6 +71,7 @@ pub struct Output {
     pub leads_left2: Vec<Lead>,
     pub leads_right2: Vec<Lead>,
     pub lead_cutin_risk: Option<Lead>,
+    pub closing_merge: bool,
 }
 
 #[derive(Serialize)]

@@ -15,10 +15,22 @@ impl Reader {
         clock: &mut impl FnMut() -> u64,
         emit: &mut impl FnMut(&str),
     ) -> Result<Self, Error> {
+        Self::with_options(databases, name, messages, bus, false, clock, emit)
+    }
+
+    pub fn with_options(
+        databases: &mut Databases,
+        name: &str,
+        messages: impl IntoIterator<Item = (u32, f64)>,
+        bus: i64,
+        ignore_counter: bool,
+        clock: &mut impl FnMut() -> u64,
+        emit: &mut impl FnMut(&str),
+    ) -> Result<Self, Error> {
         let database = databases.get(name, emit)?;
         let mut parser = Parser::new(database, u8::try_from(bus).unwrap_or(0), clock());
         for (address, frequency) in messages {
-            parser.add_address(address, Some(frequency), false, clock())?;
+            parser.add_address(address, Some(frequency), ignore_counter, clock())?;
         }
         Ok(Self { parser, bus })
     }

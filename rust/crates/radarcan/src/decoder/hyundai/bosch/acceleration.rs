@@ -41,6 +41,8 @@ impl State {
 
 /// carrot 3dd1b605: more than 1.5 sample periods means the provider skipped one 10 Hz scan.
 const INTERP_GAP_NS: i64 = 150_000_000;
+/// Same 300 ms stale upper bound as `BOSCH_STALE_NS` in `radar_bosch.py`.
+const STALE_NS: i64 = 300_000_000;
 #[derive(Serialize)]
 pub struct Estimator {
     #[serde(skip)]
@@ -120,7 +122,7 @@ impl Estimator {
                 self.clock_reset_count += 1;
                 self.reset("CLOCK_RESET");
                 previous_scan = None;
-            } else if scan_ns - last >= 300_000_000 {
+            } else if scan_ns - last >= STALE_NS {
                 self.gap_reset_count += 1;
                 self.reset("SCAN_GAP");
                 previous_scan = None;
@@ -147,7 +149,9 @@ impl Estimator {
                     continue;
                 }
                 if let Some(state) = self.states.get_mut(&pid) {
-                    if skipped_scan && scan_ns - state.last_scan_ns > INTERP_GAP_NS {
+                    // Bridge one provider skip, not an object that was already absent.
+                    let object_gap = scan_ns - state.last_scan_ns;
+                    if skipped_scan && object_gap > INTERP_GAP_NS && object_gap < STALE_NS {
                         let previous = if state.last_v_lead.is_finite() {
                             state.last_v_lead
                         } else {
@@ -249,5 +253,172 @@ impl Default for Estimator {
             clock_reset_count: 0,
             gap_reset_count: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(pid: u32, timestamp_ns: i64, v_rel: f64) -> Object {
+        Object {
+            physical_track_id: pid,
+            timestamp_ns,
+            members: Vec::new(),
+            representative_raw_track_id: pid,
+            d_rel: 25.,
+            y_rel: 0.,
+            v_rel,
+            oem_selected: false,
+            vision_supported: false,
+            age_scans: 1,
+            grouping_evidence: String::new(),
+            published_surface: None,
+        }
+    }
+
+    #[test]
+    fn bridges_single_skipped_scan_within_stale_limit() -> Result<(), Error> {
+        const STEP_NS: i64 = 100_000_000;
+        let pid = 1_000_777;
+        let t0 = 1_000_000_000;
+        let v_ego = 20.;
+        let live = BTreeSet::from([pid]);
+
+        for accel in [2.0_f64, -3.0] {
+            let mut full = Estimator::new();
+            let mut skip = Estimator::new();
+            let mut a_full_after = None;
+            let mut a_skip_after = None;
+            for idx in 0..16_i64 {
+                let ns = t0 + idx * STEP_NS;
+                let obj = object(pid, ns, accel * (idx as f64 * 0.1));
+                let full_out = full.update(&[obj.clone()], Some(ns), v_ego, &live)?;
+                let full_val = full_out[&pid];
+                if idx != 10 {
+                    let skip_out = skip.update(&[obj], Some(ns), v_ego, &live)?;
+                    if idx == 11 {
+                        a_full_after = Some(full_val);
+                        a_skip_after = Some(skip_out[&pid]);
+                    }
+                }
+            }
+            let (Some(full_a), Some(skip_a)) = (a_full_after, a_skip_after) else {
+                panic!("expected post-skip acceleration samples");
+            };
+            assert!(
+                (skip_a - full_a).abs() < 1e-6,
+                "accel={accel}: skip={skip_a} full={full_a}"
+            );
+            assert_eq!(skip.states[&pid].update_count, 15);
+            assert_eq!(skip.gap_reset_count, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn absent_object_at_or_above_stale_bound_does_not_midpoint_interpolate() -> Result<(), Error> {
+        const STEP_NS: i64 = 100_000_000;
+        let t0 = 1_000_000_000;
+        let v_ego = 20.;
+        let pid_present = 1;
+        let pid_absent_300 = 2;
+        let pid_absent_400 = 3;
+        let live = BTreeSet::from([pid_present, pid_absent_300, pid_absent_400]);
+
+        let mut est = Estimator::new();
+        for idx in 0..6_i64 {
+            let ns = t0 + idx * STEP_NS;
+            let objs = [
+                object(pid_present, ns, 0.),
+                object(pid_absent_300, ns, 0.),
+                object(pid_absent_400, ns, 0.),
+            ];
+            est.update(&objs, Some(ns), v_ego, &live)?;
+        }
+
+        // t = 1.6s: pid_absent_400 drops out while remaining in live_pids.
+        let t6 = t0 + 6 * STEP_NS;
+        est.update(
+            &[object(pid_present, t6, 0.), object(pid_absent_300, t6, 0.)],
+            Some(t6),
+            v_ego,
+            &live,
+        )?;
+        // t = 1.7s: pid_absent_300 also drops out while remaining in live_pids.
+        let t7 = t0 + 7 * STEP_NS;
+        est.update(&[object(pid_present, t7, 0.)], Some(t7), v_ego, &live)?;
+        // t = 1.8s: provider skips one 10 Hz scan.
+        // t = 1.9s: all three reappear with +6 m/s step.
+        let t9 = t0 + 9 * STEP_NS;
+        let out = est.update(
+            &[
+                object(pid_present, t9, 6.),
+                object(pid_absent_300, t9, 6.),
+                object(pid_absent_400, t9, 6.),
+            ],
+            Some(t9),
+            v_ego,
+            &live,
+        )?;
+        let a_300 = out[&pid_absent_300];
+        let a_400 = out[&pid_absent_400];
+
+        // Baseline: single uninterpolated step from v_lead=20 to v_lead=26.
+        let mut no_interp = Estimator::new();
+        let solo_live = BTreeSet::from([pid_absent_300]);
+        for idx in 0..7_i64 {
+            let ns = t0 + idx * STEP_NS;
+            no_interp.update(&[object(pid_absent_300, ns, 0.)], Some(ns), v_ego, &solo_live)?;
+        }
+        let expected_a = no_interp.update(
+            &[object(pid_absent_300, t0 + 7 * STEP_NS, 6.)],
+            Some(t0 + 7 * STEP_NS),
+            v_ego,
+            &solo_live,
+        )?[&pid_absent_300];
+
+        // Continuously present object (200 ms gap < 300 ms) interpolates midpoint: 20 -> 21.5 -> 23.75.
+        assert!((est.states[&pid_present].v_lead_filtered - 23.75).abs() < 1e-12);
+        // Objects absent for 300 ms (== STALE_NS) and 400 ms (> STALE_NS) must NOT interpolate: 20 -> 23.0.
+        assert!((est.states[&pid_absent_300].v_lead_filtered - 23.0).abs() < 1e-12);
+        assert!((est.states[&pid_absent_400].v_lead_filtered - 23.0).abs() < 1e-12);
+        assert!((a_300 - expected_a).abs() < 1e-12);
+        assert!((a_400 - expected_a).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn absent_object_without_provider_skip_does_not_midpoint_interpolate() -> Result<(), Error> {
+        const STEP_NS: i64 = 100_000_000;
+        let t0 = 1_000_000_000;
+        let v_ego = 20.;
+        let pid_present = 1;
+        let pid_absent = 2;
+        let live = BTreeSet::from([pid_present, pid_absent]);
+
+        let mut est = Estimator::new();
+        for idx in 0..6_i64 {
+            let ns = t0 + idx * STEP_NS;
+            est.update(
+                &[object(pid_present, ns, 0.), object(pid_absent, ns, 0.)],
+                Some(ns),
+                v_ego,
+                &live,
+            )?;
+        }
+        // Normal 100 ms scan with pid_absent missing, then normal 100 ms scan with pid_absent back.
+        let t6 = t0 + 6 * STEP_NS;
+        est.update(&[object(pid_present, t6, 0.)], Some(t6), v_ego, &live)?;
+        let t7 = t0 + 7 * STEP_NS;
+        est.update(
+            &[object(pid_present, t7, 0.), object(pid_absent, t7, 6.)],
+            Some(t7),
+            v_ego,
+            &live,
+        )?;
+
+        assert!((est.states[&pid_absent].v_lead_filtered - 23.0).abs() < 1e-12);
+        Ok(())
     }
 }
