@@ -5,7 +5,7 @@
 set -euo pipefail
 
 trial_verified() {
-  [[ -f $1 && -x $1 && ! -L $1 && $(sha256sum "$1" | cut -d' ' -f1) == "$2" ]]
+  [[ -f $1 && -x $1 && ! -L $1 && $(sha256sum -- "$1" | cut -d' ' -f1) == "$2" ]]
 }
 
 trial_record() {
@@ -35,7 +35,7 @@ trial_inputs_valid() {
   for file in block mount-app launch-app ssikssik_bench; do
     [[ ${listed[$file]+present} ]] || return 1
   done
-  sha256sum --strict --status -c trial.sha256
+  sha256sum --strict --status -c -- trial.sha256
 }
 
 ssikssik_trial_once() {
@@ -48,51 +48,81 @@ ssikssik_trial_once() {
   if flock -n -E 75 "$lock"; then
     locked=1
   elif [[ $? == 75 ]]; then
+    exec {lock}<&-
     return 0
   fi
-  if trial_verified "$data/continue.sh" "$expected"; then return 0; fi
+  if trial_verified "$data/continue.sh" "$expected"; then
+    exec {lock}<&-
+    return 0
+  fi
   # 'previous' is a hard link made before installing the one-shot script.
   # Restore before inspecting the package, starting a worker or waiting on IPC.
   local source=previous
   if ! trial_verified previous "$expected"; then
-    trial_verified original "$expected" || return 1
+    if ! trial_verified original "$expected"; then
+      exec {lock}<&-
+      return 1
+    fi
     source=original
   fi
   if [[ $source != previous ]] || ! mv -Tf -- previous "$data/continue.sh"; then
     # A failed rename must not leave the one-shot selected for the next boot.
     # Retry from a verified copy on the destination filesystem. Never start
     # the trial after recovery, even if the copy succeeds.
-    trial_verified "$source" "$expected" || return 1
+    if ! trial_verified "$source" "$expected"; then
+      exec {lock}<&-
+      return 1
+    fi
     local recovery
     if recovery=$(mktemp "$data/.ssikssik-restore.XXXXXXXX"); then
       if cp -p -- "$source" "$recovery" && trial_verified "$recovery" "$expected" &&
          mv -Tf -- "$recovery" "$data/continue.sh"; then
         sync -f "$data"
-        trial_verified "$data/continue.sh" "$expected" || return 1
+        if ! trial_verified "$data/continue.sh" "$expected"; then
+          exec {lock}<&-
+          return 1
+        fi
+        exec {lock}<&-
         exec "$data/continue.sh"
       fi
       rm -f -- "$recovery"
     fi
     # Disk still unwritable. Only the current boot can be recovered.
-    trial_verified "$source" "$expected" || return 1
+    if ! trial_verified "$source" "$expected"; then
+      exec {lock}<&-
+      return 1
+    fi
+    exec {lock}<&-
     exec "./$source"
   fi
   sync -f "$data"
-  trial_verified "$data/continue.sh" "$expected" || return 1
-  trial_verified original "$expected" || exec "$data/continue.sh"
-  if [[ $locked != 1 || -e "$data/__system_reset__" || -e "$data/safe_staging" ]] ||
+  if ! trial_verified "$data/continue.sh" "$expected"; then
+    exec {lock}<&-
+    return 1
+  fi
+  if ! trial_verified original "$expected"; then
+    exec {lock}<&-
+    exec "$data/continue.sh"
+  fi
+  if [[ $locked != 1 || -e "$data/__system_reset__" || -L "$data/__system_reset__" ||
+        -e "$data/safe_staging" || -L "$data/safe_staging" ]] ||
      ! trial_inputs_valid "$boot"; then
+    exec {lock}<&-
     exec "$data/continue.sh"
   fi
   local worker BLOCK
   BLOCK=$(cat block)
   for worker in pandad _pandad card obdd controlsd selfdrived ssikssik_bt2 jetlinkd; do
-    if [[ ",$BLOCK," != *",$worker,"* ]]; then exec "$data/continue.sh"; fi
+    if [[ ",$BLOCK," != *",$worker,"* ]]; then
+      exec {lock}<&-
+      exec "$data/continue.sh"
+    fi
   done
   # Independent of SSH and of the trial's private network. A failed monitor,
   # hang or early exit cannot cancel the return. Never run two managers.
   if ! sudo -n systemd-run --quiet --unit=ssikssik-c4-return --on-active=180s \
     --timer-property=AccuracySec=1s /usr/bin/systemctl reboot; then
+    exec {lock}<&-
     exec "$data/continue.sh"
   fi
   export NOBOARD=1 BLOCK
@@ -109,11 +139,12 @@ ssikssik_trial_once() {
   # Stay owned by this boot's service until the independent timer fires.
   # An early return to the service could relaunch the default manager here.
   sleep 185
+  exec {lock}<&-
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  [[ $# == 2 && "$1" =~ ^/data/ssikssik-install-[A-Za-z0-9]+$ && ! -L "$1" && "$2" =~ ^[0-9a-f]{64}$ ]]
+  [[ $# == 2 && "$1" =~ ^/data/ssikssik-install-[A-Za-z0-9]+$ && -d "$1" && ! -L "$1" && "$2" =~ ^[0-9a-f]{64}$ ]]
   [[ -f /TICI && -f /AGNOS ]]
-  [[ /data/continue.sh -ef "$1/once" ]] || cmp -s /data/continue.sh "$1/once"
-  ssikssik_trial_once /data "$1" "$(sha256sum /proc/sys/kernel/random/boot_id | cut -d' ' -f1)" "$2"
+  [[ /data/continue.sh -ef "$1/once" ]] || cmp -s -- /data/continue.sh "$1/once"
+  ssikssik_trial_once /data "$1" "$(sha256sum -- /proc/sys/kernel/random/boot_id | cut -d' ' -f1)" "$2"
 fi

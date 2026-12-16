@@ -268,3 +268,71 @@ fn extension<R: Read>(entry: &mut tar::Entry<'_, R>, extensions: &mut Extensions
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Archive;
+    use flate2::{write::GzEncoder, Compression};
+
+    fn make_descriptor(sha: &str, archive_bytes: &[u8], unpacked_bytes: u64) -> Descriptor {
+        Descriptor {
+            schema: 1,
+            source_commit: sha.to_owned(),
+            architecture: "aarch64".into(),
+            agnos_version: "20.8".into(),
+            manifest_sha256: "b".repeat(64),
+            archive: Archive {
+                name: format!("openpilot-rust-{sha}-aarch64.tar.gz"),
+                sha256: "c".repeat(64),
+                bytes: archive_bytes.len() as u64,
+                unpacked_bytes,
+            },
+        }
+    }
+
+    #[test]
+    fn extract_rejects_escaping_symlink_and_unpacked_size_mismatch() {
+        let sha = "a".repeat(40);
+        let temp = tempfile::tempdir().unwrap();
+
+        // Escaping symlink inside rust/bin is rejected.
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut header = tar::Header::new_ustar();
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_cksum();
+        builder
+            .append_link(&mut header, "rust/bin/escape", "../../../etc/passwd")
+            .unwrap();
+        let gz = builder.into_inner().unwrap().finish().unwrap();
+        let archive_path = temp.path().join("escape.tar.gz");
+        fs::write(&archive_path, &gz).unwrap();
+        let dest = temp.path().join("dest-escape");
+        fs::create_dir(&dest).unwrap();
+        assert!(extract(&archive_path, &dest, &make_descriptor(&sha, &gz, 0)).is_err());
+
+        // Declared unpacked_bytes smaller than actual content is rejected.
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let payload = b"hello-runtime-asset";
+        let mut header = tar::Header::new_ustar();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder
+            .append_data(
+                &mut header,
+                "rust/bin/usbgpu-assets/asset.bin",
+                &payload[..],
+            )
+            .unwrap();
+        let gz = builder.into_inner().unwrap().finish().unwrap();
+        let archive_path = temp.path().join("mismatch.tar.gz");
+        fs::write(&archive_path, &gz).unwrap();
+        let dest = temp.path().join("dest-mismatch");
+        fs::create_dir(&dest).unwrap();
+        assert!(extract(&archive_path, &dest, &make_descriptor(&sha, &gz, 4)).is_err());
+    }
+}

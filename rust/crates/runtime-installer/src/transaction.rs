@@ -163,7 +163,18 @@ fn config_values(root: &Path, pattern: &str) -> Result<Vec<(String, String)>> {
         })
         .collect()
 }
-fn acquire(staging: &Path) -> Result<File> {
+struct TransactionLock(File);
+
+impl Drop for TransactionLock {
+    fn drop(&mut self) {
+        // Explicitly release the flock before closing so a sibling thread
+        // currently between fork() and execve() cannot keep the lock alive
+        // via an inherited O_CLOEXEC descriptor on the same open file description.
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire(staging: &Path) -> Result<TransactionLock> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -172,7 +183,7 @@ fn acquire(staging: &Path) -> Result<File> {
         .open(staging.join(".runtime-update.lock"))?;
     lock.try_lock()
         .map_err(|e| invalid(format!("native update transaction is busy: {e}")))?;
-    Ok(lock)
+    Ok(TransactionLock(lock))
 }
 fn pending_nonce(name: &str) -> Option<&str> {
     name.strip_prefix(PENDING_PREFIX).filter(|nonce| {
@@ -337,6 +348,72 @@ fn require_fresh_start(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn resolve_staging_from(
+    explicit: Option<PathBuf>,
+    staging_env: Option<OsString>,
+    updater_staging_env: Option<OsString>,
+    root: &Path,
+) -> PathBuf {
+    explicit
+        .or_else(|| staging_env.filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| {
+            updater_staging_env
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| {
+            root.parent()
+                .unwrap_or(Path::new("/data"))
+                .join("safe_staging")
+        })
+}
+
+fn resolve_staging(explicit: Option<PathBuf>, root: &Path) -> PathBuf {
+    resolve_staging_from(
+        explicit,
+        std::env::var_os("STAGING_ROOT"),
+        std::env::var_os("UPDATER_STAGING_ROOT"),
+        root,
+    )
+}
+
+fn ensure_overlay_consistent(dir: &Path) -> Result<()> {
+    let flag = dir.join(".overlay_consistent");
+    match fs::symlink_metadata(&flag) {
+        Ok(metadata) if metadata.is_file() => return Ok(()),
+        Ok(_) => return Err(invalid("overlay consistent flag is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    File::create(&flag)?.sync_all()?;
+    sync_directory(dir)
+}
+
+fn ensure_ready_excluded(checkout: &Path) -> Result<()> {
+    let info = crate::archive::real_directory(checkout, Path::new(".git/info"))?;
+    let path = info.join("exclude");
+    let entry = format!("/{READY}");
+    let existing = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => fs::read_to_string(&path)?,
+        Ok(_) => return Err(invalid("git exclude path is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if existing
+        .lines()
+        .any(|line| line.trim_end_matches('\r') == entry)
+    {
+        return Ok(());
+    }
+    let mut exclude = OpenOptions::new().create(true).append(true).open(&path)?;
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        writeln!(exclude)?;
+    }
+    writeln!(exclude, "{entry}")?;
+    exclude.sync_all()?;
+    Ok(())
+}
+
 /// Prepare an immutable source/package pair without changing active HEAD or bins.
 pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result<String> {
     let root = options.root.canonicalize()?;
@@ -360,7 +437,7 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
         return Err(invalid("target is not an exact source commit"));
     }
     if options.ff_only {
-        git(&root, &["merge-base", "--is-ancestor", &previous, &target])?;
+        git(&source, &["merge-base", "--is-ancestor", &previous, &target])?;
     }
     let remotes = config_values(&root, "^(remote|url)\\.")?;
     let branch = if options.detach {
@@ -414,14 +491,7 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
             .unwrap_or_else(|| format!("refs/heads/{branch}"));
         Some((remote, merge))
     });
-    let staging = options
-        .staging
-        .or_else(|| std::env::var_os("STAGING_ROOT").map(PathBuf::from))
-        .unwrap_or_else(|| {
-            root.parent()
-                .unwrap_or(Path::new("/data"))
-                .join("safe_staging")
-        });
+    let staging = resolve_staging(options.staging, &root);
     fs::create_dir_all(&staging)?;
     let staging = staging.canonicalize()?;
     if staging.starts_with(&root)
@@ -474,6 +544,7 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
             && tracking_matches
             && verify(&finalized, &ready).is_ok()
         {
+            ensure_overlay_consistent(&finalized)?;
             return Ok(target);
         }
     }
@@ -576,12 +647,7 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
     }
 
     // The durable selection stamp is generated state, not a local source edit.
-    let mut exclude = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(candidate.join(".git/info/exclude"))?;
-    writeln!(exclude, "\n/{READY}")?;
-    drop(exclude);
+    ensure_ready_excluded(&candidate)?;
     if let Some(branch) = &branch {
         git(&candidate, &["check-ref-format", "--branch", branch])?;
         git(&candidate, &["checkout", "-B", branch, &target])?;
@@ -674,23 +740,14 @@ fn publish_ready(root: &Path, candidate: &Path, ready: &Ready) -> Result<()> {
     }
     sync_tree(candidate)?;
     write_json(&candidate.join(READY), ready)?;
-    File::create(candidate.join(".overlay_consistent"))?.sync_all()?;
-    sync_directory(candidate)
+    ensure_overlay_consistent(candidate)
 }
 
 /// Verify an independently finalized legacy updater checkout through the same
 /// native package gate and durable selection stamp before startup activation.
 pub fn adopt(options: StageOptions, download: &impl super::Download) -> Result<String> {
     let root = options.root.canonicalize()?;
-    let staging = options
-        .staging
-        .or_else(|| std::env::var_os("STAGING_ROOT").map(PathBuf::from))
-        .unwrap_or_else(|| {
-            root.parent()
-                .unwrap_or(Path::new("/data"))
-                .join("safe_staging")
-        })
-        .canonicalize()?;
+    let staging = resolve_staging(options.staging, &root).canonicalize()?;
     if staging.starts_with(&root)
         || root.starts_with(&staging)
         || fs::metadata(&root)?.dev() != fs::metadata(&staging)?.dev()
@@ -715,6 +772,8 @@ pub fn adopt(options: StageOptions, download: &impl super::Download) -> Result<S
             return Err(invalid("another native update stamp already exists"));
         }
         verify(&candidate, &ready)?;
+        ensure_ready_excluded(&candidate)?;
+        ensure_overlay_consistent(&candidate)?;
         return Ok(target);
     }
     match fs::remove_file(candidate.join(".overlay_consistent")) {
@@ -747,6 +806,7 @@ pub fn adopt(options: StageOptions, download: &impl super::Download) -> Result<S
         target_commit: target.clone(),
         nonce,
     };
+    ensure_ready_excluded(&candidate)?;
     publish_ready(&root, &candidate, &ready)?;
     Ok(target)
 }
@@ -781,16 +841,42 @@ pub fn activate(root: &Path, staging: &Path, _params: &Path) -> Result<bool> {
     };
     let recovering = pending.is_some();
     let ready = match pending {
-        Some(ready) => ready,
+        Some(ready) => {
+            ready.validate()?;
+            ready
+        }
         None => {
-            if !finalized.join(READY).try_exists()? {
-                return Ok(false);
+            let ready_path = finalized.join(READY);
+            match fs::symlink_metadata(&ready_path) {
+                Ok(metadata) if metadata.is_file() => match read_ready(&finalized) {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        eprintln!(
+                            "native update rejected: invalid readiness marker at {}: {error}",
+                            ready_path.display()
+                        );
+                        return Ok(false);
+                    }
+                },
+                Ok(_) => {
+                    eprintln!(
+                        "native update rejected: readiness marker is not a regular file: {}",
+                        ready_path.display()
+                    );
+                    return Ok(false);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => {
+                    eprintln!(
+                        "native update rejected: cannot inspect readiness marker at {}: {e}",
+                        ready_path.display()
+                    );
+                    return Ok(false);
+                }
             }
-            read_ready(&finalized)?
         }
     };
-    ready.validate()?;
-    let exchanged = read_ready(root).is_ok_and(|actual| actual == ready);
+    let exchanged = recovering && read_ready(root).is_ok_and(|actual| actual == ready);
     if !exchanged {
         if checkout_sha(root)? != ready.previous_commit {
             if recovering {
@@ -801,11 +887,24 @@ pub fn activate(root: &Path, staging: &Path, _params: &Path) -> Result<bool> {
             eprintln!("native update postponed: active source changed since staging");
             return Ok(false);
         }
-        if read_ready(&finalized)? != ready {
+        if recovering && read_ready(&finalized)? != ready {
             return Err(invalid("native update readiness does not match journal"));
         }
-        let candidate_identity = directory_identity(&finalized)?;
-        verify(&finalized, &ready)?;
+        let candidate_identity = match directory_identity(&finalized) {
+            Ok(identity) => identity,
+            Err(error) if !recovering => {
+                eprintln!("native update rejected: invalid staged checkout: {error}");
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = verify(&finalized, &ready) {
+            if recovering {
+                return Err(error);
+            }
+            eprintln!("native update rejected: staged checkout failed verification: {error}");
+            return Ok(false);
+        }
         require_fresh_start(root)?;
         if !recovering {
             write_json(&journal, &ready)?;
@@ -870,6 +969,498 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join("source")).unwrap(),
             "replacement source"
+        );
+    }
+
+    struct NoDownload;
+    impl crate::Download for NoDownload {
+        fn download(&self, url: &str, _destination: &Path, _max_bytes: u64) -> Result<()> {
+            Err(invalid(format!(
+                "unexpected network download in offline test: {url}"
+            )))
+        }
+    }
+
+    fn valid_aarch64_elf(tag: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 128];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[18..20].copy_from_slice(&183_u16.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        let len = tag.len().min(64);
+        bytes[64..64 + len].copy_from_slice(&tag[..len]);
+        bytes
+    }
+
+    fn build_offline_package(dir: &Path, sha: &str, tag: &str) -> (PathBuf, PathBuf) {
+        use flate2::{write::GzEncoder, Compression};
+        use sha2::{Digest, Sha256};
+
+        let mut entries: Vec<(String, Vec<u8>, bool)> = identity::REQUIRED
+            .iter()
+            .map(|name| {
+                (
+                    format!("rust/bin/{name}"),
+                    valid_aarch64_elf(format!("{tag}-{name}").as_bytes()),
+                    true,
+                )
+            })
+            .collect();
+        entries.push((
+            "rust/bin/usbgpu-assets/model.bin".into(),
+            format!("gpu-{tag}").into_bytes(),
+            false,
+        ));
+
+        let manifest_files: Vec<_> = entries
+            .iter()
+            .map(|(path, bytes, executable)| {
+                serde_json::json!({
+                    "path": path,
+                    "sha256": format!("{:x}", Sha256::digest(bytes)),
+                    "executable": executable,
+                })
+            })
+            .collect();
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "source_commit": sha,
+            "agnos_version": "20.8",
+            "files": manifest_files,
+        }))
+        .unwrap();
+        let manifest_sha256 = format!("{:x}", Sha256::digest(&manifest_bytes));
+
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut unpacked_bytes = 0_u64;
+        {
+            let mut append_file = |path: &str, data: &[u8], mode: u32| {
+                let mut header = tar::Header::new_ustar();
+                header.set_size(data.len() as u64);
+                header.set_mode(mode);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_cksum();
+                builder.append_data(&mut header, path, data).unwrap();
+                unpacked_bytes += data.len() as u64;
+            };
+            append_file("rust/runtime-manifest.json", &manifest_bytes, 0o644);
+            for (path, data, executable) in &entries {
+                append_file(path, data, if *executable { 0o755 } else { 0o644 });
+            }
+        }
+        let archive_bytes = builder.into_inner().unwrap().finish().unwrap();
+        let archive_sha256 = format!("{:x}", Sha256::digest(&archive_bytes));
+        let archive_name = format!("openpilot-rust-{sha}-aarch64.tar.gz");
+        let descriptor = identity::Descriptor {
+            schema: 1,
+            source_commit: sha.to_owned(),
+            architecture: "aarch64".into(),
+            agnos_version: "20.8".into(),
+            manifest_sha256,
+            archive: identity::Archive {
+                name: archive_name.clone(),
+                sha256: archive_sha256,
+                bytes: archive_bytes.len() as u64,
+                unpacked_bytes,
+            },
+        };
+        let archive_path = dir.join(archive_name);
+        let descriptor_path = dir.join(format!("runtime-release-{sha}.json"));
+        fs::write(&archive_path, &archive_bytes).unwrap();
+        fs::write(&descriptor_path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+        (archive_path, descriptor_path)
+    }
+
+    fn init_repo(path: &Path) -> String {
+        fs::create_dir_all(path.join("rust")).unwrap();
+        git(path, &["init"]).unwrap();
+        git(path, &["checkout", "-B", "main"]).unwrap();
+        git(path, &["config", "user.name", "Test"]).unwrap();
+        git(path, &["config", "user.email", "test@example.com"]).unwrap();
+        git(path, &["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(path.join("README.md"), "v1\n").unwrap();
+        fs::write(path.join("rust/.keep"), "").unwrap();
+        git(path, &["add", "-A"]).unwrap();
+        git(path, &["commit", "-m", "v1"]).unwrap();
+        checkout_sha(path).unwrap()
+    }
+
+    fn commit_file(path: &Path, file: &str, content: &str, message: &str) -> String {
+        fs::write(path.join(file), content).unwrap();
+        git(path, &["add", "-A"]).unwrap();
+        git(path, &["commit", "-m", message]).unwrap();
+        checkout_sha(path).unwrap()
+    }
+
+    fn stage_v1_to_v2(
+        temp: &Path,
+    ) -> (PathBuf, PathBuf, PathBuf, String, String, (PathBuf, PathBuf)) {
+        let root = temp.join("openpilot");
+        let source = temp.join("source");
+        let staging = temp.join("safe_staging");
+        let packages = temp.join("packages");
+        fs::create_dir_all(&packages).unwrap();
+        let v1 = init_repo(&root);
+        output(
+            git_command(temp)
+                .args(["clone", "--no-hardlinks", "--dissociate", "--"])
+                .arg(&root)
+                .arg(&source),
+        )
+        .unwrap();
+        git(&source, &["config", "user.name", "Test"]).unwrap();
+        git(&source, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&source, &["config", "commit.gpgsign", "false"]).unwrap();
+        let v2 = commit_file(&source, "README.md", "v2\n", "v2");
+        let pkg = build_offline_package(&packages, &v2, "v2");
+        let staged = prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source.clone()),
+                target: v2.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: Some(pkg.clone()),
+                reserve: 0,
+            },
+            &NoDownload,
+        )
+        .unwrap();
+        assert_eq!(staged, v2);
+        (root, source, staging, v1, v2, pkg)
+    }
+
+    #[test]
+    fn corrupt_or_truncated_ready_marker_rejected_cleanly_without_touching_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let params = temp.path().join("params");
+        fs::create_dir_all(&params).unwrap();
+        let (root, _, staging, v1, v2, _) = stage_v1_to_v2(temp.path());
+        let finalized = staging.join("finalized");
+        let ready_path = finalized.join(READY);
+
+        // Truncated JSON when !recovering -> Ok(false), root untouched, no journal created.
+        fs::write(&ready_path, b"{\"schema\":1,\"previous_commit\":").unwrap();
+        assert!(!activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v1);
+        assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), "v1\n");
+        assert!(!staging.join(JOURNAL).exists());
+
+        // Invalid schema version when !recovering -> Ok(false), root untouched.
+        fs::write(
+            &ready_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 99,
+                "previous_commit": v1,
+                "target_commit": v2,
+                "nonce": "abc123",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v1);
+        assert!(!staging.join(JOURNAL).exists());
+
+        // Symlinked readiness marker when !recovering -> Ok(false), root untouched.
+        let decoy = temp.path().join("decoy.json");
+        fs::write(&decoy, b"{}").unwrap();
+        fs::remove_file(&ready_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &ready_path).unwrap();
+        assert!(!activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v1);
+        assert!(!staging.join(JOURNAL).exists());
+
+        // Corrupt journal when recovering MUST stay a strict Err.
+        fs::write(staging.join(JOURNAL), b"{corrupt-journal").unwrap();
+        assert!(activate(&root, &staging, &params).is_err());
+    }
+
+    #[test]
+    fn manifest_or_head_mismatch_in_finalized_rejected_without_touching_root() {
+        // Subcase 1: Tampered binary in finalized fails manifest verification.
+        let temp = tempfile::tempdir().unwrap();
+        let params = temp.path().join("params");
+        fs::create_dir_all(&params).unwrap();
+        let (root, _, staging, v1, _, _) = stage_v1_to_v2(temp.path());
+        let finalized = staging.join("finalized");
+        let ready = read_ready(&finalized).unwrap();
+        fs::write(finalized.join("rust/bin/openpilot-launch"), b"tampered").unwrap();
+
+        assert!(!activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v1);
+        assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), "v1\n");
+        assert!(!staging.join(JOURNAL).exists());
+
+        // When recovering == true (journal present), failed verify MUST return Err.
+        write_json(&staging.join(JOURNAL), &ready).unwrap();
+        assert!(activate(&root, &staging, &params).is_err());
+        assert_eq!(checkout_sha(&root).unwrap(), v1);
+
+        // Subcase 2: HEAD mismatch in finalized (extra commit after staging).
+        let temp2 = tempfile::tempdir().unwrap();
+        let params2 = temp2.path().join("params");
+        fs::create_dir_all(&params2).unwrap();
+        let (root2, _, staging2, v1_2, _, _) = stage_v1_to_v2(temp2.path());
+        let finalized2 = staging2.join("finalized");
+        git(&finalized2, &["config", "user.name", "Test"]).unwrap();
+        git(&finalized2, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&finalized2, &["config", "commit.gpgsign", "false"]).unwrap();
+        commit_file(&finalized2, "README.md", "v3\n", "unexpected v3");
+
+        assert!(!activate(&root2, &staging2, &params2).unwrap());
+        assert_eq!(checkout_sha(&root2).unwrap(), v1_2);
+        assert!(!staging2.join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn interrupted_activation_recovery_and_params_preservation() {
+        for stage in ["pre-exchange", "post-exchange", "post-backup"] {
+            let temp = tempfile::tempdir().unwrap();
+            let params_d = temp.path().join("params/d");
+            fs::create_dir_all(&params_d).unwrap();
+            let dongle_bytes = b"0123456789abcdef".to_vec();
+            let binary_bytes = vec![0x00, 0x01, 0x7f, 0x80, 0xff, b'p', b'a', b'r', b'a', b'm'];
+            fs::write(params_d.join("DongleId"), &dongle_bytes).unwrap();
+            fs::write(params_d.join("CarParamsPersistent"), &binary_bytes).unwrap();
+
+            let (root, _, staging, v1, v2, _) = stage_v1_to_v2(temp.path());
+            let finalized = staging.join("finalized");
+            let ready = read_ready(&finalized).unwrap();
+            let backup = ready.backup(&staging);
+
+            // Simulate crash at each recovery boundary.
+            write_json(&staging.join(JOURNAL), &ready).unwrap();
+            if stage == "post-exchange" || stage == "post-backup" {
+                rustix::fs::renameat_with(
+                    rustix::fs::CWD,
+                    &root,
+                    rustix::fs::CWD,
+                    &finalized,
+                    rustix::fs::RenameFlags::EXCHANGE,
+                )
+                .unwrap();
+            }
+            if stage == "post-backup" {
+                fs::rename(&finalized, &backup).unwrap();
+            }
+
+            assert!(
+                activate(&root, &staging, &temp.path().join("params")).unwrap(),
+                "stage={stage}"
+            );
+            assert_eq!(checkout_sha(&root).unwrap(), v2, "stage={stage}");
+            assert_eq!(
+                fs::read_to_string(root.join("README.md")).unwrap(),
+                "v2\n",
+                "stage={stage}"
+            );
+            assert!(!staging.join(JOURNAL).exists(), "stage={stage}");
+            assert!(!finalized.exists(), "stage={stage}");
+            assert_eq!(checkout_sha(&backup).unwrap(), v1, "stage={stage}");
+            assert_eq!(
+                fs::read(params_d.join("DongleId")).unwrap(),
+                dongle_bytes,
+                "stage={stage}"
+            );
+            assert_eq!(
+                fs::read(params_d.join("CarParamsPersistent")).unwrap(),
+                binary_bytes,
+                "stage={stage}"
+            );
+        }
+    }
+
+    #[test]
+    fn ff_only_checks_source_ancestry_and_idempotent_prepare_restores_consistent_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, source, staging, v1, v2, pkg_v2) = stage_v1_to_v2(temp.path());
+        let finalized = staging.join("finalized");
+        assert!(finalized.join(".overlay_consistent").is_file());
+
+        // Delete .overlay_consistent and re-run prepare() with identical target:
+        // must take the idempotent path (same inode) and recreate .overlay_consistent.
+        let before_identity = directory_identity(&finalized).unwrap();
+        fs::remove_file(finalized.join(".overlay_consistent")).unwrap();
+        assert!(!finalized.join(".overlay_consistent").exists());
+        let rerun = prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source.clone()),
+                target: v2.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: Some(pkg_v2),
+                reserve: 0,
+            },
+            &NoDownload,
+        )
+        .unwrap();
+        assert_eq!(rerun, v2);
+        assert_eq!(directory_identity(&finalized).unwrap(), before_identity);
+        assert!(finalized.join(".overlay_consistent").is_file());
+
+        // Create a non-ancestor orphan commit in source: --ff-only MUST reject it
+        // without replacing the already staged valid candidate.
+        git(&source, &["checkout", "--orphan", "diverged"]).unwrap();
+        let diverged = commit_file(&source, "README.md", "diverged\n", "diverged");
+        let packages = temp.path().join("packages");
+        let pkg_div = build_offline_package(&packages, &diverged, "div");
+        let error = prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source),
+                target: diverged,
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: Some(pkg_div),
+                reserve: 0,
+            },
+            &NoDownload,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Git command failed"),
+            "expected merge-base failure, got {error}"
+        );
+        assert_eq!(checkout_sha(&root).unwrap(), v1);
+        assert_eq!(checkout_sha(&finalized).unwrap(), v2);
+    }
+
+    #[test]
+    fn adopt_excludes_ready_marker_and_idempotent_adopt_restores_consistent_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("openpilot");
+        let staging = temp.path().join("safe_staging");
+        let finalized = staging.join("finalized");
+        let packages = temp.path().join("packages");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+        let _v1 = init_repo(&root);
+        output(
+            git_command(temp.path())
+                .args(["clone", "--no-hardlinks", "--dissociate", "--"])
+                .arg(&root)
+                .arg(&finalized),
+        )
+        .unwrap();
+        git(&finalized, &["config", "user.name", "Test"]).unwrap();
+        git(&finalized, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&finalized, &["config", "commit.gpgsign", "false"]).unwrap();
+        let v2 = commit_file(&finalized, "README.md", "v2\n", "v2");
+        let pkg = build_offline_package(&packages, &v2, "v2");
+
+        let adopted = adopt(
+            StageOptions {
+                root: root.clone(),
+                source: None,
+                target: "HEAD".into(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: None,
+                detach: false,
+                ff_only: false,
+                offline: Some(pkg.clone()),
+                reserve: 0,
+            },
+            &NoDownload,
+        )
+        .unwrap();
+        assert_eq!(adopted, v2);
+        assert!(finalized.join(".overlay_consistent").is_file());
+        let exclude = fs::read_to_string(finalized.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            exclude
+                .lines()
+                .filter(|line| *line == format!("/{READY}"))
+                .count(),
+            1
+        );
+        let status = git(&finalized, &["status", "--porcelain"]).unwrap();
+        assert!(!status.lines().any(|line| line.contains(READY)));
+
+        // Remove .overlay_consistent and re-run adopt(): idempotent return restores it
+        // without duplicating /{READY} in .git/info/exclude.
+        fs::remove_file(finalized.join(".overlay_consistent")).unwrap();
+        let adopted_again = adopt(
+            StageOptions {
+                root,
+                source: None,
+                target: "HEAD".into(),
+                staging: Some(staging),
+                _params: None,
+                branch: None,
+                detach: false,
+                ff_only: false,
+                offline: Some(pkg),
+                reserve: 0,
+            },
+            &NoDownload,
+        )
+        .unwrap();
+        assert_eq!(adopted_again, v2);
+        assert!(finalized.join(".overlay_consistent").is_file());
+        let exclude_again = fs::read_to_string(finalized.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            exclude_again
+                .lines()
+                .filter(|line| *line == format!("/{READY}"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn resolve_staging_falls_back_to_updater_staging_root() {
+        let root = Path::new("/data/openpilot");
+        assert_eq!(
+            resolve_staging_from(
+                Some(PathBuf::from("/explicit")),
+                Some(OsString::from("/from-staging-root")),
+                Some(OsString::from("/from-updater-staging-root")),
+                root
+            ),
+            PathBuf::from("/explicit")
+        );
+        assert_eq!(
+            resolve_staging_from(
+                None,
+                Some(OsString::from("/from-staging-root")),
+                Some(OsString::from("/from-updater-staging-root")),
+                root
+            ),
+            PathBuf::from("/from-staging-root")
+        );
+        assert_eq!(
+            resolve_staging_from(
+                None,
+                Some(OsString::from("")),
+                Some(OsString::from("/from-updater-staging-root")),
+                root
+            ),
+            PathBuf::from("/from-updater-staging-root")
+        );
+        assert_eq!(
+            resolve_staging_from(
+                None,
+                None,
+                Some(OsString::from("/from-updater-staging-root")),
+                root
+            ),
+            PathBuf::from("/from-updater-staging-root")
+        );
+        assert_eq!(
+            resolve_staging_from(None, None, None, root),
+            PathBuf::from("/data/safe_staging")
         );
     }
 }

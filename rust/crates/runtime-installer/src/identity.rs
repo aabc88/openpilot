@@ -32,7 +32,7 @@ pub(crate) const SOURCE_ASSETS: [&str; 19] = [
     "panda/board/obj/panda_tesla_wake.bin.signed",
     "panda/board/obj/panda_h7_tesla_wake.bin.signed",
 ];
-const REQUIRED: [&str; 16] = [
+pub(crate) const REQUIRED: [&str; 16] = [
     "openpilot-launch",
     "openpilot-runtime-install",
     "openpilot-manager",
@@ -314,4 +314,80 @@ fn verify_tree(root: &Path, relative: &Path, expected: &BTreeSet<PathBuf>) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_elf(tag: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 128];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[18..20].copy_from_slice(&183_u16.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        let len = tag.len().min(64);
+        bytes[64..64 + len].copy_from_slice(&tag[..len]);
+        bytes
+    }
+
+    fn write_valid_tree(root: &Path, sha: &str) -> Manifest {
+        fs::create_dir_all(root.join("rust/bin/usbgpu-assets")).unwrap();
+        let mut files = Vec::new();
+        for name in REQUIRED {
+            let rel = PathBuf::from(format!("rust/bin/{name}"));
+            let data = valid_elf(name.as_bytes());
+            let path = root.join(&rel);
+            fs::write(&path, &data).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            files.push(Artifact {
+                path: rel,
+                sha256: format!("{:x}", Sha256::digest(&data)),
+                executable: true,
+            });
+        }
+        let asset_rel = PathBuf::from("rust/bin/usbgpu-assets/model.bin");
+        let asset_data = b"gpu-asset";
+        fs::write(root.join(&asset_rel), asset_data).unwrap();
+        fs::set_permissions(root.join(&asset_rel), fs::Permissions::from_mode(0o644)).unwrap();
+        files.push(Artifact {
+            path: asset_rel,
+            sha256: format!("{:x}", Sha256::digest(asset_data)),
+            executable: false,
+        });
+        Manifest {
+            schema: 1,
+            source_commit: sha.to_owned(),
+            agnos_version: "20.8".into(),
+            files,
+        }
+    }
+
+    #[test]
+    fn verify_files_rejects_non_aarch64_elf_setuid_and_unexpected_member() {
+        let sha = "a".repeat(40);
+        let temp = tempfile::tempdir().unwrap();
+        let mut manifest = write_valid_tree(temp.path(), &sha);
+        manifest.validate(&sha).unwrap();
+        verify_files(temp.path(), &manifest).unwrap();
+
+        // Unexpected file in rust/bin is rejected.
+        let extra = temp.path().join("rust/bin/rogue");
+        fs::write(&extra, b"rogue").unwrap();
+        assert!(verify_files(temp.path(), &manifest).is_err());
+        fs::remove_file(&extra).unwrap();
+
+        // Privileged setuid bit on executable is rejected.
+        let launch = temp.path().join("rust/bin/openpilot-launch");
+        fs::set_permissions(&launch, fs::Permissions::from_mode(0o4755)).unwrap();
+        assert!(verify_files(temp.path(), &manifest).is_err());
+        fs::set_permissions(&launch, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Non-AArch64 ELF (e.g. x86_64 machine=62) is rejected even when SHA-256 matches manifest.
+        let mut x86_elf = valid_elf(b"x86");
+        x86_elf[18..20].copy_from_slice(&62_u16.to_le_bytes());
+        fs::write(&launch, &x86_elf).unwrap();
+        manifest.files[0].sha256 = format!("{:x}", Sha256::digest(&x86_elf));
+        assert!(verify_files(temp.path(), &manifest).is_err());
+    }
 }
