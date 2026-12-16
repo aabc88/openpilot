@@ -223,6 +223,7 @@ pub struct Diagnostics {
     pub severity: String,
     pub reason: String,
     pub addresses: Vec<String>,
+    pub reports_ip: bool,
     pub temp_c: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_load_pct: Option<Value>,
@@ -253,6 +254,7 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
         severity: "unknown".into(),
         reason: String::new(),
         addresses: Vec::new(),
+        reports_ip: false,
         temp_c: None,
         gpu_load_pct: None,
         power_w: None,
@@ -349,6 +351,7 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
     {
         result.fan_rpm = Some(health["fan_rpm"].clone());
     }
+    result.reports_ip = health.get("addresses").is_some();
     if let Some(entries) = health["addresses"].as_array() {
         for entry in entries.iter().take(8) {
             let address = entry["address"]
@@ -487,5 +490,34 @@ mod freshness_tests {
         assert_eq!(diag.power_w, Some(json!(15.4)));
         assert_eq!(diag.fan_rpm, Some(json!(2200)));
         assert_eq!(diag.addresses, vec!["192.168.1.3"]);
+        assert!(diag.reports_ip);
+        assert_eq!(serde_json::to_value(&diag).unwrap()["reports_ip"], true);
+
+        // Present empty addresses still reports IP capability (`reports_ip: true`).
+        let mut empty_addr = link.clone();
+        empty_addr["telemetry"]["carrot_health"]["addresses"] = json!([]);
+        let diag_empty = diagnostics(&empty_addr, &empty_addr, &json!({"active": true}), 100.5).unwrap();
+        assert!(diag_empty.fresh);
+        assert!(diag_empty.addresses.is_empty());
+        assert!(diag_empty.reports_ip);
+        assert_eq!(serde_json::to_value(&diag_empty).unwrap()["reports_ip"], true);
+
+        // Absent addresses field reports `reports_ip: false`.
+        let mut no_addr = link.clone();
+        no_addr["telemetry"]["carrot_health"]
+            .as_object_mut()
+            .unwrap()
+            .remove("addresses");
+        let diag_absent = diagnostics(&no_addr, &no_addr, &json!({"active": true}), 100.5).unwrap();
+        assert!(diag_absent.fresh);
+        assert!(diag_absent.addresses.is_empty());
+        assert!(!diag_absent.reports_ip);
+        assert_eq!(serde_json::to_value(&diag_absent).unwrap()["reports_ip"], false);
+
+        // Stale telemetry never claims `reports_ip: true`.
+        let diag_stale = diagnostics(&link, &link, &json!({"active": true}), 105.0).unwrap();
+        assert!(!diag_stale.fresh);
+        assert!(!diag_stale.reports_ip);
+        assert_eq!(serde_json::to_value(&diag_stale).unwrap()["reports_ip"], false);
     }
 }

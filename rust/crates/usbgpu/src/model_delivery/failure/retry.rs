@@ -1,5 +1,8 @@
 //! A previous boot's recoverable failure permits revalidation, never a receipt.
-use super::{gpu_bootloader_timeout, gpu_transport_failure, gpu_unreachable, gpu_usb_link_failure};
+use super::{
+    gpu_bootloader_timeout, gpu_mapping_timeout, gpu_pcie_link_down, gpu_restart_failure,
+    gpu_transport_failure, gpu_unreachable, gpu_usb_link_failure,
+};
 use serde_json::Value;
 use std::{fs, path::Path};
 
@@ -29,6 +32,7 @@ pub fn retry_rejection(root: &Path, digest: &str, current_boot: &str) -> bool {
     // defect before b88eed0c7; lift those quarantines on the next boot too.
     if gpu_transport_failure(detail)
         || gpu_bootloader_timeout(detail, phase)
+        || gpu_mapping_timeout(detail, phase)
         || gpu_unreachable(detail)
     {
         return true;
@@ -44,14 +48,14 @@ pub fn retry_rejection(root: &Path, digest: &str, current_boot: &str) -> bool {
         .ok()
         .and_then(|v| serde_json::from_slice::<Value>(&v).ok());
     if manifest.as_ref().is_some_and(|v| {
+        let runtime = v["runtime"]["sha256"]
+            .as_str()
+            .or_else(|| v["runtime_archive_sha256"].as_str())
+            .unwrap_or("");
         v["pickle"]["sha256"] == digest
-            && gpu_usb_link_failure(
-                detail,
-                v["runtime"]["sha256"]
-                    .as_str()
-                    .or_else(|| v["runtime_archive_sha256"].as_str())
-                    .unwrap_or(""),
-            )
+            && (gpu_usb_link_failure(detail, runtime)
+                || gpu_restart_failure(detail, runtime)
+                || gpu_pcie_link_down(detail))
     }) {
         return true;
     }
@@ -86,4 +90,128 @@ pub fn retry_rejection(root: &Path, digest: &str, current_boot: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_rejection;
+    use crate::model_delivery::failure::VERIFIED_USB_RUNTIMES;
+    use serde_json::json;
+    use std::fs;
+
+    fn write_failure(root: &std::path::Path, digest: &str, phase: &str, boot: &str, error: &str) {
+        fs::write(
+            root.join("last_failure.json"),
+            json!({
+                "rejected": true,
+                "pickle_sha256": digest,
+                "phase": phase,
+                "boot_id": boot,
+                "error": error,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn mapping_timeout_lifts_quarantine_on_next_boot_in_startup_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = "a".repeat(64);
+        let error =
+            "TimeoutError: flush_tlb timeout. Timed out after 10000 ms, condition not met: 0 != 1";
+        for phase in ["load", "boot_validation"] {
+            write_failure(dir.path(), &digest, phase, "boot-1", error);
+            assert!(retry_rejection(dir.path(), &digest, "boot-2"));
+            assert!(!retry_rejection(dir.path(), &digest, "boot-1"));
+            assert!(!retry_rejection(dir.path(), &digest, ""));
+        }
+        write_failure(dir.path(), &digest, "inference", "boot-1", error);
+        assert!(!retry_rejection(dir.path(), &digest, "boot-2"));
+    }
+
+    #[test]
+    fn restart_failure_lifts_quarantine_on_next_boot_for_all_verified_runtimes() {
+        let digest = "a".repeat(64);
+        for runtime in VERIFIED_USB_RUNTIMES {
+            for phase in ["load", "boot_validation", "inference"] {
+                for error in [
+                    "RuntimeError: AMD failed with -7",
+                    "RuntimeError: AMD:0 failed with -7",
+                    "RuntimeError: AMD failed with -7\nDuring handling of the above exception:\nRuntimeError: Device hang detected",
+                ] {
+                    let dir = tempfile::tempdir().unwrap();
+                    fs::write(
+                        dir.path().join("installed.json"),
+                        json!({"pickle": {"sha256": &digest}, "runtime": {"sha256": runtime}})
+                            .to_string(),
+                    )
+                    .unwrap();
+                    write_failure(dir.path(), &digest, phase, "boot-1", error);
+                    assert!(
+                        retry_rejection(dir.path(), &digest, "boot-2"),
+                        "runtime={runtime} phase={phase} error={error}"
+                    );
+                    assert!(!retry_rejection(dir.path(), &digest, "boot-1"));
+                }
+            }
+        }
+        // Unknown runtime stays blocked even on a new boot.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("installed.json"),
+            json!({"pickle": {"sha256": &digest}, "runtime": {"sha256": "0".repeat(64)}})
+                .to_string(),
+        )
+        .unwrap();
+        write_failure(
+            dir.path(),
+            &digest,
+            "load",
+            "boot-1",
+            "RuntimeError: Device hang detected",
+        );
+        assert!(!retry_rejection(dir.path(), &digest, "boot-2"));
+    }
+
+    #[test]
+    fn pcie_link_down_lifts_quarantine_on_next_boot_with_matching_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = "a".repeat(64);
+        let error = "RuntimeError: PCIe link not up (LTSSM=0x00)";
+        write_failure(dir.path(), &digest, "load", "boot-1", error);
+        // Without installed.json / native-provider.json, manifest-gated retry stays closed.
+        assert!(!retry_rejection(dir.path(), &digest, "boot-2"));
+        fs::write(
+            dir.path().join("installed.json"),
+            json!({"pickle": {"sha256": "b".repeat(64)}, "runtime": {"sha256": "0".repeat(64)}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!retry_rejection(dir.path(), &digest, "boot-2"));
+        fs::write(
+            dir.path().join("installed.json"),
+            json!({"pickle": {"sha256": &digest}, "runtime": {"sha256": "0".repeat(64)}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(retry_rejection(dir.path(), &digest, "boot-2"));
+        assert!(!retry_rejection(dir.path(), &digest, "boot-1"));
+        write_failure(
+            dir.path(),
+            &digest,
+            "boot_validation",
+            "boot-1",
+            "PCIe link not up (LTSSM=0x1F)",
+        );
+        assert!(retry_rejection(dir.path(), &digest, "boot-2"));
+        write_failure(
+            dir.path(),
+            &digest,
+            "load",
+            "boot-1",
+            "ValueError: checkpoint mismatch",
+        );
+        assert!(!retry_rejection(dir.path(), &digest, "boot-2"));
+    }
 }

@@ -3,8 +3,9 @@ mod retry;
 mod terminal;
 pub use retry::retry_rejection;
 pub use terminal::{
-    gpu_bootloader_timeout, gpu_transport_failure, gpu_unreachable, gpu_usb_link_failure,
-    gpu_worker_busy,
+    gpu_bootloader_timeout, gpu_mapping_timeout, gpu_pcie_link_down, gpu_restart_failure,
+    gpu_transport_failure, gpu_unreachable, gpu_usb_link_failure, gpu_worker_busy,
+    VERIFIED_USB_RUNTIMES,
 };
 
 use crate::Error;
@@ -103,25 +104,32 @@ pub fn record_with_worker(
     let digest = value["pickle"]["sha256"]
         .as_str()
         .ok_or(Error::Contract("installed model hash missing"))?;
+    let runtime_sha = value["runtime"]["sha256"]
+        .as_str()
+        .or_else(|| value["runtime_archive_sha256"].as_str())
+        .unwrap_or("");
     let rejected = !(transient(detail, kind)
         || gpu_bootloader_timeout(detail, phase)
+        || gpu_mapping_timeout(detail, phase)
         || gpu_worker_busy(detail)
         || gpu_transport_failure(detail)
         || gpu_unreachable(detail)
-        || gpu_usb_link_failure(
-            detail,
-            value["runtime"]["sha256"]
-                .as_str()
-                .or_else(|| value["runtime_archive_sha256"].as_str())
-                .unwrap_or(""),
-        ));
+        || gpu_usb_link_failure(detail, runtime_sha));
+    let classification = if !rejected {
+        "transient_device"
+    } else if gpu_restart_failure(detail, runtime_sha) {
+        "device_restart_required"
+    } else {
+        "artifact_blocked"
+    };
     let start = detail
         .char_indices()
         .rev()
         .nth(16383)
         .map_or(0, |(index, _)| index);
     let mut failure = serde_json::json!({"time":wall_time,"phase":phase,"rejected":rejected,
-        "pickle_sha256":digest,"boot_id":boot_identity(),"error":&detail[start..]});
+        "classification":classification,"pickle_sha256":digest,"boot_id":boot_identity(),
+        "error":&detail[start..]});
     if let Some(worker) = worker {
         failure["worker"] = worker.clone();
     }
@@ -184,4 +192,66 @@ pub fn worker_since(path: &Path, earliest: f64) -> Option<serde_json::Value> {
         .get("worker")
         .filter(|value| value.is_object())
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mapping_timeout_is_transient_on_startup_and_restart_failure_rejects_current_boot() {
+        let digest = "a".repeat(64);
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.pkl");
+        let runtime = VERIFIED_USB_RUNTIMES[4];
+        fs::write(
+            dir.path().join("installed.json"),
+            json!({"pickle": {"sha256": &digest}, "runtime": {"sha256": runtime}}).to_string(),
+        )
+        .unwrap();
+
+        let tlb_err =
+            "TimeoutError: flush_tlb timeout. Timed out after 10000 ms, condition not met: 0 != 1";
+        for phase in ["load", "boot_validation"] {
+            assert!(!record(&model, tlb_err, Kind::Detail, phase, 1.0).unwrap());
+            assert!(!dir.path().join("rejected").exists());
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.path().join("last_failure.json")).unwrap())
+                    .unwrap();
+            assert_eq!(saved["rejected"], false);
+            assert_eq!(saved["classification"], "transient_device");
+        }
+        // In inference phase, flush_tlb timeout is not treated as startup transient.
+        assert!(record(&model, tlb_err, Kind::Detail, "inference", 2.0).unwrap());
+        assert!(dir.path().join("rejected").exists());
+
+        // USB -1/+1 link errors are transient across all 5 verified runtimes.
+        for sha in VERIFIED_USB_RUNTIMES {
+            let sub = tempfile::tempdir().unwrap();
+            let p = sub.path().join("model.pkl");
+            fs::write(
+                sub.path().join("installed.json"),
+                json!({"pickle": {"sha256": &digest}, "runtime": {"sha256": sha}}).to_string(),
+            )
+            .unwrap();
+            assert!(!record(&p, "RuntimeError: AMD:0 failed with -1", Kind::Detail, "load", 3.0).unwrap());
+            assert!(!sub.path().join("rejected").exists());
+            // -7 / Device hang stays rejected for the current boot, classified as device_restart_required.
+            assert!(record(
+                &p,
+                "RuntimeError: AMD failed with -7\nRuntimeError: Device hang detected",
+                Kind::Detail,
+                "boot_validation",
+                4.0,
+            )
+            .unwrap());
+            assert!(sub.path().join("rejected").exists());
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(sub.path().join("last_failure.json")).unwrap())
+                    .unwrap();
+            assert_eq!(saved["rejected"], true);
+            assert_eq!(saved["classification"], "device_restart_required");
+        }
+    }
 }

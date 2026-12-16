@@ -3,6 +3,9 @@
 use openpilot_cereal::{car_capnp::car_state, log_capnp::event};
 use openpilot_messaging::{runtime::SubMaster, state::Options};
 use std::{
+    fs,
+    io::Read,
+    path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Once,
@@ -13,11 +16,125 @@ use std::{
 
 const FRESH_NS: u64 = 250_000_000;
 const DWELL_NS: u64 = 500_000_000;
+const REFRESH_NS: u64 = 150_000_000;
+
+pub const SHM_ROOT: &str = "/dev/shm";
+pub const PARK_FILE: &str = "ssikssik-jetlink-park";
+pub const REQUEST_FILE: &str = "ssikssik-jetlink-request";
+pub const DONE_FILE: &str = "ssikssik-jetlink-done";
+pub const TTL_NS: u64 = 500_000_000;
+
 static PARK_UNTIL: AtomicU64 = AtomicU64::new(0);
 
+fn read_u64(path: &Path) -> u64 {
+    let Ok(file) = fs::File::open(path) else {
+        return 0;
+    };
+    let mut text = String::new();
+    if file.take(64).read_to_string(&mut text).is_err() {
+        return 0;
+    }
+    text.trim().parse::<u64>().unwrap_or(0)
+}
+
+fn write_u64(path: &Path, value: u64) -> bool {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if fs::write(&tmp, value.to_string()).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+pub fn publish_in(dir: &Path, stamp_ns: u64) -> bool {
+    write_u64(&dir.join(PARK_FILE), stamp_ns)
+}
+
+pub fn publish(stamp_ns: u64) -> bool {
+    if stamp_ns > 0 {
+        PARK_UNTIL.store(stamp_ns.saturating_add(TTL_NS), Ordering::Release);
+    } else {
+        PARK_UNTIL.store(0, Ordering::Release);
+    }
+    publish_in(Path::new(SHM_ROOT), stamp_ns)
+}
+
+pub fn in_park_in(dir: &Path, now_ns: u64) -> bool {
+    let stamp = read_u64(&dir.join(PARK_FILE));
+    stamp > 0 && now_ns >= stamp && now_ns - stamp < TTL_NS
+}
+
 pub fn in_park() -> bool {
-    let until = PARK_UNTIL.load(Ordering::Acquire);
-    crate::now_ns() < until
+    let now = crate::now_ns();
+    in_park_in(Path::new(SHM_ROOT), now) || now < PARK_UNTIL.load(Ordering::Acquire)
+}
+
+pub fn request_in(dir: &Path, now_ns: u64) -> Option<u64> {
+    if !in_park_in(dir, now_ns) {
+        return None;
+    }
+    let prev = read_u64(&dir.join(REQUEST_FILE)).max(read_u64(&dir.join(DONE_FILE)));
+    let token = now_ns.max(prev.saturating_add(1));
+    write_u64(&dir.join(REQUEST_FILE), token).then_some(token)
+}
+
+pub fn request() -> Option<u64> {
+    let now = crate::now_ns();
+    if !in_park() {
+        return None;
+    }
+    let dir = Path::new(SHM_ROOT);
+    let prev = read_u64(&dir.join(REQUEST_FILE)).max(read_u64(&dir.join(DONE_FILE)));
+    let token = now.max(prev.saturating_add(1));
+    write_u64(&dir.join(REQUEST_FILE), token).then_some(token)
+}
+
+pub fn pending_in(dir: &Path) -> u64 {
+    let token = read_u64(&dir.join(REQUEST_FILE));
+    if token > read_u64(&dir.join(DONE_FILE)) {
+        token
+    } else {
+        0
+    }
+}
+
+pub fn pending() -> u64 {
+    pending_in(Path::new(SHM_ROOT))
+}
+
+pub fn complete_in(dir: &Path, token: u64) -> bool {
+    if token == 0 {
+        return false;
+    }
+    let path = dir.join(DONE_FILE);
+    if token <= read_u64(&path) {
+        return true;
+    }
+    write_u64(&path, token)
+}
+
+pub fn complete(token: u64) -> bool {
+    complete_in(Path::new(SHM_ROOT), token)
+}
+
+pub fn servicing_in(dir: &Path, now_ns: u64) -> bool {
+    in_park_in(dir, now_ns) && pending_in(dir) != 0
+}
+
+pub fn servicing() -> bool {
+    in_park() && pending() != 0
 }
 
 pub fn decide(gear_park: bool, standstill: bool, v_ego: f32, engaged: bool) -> bool {
@@ -102,10 +219,37 @@ fn watch() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let mut window = Window::default();
+    let mut last_published: u64 = 0;
     loop {
-        sub.update(Duration::from_millis(50))
-            .map_err(|e| e.to_string())?;
-        PARK_UNTIL.store(sample(&sub, &mut window)?, Ordering::Release);
+        if let Err(error) = sub.update(Duration::from_millis(50)) {
+            PARK_UNTIL.store(0, Ordering::Release);
+            if last_published != 0 {
+                publish_in(Path::new(SHM_ROOT), 0);
+            }
+            return Err(error.to_string());
+        }
+        let until = match sample(&sub, &mut window) {
+            Ok(until) => until,
+            Err(error) => {
+                PARK_UNTIL.store(0, Ordering::Release);
+                if last_published != 0 {
+                    publish_in(Path::new(SHM_ROOT), 0);
+                }
+                return Err(error);
+            }
+        };
+        PARK_UNTIL.store(until, Ordering::Release);
+        let now = crate::now_ns().max(1);
+        if until > 0 {
+            if last_published == 0 || now.saturating_sub(last_published) >= REFRESH_NS {
+                if publish_in(Path::new(SHM_ROOT), now) {
+                    last_published = now;
+                }
+            }
+        } else if last_published != 0 {
+            publish_in(Path::new(SHM_ROOT), 0);
+            last_published = 0;
+        }
     }
 }
 
@@ -174,5 +318,81 @@ mod tests {
         assert!(decide(true, true, 0.099, false));
         assert!(!decide(true, true, 0.1, false));
         assert!(!decide(true, true, f32::NAN, false));
+    }
+
+    #[test]
+    fn shm_park_window_enforces_ttl_and_clears_on_zero_or_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let t0 = 10_000_000_000u64;
+
+        assert!(!in_park_in(root, t0));
+        assert!(publish_in(root, t0));
+        assert!(in_park_in(root, t0));
+        assert!(in_park_in(root, t0 + TTL_NS - 1));
+        assert!(!in_park_in(root, t0 + TTL_NS));
+        assert!(!in_park_in(root, t0 - 1), "future stamp fails closed");
+
+        // Explicit zero immediately ends the park window.
+        assert!(publish_in(root, 0));
+        assert!(!in_park_in(root, t0));
+
+        // Corrupt or non-numeric file fails closed.
+        fs::write(root.join(PARK_FILE), "not-a-number").unwrap();
+        assert!(!in_park_in(root, t0));
+    }
+
+    #[test]
+    fn shm_request_pending_complete_preserve_monotonic_tokens_and_park_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let t0 = 20_000_000_000u64;
+
+        // Requests outside park are ignored.
+        assert_eq!(request_in(root, t0), None);
+        assert_eq!(pending_in(root), 0);
+        assert!(!servicing_in(root, t0));
+
+        assert!(publish_in(root, t0));
+        let first = request_in(root, t0 + 100).unwrap();
+        assert_eq!(first, t0 + 100);
+        assert_eq!(pending_in(root), first);
+        assert!(servicing_in(root, t0 + 100));
+
+        // Rapid same-timestamp request still gets a strictly higher monotonic token.
+        let second = request_in(root, t0 + 100).unwrap();
+        assert!(second > first);
+        assert_eq!(pending_in(root), second);
+        assert!(servicing_in(root, t0 + 200));
+
+        // Completing the older token must preserve the newer pending request.
+        assert!(complete_in(root, first));
+        assert_eq!(pending_in(root), second);
+        assert!(servicing_in(root, t0 + 200));
+
+        // Completing zero is a no-op; completing the newest token clears pending/servicing.
+        assert!(!complete_in(root, 0));
+        assert!(complete_in(root, second));
+        assert_eq!(pending_in(root), 0);
+        assert!(!servicing_in(root, t0 + 200));
+
+        // A stale completion must never regress DONE backwards.
+        assert!(complete_in(root, first));
+        assert_eq!(pending_in(root), 0);
+
+        // Leaving park or TTL expiry stops servicing even while a request token is pending.
+        let third = request_in(root, t0 + 300).unwrap();
+        assert!(third > second);
+        assert!(servicing_in(root, t0 + 300));
+        assert!(!servicing_in(root, t0 + TTL_NS), "TTL expired");
+        assert!(publish_in(root, 0));
+        assert!(!servicing_in(root, t0 + 300), "left park");
+        assert_eq!(pending_in(root), third);
+
+        // Missing/unwritable directory fails closed without panicking.
+        let missing = root.join("nonexistent");
+        assert!(!publish_in(&missing, t0));
+        assert_eq!(request_in(&missing, t0), None);
+        assert!(!complete_in(&missing, 1));
     }
 }

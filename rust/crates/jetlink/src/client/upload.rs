@@ -69,6 +69,7 @@ impl<T: Transport> Client<T> {
             .ok_or(Error::Contract("App setup missing"))?;
         let (cache, connected) = (app.cache.clone(), app.connected.clone());
         let parked = app.parked.clone();
+        let in_park = app.in_park.clone();
         let status = self.status.clone();
         let mut last_progress = 0u64;
         let message = format!("Downloading {} for Jetlink", pick.name);
@@ -77,7 +78,7 @@ impl<T: Transport> Client<T> {
             &pick.spec,
             &pick.url,
             move || {
-                if !(connected)() || (orin && !parked() && !crate::park::in_park()) {
+                if !(connected)() || (orin && !parked() && !in_park()) {
                     return Err(Error::Closed);
                 }
                 Ok(())
@@ -121,7 +122,7 @@ impl<T: Transport> Client<T> {
     }
     pub(super) fn require_parked_setup(&self) -> Result<(), Error> {
         self.require_setup()?;
-        if self.app.as_ref().is_some_and(|app| (app.parked)()) || crate::park::in_park() {
+        if self.app.as_ref().is_some_and(|app| (app.parked)() || (app.in_park)()) {
             Ok(())
         } else {
             Err(Error::Contract("Orin model preparation requires parking"))

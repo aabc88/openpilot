@@ -85,6 +85,10 @@ pub struct Client<T: Transport> {
     aux_live: bool,
     /// When `after_reply` last looked for a pick made in P (ns).
     pick_checked_at: u64,
+    /// Connected USB peer is a Jetson Orin whose active model tracks `jetson_pick::requested`.
+    orin_peer: bool,
+    /// Injectable base directory for `server-version.json` (defaults to AGNOS model root or cache).
+    server_version_dir: Option<std::path::PathBuf>,
     pub status: std::sync::Arc<std::sync::Mutex<Value>>,
     pub hello_complete: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -93,6 +97,10 @@ struct AppSelection {
     connected: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     /// Parked: `IsOffroad and not IsOnroad`, as carrot's daemon reads it.
     parked: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Onroad stationary P window (`crate::park::in_park`), injectable in tests.
+    in_park: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Onroad stationary P servicing request (`crate::park::servicing`), injectable in tests.
+    servicing: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     /// Our engine request was given back to the App and must be made again
     /// before the next modeld session.
     released: bool,
@@ -144,7 +152,7 @@ impl<T: Transport> Client<T> {
             // comma turns off with the ignition there is no other park.
             .filter(|app| {
                 self.transport.version() == wire::Version::V3
-                    && ((app.parked)() || crate::park::in_park())
+                    && ((app.parked)() || (app.in_park)())
             })
             .and_then(|app| crate::app_pick::current(&app.cache));
         if let Some(pick) = &pick {
@@ -187,6 +195,8 @@ impl<T: Transport> Client<T> {
             aux: None,
             aux_live: false,
             pick_checked_at: 0,
+            orin_peer: false,
+            server_version_dir: None,
             status: std::sync::Arc::new(std::sync::Mutex::new(json!({}))),
             hello_complete: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -197,10 +207,27 @@ impl<T: Transport> Client<T> {
             cache,
             connected: std::sync::Arc::new(|| true),
             parked: std::sync::Arc::new(parked),
+            in_park: std::sync::Arc::new(crate::park::in_park),
+            servicing: std::sync::Arc::new(crate::park::servicing),
             released: false,
             pick_at: None,
         });
         client
+    }
+    pub fn set_server_version_dir(&mut self, dir: std::path::PathBuf) {
+        self.server_version_dir = Some(dir);
+    }
+    fn observe_server_version(&self, hello: &Value) {
+        let dir = if let Some(dir) = &self.server_version_dir {
+            dir.clone()
+        } else if std::path::Path::new("/AGNOS").is_file() {
+            std::path::PathBuf::from("/data/media/0/models/jetlink")
+        } else if let Some(app) = &self.app {
+            app.cache.clone()
+        } else {
+            return;
+        };
+        observe_server_version_in(&dir, hello.get("ssikssik_update_v1"));
     }
     fn report(&self, state: &str, stage: &str, peer: Option<&Value>, telemetry: Option<&Value>) {
         if let Ok(mut value) = self.status.lock() {
@@ -331,9 +358,14 @@ impl<T: Transport> Client<T> {
                     return Err(Error::Contract("model picked on the comma"));
                 }
             }
+            if self.orin_switch_pending() {
+                return Err(Error::Contract("Orin model changed while parked"));
+            }
             self.release_app_request()?;
         } else if self.picked_in_park() {
             return Err(Error::Contract("model picked on the comma"));
+        } else if self.orin_switch_pending() {
+            return Err(Error::Contract("Orin model changed while parked"));
         }
         self.idle_at = crate::now_ns().saturating_add(2_000_000_000);
         let deadline = Deadline::after(Duration::from_millis(500))?;
@@ -354,11 +386,39 @@ impl<T: Transport> Client<T> {
         let Some(app) = &self.app else {
             return false;
         };
-        if self.transport.version() != wire::Version::V3 || !crate::park::in_park() {
+        if self.transport.version() != wire::Version::V3 || !(app.in_park)() {
             return false;
         }
         let picked = crate::app_pick::current(&app.cache).map(|pick| pick.at);
         picked.is_some() && picked != app.pick_at && picked != named_pick_at()
+    }
+    fn orin_model_changed(&self) -> bool {
+        if !self.orin_peer {
+            return false;
+        }
+        let (Some(app), Some(session)) = (&self.app, &self.session) else {
+            return false;
+        };
+        match crate::jetson_pick::requested(&app.cache) {
+            Ok(Some((sha, _, _))) => sha != session.spec.sha256,
+            Ok(None) | Err(_) => false,
+        }
+    }
+    /// Live `SsikssikJetlinkModel` changes disconnect for reconnect only while
+    /// offroad/parked, never while driving.
+    fn orin_switch_pending(&self) -> bool {
+        if !self.orin_peer {
+            return false;
+        }
+        let Some(app) = &self.app else {
+            return false;
+        };
+        let offroad_parked = (app.parked)();
+        let in_park = (app.in_park)();
+        if !offroad_parked && !in_park {
+            return false;
+        }
+        self.orin_model_changed() || (in_park && (app.servicing)())
     }
     /// Lets this link carry carrot's auxiliary vision when the App offers it.
     pub fn set_aux(&mut self, hub: std::sync::Arc<crate::aux::Hub>) {
@@ -703,6 +763,9 @@ impl<T: Transport> Client<T> {
         if let Some(check) = &self.hello_check {
             check(&hello)?;
         }
+        if self.transport.gadget() && crate::physical::legacy_usb_peer(&hello) {
+            self.observe_server_version(&hello);
+        }
         // A peer capability by itself never requests or authorizes sharing.
         let wifi_eligible = self.wifi_eligible(&hello);
         self.boot_update(&hello)?;
@@ -732,6 +795,12 @@ impl<T: Transport> Client<T> {
         let orin_peer = path == "usb"
             && hello["backend"] == "trt"
             && crate::physical::legacy_usb_peer(&hello);
+        self.orin_peer = orin_peer;
+        let park_token = if orin_peer {
+            crate::park::pending()
+        } else {
+            0
+        };
         let orin_id = if orin_peer {
             let app = self
                 .app
@@ -761,7 +830,7 @@ impl<T: Transport> Client<T> {
                 return Err(Error::Contract("Orin host lacks v2 navigation support"));
             }
             let app = self.app.as_ref().ok_or(Error::Closed)?;
-            if hello["loaded"] != sha && !(app.parked)() && !crate::park::in_park() {
+            if hello["loaded"] != sha && !(app.parked)() && !(app.in_park)() {
                 return Err(Error::Contract("park before preparing the Orin model"));
             }
         }
@@ -1015,6 +1084,9 @@ impl<T: Transport> Client<T> {
         self.telemetry_at = 0;
         self.idle_at = crate::now_ns().saturating_add(2_000_000_000);
         self.report("ready", "ready", None, None);
+        if park_token != 0 {
+            crate::park::complete(park_token);
+        }
         Ok(identity)
     }
     fn connect_legacy(&mut self) -> Result<Identity, Error> {
@@ -1273,7 +1345,12 @@ impl<T: Transport> Backend for Client<T> {
         if now >= self.pick_checked_at {
             self.pick_checked_at = now.saturating_add(1_000_000_000);
             if self.picked_in_park() {
+                self.close();
                 return Err(Error::Contract("model picked on the comma"));
+            }
+            if self.orin_switch_pending() {
+                self.close();
+                return Err(Error::Contract("Orin model changed while parked"));
             }
         }
         self.pump_aux()
@@ -1339,6 +1416,73 @@ impl<T: Transport> Backend for Client<T> {
             self.hud = None;
             self.transport.close();
         }
+    }
+}
+
+fn known_server_version(value: &str) -> bool {
+    let Some(digits) = value
+        .strip_prefix("0.10.4-ssikssik-0.")
+        .or_else(|| value.strip_prefix("0.10.4-ssikssik-n16."))
+    else {
+        return false;
+    };
+    (1..=6).contains(&digits.len())
+        && !digits.starts_with('0')
+        && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn read_server_version(path: &std::path::Path) -> Value {
+    File::open(path)
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, Value>(file.take(65536)).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_server_version(path: &std::path::Path, record: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("server-version path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".server-version-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    serde_json::to_writer(&mut tmp, record)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub(crate) fn observe_server_version_in(base_dir: &std::path::Path, value: Option<&Value>) {
+    let checked = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    observe_server_version_at(base_dir, value, checked);
+}
+
+fn observe_server_version_at(base_dir: &std::path::Path, value: Option<&Value>, checked: u64) {
+    let path = base_dir.join("server-version.json");
+    let old = read_server_version(&path);
+    let version = value
+        .and_then(Value::as_str)
+        .filter(|version| known_server_version(version));
+    let automatic = version.is_some_and(|version| {
+        old.get("queued").and_then(Value::as_str) == Some(version)
+            || (old.get("version").and_then(Value::as_str) == Some(version)
+                && old.get("automatic") == Some(&Value::Bool(true)))
+    });
+    let record = json!({
+        "version": version,
+        "checked": checked,
+        "automatic": automatic,
+    });
+    if let Err(error) = write_server_version(&path, &record) {
+        eprintln!("jetlink: could not save the server version: {error}");
     }
 }
 
@@ -2529,5 +2673,303 @@ mod tests {
             snapshot["telemetry"]["carrot_health"]["addresses"],
             json!([{"address": "192.168.1.3"}])
         );
+    }
+
+    struct TcpWire(AppWire);
+    impl Transport for TcpWire {
+        fn version(&self) -> wire::Version {
+            self.0.version
+        }
+        fn gadget(&self) -> bool {
+            false
+        }
+        fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), Error> {
+            self.0.send(bytes, deadline)
+        }
+        fn receive(&mut self, deadline: Deadline) -> Result<Message, Error> {
+            self.0.receive(deadline)
+        }
+        fn close(&mut self) {
+            self.0.close();
+        }
+    }
+
+    #[test]
+    fn server_version_observation_persists_valid_queued_and_invalid_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server-version.json");
+
+        observe_server_version_at(dir.path(), Some(&json!("0.10.4-ssikssik-0.5")), 100);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            json!({"version": "0.10.4-ssikssik-0.5", "checked": 100, "automatic": false})
+        );
+
+        // Confirming a previously queued version sets `automatic: true` and preserves it.
+        std::fs::write(
+            &path,
+            json!({
+                "version": "0.10.4-ssikssik-0.5",
+                "checked": 100,
+                "queued": "0.10.4-ssikssik-0.6",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        observe_server_version_at(dir.path(), Some(&json!("0.10.4-ssikssik-0.6")), 200);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            json!({"version": "0.10.4-ssikssik-0.6", "checked": 200, "automatic": true})
+        );
+        observe_server_version_at(dir.path(), Some(&json!("0.10.4-ssikssik-0.6")), 250);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            json!({"version": "0.10.4-ssikssik-0.6", "checked": 250, "automatic": true})
+        );
+
+        // Switching to a different valid version resets `automatic: false`.
+        observe_server_version_at(dir.path(), Some(&json!("0.10.4-ssikssik-n16.5")), 300);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            json!({"version": "0.10.4-ssikssik-n16.5", "checked": 300, "automatic": false})
+        );
+
+        // Missing or invalid versions write `version: null` and `automatic: false`.
+        let invalid_cases = [
+            None,
+            Some(json!(null)),
+            Some(json!([])),
+            Some(json!("10.6")),
+            Some(json!("0.10.4-ssikssik-0.06")),
+            Some(json!("0.10.4-ssikssik-0.1234567")),
+            Some(json!("0.10.5-ssikssik-n16.1")),
+            Some(json!("0.10.4-ssikssik-0.6\n")),
+        ];
+        for case in &invalid_cases {
+            observe_server_version_at(dir.path(), case.as_ref(), 400);
+            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                saved,
+                json!({"version": null, "checked": 400, "automatic": false}),
+                "case={case:?}"
+            );
+        }
+
+        // Corrupt existing file recovers cleanly.
+        std::fs::write(&path, b"\xff{").unwrap();
+        observe_server_version_at(dir.path(), Some(&json!("0.10.4-ssikssik-0.6")), 450);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            json!({"version": "0.10.4-ssikssik-0.6", "checked": 450, "automatic": false})
+        );
+
+        // Unwritable path (blocked by a regular file) is non-fatal.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not-a-dir").unwrap();
+        observe_server_version_at(&blocked, Some(&json!("0.10.4-ssikssik-0.6")), 500);
+    }
+
+    fn connect_orin_v3(
+        cache: &std::path::Path,
+        key: &str,
+        update_version: Option<Value>,
+        extra_replies: Vec<Message>,
+        version_dir: Option<std::path::PathBuf>,
+    ) -> (Client<AppWire>, crate::model_spec::ModelSpec) {
+        crate::jetson_pick::save(cache, key).unwrap();
+        let spec = crate::jetson_pick::resolve(cache).unwrap().unwrap().spec;
+        let mut hello = json!({
+            "protocol": 3,
+            "backend": "trt",
+            "device": "NVIDIA Orin",
+            "ssikssik_n16": 1,
+            "loaded": spec.sha256,
+        });
+        if let Some(version) = update_version {
+            hello["ssikssik_update_v1"] = version;
+        }
+        let mut count = spec.output_count().unwrap();
+        if spec.stateful() {
+            let [start, end] = spec.range("hidden_state").unwrap();
+            count -= end - start;
+        }
+        let mut replies = VecDeque::from([
+            json_reply(2, 1, hello),
+            json_reply(4, 2, json!({"state": "ready", "sha256": spec.sha256, "spec": spec})),
+        ]);
+        for frame in 0..10 {
+            replies.push_back(reply(3 + frame, frame, 0, &vec![0.; count]));
+        }
+        replies.extend(extra_replies);
+        let wire = AppWire {
+            version: wire::Version::V3,
+            replies,
+            sent: Vec::new(),
+            closed: false,
+        };
+        let mut client = Client::app(wire, cache.to_owned());
+        if let Some(dir) = version_dir {
+            client.set_server_version_dir(dir);
+        }
+        client.n16_image = || Some(vec![0; 65536]);
+        {
+            let app = client.app.as_mut().unwrap();
+            app.parked = std::sync::Arc::new(|| false);
+            app.in_park = std::sync::Arc::new(|| false);
+            app.servicing = std::sync::Arc::new(|| false);
+        }
+        client.connect().unwrap();
+        (client, spec)
+    }
+
+    #[test]
+    fn hello_persists_server_version_for_usb_orin_only_and_ignores_io_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let vdir = root.path().join("version");
+
+        connect_orin_v3(
+            &cache,
+            "n16-kr-v5",
+            Some(json!("0.10.4-ssikssik-0.6")),
+            vec![],
+            Some(vdir.clone()),
+        );
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(vdir.join("server-version.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["version"], "0.10.4-ssikssik-0.6");
+        assert!(saved["checked"].as_u64().unwrap() > 0);
+        assert_eq!(saved["automatic"], false);
+
+        // Missing `ssikssik_update_v1` records `version: null`.
+        connect_orin_v3(&cache, "n16-kr-v5", None, vec![], Some(vdir.clone()));
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(vdir.join("server-version.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["version"], Value::Null);
+        assert_eq!(saved["automatic"], false);
+
+        // Non-fatal on I/O error: connect still succeeds when base dir is blocked by a file.
+        let blocked = root.path().join("blocked");
+        std::fs::write(&blocked, b"file").unwrap();
+        connect_orin_v3(
+            &cache,
+            "n16-kr-v5",
+            Some(json!("0.10.4-ssikssik-0.6")),
+            vec![],
+            Some(blocked),
+        );
+
+        // Non-USB (TCP) transport must not write `server-version.json` even with an Orin HELLO.
+        let tcp_vdir = root.path().join("tcp-version");
+        let spec: Value = serde_json::from_str(crate::model_spec::LEGACY_JSON).unwrap();
+        let mut wire = app_wire(&spec, 3);
+        let mut hello: Value = serde_json::from_slice(&wire.replies[0].payload).unwrap();
+        hello["ssikssik_update_v1"] = json!("0.10.4-ssikssik-0.6");
+        wire.replies[0] = json_reply(2, 1, hello);
+        let mut tcp_client = Client::app(TcpWire(wire), cache.clone());
+        tcp_client.set_server_version_dir(tcp_vdir.clone());
+        tcp_client.connect().unwrap();
+        assert!(!tcp_vdir.join("server-version.json").exists());
+
+        let orin_tcp_wire = TcpWire(AppWire {
+            version: wire::Version::V3,
+            replies: [json_reply(
+                2,
+                1,
+                json!({
+                    "protocol": 3,
+                    "backend": "trt",
+                    "device": "NVIDIA Orin",
+                    "ssikssik_update_v1": "0.10.4-ssikssik-0.6",
+                    "loaded": null,
+                }),
+            )]
+            .into(),
+            sent: Vec::new(),
+            closed: false,
+        });
+        let mut orin_tcp = Client::app(orin_tcp_wire, cache.clone());
+        orin_tcp.set_server_version_dir(tcp_vdir.clone());
+        let _ = orin_tcp.connect();
+        assert!(!tcp_vdir.join("server-version.json").exists());
+    }
+
+    #[test]
+    fn orin_model_change_disconnects_only_while_parked_or_offroad() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let v5_spec = {
+            crate::jetson_pick::save(&cache, "n16-kr-v5").unwrap();
+            crate::jetson_pick::resolve(&cache).unwrap().unwrap().spec
+        };
+
+        // 1. Driving (not offroad, not in_park): changing SsikssikJetlinkModel must NOT disconnect.
+        let (mut client, _) = connect_orin_v3(
+            &cache,
+            "n16-kr-v5",
+            None,
+            vec![
+                json_reply(13, 13, json!({"loaded": v5_spec.sha256})),
+                json_reply(13, 14, json!({"loaded": v5_spec.sha256})),
+            ],
+            None,
+        );
+        crate::jetson_pick::save(&cache, "n16-kr-v8").unwrap();
+        client.idle_at = 0;
+        client.idle().unwrap();
+        assert!(!client.dead() && !client.transport.closed);
+        client.pick_checked_at = 0;
+        client.after_reply().unwrap();
+        assert!(!client.dead() && !client.transport.closed);
+
+        // 2. Offroad parked with unchanged model stays connected.
+        crate::jetson_pick::save(&cache, "n16-kr-v5").unwrap();
+        client.app.as_mut().unwrap().parked = std::sync::Arc::new(|| true);
+        client.idle_at = 0;
+        client.idle().unwrap();
+        assert!(!client.dead() && !client.transport.closed);
+        client.pick_checked_at = 0;
+        client.after_reply().unwrap();
+        assert!(!client.dead() && !client.transport.closed);
+
+        // 3. Offroad parked with changed model disconnects in idle().
+        crate::jetson_pick::save(&cache, "n16-kr-v8").unwrap();
+        let sent_before = client.transport.sent.len();
+        client.idle_at = 0;
+        let err = client.idle().unwrap_err();
+        assert!(err.to_string().contains("Orin model changed"), "{err}");
+        assert!(client.dead() && client.transport.closed);
+        assert_eq!(client.transport.sent.len(), sent_before);
+
+        // 4. Offroad parked with changed model disconnects in after_reply().
+        let (mut client, _) = connect_orin_v3(&cache, "n16-kr-v5", None, vec![], None);
+        client.app.as_mut().unwrap().parked = std::sync::Arc::new(|| true);
+        crate::jetson_pick::save(&cache, "n16-kr-v8").unwrap();
+        client.pick_checked_at = 0;
+        let err = client.after_reply().unwrap_err();
+        assert!(err.to_string().contains("Orin model changed"), "{err}");
+        assert!(client.dead() && client.transport.closed);
+
+        // 5. Onroad in Park (parked=false, in_park=true) with changed model disconnects in idle() & after_reply().
+        let (mut client, _) = connect_orin_v3(&cache, "n16-kr-v5", None, vec![], None);
+        client.app.as_mut().unwrap().in_park = std::sync::Arc::new(|| true);
+        crate::jetson_pick::save(&cache, "n16-kr-v8").unwrap();
+        client.idle_at = 0;
+        assert!(client.idle().is_err());
+        assert!(client.dead() && client.transport.closed);
+
+        let (mut client, _) = connect_orin_v3(&cache, "n16-kr-v5", None, vec![], None);
+        client.app.as_mut().unwrap().in_park = std::sync::Arc::new(|| true);
+        crate::jetson_pick::save(&cache, "n16-kr-v8").unwrap();
+        client.pick_checked_at = 0;
+        assert!(client.after_reply().is_err());
+        assert!(client.dead() && client.transport.closed);
     }
 }

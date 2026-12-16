@@ -3,11 +3,115 @@ use super::{
     Event,
 };
 use crate::model::Manifest;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
+
+const RETRY_REQUEST: &str = "retry_request.json";
+const MAX_DIAGNOSTIC_BYTES: usize = 65536;
+
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take((MAX_DIAGNOSTIC_BYTES + 1) as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() <= MAX_DIAGNOSTIC_BYTES).then_some(data)
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn rejection_binding(root: &Path) -> Option<(serde_json::Value, String, String)> {
+    let installed: serde_json::Value =
+        serde_json::from_slice(&read_bounded(&root.join("installed.json"))?).ok()?;
+    let raw = read_bounded(&root.join("last_failure.json"))?;
+    let failure: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let pickle = installed["pickle"]["sha256"].as_str()?;
+    let runtime = installed["runtime"]["sha256"].as_str()?;
+    if !valid_sha256(pickle)
+        || !valid_sha256(runtime)
+        || read_bounded(&root.join("rejected"))? != pickle.as_bytes()
+        || failure["pickle_sha256"].as_str() != Some(pickle)
+        || failure["rejected"] != serde_json::Value::Bool(true)
+    {
+        return None;
+    }
+    let binding = serde_json::json!({
+        "pickle_sha256": pickle,
+        "runtime_sha256": runtime,
+        "failure_sha256": format!("{:x}", Sha256::digest(&raw)),
+    });
+    Some((binding, pickle.to_owned(), runtime.to_owned()))
+}
+
+/// Consume a one-shot, next-boot user retry request (`egpu_rejection.consume_retry_request`).
+/// Unlinks `retry_request.json` before returning `true` so a failed verification cannot replay.
+#[must_use]
+pub fn consume_retry_request(
+    root: &Path,
+    pickle_sha256: &str,
+    runtime_sha256: &str,
+    current_boot: &str,
+) -> bool {
+    if current_boot.is_empty() {
+        return false;
+    }
+    let Some(request) = read_bounded(&root.join(RETRY_REQUEST))
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    let Some(request_boot) = request
+        .get("boot_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|boot| !boot.is_empty())
+    else {
+        return false;
+    };
+    if request_boot == current_boot {
+        return false;
+    }
+    let Some((binding, installed_pickle, installed_runtime)) = rejection_binding(root) else {
+        return false;
+    };
+    if request.get("binding") != Some(&binding)
+        || pickle_sha256 != installed_pickle
+        || runtime_sha256 != installed_runtime
+    {
+        return false;
+    }
+    // Consume BEFORE any download/GPU work, so a failed attempt is not replayed.
+    fs::remove_file(root.join(RETRY_REQUEST)).is_ok()
+}
+
+fn check_quarantine(root: &Path, catalog: &Catalog, current_boot: &str) -> Result<bool, Error> {
+    let rejected = root.join("rejected");
+    if rejected.is_file() && fs::read_to_string(&rejected)? == catalog.pickle.sha256 {
+        let requested = consume_retry_request(
+            root,
+            &catalog.pickle.sha256,
+            &catalog.runtime.sha256,
+            current_boot,
+        );
+        if !(requested
+            || super::failure::retry_rejection(root, &catalog.pickle.sha256, current_boot))
+        {
+            return Ok(false);
+        }
+        match fs::remove_file(root.join("boot_validation.json")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
 
 fn marker(root: &Path, model: &Manifest) -> Result<Option<Catalog>, Error> {
     let bytes = match fs::read(root.join("installed.json")) {
@@ -157,19 +261,8 @@ fn ensure_original(
     let catalog = Catalog::fetch(catalog_agent, &model.sha256, url.as_str())?;
     let root = cache.join("precompiled").join(&model.sha256);
     let rejected = root.join("rejected");
-    if rejected.is_file() && fs::read_to_string(&rejected)? == catalog.pickle.sha256 {
-        if !super::failure::retry_rejection(
-            &root,
-            &catalog.pickle.sha256,
-            &super::failure::boot_identity(),
-        ) {
-            return Ok(None);
-        }
-        match fs::remove_file(root.join("boot_validation.json")) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    if !check_quarantine(&root, &catalog, &super::failure::boot_identity())? {
+        return Ok(None);
     }
     fs::create_dir_all(&root)?;
     let path = root.join("model.pkl");
@@ -226,4 +319,225 @@ fn ensure_original(
         Err(error) => return Err(error.into()),
     }
     Ok(Some(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_catalog(pickle_sha: &str, runtime_sha: &str) -> Catalog {
+        let raw = json!({
+            "protocol": 1,
+            "format": "comma-generic-onnx",
+            "serialization": "oob-v1",
+            "model_sha256": pickle_sha,
+            "gpu_arch": "gfx1200",
+            "frame_skip": 4,
+            "camera_resolutions": [[1928, 1208], [1344, 760]],
+            "pickle": {"url": "model.pkl", "size": 128, "sha256": pickle_sha},
+            "runtime": {"url": "runtime.tar.gz", "size": 256, "sha256": runtime_sha},
+        });
+        Catalog::parse(
+            &serde_json::to_vec(&raw).unwrap(),
+            pickle_sha,
+            "https://nas.example/models/precompiled.json",
+        )
+        .unwrap()
+    }
+
+    fn write_quarantine(root: &Path, pickle_sha: &str, runtime_sha: &str, boot_id: &str) -> Vec<u8> {
+        fs::write(
+            root.join("installed.json"),
+            json!({
+                "pickle": {"sha256": pickle_sha},
+                "runtime": {"sha256": runtime_sha},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(root.join("rejected"), pickle_sha).unwrap();
+        let failure = json!({
+            "pickle_sha256": pickle_sha,
+            "rejected": true,
+            "boot_id": boot_id,
+            "phase": "load",
+            "error": "ValueError: checkpoint mismatch",
+        })
+        .to_string()
+        .into_bytes();
+        fs::write(root.join("last_failure.json"), &failure).unwrap();
+        failure
+    }
+
+    fn write_retry_request(
+        root: &Path,
+        pickle_sha: &str,
+        runtime_sha: &str,
+        failure_raw: &[u8],
+        boot_id: &str,
+    ) {
+        let request = json!({
+            "boot_id": boot_id,
+            "binding": {
+                "pickle_sha256": pickle_sha,
+                "runtime_sha256": runtime_sha,
+                "failure_sha256": format!("{:x}", Sha256::digest(failure_raw)),
+            }
+        });
+        fs::write(root.join(RETRY_REQUEST), request.to_string()).unwrap();
+    }
+
+    #[test]
+    fn retry_request_is_next_boot_one_shot_and_unlinked_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pickle = "a".repeat(64);
+        let runtime = "b".repeat(64);
+        let evidence = write_quarantine(root, &pickle, &runtime, "boot-1");
+        write_retry_request(root, &pickle, &runtime, &evidence, "boot-1");
+
+        // Same boot and missing boot must not consume or clear the request.
+        assert!(!consume_retry_request(root, &pickle, &runtime, "boot-1"));
+        assert!(!consume_retry_request(root, &pickle, &runtime, ""));
+        assert!(root.join(RETRY_REQUEST).exists());
+        assert!(root.join("rejected").exists());
+
+        // Mismatched catalog runtime/pickle rejects without consuming.
+        assert!(!consume_retry_request(root, &pickle, &"c".repeat(64), "boot-2"));
+        assert!(!consume_retry_request(root, &"c".repeat(64), &runtime, "boot-2"));
+        assert!(root.join(RETRY_REQUEST).exists());
+
+        // Next boot with exact binding succeeds and unlinks retry_request.json before return.
+        assert!(consume_retry_request(root, &pickle, &runtime, "boot-2"));
+        assert!(!root.join(RETRY_REQUEST).exists());
+        // One-shot: replaying the same call must fail, while evidence & rejected stay intact.
+        assert!(!consume_retry_request(root, &pickle, &runtime, "boot-2"));
+        assert_eq!(fs::read(root.join("last_failure.json")).unwrap(), evidence);
+        assert!(root.join("rejected").exists());
+    }
+
+    #[test]
+    fn retry_request_rejects_modified_failure_missing_files_or_bad_binding() {
+        let pickle = "a".repeat(64);
+        let runtime = "b".repeat(64);
+
+        // Appending a single byte to last_failure.json invalidates failure_sha256.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut evidence = write_quarantine(root, &pickle, &runtime, "boot-1");
+            write_retry_request(root, &pickle, &runtime, &evidence, "boot-1");
+            evidence.push(b' ');
+            fs::write(root.join("last_failure.json"), &evidence).unwrap();
+            assert!(!consume_retry_request(root, &pickle, &runtime, "boot-2"));
+            assert!(root.join(RETRY_REQUEST).exists());
+        }
+
+        // Extra field in binding or non-string/empty boot_id fails closed.
+        for bad_request in [
+            json!({"boot_id": "", "binding": {"pickle_sha256": &pickle, "runtime_sha256": &runtime, "failure_sha256": "0".repeat(64)}}),
+            json!({"boot_id": true, "binding": {"pickle_sha256": &pickle, "runtime_sha256": &runtime, "failure_sha256": "0".repeat(64)}}),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            write_quarantine(root, &pickle, &runtime, "boot-1");
+            fs::write(root.join(RETRY_REQUEST), bad_request.to_string()).unwrap();
+            assert!(!consume_retry_request(root, &pickle, &runtime, "boot-2"));
+        }
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let evidence = write_quarantine(root, &pickle, &runtime, "boot-1");
+            fs::write(
+                root.join(RETRY_REQUEST),
+                json!({
+                    "boot_id": "boot-1",
+                    "binding": {
+                        "pickle_sha256": &pickle,
+                        "runtime_sha256": &runtime,
+                        "failure_sha256": format!("{:x}", Sha256::digest(&evidence)),
+                        "extra": 1,
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(!consume_retry_request(root, &pickle, &runtime, "boot-2"));
+        }
+
+        // Missing any required evidence file or non-bool rejected fails closed.
+        for missing in ["installed.json", "last_failure.json", "rejected", RETRY_REQUEST] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let evidence = write_quarantine(root, &pickle, &runtime, "boot-1");
+            write_retry_request(root, &pickle, &runtime, &evidence, "boot-1");
+            fs::remove_file(root.join(missing)).unwrap();
+            assert!(!consume_retry_request(root, &pickle, &runtime, "boot-2"));
+        }
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            write_quarantine(root, &pickle, &runtime, "boot-1");
+            let bad_failure = json!({
+                "pickle_sha256": &pickle,
+                "rejected": 1,
+                "boot_id": "boot-1",
+                "phase": "load",
+                "error": "bad",
+            })
+            .to_string()
+            .into_bytes();
+            fs::write(root.join("last_failure.json"), &bad_failure).unwrap();
+            write_retry_request(root, &pickle, &runtime, &bad_failure, "boot-1");
+            assert!(!consume_retry_request(root, &pickle, &runtime, "boot-2"));
+        }
+        // Oversized (>64 KiB) last_failure.json fails closed.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            write_quarantine(root, &pickle, &runtime, "boot-1");
+            let big_failure = json!({
+                "pickle_sha256": &pickle,
+                "rejected": true,
+                "boot_id": "boot-1",
+                "phase": "load",
+                "error": "x".repeat(MAX_DIAGNOSTIC_BYTES),
+            })
+            .to_string()
+            .into_bytes();
+            assert!(big_failure.len() > MAX_DIAGNOSTIC_BYTES);
+            fs::write(root.join("last_failure.json"), &big_failure).unwrap();
+            write_retry_request(root, &pickle, &runtime, &big_failure, "boot-1");
+            assert!(!consume_retry_request(root, &pickle, &runtime, "boot-2"));
+        }
+    }
+
+    #[test]
+    fn check_quarantine_consumes_retry_request_and_clears_boot_receipt_only_when_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pickle = "a".repeat(64);
+        let runtime = "b".repeat(64);
+        let catalog = sample_catalog(&pickle, &runtime);
+        let evidence = write_quarantine(root, &pickle, &runtime, "boot-1");
+        write_retry_request(root, &pickle, &runtime, &evidence, "boot-1");
+        let receipt = root.join("boot_validation.json");
+        fs::write(&receipt, r#"{"key":"old"}"#).unwrap();
+
+        // Same boot remains blocked and preserves receipt and pending request.
+        assert!(!check_quarantine(root, &catalog, "boot-1").unwrap());
+        assert!(receipt.exists());
+        assert!(root.join(RETRY_REQUEST).exists());
+        assert!(root.join("rejected").exists());
+
+        // Next boot consumes the request and removes boot_validation.json, keeping rejected until install finishes.
+        assert!(check_quarantine(root, &catalog, "boot-2").unwrap());
+        assert!(!root.join(RETRY_REQUEST).exists());
+        assert!(!receipt.exists());
+        assert!(root.join("rejected").exists());
+
+        // A second attempt on boot-2 (if the first failed before clearing rejected) is blocked again.
+        assert!(!check_quarantine(root, &catalog, "boot-2").unwrap());
+    }
 }

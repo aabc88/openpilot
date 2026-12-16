@@ -1,9 +1,13 @@
 //! Source terminal exception grammar. Mentions earlier in a traceback never qualify.
-// Source 8864280c verifies identical latched +/-1 USB meanings for these two
-// isolated Tinygrad runtimes only. Unknown runtimes remain numerical failures.
-const VERIFIED_USB_RUNTIMES: [&str; 2] = [
+// Verified isolated Tinygrad USB runtimes (`egpu_usb_wait.VERIFIED_USB_RUNTIMES`):
+// source-verified latched USB error codes (-1/+1 link, -7 timeout/hang).
+// Unknown runtimes remain numerical failures.
+pub const VERIFIED_USB_RUNTIMES: [&str; 5] = [
     "90970e01f2ba70d553294c0f9d5c6fe1678827f750705cab679a7b19b7bcb0b2",
     "c7c58622652231359ecea1a4253b63e157d002242bf596ede1b853f941f937ac",
+    "cb9bf2cfa14746485f75b1dd89d8b7ab65011c10c8fc6c4aea4d41b45a47dc51",
+    "96c6ecc92fe5085096cddb4a0683e10d5ed5c8693184af301cd5f21753acf2dd",
+    "f0660608e381557aa51103b8cc4c3058826caac87da707f9c830a2bd6e3cd5bf",
 ];
 
 fn terminal(detail: &str) -> &str {
@@ -18,13 +22,11 @@ fn decimal(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|v| v.is_ascii_digit())
 }
 
-#[must_use]
-pub fn gpu_bootloader_timeout(detail: &str, phase: &str) -> bool {
+fn timeout_condition(detail: &str, phase: &str, prefix: &str) -> bool {
     if !matches!(phase, "load" | "boot_validation") {
         return false;
     }
-    let Some(tail) = terminal(detail).strip_prefix("TimeoutError: BL not ready. Timed out after ")
-    else {
+    let Some(tail) = terminal(detail).strip_prefix(prefix) else {
         return false;
     };
     let Some((ms, condition)) = tail.split_once(" ms, condition not met: ") else {
@@ -34,6 +36,20 @@ pub fn gpu_bootloader_timeout(detail: &str, phase: &str) -> bool {
         return false;
     };
     decimal(ms) && decimal(actual) && decimal(expected)
+}
+
+#[must_use]
+pub fn gpu_bootloader_timeout(detail: &str, phase: &str) -> bool {
+    timeout_condition(detail, phase, "TimeoutError: BL not ready. Timed out after ")
+}
+
+#[must_use]
+pub fn gpu_mapping_timeout(detail: &str, phase: &str) -> bool {
+    timeout_condition(
+        detail,
+        phase,
+        "TimeoutError: flush_tlb timeout. Timed out after ",
+    )
 }
 
 /// The GPU stopped answering PCIe requests through the USB bridge: tinygrad
@@ -100,9 +116,35 @@ pub fn gpu_usb_link_failure(detail: &str, runtime_sha256: &str) -> bool {
         && (device == "AMD" || device.strip_prefix("AMD:").is_some_and(decimal))
 }
 
+#[must_use]
+pub fn gpu_restart_failure(detail: &str, runtime_sha256: &str) -> bool {
+    if !VERIFIED_USB_RUNTIMES.contains(&runtime_sha256) {
+        return false;
+    }
+    let line = runtime_terminal(detail);
+    if line == "Device hang detected" {
+        return true;
+    }
+    let Some((device, code)) = line.split_once(" failed with ") else {
+        return false;
+    };
+    code == "-7" && (device == "AMD" || device.strip_prefix("AMD:").is_some_and(decimal))
+}
+
+#[must_use]
+pub fn gpu_pcie_link_down(detail: &str) -> bool {
+    runtime_terminal(detail)
+        .strip_prefix("PCIe link not up (LTSSM=0x")
+        .and_then(|tail| tail.strip_suffix(')'))
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|v| v.is_ascii_hexdigit()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::gpu_unreachable;
+    use super::{
+        gpu_mapping_timeout, gpu_pcie_link_down, gpu_restart_failure, gpu_unreachable,
+        gpu_usb_link_failure, VERIFIED_USB_RUNTIMES,
+    };
 
     #[test]
     fn an_unreachable_gpu_is_not_a_model_defect() {
@@ -118,5 +160,88 @@ mod tests {
         assert!(!gpu_unreachable(
             "TLP completion status: Unsupported Request: 0x1\nnon-finite model output"
         ));
+    }
+
+    #[test]
+    fn all_five_verified_runtimes_classify_link_and_restart_failures() {
+        assert_eq!(VERIFIED_USB_RUNTIMES.len(), 5);
+        for runtime in VERIFIED_USB_RUNTIMES {
+            for link_err in [
+                "AMD failed with -1",
+                "RuntimeError: AMD failed with -1",
+                "RuntimeError: AMD:0 failed with 1",
+                "traceback\nRuntimeError: AMD:2 failed with -1\n",
+            ] {
+                assert!(gpu_usb_link_failure(link_err, runtime), "{runtime}: {link_err}");
+            }
+            for restart_err in [
+                "AMD failed with -7",
+                "RuntimeError: AMD failed with -7",
+                "RuntimeError: AMD:0 failed with -7",
+                "Device hang detected",
+                "RuntimeError: AMD failed with -7\nDuring handling of the above exception:\nRuntimeError: Device hang detected\n",
+            ] {
+                assert!(gpu_restart_failure(restart_err, runtime), "{runtime}: {restart_err}");
+            }
+            for rejected in [
+                "ValueError: Device hang detected",
+                "RuntimeError: AMD failed with -70",
+                "RuntimeError: AMD: failed with -7",
+                "RuntimeError: Device hang detected\nValueError: checksum mismatch",
+                "ValueError: quoted RuntimeError: AMD failed with -7",
+                "ValueError: invalid precompiled model output",
+            ] {
+                assert!(!gpu_restart_failure(rejected, runtime), "{runtime}: {rejected}");
+            }
+        }
+        let unknown = "0".repeat(64);
+        assert!(!gpu_usb_link_failure("RuntimeError: AMD failed with -1", &unknown));
+        assert!(!gpu_restart_failure("RuntimeError: AMD failed with -7", &unknown));
+        assert!(!gpu_restart_failure("RuntimeError: Device hang detected", &unknown));
+    }
+
+    #[test]
+    fn mapping_timeout_matches_terminal_flush_tlb_in_startup_phases_only() {
+        let error =
+            "Traceback (most recent call last):\nTimeoutError: flush_tlb timeout. Timed out after 10000 ms, condition not met: 0 != 1\n";
+        assert!(gpu_mapping_timeout(error, "load"));
+        assert!(gpu_mapping_timeout(error, "boot_validation"));
+        assert!(!gpu_mapping_timeout(error, "inference"));
+        assert!(!gpu_mapping_timeout(
+            "TimeoutError: flush_tlb timeout. Timed out after 10000 ms, condition not met: 0 != 1\nValueError: bad",
+            "load",
+        ));
+        assert!(!gpu_mapping_timeout(
+            "RuntimeError: flush_tlb timeout. Timed out after 10000 ms, condition not met: 0 != 1",
+            "load",
+        ));
+        assert!(!gpu_mapping_timeout(
+            "TimeoutError: flush_tlb timeout. Timed out after 10s ms, condition not met: 0 != 1",
+            "load",
+        ));
+        assert!(!gpu_mapping_timeout(
+            "TimeoutError: flush_tlb timeout. Timed out after 10000 ms, condition not met: 0 != 1 extra",
+            "load",
+        ));
+    }
+
+    #[test]
+    fn pcie_link_down_matches_only_terminal_ltssm_hex_error() {
+        for matched in [
+            "PCIe link not up (LTSSM=0x00)",
+            "RuntimeError: PCIe link not up (LTSSM=0x1a2B)",
+            "traceback\nRuntimeError: PCIe link not up (LTSSM=0x0)\n",
+        ] {
+            assert!(gpu_pcie_link_down(matched), "{matched}");
+        }
+        for rejected in [
+            "RuntimeError: PCIe link not up (LTSSM=0x)",
+            "RuntimeError: PCIe link not up (LTSSM=0x1g)",
+            "ValueError: PCIe link not up (LTSSM=0x00)",
+            "RuntimeError: PCIe link not up (LTSSM=0x00) extra",
+            "RuntimeError: PCIe link not up (LTSSM=0x00)\nValueError: checksum mismatch",
+        ] {
+            assert!(!gpu_pcie_link_down(rejected), "{rejected}");
+        }
     }
 }

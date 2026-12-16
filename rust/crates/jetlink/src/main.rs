@@ -111,6 +111,30 @@ fn should_fallback_to_usb(
         && !has_link
         && !is_controller_held(detail)
 }
+
+#[allow(clippy::too_many_arguments)]
+fn should_switch_orin_model(
+    offroad: bool,
+    in_park: bool,
+    selected_tcp: bool,
+    ready: bool,
+    peer: &serde_json::Value,
+    loaded_sha: Option<&str>,
+    requested_model: Option<&str>,
+    park_servicing: bool,
+) -> bool {
+    if (!offroad && !in_park)
+        || selected_tcp
+        || !ready
+        || !openpilot_jetlink::physical::legacy_usb_peer(peer)
+    {
+        return false;
+    }
+    matches!(
+        (loaded_sha, requested_model),
+        (Some(loaded), Some(requested)) if loaded != requested
+    ) || (in_park && park_servicing)
+}
 fn setup_plain_gadget() -> Result<(), Error> {
     let mut output = tempfile::tempfile()?;
     let mut child = Command::new("sudo")
@@ -541,7 +565,39 @@ fn run() -> Result<(), EntryError> {
             .as_ref()
             .and_then(|link| link.server.as_ref())
             .is_some_and(|server| server.error.lock().is_ok_and(|error| !error.is_empty()));
-        if owner.enabled() && (lost || !attached) {
+        let requested_orin = if Path::new("/TICI").is_file() {
+            selected_model
+        } else {
+            openpilot_jetlink::jetson_pick::requested(&cache)
+                .ok()
+                .flatten()
+                .map(|m| m.0)
+        };
+        let model_switch = link.as_ref().is_some_and(|current| {
+            let ready = current
+                .server
+                .as_ref()
+                .is_some_and(|server| server.ready.load(Ordering::Acquire));
+            let selected_tcp = current.tcp.load(Ordering::Acquire);
+            let null = serde_json::Value::Null;
+            let snapshot = current.status.lock().ok();
+            let peer = snapshot
+                .as_ref()
+                .map(|value| &value["peer"])
+                .unwrap_or(&null);
+            let loaded_sha = snapshot.as_ref().and_then(|value| value["sha256"].as_str());
+            should_switch_orin_model(
+                offroad,
+                in_park,
+                selected_tcp,
+                ready,
+                peer,
+                loaded_sha,
+                requested_orin,
+                openpilot_jetlink::park::servicing(),
+            )
+        });
+        if owner.enabled() && (lost || model_switch || !attached) {
             let current = link
                 .as_mut()
                 .ok_or(Error::Contract("owned Jetlink session missing"))?;
@@ -573,7 +629,7 @@ fn run() -> Result<(), EntryError> {
                     effective_transport = transport_mode;
                     usb_probes = 0;
                     grace = Duration::from_secs(5);
-                } else if hello_failed && !selected_tcp {
+                } else if !model_switch && hello_failed && !selected_tcp {
                     protocol.handshake_failed();
                     usb_probes += 1;
                     if transport_mode == TransportMode::Auto
@@ -587,7 +643,12 @@ fn run() -> Result<(), EntryError> {
                     }
                 }
             }
-            reconnect_at = Instant::now() + Duration::from_secs(5);
+            reconnect_at = Instant::now()
+                + if model_switch && !lost && attached {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(5)
+                };
             failed = false;
         }
         let result =
@@ -857,6 +918,63 @@ mod tests {
             TransportMode::Auto,
             true,
             "mobile helper gadget: NCM unsupported"
+        ));
+    }
+
+    #[test]
+    fn orin_model_switch_triggers_only_when_ready_usb_orin_is_parked_or_offroad() {
+        let orin = serde_json::json!({
+            "protocol": 3,
+            "backend": "trt",
+            "device": "NVIDIA Orin",
+            "carrot_host": "jetson"
+        });
+        let phone = serde_json::json!({
+            "protocol": 3,
+            "backend": "ort",
+            "device": "coreml-Apple A18"
+        });
+        let sha_a = Some(openpilot_jetlink::jetson_pick::KR_V5_SHA);
+        let sha_b = Some(openpilot_jetlink::jetson_pick::KR_V8_SHA);
+
+        // Offroad or in_park with changed model switches.
+        assert!(should_switch_orin_model(
+            true, false, false, true, &orin, sha_a, sha_b, false
+        ));
+        assert!(should_switch_orin_model(
+            false, true, false, true, &orin, sha_a, sha_b, false
+        ));
+        // Explicit park servicing request switches even for same model while in_park.
+        assert!(should_switch_orin_model(
+            false, true, false, true, &orin, sha_a, sha_a, true
+        ));
+
+        // Driving (not offroad and not in_park) NEVER switches.
+        assert!(!should_switch_orin_model(
+            false, false, false, true, &orin, sha_a, sha_b, false
+        ));
+        assert!(!should_switch_orin_model(
+            false, false, false, true, &orin, sha_a, sha_b, true
+        ));
+        // Same model without park servicing does not switch.
+        assert!(!should_switch_orin_model(
+            true, false, false, true, &orin, sha_a, sha_a, false
+        ));
+        // Not ready, TCP transport, non-Orin peer, or missing SHA never switch.
+        assert!(!should_switch_orin_model(
+            true, false, false, false, &orin, sha_a, sha_b, false
+        ));
+        assert!(!should_switch_orin_model(
+            true, false, true, true, &orin, sha_a, sha_b, false
+        ));
+        assert!(!should_switch_orin_model(
+            true, false, false, true, &phone, sha_a, sha_b, false
+        ));
+        assert!(!should_switch_orin_model(
+            true, false, false, true, &orin, None, sha_b, false
+        ));
+        assert!(!should_switch_orin_model(
+            true, false, false, true, &orin, sha_a, None, false
         ));
     }
 }
