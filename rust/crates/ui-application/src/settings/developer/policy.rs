@@ -12,14 +12,17 @@ pub(crate) enum Key {
     Longitudinal,
     Alpha,
     Debug,
+    /// Comma 4 only (mici `developer.py`); the large layout does not list it.
+    LanePosition,
 }
-pub(crate) const KEYS: [Key; 6] = [
+pub(crate) const KEYS: [Key; 7] = [
     Key::Adb,
     Key::Ssh,
     Key::Joystick,
     Key::Longitudinal,
     Key::Alpha,
     Key::Debug,
+    Key::LanePosition,
 ];
 impl Key {
     pub fn index(self) -> usize {
@@ -30,6 +33,7 @@ impl Key {
             Self::Longitudinal => 3,
             Self::Alpha => 4,
             Self::Debug => 5,
+            Self::LanePosition => 6,
         }
     }
     pub fn param(self) -> &'static str {
@@ -40,13 +44,14 @@ impl Key {
             Self::Longitudinal => "LongitudinalManeuverMode",
             Self::Alpha => "AlphaLongitudinalEnabled",
             Self::Debug => "ShowDebugInfo",
+            Self::LanePosition => "ShowLanePosition",
         }
     }
 }
 pub(crate) struct Policy {
     pub context: Context,
-    pub checked: [Rc<Cell<bool>>; 6],
-    pub visible: [Cell<bool>; 6],
+    pub checked: [Rc<Cell<bool>>; 7],
+    pub visible: [Cell<bool>; 7],
     long_enabled: Cell<bool>,
     is_release: bool,
 }
@@ -100,7 +105,7 @@ impl Policy {
             Key::Adb | Key::Joystick => !self.context.ui.borrow().started,
             Key::Longitudinal => self.long_enabled.get(),
             Key::Alpha => !self.context.ui.borrow().engaged,
-            Key::Ssh | Key::Debug => true,
+            Key::Ssh | Key::Debug | Key::LanePosition => true,
         }
     }
     pub fn refresh(&self) -> Result<(), crate::Error> {
@@ -152,7 +157,9 @@ impl Policy {
     fn toggle(self: &Rc<Self>, key: Key, value: bool) -> Result<(), crate::Error> {
         self.checked[key.index()].set(value);
         match key {
-            Key::Adb | Key::Ssh => self.context.params.put_bool(key.param(), value)?,
+            Key::Adb | Key::Ssh | Key::LanePosition => {
+                self.context.params.put_bool(key.param(), value)?
+            }
             Key::Debug => {
                 if self.context.big {
                     self.context.params.put_bool(key.param(), value)?;
@@ -166,7 +173,7 @@ impl Policy {
                 let other = match key {
                     Key::Joystick => Key::Longitudinal,
                     Key::Longitudinal => Key::Joystick,
-                    Key::Adb | Key::Ssh | Key::Alpha | Key::Debug => {
+                    Key::Adb | Key::Ssh | Key::Alpha | Key::Debug | Key::LanePosition => {
                         return Err(crate::Error::Contract(
                             "invalid developer toggle counterpart",
                         ))
@@ -221,5 +228,20 @@ impl Policy {
             }
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_cover_every_slot_once_with_distinct_params() {
+        let indices: Vec<usize> = KEYS.iter().map(|key| key.index()).collect();
+        assert_eq!(indices, (0..KEYS.len()).collect::<Vec<_>>());
+        let mut params: Vec<&str> = KEYS.iter().map(|key| key.param()).collect();
+        params.sort_unstable();
+        params.dedup();
+        assert_eq!(params.len(), KEYS.len());
+        assert_eq!(Key::LanePosition.param(), "ShowLanePosition");
     }
 }
