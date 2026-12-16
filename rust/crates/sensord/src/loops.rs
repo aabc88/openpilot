@@ -68,7 +68,7 @@ impl Interrupt {
                 let event = sensor.get_event(clock, Some(timestamp))?;
                 if sensor.valid(clock) && event.timestamp > *last {
                     let sent = message_time(clock)?;
-                    if timestamp <= i128::from(sent) {
+                    if timestamp < i128::from(sent) {
                         sink.send(sensor.kind, &event, sent)?;
                         *last = event.timestamp;
                     }

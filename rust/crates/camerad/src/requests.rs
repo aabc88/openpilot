@@ -439,3 +439,207 @@ impl CameraRequests {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct FakeError;
+    impl std::fmt::Display for FakeError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("fake request I/O error")
+        }
+    }
+    impl std::error::Error for FakeError {}
+
+    struct FakeIo {
+        now_ns: u64,
+        clears: usize,
+        enqueued: Vec<u64>,
+        destroyed: Vec<usize>,
+        ife_fence: i32,
+        bps_fence: i32,
+        sync_ok: bool,
+    }
+    impl FakeIo {
+        fn new(now_ns: u64) -> Self {
+            Self {
+                now_ns,
+                clears: 0,
+                enqueued: Vec::new(),
+                destroyed: Vec::new(),
+                ife_fence: 10,
+                bps_fence: 0,
+                sync_ok: true,
+            }
+        }
+    }
+    impl RequestIo for FakeIo {
+        type Error = FakeError;
+        fn now_ns(&mut self) -> u64 {
+            self.now_ns
+        }
+        fn now_ms(&mut self) -> f64 {
+            self.now_ns as f64 * 1e-6
+        }
+        fn clear_req_queue(&mut self) -> Result<(), Self::Error> {
+            self.clears += 1;
+            Ok(())
+        }
+        fn enqueue_frame(&mut self, request: u64) -> Result<(), Self::Error> {
+            self.enqueued.push(request);
+            Ok(())
+        }
+        fn fences(&self, _: usize) -> (i32, i32) {
+            (self.ife_fence, self.bps_fence)
+        }
+        fn wait_for_sync(&mut self, _: i32, _: u32) -> bool {
+            self.sync_ok
+        }
+        fn destroy_sync(&mut self, slot: usize) -> Result<(), Self::Error> {
+            self.destroyed.push(slot);
+            Ok(())
+        }
+        fn stress(&mut self, _: StressPoint) -> Result<bool, Self::Error> {
+            Ok(false)
+        }
+        fn sleep_ms(&mut self, _: u64) {}
+    }
+
+    fn event(request_id: u64, frame_id: u64, timestamp: u64) -> FrameEvent {
+        FrameEvent {
+            request_id,
+            frame_id,
+            timestamp,
+            sof_status: 0,
+        }
+    }
+
+    #[test]
+    fn stale_sof_event_is_rejected() {
+        let mut req = CameraRequests::new(0, 4, 33_000_000, false).unwrap();
+        let mut io = FakeIo::new(1_000_000_000);
+        let mut sync = FrameSync::new(1);
+        req.start(&mut io).unwrap();
+        assert_eq!(req.last_requeue_ts, 1_000_000_000);
+
+        let res = req
+            .handle_event(event(1, 1, 999_999_999), &mut sync, &mut io)
+            .unwrap();
+        assert!(matches!(res.disposition, Disposition::Stale));
+        assert!(res.frame.is_none());
+        assert!(res.timing.is_none());
+        assert_eq!(io.clears, 1);
+        assert_eq!(io.enqueued, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn invalid_request_requeues_after_more_than_depth_plus_two_zeros() {
+        let depth = 4usize;
+        let mut req = CameraRequests::new(0, depth, 33_000_000, false).unwrap();
+        let mut io = FakeIo::new(1_000_000_000);
+        let mut sync = FrameSync::new(1);
+        req.start(&mut io).unwrap();
+
+        // First depth + 3 (= 7) zero request_ids have previous = 0..=6 (<= depth + 2): no reset.
+        for i in 0..7u64 {
+            let ts = 1_000_000_000 + (i + 1) * 50_000_000;
+            io.now_ns = ts + 10_000_000;
+            let res = req.handle_event(event(0, i + 1, ts), &mut sync, &mut io).unwrap();
+            assert!(matches!(res.disposition, Disposition::InvalidRequest));
+            assert_eq!(io.clears, 1);
+            assert_eq!(req.invalid_request_count, (i + 1) as i32);
+        }
+
+        // Next zero has previous = 7 > depth + 2 (= 6): requeues from request_id_last + 1 and resets count.
+        let ts = 1_400_000_000;
+        io.now_ns = ts + 10_000_000;
+        let res = req.handle_event(event(0, 8, ts), &mut sync, &mut io).unwrap();
+        assert!(matches!(res.disposition, Disposition::InvalidRequest));
+        assert_eq!(io.clears, 2);
+        assert_eq!(req.invalid_request_count, 0);
+        assert_eq!(io.enqueued[4..], [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn frame_gap_and_request_gap_requeue_and_clear_skip_expected_on_consecutive_requests() {
+        let mut req = CameraRequests::new(0, 4, 33_000_000, false).unwrap();
+        let mut io = FakeIo::new(1_000_000_000);
+        let mut sync = FrameSync::new(1);
+        req.start(&mut io).unwrap();
+        assert!(req.skip_expected);
+
+        // Request 1 follows request_id_last (0) -> clears skip_expected.
+        io.now_ns = 1_060_000_000;
+        let r1 = req
+            .handle_event(event(1, 10, 1_050_000_000), &mut sync, &mut io)
+            .unwrap();
+        assert!(matches!(r1.disposition, Disposition::Synchronizing));
+        assert!(!req.skip_expected);
+
+        // Frame gap (10 -> 12) triggers FrameGap requeue from request_id + 1 (= 3) and sets skip_expected.
+        io.now_ns = 1_110_000_000;
+        let before = io.enqueued.len();
+        let r2 = req
+            .handle_event(event(2, 12, 1_100_000_000), &mut sync, &mut io)
+            .unwrap();
+        assert!(matches!(r2.disposition, Disposition::FrameGap));
+        assert!(req.skip_expected);
+        assert_eq!(io.clears, 2);
+        assert_eq!(io.enqueued[before..], [3, 4, 5, 6]);
+
+        // Recovery event (req 3, frame 13) accepted with skip_expected=true; next consecutive req 4 clears skip_expected.
+        io.now_ns = 1_160_000_000;
+        let r3 = req
+            .handle_event(event(3, 13, 1_150_000_000), &mut sync, &mut io)
+            .unwrap();
+        assert!(matches!(r3.disposition, Disposition::Ready));
+        assert!(req.skip_expected);
+
+        io.now_ns = 1_210_000_000;
+        let r4 = req
+            .handle_event(event(4, 14, 1_200_000_000), &mut sync, &mut io)
+            .unwrap();
+        assert!(matches!(r4.disposition, Disposition::Ready));
+        assert!(!req.skip_expected);
+
+        // Request gap (4 -> 6 with consecutive frame 15) triggers RequestGap requeue from 7 and sets skip_expected.
+        io.now_ns = 1_260_000_000;
+        let before = io.enqueued.len();
+        let r5 = req
+            .handle_event(event(6, 15, 1_250_000_000), &mut sync, &mut io)
+            .unwrap();
+        assert!(matches!(r5.disposition, Disposition::RequestGap));
+        assert!(req.skip_expected);
+        assert_eq!(io.clears, 3);
+        assert_eq!(io.enqueued[before..], [7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn fence_failure_requeues_and_missing_fence_errors() {
+        let mut req = CameraRequests::new(0, 4, 33_000_000, false).unwrap();
+        let mut io = FakeIo::new(1_000_000_000);
+        io.sync_ok = false;
+        let mut sync = FrameSync::new(1);
+        req.start(&mut io).unwrap();
+
+        io.now_ns = 1_060_000_000;
+        let res = req
+            .handle_event(event(1, 1, 1_050_000_000), &mut sync, &mut io)
+            .unwrap();
+        assert!(matches!(res.disposition, Disposition::FenceFailure));
+        assert!(res.frame.is_none());
+        assert_eq!(io.clears, 2);
+        assert_eq!(io.enqueued[4..], [2, 3, 4, 5]);
+        assert!(io.destroyed.is_empty());
+        assert!(req.skip_expected);
+
+        io.ife_fence = 0;
+        io.now_ns = 1_110_000_000;
+        let err = req
+            .handle_event(event(2, 2, 1_100_000_000), &mut sync, &mut io)
+            .unwrap_err();
+        assert!(matches!(err, RequestError::MissingFence(2)));
+    }
+}

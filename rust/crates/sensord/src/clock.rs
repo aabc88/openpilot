@@ -21,11 +21,8 @@ impl Clock for SystemClock {
     }
 }
 pub fn message_time(clock: &mut impl Clock) -> Result<u64, crate::Error> {
-    let ns = (clock.monotonic() * 1e9).trunc();
-    if !(0.0..18446744073709551616.0).contains(&ns) {
-        return Err(crate::Error::Contract("message timestamp out of range"));
-    }
-    Ok(ns as u64)
+    u64::try_from(clock.monotonic_ns())
+        .map_err(|_| crate::Error::Contract("message timestamp out of range"))
 }
 #[derive(Default)]
 pub struct Ratekeeper {

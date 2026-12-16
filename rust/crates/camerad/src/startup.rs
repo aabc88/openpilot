@@ -110,4 +110,29 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn startup_sync_times_out_after_raw_id_40_and_computes_post_timeout_frame_ids() {
+        let mut sync = FrameSync::new(3);
+        // At raw_id == 40, not yet timed out and not all cameras present.
+        assert!(!sync.observe(0, 40, 2_000_000_000, false));
+        assert!(!sync.is_synced());
+        assert!(!sync.transition().timed_out);
+        assert!(!sync.transition().synchronized);
+
+        // At raw_id == 41 (> 40), synchronization times out and locks in offset 42 for camera 0.
+        assert!(!sync.observe(0, 41, 2_050_000_000, false));
+        assert!(sync.is_synced());
+        assert!(sync.transition().timed_out);
+        assert!(!sync.transition().synchronized);
+
+        // Subsequent observations report synced and compute post-timeout frame IDs from the offset.
+        assert!(sync.observe(0, 42, 2_100_000_000, false));
+        assert_eq!(sync.frame_id(0, 42), 0);
+        assert_eq!(sync.frame_id(0, 45), 3);
+
+        // A camera that never observed before timeout defaults to offset 0.
+        assert!(sync.observe(1, 10, 2_100_000_000, false));
+        assert_eq!(sync.frame_id(1, 10), 10);
+    }
 }

@@ -154,3 +154,167 @@ fn imu_rejects_reversed_duplicate_and_future_time_per_sensor() {
         [1_999_000_000, 2_010_109_000, 2_018_000_000, 2_059_000_000]
     );
 }
+
+#[test]
+fn imu_rejects_timestamp_equal_to_sent_and_message_time_preserves_ns_precision() {
+    let mut clock = TestClock(1., 1_000_000_000);
+    let mut irq = Interrupt::new(&mut clock);
+    let mut accel = Sensor::new(Kind::Accelerometer, TestBus);
+    let mut gyro = Sensor::new(Kind::Gyroscope, TestBus);
+    let mut sensors = [&mut accel, &mut gyro];
+    for sensor in &mut sensors {
+        sensor.init(&mut clock, None).unwrap();
+    }
+    let mut capture = Capture::default();
+    // Initial sample during settling period.
+    irq.step(data(1_999_000_000), &mut sensors, &mut clock, &mut capture)
+        .unwrap();
+    assert!(capture.0.is_empty());
+
+    // timestamp == sent (2_000_000_000 == 2_000_000_000) must be rejected (test_sensord.py:164).
+    clock = TestClock(2., 1_000_000_000);
+    irq.step(data(3_000_000_000), &mut sensors, &mut clock, &mut capture)
+        .unwrap();
+    assert!(capture.0.is_empty());
+
+    // Strictly earlier by 1 ns (1_999_999_999 < 2_000_000_000) is accepted.
+    irq.step(data(2_999_999_999), &mut sensors, &mut clock, &mut capture)
+        .unwrap();
+    assert_eq!(
+        capture.0,
+        [
+            (Kind::Accelerometer, 1_999_999_999, 2_000_000_000),
+            (Kind::Gyroscope, 1_999_999_999, 2_000_000_000),
+        ]
+    );
+
+    // message_time uses integer monotonic_ns without f64 53-bit precision loss.
+    struct ExactNsClock(i128);
+    impl Clock for ExactNsClock {
+        fn monotonic(&mut self) -> f64 {
+            self.0 as f64 / 1e9
+        }
+        fn monotonic_ns(&mut self) -> i128 {
+            self.0
+        }
+        fn realtime_ns(&mut self) -> i128 {
+            self.0
+        }
+        fn sleep(&mut self, _: f64) {}
+    }
+    let high_precision = (1_i128 << 54) + 1;
+    let mut exact = ExactNsClock(high_precision);
+    assert_eq!(
+        crate::clock::message_time(&mut exact).unwrap(),
+        high_precision as u64
+    );
+    let mut negative = ExactNsClock(-1);
+    assert!(crate::clock::message_time(&mut negative).is_err());
+}
+
+#[test]
+fn lsm_self_test_pass_and_fail_bounds() {
+    struct SelfTestBus {
+        chip_id: u8,
+        self_test_reg: u8,
+        off_raw: [i16; 3],
+        on_raw: [i16; 3],
+        writes: Vec<(u8, u8)>,
+    }
+    impl SelfTestBus {
+        fn new(off_raw: [i16; 3], on_raw: [i16; 3]) -> Self {
+            Self {
+                chip_id: 0x6a,
+                self_test_reg: 0,
+                off_raw,
+                on_raw,
+                writes: Vec::new(),
+            }
+        }
+    }
+    impl Bus for SelfTestBus {
+        fn read(&mut self, reg: u8, _: usize) -> Result<Vec<u8>, Error> {
+            Ok(match reg {
+                0x0f => vec![self.chip_id],
+                0x1e => vec![3],
+                0x28 | 0x22 => {
+                    let raw = if self.self_test_reg != 0 {
+                        self.on_raw
+                    } else {
+                        self.off_raw
+                    };
+                    let mut out = Vec::with_capacity(6);
+                    for v in raw {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                    out
+                }
+                _ => vec![0],
+            })
+        }
+        fn write(&mut self, reg: u8, val: u8) -> Result<(), Error> {
+            if reg == 0x14 {
+                self.self_test_reg = val;
+            }
+            self.writes.push((reg, val));
+            Ok(())
+        }
+    }
+
+    let mut clock = TestClock(1., 0);
+
+    // Accelerometer self-test pass (1000 * 0.122 = 122 mg, within [90, 1700]).
+    let mut accel_ok = Sensor::new(
+        Kind::Accelerometer,
+        SelfTestBus::new([0, 0, 0], [1000, -1000, 1000]),
+    );
+    accel_ok.init(&mut clock, Some("1")).unwrap();
+    assert!(accel_ok.bus.writes.contains(&(0x10, 0)));
+    assert!(accel_ok.bus.writes.contains(&(0x14, 0)));
+
+    // Accelerometer self-test fail: delta below 90 mg (100 * 0.122 = 12.2 mg).
+    let mut accel_low = Sensor::new(
+        Kind::Accelerometer,
+        SelfTestBus::new([0, 0, 0], [100, 100, 100]),
+    );
+    assert!(matches!(
+        accel_low.init(&mut clock, Some("1")),
+        Err(Error::Sensor(_))
+    ));
+
+    // Accelerometer self-test fail: delta above 1700 mg (20000 * 0.122 = 2440 mg).
+    let mut accel_high = Sensor::new(
+        Kind::Accelerometer,
+        SelfTestBus::new([0, 0, 0], [20000, 20000, 20000]),
+    );
+    assert!(matches!(
+        accel_high.init(&mut clock, Some("1")),
+        Err(Error::Sensor(_))
+    ));
+
+    // Gyroscope self-test pass (3000 * 70 = 210000 mdps, within [150000, 700000]).
+    let mut gyro_ok = Sensor::new(
+        Kind::Gyroscope,
+        SelfTestBus::new([0, 0, 0], [3000, -3000, 3000]),
+    );
+    gyro_ok.init(&mut clock, Some("1")).unwrap();
+    assert!(gyro_ok.bus.writes.contains(&(0x11, 0)));
+    assert!(gyro_ok.bus.writes.contains(&(0x14, 0)));
+
+    // Gyroscope self-test fail (1000 * 70 = 70000 mdps < 150000 mdps).
+    let mut gyro_low = Sensor::new(
+        Kind::Gyroscope,
+        SelfTestBus::new([0, 0, 0], [1000, 1000, 1000]),
+    );
+    assert!(matches!(
+        gyro_low.init(&mut clock, Some("1")),
+        Err(Error::Sensor(_))
+    ));
+
+    // Temperature sensor does not support self-test.
+    let mut temp = Sensor::new(Kind::TemperatureSensor, TestBus);
+    assert!(matches!(
+        temp.self_test(&mut clock, 1),
+        Err(Error::Contract(_))
+    ));
+}
