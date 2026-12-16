@@ -154,6 +154,10 @@ impl Diagnostic {
         payload: &[u8],
         stop: &AtomicBool,
     ) -> Result<(u8, Vec<u8>), Error> {
+        // Drop leftover input and buffered bytes so a late reply to an earlier
+        // failed request cannot shift replies out of lockstep.
+        termios::tcflush(&self.file, QueueSelector::IFlush)?;
+        self.pending.clear();
         self.send(opcode, payload, stop)?;
         loop {
             let packet = self.recv(stop)?;

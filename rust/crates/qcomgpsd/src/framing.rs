@@ -59,6 +59,9 @@ pub struct Frames {
     pending: Vec<u8>,
 }
 impl Frames {
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
     pub fn extend(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
     }
@@ -98,5 +101,32 @@ mod tests {
                 Some((DIAG_LOG, vec![0x7d, 0x7e, 0]))
             );
         }
+    }
+
+    #[test]
+    fn clear_drops_leftover_complete_and_partial_frames() {
+        let stale_first = encode(&[LOG_CONFIG, 1, 2]);
+        let stale_second = encode(&[LOG_CONFIG, 3, 4]);
+        let fresh = encode(&[LOG_CONFIG, 9, 8]);
+
+        let mut frames = Frames::default();
+        frames.extend(&stale_first);
+        frames.extend(&stale_second[..stale_second.len() - 1]);
+        frames.clear();
+        assert!(frames.next_frame().unwrap().is_none());
+
+        frames.extend(&fresh);
+        assert_eq!(frames.next_frame().unwrap(), Some((LOG_CONFIG, vec![9, 8])));
+        assert!(frames.next_frame().unwrap().is_none());
+
+        // Clearing after consuming one frame drops remaining queued complete and partial frames.
+        frames.extend(&stale_first);
+        frames.extend(&stale_second);
+        frames.extend(&[0x7d, 0x5e]);
+        assert_eq!(frames.next_frame().unwrap(), Some((LOG_CONFIG, vec![1, 2])));
+        frames.clear();
+        frames.extend(&fresh);
+        assert_eq!(frames.next_frame().unwrap(), Some((LOG_CONFIG, vec![9, 8])));
+        assert!(frames.next_frame().unwrap().is_none());
     }
 }

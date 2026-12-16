@@ -116,6 +116,85 @@ pub fn run(host: &mut Host<'_>, cycles: Option<u64>, stop: &AtomicBool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Commands;
+    use chrono::NaiveDateTime;
+    use openpilot_logging::producer::{Factory, Logger};
+    use openpilot_params::Params;
+    use std::{
+        ffi::OsString,
+        os::unix::process::ExitStatusExt,
+        process::ExitStatus,
+        sync::atomic::AtomicUsize,
+    };
+    use tempfile::TempDir;
+
+    struct FakeClock {
+        wall_nanos: u64,
+        monotonic_seq: Vec<u64>,
+        monotonic_idx: AtomicUsize,
+        sleeps: AtomicUsize,
+    }
+    impl FakeClock {
+        fn new(wall_secs: u64, monotonic_seq: Vec<u64>) -> Self {
+            Self {
+                wall_nanos: wall_secs * 1_000_000_000,
+                monotonic_seq,
+                monotonic_idx: AtomicUsize::new(0),
+                sleeps: AtomicUsize::new(0),
+            }
+        }
+    }
+    impl Clock for FakeClock {
+        fn wall_nanos(&self) -> Result<u64, Error> {
+            Ok(self.wall_nanos)
+        }
+        fn monotonic(&self) -> Result<u64, Error> {
+            let idx = self.monotonic_idx.fetch_add(1, Ordering::Relaxed);
+            Ok(*self
+                .monotonic_seq
+                .get(idx)
+                .or_else(|| self.monotonic_seq.last())
+                .expect("nonempty monotonic sequence"))
+        }
+        fn local(&self, epoch: f64) -> Result<NaiveDateTime, Error> {
+            Ok(clock::datetime(epoch)?.naive_utc())
+        }
+        fn sleep(&self, _duration: Duration, _stop: &AtomicBool) {
+            self.sleeps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingCommands {
+        calls: Vec<Vec<OsString>>,
+    }
+    impl Commands for RecordingCommands {
+        fn run(&mut self, args: &[OsString]) -> Result<ExitStatus, std::io::Error> {
+            self.calls.push(args.to_vec());
+            Ok(ExitStatus::from_raw(0))
+        }
+    }
+
+    fn test_fixture(zones: &[&str]) -> Result<(TempDir, Params, Logger, timezone::Paths), Error> {
+        let dir = TempDir::new()?;
+        let zoneinfo = dir.path().join("zoneinfo");
+        for zone in zones {
+            let path = zoneinfo.join(zone);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, b"TZif2")?;
+        }
+        let paths = timezone::Paths {
+            localtime: dir.path().join("etc/localtime"),
+            zoneinfo,
+            systemd: dir.path().join("missing-systemd"),
+        };
+        let params = Params::open(&dir.path().join("params"), "test")?;
+        let logger = Factory::new(format!("ipc://{}/log.sock", dir.path().display()))?.logger();
+        Ok((dir, params, logger, paths))
+    }
+
     #[test]
     fn loss_rejects_delayed_fixes_and_a_future_stamp_cannot_block_recovery() {
         let mut clock = State::default();
@@ -132,5 +211,215 @@ mod tests {
             assert!(!clock.accept_update(fix(stamp, true), 21));
         }
         assert!(clock.accept_update(fix(22, true), 22));
+    }
+
+    #[test]
+    fn step_rejects_stale_fix_after_slow_timezone_lookup() -> Result<(), Error> {
+        let (_dir, params, mut logger, paths) = test_fixture(&["Etc/GMT-9"])?;
+        let mut commands = RecordingCommands::default();
+        let internet = Internet {
+            endpoint: String::new(),
+            timeout: Duration::from_millis(100),
+        };
+        // Monotonic clock is fresh (0.5 s old) before lookup, then advances past 2.0 s
+        // by the time internet lookup returns None.
+        let clock = FakeClock::new(
+            1_760_000_060,
+            vec![
+                40_500_000_000,
+                40_500_000_000,
+                40_500_000_000,
+                42_500_000_000,
+                42_500_000_000,
+            ],
+        );
+        let gps = wire::Gps {
+            updated: true,
+            log_mono_time: 40_000_000_000,
+            has_fix: true,
+            longitude: 135.0,
+            unix_timestamp_millis: 1_760_000_000_000,
+        };
+        let stop = AtomicBool::new(false);
+        let mut state = State::default();
+        let applied = {
+            let mut host = Host {
+                clock: &clock,
+                services: Services {
+                    params: &params,
+                    logger: &mut logger,
+                    commands: &mut commands,
+                    paths: &paths,
+                },
+                internet: &internet,
+            };
+            state.step(gps, &mut host, &stop)?
+        };
+        assert!(!applied);
+        assert_eq!(state.last_timezone_attempt, 40_500_000_000);
+        assert!(commands.calls.is_empty());
+        assert_eq!(params.get("TimezoneName")?, None);
+        assert_eq!(params.get("TimezoneSource")?, None);
+        assert_eq!(clock.sleeps.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn set_time_skips_under_ten_seconds_and_runs_at_or_above_ten_seconds() -> Result<(), Error> {
+        let (_dir, params, mut logger, paths) = test_fixture(&[])?;
+        let mut commands = RecordingCommands::default();
+        let clock = FakeClock::new(1_760_000_000, vec![1]);
+        {
+            let mut services = Services {
+                params: &params,
+                logger: &mut logger,
+                commands: &mut commands,
+                paths: &paths,
+            };
+            crate::set_time(1_760_000_009.9, &clock, &mut services)?;
+            crate::set_time(1_759_999_990.1, &clock, &mut services)?;
+        }
+        assert!(commands.calls.is_empty());
+
+        {
+            let mut services = Services {
+                params: &params,
+                logger: &mut logger,
+                commands: &mut commands,
+                paths: &paths,
+            };
+            crate::set_time(1_760_000_010.5, &clock, &mut services)?;
+        }
+        assert_eq!(
+            commands.calls,
+            vec![vec![
+                OsString::from("date"),
+                OsString::from("-s"),
+                OsString::from("@1760000010"),
+            ]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn step_rejects_dates_outside_min_and_max_bounds() -> Result<(), Error> {
+        let (_dir, params, mut logger, paths) = test_fixture(&[])?;
+        params.put("TimezoneSource", b"wifi")?;
+        let mut commands = RecordingCommands::default();
+        let internet = Internet {
+            endpoint: String::new(),
+            timeout: Duration::from_millis(100),
+        };
+        let clock = FakeClock::new(1_760_000_060, vec![10_000_000_000]);
+        let stop = AtomicBool::new(false);
+
+        // Before min_date (2025-02-21T00:00:00Z = 1_740_096_000) and after MAX_DATE (2035-01-01T00:00:00Z = 2_051_222_400).
+        for out_of_range_ms in [1_740_095_999_000_i64, 2_051_222_401_000_i64] {
+            let mut state = State::default();
+            let gps = wire::Gps {
+                updated: true,
+                log_mono_time: 10_000_000_000,
+                has_fix: true,
+                longitude: 0.0,
+                unix_timestamp_millis: out_of_range_ms,
+            };
+            let applied = {
+                let mut host = Host {
+                    clock: &clock,
+                    services: Services {
+                        params: &params,
+                        logger: &mut logger,
+                        commands: &mut commands,
+                        paths: &paths,
+                    },
+                    internet: &internet,
+                };
+                state.step(gps, &mut host, &stop)?
+            };
+            assert!(!applied);
+        }
+        assert!(commands.calls.is_empty());
+        assert_eq!(clock.sleeps.load(Ordering::Relaxed), 0);
+
+        let mut state = State::default();
+        let in_range = wire::Gps {
+            updated: true,
+            log_mono_time: 10_000_000_000,
+            has_fix: true,
+            longitude: 0.0,
+            unix_timestamp_millis: 1_760_000_000_000,
+        };
+        let applied = {
+            let mut host = Host {
+                clock: &clock,
+                services: Services {
+                    params: &params,
+                    logger: &mut logger,
+                    commands: &mut commands,
+                    paths: &paths,
+                },
+                internet: &internet,
+            };
+            state.step(in_range, &mut host, &stop)?
+        };
+        assert!(applied);
+        assert_eq!(
+            commands.calls,
+            vec![vec![
+                OsString::from("date"),
+                OsString::from("-s"),
+                OsString::from("@1760000000"),
+            ]]
+        );
+        assert_eq!(clock.sleeps.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn timezone_apply_enforces_priority_and_blocks_downgrades() -> Result<(), Error> {
+        let (_dir, params, mut logger, paths) =
+            test_fixture(&["Etc/GMT-9", "Asia/Seoul", "UTC"])?;
+        let mut commands = RecordingCommands::default();
+
+        let mut apply_case = |zone: &str, source: &str| -> Result<bool, Error> {
+            let mut services = Services {
+                params: &params,
+                logger: &mut logger,
+                commands: &mut commands,
+                paths: &paths,
+            };
+            timezone::apply(zone, source, &mut services)
+        };
+
+        assert!(apply_case("Etc/GMT-9", "gps")?);
+        assert_eq!(params.get("TimezoneName")?.as_deref(), Some(b"Etc/GMT-9".as_slice()));
+        assert_eq!(params.get("TimezoneSource")?.as_deref(), Some(b"gps".as_slice()));
+
+        assert!(apply_case("Asia/Seoul", "wifi")?);
+        assert_eq!(params.get("TimezoneName")?.as_deref(), Some(b"Asia/Seoul".as_slice()));
+        assert_eq!(params.get("TimezoneSource")?.as_deref(), Some(b"wifi".as_slice()));
+
+        assert!(!apply_case("Etc/GMT-9", "gps")?);
+        assert_eq!(params.get("TimezoneName")?.as_deref(), Some(b"Asia/Seoul".as_slice()));
+        assert_eq!(params.get("TimezoneSource")?.as_deref(), Some(b"wifi".as_slice()));
+
+        assert!(apply_case("UTC", "app")?);
+        assert_eq!(params.get("TimezoneName")?.as_deref(), Some(b"UTC".as_slice()));
+        assert_eq!(params.get("TimezoneSource")?.as_deref(), Some(b"app".as_slice()));
+
+        assert!(!apply_case("Asia/Seoul", "wifi")?);
+        assert!(!apply_case("Etc/GMT-9", "gps")?);
+        assert_eq!(params.get("TimezoneName")?.as_deref(), Some(b"UTC".as_slice()));
+        assert_eq!(params.get("TimezoneSource")?.as_deref(), Some(b"app".as_slice()));
+
+        assert!(apply_case("Asia/Seoul", "app")?);
+        assert_eq!(params.get("TimezoneName")?.as_deref(), Some(b"Asia/Seoul".as_slice()));
+        assert_eq!(params.get("TimezoneSource")?.as_deref(), Some(b"app".as_slice()));
+
+        assert!(!apply_case("Mars/Olympus", "app")?);
+        assert_eq!(params.get("TimezoneName")?.as_deref(), Some(b"Asia/Seoul".as_slice()));
+        // Four successful applies x (rm + ln) = 8 commands; blocked/invalid applies ran none.
+        assert_eq!(commands.calls.len(), 8);
+        Ok(())
     }
 }

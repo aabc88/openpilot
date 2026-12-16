@@ -116,3 +116,107 @@ pub fn ephemeris(
     cache.clear();
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::message::Builder;
+
+    fn make_words(number: u8, superframe: u16) -> [u32; 4] {
+        let mut bytes = [0_u8; 16];
+        bytes[0] = (number & 15) << 3;
+        bytes[12..14].copy_from_slice(&superframe.to_be_bytes());
+        let mut words = [0_u32; 4];
+        for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+            *word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        words
+    }
+
+    #[test]
+    fn ephemeris_discards_unknown_sv_255_until_valid_sv_arrives() -> Result<(), Error> {
+        let mut caches = BTreeMap::new();
+        let frequency = 7;
+
+        for number in 1..=5 {
+            let mut builder = Builder::new_default();
+            assert!(!ephemeris(
+                &mut caches,
+                (255, frequency, 100.0 + 2.0 * f64::from(number)),
+                &make_words(number, 10),
+                builder.init_root(),
+            )?);
+        }
+        assert_eq!(caches[&frequency].len(), 5);
+
+        let mut builder = Builder::new_default();
+        assert!(ephemeris(
+            &mut caches,
+            (12, frequency, 110.0),
+            &make_words(5, 10),
+            builder.init_root(),
+        )?);
+        assert!(caches[&frequency].is_empty());
+
+        let root = builder.get_root_as_reader::<ublox_gnss::Reader<'_>>()?;
+        let Ok(ublox_gnss::Which::GlonassEphemeris(eph)) = root.which() else {
+            panic!("expected GLONASS ephemeris");
+        };
+        let eph = eph?;
+        assert_eq!(eph.get_sv_id(), 12);
+        assert_eq!(eph.get_freq_num(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ephemeris_clears_cache_on_time_drift_or_superframe_change() -> Result<(), Error> {
+        let mut caches = BTreeMap::new();
+        let frequency = 9;
+
+        // Unknown superframe (0): strings 1..=4 aligned, then string 5 drifts > 10 s.
+        for number in 1..=4 {
+            let mut builder = Builder::new_default();
+            assert!(!ephemeris(
+                &mut caches,
+                (5, frequency, 100.0 + 2.0 * f64::from(number)),
+                &make_words(number, 0),
+                builder.init_root(),
+            )?);
+        }
+        assert_eq!(caches[&frequency].len(), 4);
+
+        let mut builder = Builder::new_default();
+        assert!(!ephemeris(
+            &mut caches,
+            (5, frequency, 100.0 + 10.0 + 11.0),
+            &make_words(5, 0),
+            builder.init_root(),
+        )?);
+        assert_eq!(caches[&frequency].len(), 1);
+        assert!(caches[&frequency].contains_key(&5));
+
+        // Known superframe mismatch also resets the cache.
+        caches.clear();
+        for number in 1..=4 {
+            let mut builder = Builder::new_default();
+            assert!(!ephemeris(
+                &mut caches,
+                (5, frequency, 200.0 + 2.0 * f64::from(number)),
+                &make_words(number, 1),
+                builder.init_root(),
+            )?);
+        }
+        assert_eq!(caches[&frequency].len(), 4);
+
+        let mut builder = Builder::new_default();
+        assert!(!ephemeris(
+            &mut caches,
+            (5, frequency, 210.0),
+            &make_words(5, 2),
+            builder.init_root(),
+        )?);
+        assert_eq!(caches[&frequency].len(), 1);
+        assert!(caches[&frequency].contains_key(&5));
+        Ok(())
+    }
+}

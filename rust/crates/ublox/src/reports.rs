@@ -153,3 +153,101 @@ pub fn hardware2(
     report.set_post_status(v.post_status);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::message::Builder;
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_nav_pvt(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        min: u8,
+        sec: u8,
+        nano: i32,
+        flags: u8,
+        num_sv: u8,
+    ) -> [u8; 92] {
+        let mut bytes = [0_u8; 92];
+        bytes[4..6].copy_from_slice(&year.to_le_bytes());
+        bytes[6] = month;
+        bytes[7] = day;
+        bytes[8] = hour;
+        bytes[9] = min;
+        bytes[10] = sec;
+        bytes[16..20].copy_from_slice(&nano.to_le_bytes());
+        bytes[21] = flags;
+        bytes[23] = num_sv;
+        bytes
+    }
+
+    #[test]
+    fn nav_fix_transitions_follow_flags_lsb() -> Result<(), Error> {
+        for (flags, expected_fix) in [
+            (0_u8, false),
+            (1, true),
+            (2, false),
+            (3, true),
+            (0xfe, false),
+            (0xff, true),
+        ] {
+            let payload = make_nav_pvt(2025, 3, 15, 12, 0, 0, 0, flags, 10);
+            let mut builder = Builder::new_default();
+            nav(&mut Cursor::new(&payload), builder.init_root())?;
+            let gps = builder.get_root_as_reader::<gps_location_data::Reader<'_>>()?;
+            assert_eq!(gps.get_flags(), u16::from(flags));
+            assert_eq!(gps.get_has_fix(), expected_fix);
+            assert_eq!(
+                gps.get_source().unwrap(),
+                gps_location_data::SensorSource::Ublox
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nav_cold_start_and_invalid_date_emit_zero_utc() -> Result<(), Error> {
+        for (year, month, day) in [(0, 0, 0), (2025, 0, 0), (2025, 13, 1)] {
+            let payload = make_nav_pvt(year, month, day, 0, 0, 0, 0, 0, 0);
+            let mut builder = Builder::new_default();
+            nav(&mut Cursor::new(&payload), builder.init_root())?;
+            let gps = builder.get_root_as_reader::<gps_location_data::Reader<'_>>()?;
+            assert_eq!(gps.get_unix_timestamp_millis(), 0);
+        }
+
+        let payload = make_nav_pvt(2025, 3, 15, 12, 30, 45, 500_000_000, 1, 12);
+        let mut builder = Builder::new_default();
+        nav(&mut Cursor::new(&payload), builder.init_root())?;
+        let gps = builder.get_root_as_reader::<gps_location_data::Reader<'_>>()?;
+        let expected_secs = chrono::NaiveDate::from_ymd_opt(2025, 3, 15)
+            .unwrap()
+            .and_hms_opt(12, 30, 45)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        assert_eq!(gps.get_unix_timestamp_millis(), expected_secs * 1000 + 500);
+        Ok(())
+    }
+
+    #[test]
+    fn nav_satellite_count_accepts_i8_range_and_rejects_overflow() -> Result<(), Error> {
+        for num_sv in [0_u8, 12, 127] {
+            let payload = make_nav_pvt(2025, 3, 15, 0, 0, 0, 0, 1, num_sv);
+            let mut builder = Builder::new_default();
+            nav(&mut Cursor::new(&payload), builder.init_root())?;
+            let gps = builder.get_root_as_reader::<gps_location_data::Reader<'_>>()?;
+            assert_eq!(gps.get_satellite_count(), i8::try_from(num_sv).unwrap());
+        }
+
+        for overflow in [128_u8, 255] {
+            let payload = make_nav_pvt(2025, 3, 15, 0, 0, 0, 0, 1, overflow);
+            let mut builder = Builder::new_default();
+            let err = nav(&mut Cursor::new(&payload), builder.init_root()).unwrap_err();
+            assert!(matches!(err, Error::Malformed("satellite count")));
+        }
+        Ok(())
+    }
+}

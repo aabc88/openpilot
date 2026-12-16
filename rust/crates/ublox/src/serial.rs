@@ -67,7 +67,7 @@ impl Serial {
             .remove(C::CSIZE | C::CSTOPB | C::PARENB | C::PARODD | C::CMSPAR | C::CRTSCTS);
         attributes.control_modes.insert(C::CS8);
         attributes
-            .set_output_speed(baud)
+            .set_speed(baud)
             .map_err(std::io::Error::from)?;
         attributes.special_codes[SpecialCodeIndex::VMIN] = 0;
         attributes.special_codes[SpecialCodeIndex::VTIME] = 0;
@@ -99,5 +99,31 @@ impl Serial {
             }
         }
         Ok(data)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baud_updates_both_input_and_output_speed_on_pty() -> Result<(), Error> {
+        let mut port = Serial::open(Path::new("/dev/ptmx"))?;
+        let initial = termios::tcgetattr(&port.file).map_err(std::io::Error::from)?;
+        assert_eq!(initial.input_speed(), 9600);
+        assert_eq!(initial.output_speed(), 9600);
+
+        port.baud(460800)?;
+
+        let updated = termios::tcgetattr(&port.file).map_err(std::io::Error::from)?;
+        assert_eq!(updated.input_speed(), 460800);
+        assert_eq!(updated.output_speed(), 460800);
+        assert!(updated.control_modes.contains(C::CLOCAL | C::CREAD | C::CS8));
+        assert!(!updated.control_modes.contains(C::CRTSCTS));
+        assert!(!updated.local_modes.intersects(L::ICANON | L::ECHO));
+        assert!(!updated.output_modes.contains(O::OPOST));
+        assert_eq!(updated.special_codes[SpecialCodeIndex::VMIN], 0);
+        assert_eq!(updated.special_codes[SpecialCodeIndex::VTIME], 0);
+        Ok(())
     }
 }
