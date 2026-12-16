@@ -23,7 +23,6 @@ macro_rules! arguments {
         pub struct RuntimeArgs {
             $(pub $field: $kind,)+
             pub is_metric: Option<bool>,
-            #[serde(skip)] pub wifi_fps: Option<u32>,
             #[serde(flatten)] pub navi: NaviFlags,
             #[serde(flatten)] pub transport: TransportFlags,
             #[serde(flatten)] pub ack: AckFlags,
@@ -37,7 +36,7 @@ macro_rules! arguments {
         }
         impl Default for RuntimeArgs {
             fn default() -> Self {
-                Self { $($field: $default,)+ is_metric: None, wifi_fps: None, navi: NaviFlags::default(),
+                Self { $($field: $default,)+ is_metric: None, navi: NaviFlags::default(),
                     transport: TransportFlags::default(), ack: AckFlags::default(),
                     patterns: PatternFlags::default(), replay: ReplayFlags::default(),
                     live: LiveFlags::default(), diagnostics: DiagnosticFlags::default(),
@@ -146,63 +145,12 @@ impl RuntimeArgs {
         matches!(self.output, Output::Usb | Output::Both)
     }
 
-    /// Apply final-source registration overrides before resolving output rate.
-    pub fn apply_wifi(
-        &mut self,
-        registration: &openpilot_cluster_wifi::Registration,
-    ) -> &'static str {
-        self.apply_wifi_codec(registration, openpilot_cluster_wifi::Codec::Jpeg)
-    }
-
-    pub fn apply_wifi_codec(
-        &mut self,
-        registration: &openpilot_cluster_wifi::Registration,
-        codec: openpilot_cluster_wifi::Codec,
-    ) -> &'static str {
-        self.wifi_fps = Some(registration.fps);
-        self.usb_codec = if codec == openpilot_cluster_wifi::Codec::H264 {
-            Codec::H264
-        } else {
-            Codec::Jpeg
-        };
-        self.usb_jpeg_quality = i64::from(registration.quality);
-        self.transport.usb_async = self.usb_codec == Codec::Jpeg;
-        if self.usb_codec == Codec::H264 {
-            if self.usb_h264_bitrate == "auto" {
-                self.usb_h264_bitrate = "1M".into();
-            }
-            self.usb_h264_gop = 10;
-            self.ack.usb_h264_wait_ack = false;
-            self.ack.usb_h264_soft_ack = false;
-            if self.usb_h264_diagnose_interval == 0. {
-                self.usb_h264_diagnose_interval = 10.;
-            }
-            "S3 Wi-Fi H264"
-        } else {
-            "S3 Wi-Fi JPEG"
-        }
-    }
-
     /// Resolve the rate using the current `UsbGpuActive` state.
     ///
     /// # Errors
     /// Fails when the source's rounded display rate cannot become an integer.
     pub fn output_rate(&self, tici: bool, egpu_active: bool) -> Result<OutputRate, crate::Error> {
         let fixed = tici && self.input == InputSource::Live && self.usb_output();
-        if let Some(fps) = self.wifi_fps {
-            let target = if fixed && egpu_active {
-                fps.min(10)
-            } else {
-                fps
-            };
-            return Ok(OutputRate {
-                target_fps: f64::from(target),
-                fps_source: "S3 Wi-Fi",
-                fixed_usb_policy: fixed,
-                usb_display_fps: i64::from(target),
-                usb_display_fps_auto: fixed,
-            });
-        }
         let (target, source) = if fixed {
             (if egpu_active { 5.0 } else { 10.0 }, "fixed USB policy")
         } else if self.usb_output() && self.usb_codec == Codec::H264 && !self.fps_from_cli() {
@@ -313,5 +261,28 @@ mod tests {
             ),
             Err(ParseError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn live_usb_output_rate_uses_fixed_usb_policy_on_board() {
+        let args = RuntimeArgs::parse_from(
+            Path::new("."),
+            &["--input", "live", "--output", "usb", "--usb-codec", "h264"],
+        )
+        .unwrap();
+
+        let normal = args.output_rate(true, false).unwrap();
+        assert_eq!(normal.fps_source, "fixed USB policy");
+        assert!(normal.fixed_usb_policy);
+        assert!(normal.usb_display_fps_auto);
+        assert_eq!(normal.target_fps.to_bits(), 10.0_f64.to_bits());
+        assert_eq!(normal.usb_display_fps, 10);
+
+        let egpu = args.output_rate(true, true).unwrap();
+        assert_eq!(egpu.fps_source, "fixed USB policy");
+        assert!(egpu.fixed_usb_policy);
+        assert!(egpu.usb_display_fps_auto);
+        assert_eq!(egpu.target_fps.to_bits(), 5.0_f64.to_bits());
+        assert_eq!(egpu.usb_display_fps, 5);
     }
 }

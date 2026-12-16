@@ -67,7 +67,7 @@ impl Sender {
                     break;
                 }
                 if std::time::Instant::now() >= deadline {
-                    return Err(io::Error::other("S3 display disconnected; H264 reference queue stalled for 3s; restart stream"));
+                    return Err(io::Error::other("Display disconnected; H264 reference queue stalled for 3s; restart stream"));
                 }
                 state = self
                     .shared

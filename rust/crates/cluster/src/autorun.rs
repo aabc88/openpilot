@@ -159,3 +159,41 @@ pub const fn orientation(setting: i64) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+pub(crate) mod s3_test_env {
+    use std::{
+        ffi::OsString,
+        sync::{Mutex, PoisonError},
+    };
+
+    pub const VALID_S3_CONFIG_JSON: &str = r#"{"version": 1, "device": "aabbccddeeff", "key": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "fps": 15, "quality": 50, "codec": "h264"}"#;
+    pub const CORRUPT_S3_CONFIG_JSON: &str = "{not valid s3 json";
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        previous: Option<OsString>,
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("CARROT_S3_CONFIG", value),
+                None => std::env::remove_var("CARROT_S3_CONFIG"),
+            }
+        }
+    }
+
+    pub fn with_config_file<R>(contents: &str, run: impl FnOnce() -> R) -> R {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster_wifi.json");
+        std::fs::write(&path, contents).unwrap();
+        let _guard = EnvGuard {
+            previous: std::env::var_os("CARROT_S3_CONFIG"),
+        };
+        std::env::set_var("CARROT_S3_CONFIG", &path);
+        run()
+    }
+}

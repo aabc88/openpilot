@@ -63,19 +63,10 @@ impl Usb {
 
     #[must_use]
     pub fn dim(&mut self, expected: u16, reason: &str) -> bool {
-        let registration = if expected == 0x0092 {
-            match openpilot_cluster_wifi::Registration::load(&openpilot_cluster_wifi::config_path())
-            {
-                Ok(registration) => registration,
-                Err(_) => return false,
-            }
-        } else {
-            None
-        };
-        if registration.is_none() && self.find(expected).is_none() {
+        if self.find(expected).is_none() {
             return false;
         }
-        match Display::new_with_wifi(
+        match Display::new(
             Options {
                 brightness: 0,
                 display_fps: 0,
@@ -84,7 +75,6 @@ impl Usb {
             },
             ParamsRuntime::default(),
             &self.lock,
-            registration,
         ) {
             Ok(mut display) => Self::dim_result(display.open(), expected, reason),
             Err(error) => Self::dim_result(Err(error), expected, reason),
@@ -113,7 +103,8 @@ impl Usb {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Usb;
+    use crate::autorun::s3_test_env::{self, CORRUPT_S3_CONFIG_JSON, VALID_S3_CONFIG_JSON};
 
     #[test]
     fn native_scan_attempts_bus_ownership_without_a_python_vendor_tree() {
@@ -134,5 +125,22 @@ mod tests {
         let mut usb = Usb::new(directory.path(), &directory.path().join("absent/bus.lock"));
         assert_eq!(usb.find(u16::MAX), None);
         assert!(usb.bus.is_none());
+    }
+
+    #[test]
+    fn dim_scans_usb_bus_even_when_legacy_or_corrupt_s3_config_exists() {
+        for contents in [VALID_S3_CONFIG_JSON, CORRUPT_S3_CONFIG_JSON] {
+            s3_test_env::with_config_file(contents, || {
+                let directory = tempfile::tempdir().unwrap();
+                let lock = directory.path().join("bus.lock");
+                let mut usb = Usb::new(directory.path(), &lock);
+                let _ = usb.dim(0x0092, "output disabled");
+                assert!(
+                    lock.is_file(),
+                    "dim must scan the USB bus rather than diverting or aborting on S3 config"
+                );
+                assert!(usb.bus.is_some());
+            });
+        }
     }
 }

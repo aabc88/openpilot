@@ -88,12 +88,15 @@ fn parsed(root: &Path, arguments: &[String]) -> Result<Option<RuntimeArgs>> {
         Err(error) => Err(Error::Invalid(error.to_string())),
     }
 }
-fn select_output(root: &Path, args: &mut RuntimeArgs) {
-    if args.usb_output() && args.wifi_fps.is_none() && !Path::new("/TICI").is_file() {
-        let mut scanner = autorun::usb::Usb::new(root, Path::new("/tmp/carrot_usbgpu_bus.lock"));
+fn select_output_with(
+    args: &mut RuntimeArgs,
+    board: bool,
+    mut find: impl FnMut(u16) -> Option<u16>,
+) {
+    if args.usb_output() && !board {
         let available = match args.cluster_hud_mode.and_then(autorun::product_id) {
-            Some(product) => scanner.find(product).is_some(),
-            None => scanner.find(0x0092).is_some() || scanner.find(0x0123).is_some(),
+            Some(product) => find(product).is_some(),
+            None => find(0x0092).is_some() || find(0x0123).is_some(),
         };
         if !available {
             println!("TURZX USB cluster display not found on PC; rendering to window only.");
@@ -101,37 +104,41 @@ fn select_output(root: &Path, args: &mut RuntimeArgs) {
         }
     }
 }
+fn resolve_demo_args(
+    root: &Path,
+    arguments: &[String],
+    reader: &Reader,
+    board: bool,
+    find: impl FnMut(u16) -> Option<u16>,
+) -> Result<Option<(RuntimeArgs, &'static str)>> {
+    let Some(mut args) = parsed(root, arguments)? else {
+        return Ok(None);
+    };
+    select_output_with(&mut args, board, find);
+    let encoder_source = reader.apply_encoder(&mut args);
+    if args.transport.usb_async && args.usb_codec != crate::runtime_args::Codec::Jpeg {
+        return Err(Error::Invalid(
+            "--usb-async only supports --usb-codec jpeg".into(),
+        ));
+    }
+    Ok(Some((args, encoder_source)))
+}
 fn demo(
     root: &Path,
     arguments: &[String],
     helpers: &HelperConfig,
     interrupt: Option<&AtomicBool>,
 ) -> Result<()> {
-    let Some(mut args) = parsed(root, arguments)? else {
+    let reader = Reader::for_runtime();
+    let board = Path::new("/TICI").is_file();
+    let mut scanner = autorun::usb::Usb::new(root, Path::new("/tmp/carrot_usbgpu_bus.lock"));
+    let Some((args, encoder_source)) =
+        resolve_demo_args(root, arguments, &reader, board, |product| {
+            scanner.find(product)
+        })?
+    else {
         return Ok(());
     };
-    let wifi = if args.usb_output() {
-        openpilot_cluster_wifi::Registration::load(&openpilot_cluster_wifi::config_path())
-            .map_err(|error| Error::Io(std::io::Error::other(error)))?
-    } else {
-        None
-    };
-    args.wifi_fps = wifi.as_ref().map(|config| config.fps);
-    select_output(root, &mut args);
-    let mut encoder_source = Reader::for_runtime().apply_encoder(&mut args);
-    if let Some(config) = wifi {
-        let jpeg_fallback = args.codec_from_cli()
-            && args.usb_codec == crate::runtime_args::Codec::Jpeg
-            && args.cluster_hud_encoder == Some(0);
-        let codec = openpilot_cluster_wifi::select_codec(&config, jpeg_fallback)
-            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
-        encoder_source = args.apply_wifi_codec(&config, codec);
-    }
-    if args.transport.usb_async && args.usb_codec != crate::runtime_args::Codec::Jpeg {
-        return Err(Error::Invalid(
-            "--usb-async only supports --usb-codec jpeg".into(),
-        ));
-    }
     println!(
         "Refreshing native raylib cluster UI input={} output={} usb_codec={} encoder_source={encoder_source}",
         format!("{:?}", args.input).to_ascii_lowercase(),
@@ -264,4 +271,131 @@ pub fn command_line(autorun_mode: bool) -> std::result::Result<(), CommandError>
         }
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_demo_args;
+    use crate::{
+        autorun::s3_test_env::{self, CORRUPT_S3_CONFIG_JSON, VALID_S3_CONFIG_JSON},
+        config::CLUSTER_ENCODER_PARAM,
+        runtime_args::{Codec, H264Backend, Output},
+        runtime_preferences::Reader,
+    };
+    use openpilot_params::Params;
+    use std::path::Path;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn demo_args_ignore_legacy_and_corrupt_s3_config_on_board() {
+        for (contents, expect_legacy_valid) in [
+            (VALID_S3_CONFIG_JSON, true),
+            (CORRUPT_S3_CONFIG_JSON, false),
+        ] {
+            s3_test_env::with_config_file(contents, || {
+                let legacy = openpilot_cluster_wifi::Registration::load(
+                    &openpilot_cluster_wifi::config_path(),
+                );
+                if expect_legacy_valid {
+                    assert!(legacy.unwrap().is_some());
+                } else {
+                    assert!(legacy.is_err());
+                }
+
+                let dir = tempfile::tempdir().unwrap();
+                let params = Params::open(dir.path(), "d").unwrap();
+                params.put(CLUSTER_ENCODER_PARAM, b"0").unwrap();
+                let reader = Reader::new(Some(params));
+                let argv = strings(&[
+                    "--input",
+                    "live",
+                    "--output",
+                    "usb",
+                    "--cluster-hud-mode",
+                    "1",
+                    "--cluster-hud-encoder",
+                    "0",
+                ]);
+
+                let (args, encoder_source) =
+                    resolve_demo_args(Path::new("."), &argv, &reader, true, |_| {
+                        panic!("board mode must not scan PC USB fallback")
+                    })
+                    .unwrap()
+                    .unwrap();
+
+                assert_eq!(args.output, Output::Usb);
+                assert_eq!(args.usb_codec, Codec::H264);
+                assert_eq!(args.usb_h264_backend, H264Backend::Native);
+                assert_eq!(args.usb_jpeg_quality, 68);
+                assert_eq!(args.usb_h264_bitrate, "auto");
+                assert_eq!(args.usb_h264_gop, 1);
+                assert!(!args.transport.usb_async);
+                assert_eq!(encoder_source, CLUSTER_ENCODER_PARAM);
+
+                let normal_rate = args.output_rate(true, false).unwrap();
+                assert_eq!(normal_rate.fps_source, "fixed USB policy");
+                assert_eq!(normal_rate.target_fps.to_bits(), 10.0_f64.to_bits());
+                assert_eq!(normal_rate.usb_display_fps, 10);
+
+                let egpu_rate = args.output_rate(true, true).unwrap();
+                assert_eq!(egpu_rate.fps_source, "fixed USB policy");
+                assert_eq!(egpu_rate.target_fps.to_bits(), 5.0_f64.to_bits());
+                assert_eq!(egpu_rate.usb_display_fps, 5);
+            });
+        }
+    }
+
+    #[test]
+    fn demo_args_preserve_pc_usb_scan_and_window_fallback_with_s3_config() {
+        for contents in [VALID_S3_CONFIG_JSON, CORRUPT_S3_CONFIG_JSON] {
+            s3_test_env::with_config_file(contents, || {
+                let reader = Reader::new(None);
+                let argv = strings(&[
+                    "--input",
+                    "live",
+                    "--output",
+                    "usb",
+                    "--usb-codec",
+                    "h264",
+                    "--usb-h264-backend",
+                    "ffmpeg",
+                    "--usb-h264-ffmpeg-threads",
+                    "1",
+                    "--cluster-hud-mode",
+                    "1",
+                ]);
+
+                let mut scanned_missing = Vec::new();
+                let (window_args, window_source) =
+                    resolve_demo_args(Path::new("."), &argv, &reader, false, |product| {
+                        scanned_missing.push(product);
+                        None
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(scanned_missing, vec![0x0092]);
+                assert_eq!(window_args.output, Output::Window);
+                assert_eq!(window_source, "disabled");
+
+                let mut scanned_present = Vec::new();
+                let (usb_args, usb_source) =
+                    resolve_demo_args(Path::new("."), &argv, &reader, false, |product| {
+                        scanned_present.push(product);
+                        (product == 0x0092).then_some(product)
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(scanned_present, vec![0x0092]);
+                assert_eq!(usb_args.output, Output::Usb);
+                assert_eq!(usb_args.usb_codec, Codec::H264);
+                assert_eq!(usb_args.usb_h264_backend, H264Backend::Ffmpeg);
+                assert_eq!(usb_args.usb_h264_ffmpeg_threads, 1);
+                assert_eq!(usb_source, "--usb-codec");
+            });
+        }
+    }
 }

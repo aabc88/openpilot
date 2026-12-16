@@ -12,7 +12,6 @@ pub(super) struct Spec {
     options: Options,
     orientation: i32,
     profile: bool,
-    wifi: Option<openpilot_cluster_wifi::Registration>,
 }
 impl Spec {
     pub fn new(args: &RuntimeArgs, preferences: &Snapshot, rate: OutputRate) -> Result<Self> {
@@ -41,20 +40,13 @@ impl Spec {
             },
             orientation: i32::from(preferences.orientation == 2) * 2,
             profile: args.diagnostics.profile_render,
-            wifi:
-                openpilot_cluster_wifi::Registration::load(&openpilot_cluster_wifi::config_path())
-                    .map_err(|error| Error::Io(io::Error::other(error)))?,
         })
     }
-    pub fn wifi(&self) -> bool {
-        self.wifi.is_some()
-    }
     pub fn open(&self) -> io::Result<Display<ParamsRuntime>> {
-        let mut display = Display::new_with_wifi(
+        let mut display = Display::new(
             self.options.clone(),
             ParamsRuntime::default(),
             Path::new("/tmp/carrot_usbgpu_bus.lock"),
-            self.wifi.clone(),
         )
         .map_err(io::Error::other)?;
         display.set_orientation(self.orientation, false);
@@ -84,5 +76,42 @@ pub(super) fn classify(error: io::Error) -> Error {
         Error::Io(error)
     } else {
         Error::H264Initialization(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Spec;
+    use crate::{
+        autorun::s3_test_env::{self, CORRUPT_S3_CONFIG_JSON, VALID_S3_CONFIG_JSON},
+        runtime_args::RuntimeArgs,
+        runtime_preferences::Reader,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn spec_new_ignores_legacy_and_corrupt_s3_config() {
+        for contents in [VALID_S3_CONFIG_JSON, CORRUPT_S3_CONFIG_JSON] {
+            s3_test_env::with_config_file(contents, || {
+                let args = RuntimeArgs::parse_from(
+                    Path::new("."),
+                    &[
+                        "--input",
+                        "live",
+                        "--output",
+                        "usb",
+                        "--cluster-hud-mode",
+                        "1",
+                    ],
+                )
+                .unwrap();
+                let preferences = Reader::new(None).snapshot();
+                let rate = args.output_rate(true, false).unwrap();
+                let spec = Spec::new(&args, &preferences, rate).unwrap();
+                assert_eq!(spec.options.expected_product_id, Some(0x0092));
+                assert_eq!(spec.options.brightness, 80);
+                assert_eq!(spec.options.display_fps, 10);
+            });
+        }
     }
 }

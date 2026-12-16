@@ -103,131 +103,62 @@ pub fn disconnected(error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// Shorten only transport errors under the two source S3 failure wrappers.
-#[must_use]
-pub fn s3_transport_failure_reason(error: &(dyn std::error::Error + 'static)) -> Option<String> {
-    use std::error::Error as _;
-    let mut current = Some(error);
-    let mut seen = Vec::new();
-    let mut s3 = false;
-    let mut transport = None;
-    while let Some(error) = current {
-        if seen.iter().any(|&previous| std::ptr::eq(previous, error)) {
-            break;
-        }
-        seen.push(error);
-        s3 |= matches!(
-            error.to_string().as_str(),
-            "S3 display disconnected; reconnect required"
-                | "S3 display connection failed; waiting for rediscovery"
-        );
-        let io = if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            Some(io)
-        } else if let Some(crate::Error::Io(io)) = error.downcast_ref::<crate::Error>() {
-            Some(io)
-        } else if let Some(crate::runtime::Error::Io(io)) =
-            error.downcast_ref::<crate::runtime::Error>()
-        {
-            Some(io)
-        } else if let Some(openpilot_cluster_wifi::Error::Io(io)) =
-            error.downcast_ref::<openpilot_cluster_wifi::Error>()
-        {
-            Some(io)
-        } else {
-            None
-        };
-        if let Some(io) = io.filter(|io| {
-            !io.get_ref().is_some_and(|cause| {
-                cause.is::<crate::Error>()
-                    || cause.is::<crate::runtime::Error>()
-                    || cause.is::<openpilot_cluster_wifi::Error>()
-                    || cause.is::<openpilot_cluster_wifi::TransactionError>()
-            })
-        }) {
-            transport = Some(io);
-        }
-        current = if let Some(error) = error.downcast_ref::<crate::Error>() {
-            match error {
-                crate::Error::DisplayIo { cause, .. } | crate::Error::Disconnected(cause) => {
-                    Some(cause.as_ref())
-                }
-                crate::Error::Io(io) => Some(io as &(dyn std::error::Error + 'static)),
-                _ => error.source(),
-            }
-        } else if let Some(error) = error.downcast_ref::<crate::runtime::Error>() {
-            match error {
-                crate::runtime::Error::Cluster(cause) => {
-                    Some(cause as &(dyn std::error::Error + 'static))
-                }
-                crate::runtime::Error::Io(io) => Some(io as &(dyn std::error::Error + 'static)),
-                _ => error.source(),
-            }
-        } else if let Some(openpilot_cluster_wifi::Error::Io(io)) =
-            error.downcast_ref::<openpilot_cluster_wifi::Error>()
-        {
-            Some(io as &(dyn std::error::Error + 'static))
-        } else if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            io.get_ref()
-                .map(|cause| cause as &(dyn std::error::Error + 'static))
-        } else {
-            error.source()
-        };
-    }
-    let transport = transport.filter(|_| s3)?;
-    let name = match transport.kind() {
-        std::io::ErrorKind::TimedOut => "TimeoutError",
-        std::io::ErrorKind::WouldBlock => "BlockingIOError",
-        std::io::ErrorKind::Interrupted => "InterruptedError",
-        std::io::ErrorKind::ConnectionReset => "ConnectionResetError",
-        std::io::ErrorKind::ConnectionAborted => "ConnectionAbortedError",
-        std::io::ErrorKind::ConnectionRefused => "ConnectionRefusedError",
-        std::io::ErrorKind::BrokenPipe => "BrokenPipeError",
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        _ => "OSError",
-    };
-    let detail = transport
-        .to_string()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    Some(format!(
-        "{name}: {}",
-        detail.chars().take(160).collect::<String>()
-    ))
-}
-
 #[cfg(test)]
-mod s3_retry_tests {
-    use super::*;
+mod tests {
+    use super::{disconnected, run_once, Entrypoint, Failure};
+    use crate::{
+        autorun::{Encoder, Output, RunRequest},
+        Error,
+    };
+    use std::io;
+
     #[test]
-    fn only_known_s3_wrapper_with_transport_error_gets_short_retry_reason() {
-        let io = || std::io::Error::new(std::io::ErrorKind::ConnectionReset, "  peer\n reset  ");
-        assert_eq!(s3_transport_failure_reason(&io()), None);
-        let wrapped = crate::Error::DisplayIo {
-            message: "S3 display connection failed; waiting for rediscovery",
-            cause: Box::new(crate::Error::Io(io())),
+    fn usb_disconnect_errors_are_recognized_without_hiding_unrelated_failures() {
+        let unplug = Failure::Runtime(Error::Disconnected(Box::new(Error::Io(
+            io::Error::other("device has been disconnected"),
+        ))));
+        assert!(disconnected(&unplug));
+
+        let no_dev = Failure::Runtime(Error::Io(io::Error::other("No such device")));
+        assert!(disconnected(&no_dev));
+
+        let unrelated = Failure::Runtime(Error::Io(io::Error::other("bad encoder input")));
+        assert!(!disconnected(&unrelated));
+    }
+
+    #[test]
+    fn auto_encoder_falls_back_through_usb_sequence_on_h264_init_failure() {
+        struct FailH264 {
+            attempts: Vec<Encoder>,
+        }
+        impl Entrypoint for FailH264 {
+            fn run(&mut self, request: RunRequest) -> Result<(), Failure> {
+                self.attempts.push(request.active_encoder);
+                if matches!(request.active_encoder, Encoder::Jpeg) {
+                    Ok(())
+                } else {
+                    Err(Failure::H264Initialization(Error::Io(io::Error::other(
+                        "init failed",
+                    ))))
+                }
+            }
+        }
+
+        let mut board_entry = FailH264 {
+            attempts: Vec::new(),
         };
-        assert_eq!(
-            s3_transport_failure_reason(&wrapped).as_deref(),
-            Some("ConnectionResetError: peer reset")
-        );
-        let nested = crate::runtime::Error::Io(std::io::Error::other(wrapped));
-        assert_eq!(
-            s3_transport_failure_reason(&nested).as_deref(),
-            Some("ConnectionResetError: peer reset")
-        );
-        let protocol = crate::Error::DisplayIo {
-            message: "S3 display connection failed; waiting for rediscovery",
-            cause: Box::new(crate::Error::Contract("bad identity")),
+        run_once(&mut board_entry, 1, Encoder::Auto, Output::Usb, false, true).unwrap();
+        assert_eq!(board_entry.attempts.len(), 3);
+        assert!(matches!(board_entry.attempts[0], Encoder::Hardware));
+        assert!(matches!(board_entry.attempts[1], Encoder::Software));
+        assert!(matches!(board_entry.attempts[2], Encoder::Jpeg));
+
+        let mut pc_entry = FailH264 {
+            attempts: Vec::new(),
         };
-        assert_eq!(s3_transport_failure_reason(&protocol), None);
-        let protocol_in_io = crate::Error::DisplayIo {
-            message: "S3 display connection failed; waiting for rediscovery",
-            cause: Box::new(crate::Error::Io(std::io::Error::other(
-                openpilot_cluster_wifi::Error::Authentication,
-            ))),
-        };
-        assert_eq!(s3_transport_failure_reason(&protocol_in_io), None);
+        run_once(&mut pc_entry, 1, Encoder::Auto, Output::Usb, false, false).unwrap();
+        assert_eq!(pc_entry.attempts.len(), 2);
+        assert!(matches!(pc_entry.attempts[0], Encoder::Software));
+        assert!(matches!(pc_entry.attempts[1], Encoder::Jpeg));
     }
 }

@@ -92,14 +92,7 @@ impl controller::Platform for Native {
     }
 
     fn startup(&mut self, params: &Reader) -> Result<(), controller::Error> {
-        self.startup_transport(params, true)
-    }
-    fn startup_transport(
-        &mut self,
-        params: &Reader,
-        shared_usb: bool,
-    ) -> Result<(), controller::Error> {
-        gpu::wait_for_usbgpu_startup_transport_until(
+        gpu::wait_for_usbgpu_startup_until(
             params,
             || {
                 gpu::startup_expected(
@@ -109,29 +102,8 @@ impl controller::Platform for Native {
                 )
             },
             || self.interrupted(),
-            shared_usb,
         )?;
         Ok(())
-    }
-
-    fn discover_wifi(&mut self) -> Result<(), controller::Error> {
-        let config =
-            openpilot_cluster_wifi::Registration::load(&openpilot_cluster_wifi::config_path())
-                .map_err(std::io::Error::other)?
-                .ok_or_else(|| std::io::Error::other("S3 registration disappeared"))?;
-        openpilot_cluster_wifi::discover(
-            &config,
-            std::time::Duration::from_secs(2),
-            &["255.255.255.255"],
-        )
-        .map_err(std::io::Error::other)?;
-        Ok(())
-    }
-
-    fn wifi_registered(&mut self) -> Result<bool, controller::Error> {
-        openpilot_cluster_wifi::Registration::load(&openpilot_cluster_wifi::config_path())
-            .map(|registration| registration.is_some())
-            .map_err(|error| std::io::Error::other(error).into())
     }
 
     fn find(&mut self, product: u16) -> Option<u16> {
@@ -144,5 +116,67 @@ impl controller::Platform for Native {
 
     fn events(&mut self) -> Events {
         Events::open()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Native;
+    use crate::autorun::{
+        controller::{self, Platform},
+        entry::{self, Entrypoint},
+        params::Reader,
+        s3_test_env::{self, CORRUPT_S3_CONFIG_JSON, VALID_S3_CONFIG_JSON},
+        usb::Usb,
+        Output, RunRequest,
+    };
+    use openpilot_params::Params;
+
+    struct StopAfterLaunch {
+        params: Params,
+        requests: Vec<RunRequest>,
+    }
+
+    impl Entrypoint for StopAfterLaunch {
+        fn run(&mut self, request: RunRequest) -> Result<(), entry::Failure> {
+            self.requests.push(request);
+            self.params.put("ClusterHud", b"0").unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_autorun_ignores_legacy_and_corrupt_s3_config() {
+        for contents in [VALID_S3_CONFIG_JSON, CORRUPT_S3_CONFIG_JSON] {
+            s3_test_env::with_config_file(contents, || {
+                let dir = tempfile::tempdir().unwrap();
+                let params = Params::open(dir.path(), "d").unwrap();
+                params.put("ClusterHud", b"1").unwrap();
+                params.put("ClusterHudDebug", b"1").unwrap();
+                params.put("ClusterHudEncoder", b"0").unwrap();
+                let reader = Reader::new(params.clone());
+                let mut native = Native::new(dir.path()).unwrap();
+                native.board = false;
+                let lock = dir.path().join("bus.lock");
+                native.usb = Usb::new(dir.path(), &lock);
+                let mut entrypoint = StopAfterLaunch {
+                    params,
+                    requests: Vec::new(),
+                };
+
+                assert!(!native.board());
+                controller::run(&reader, &mut native, &mut entrypoint).unwrap();
+
+                assert!(
+                    lock.is_file(),
+                    "native autorun must probe USB bus rather than diverting to retired S3 Wi-Fi"
+                );
+                assert_eq!(entrypoint.requests.len(), 1);
+                assert!(matches!(
+                    entrypoint.requests[0].output,
+                    Output::Usb | Output::Window
+                ));
+            });
+        }
     }
 }

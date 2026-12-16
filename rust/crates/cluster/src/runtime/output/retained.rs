@@ -140,7 +140,6 @@ pub(super) struct Transport {
 }
 impl Transport {
     pub fn open(spec: Spec) -> io::Result<Self> {
-        let preserve_references = spec.wifi();
         let (requests, queue) = mpsc::channel();
         let (ready, received) = mpsc::sync_channel(1);
         let (done, finished) = mpsc::channel();
@@ -177,7 +176,7 @@ impl Transport {
             remote: Remote {
                 requests,
                 dimensions,
-                preserve_references,
+                preserve_references: false,
             },
             thread: Some(thread),
             finished,
