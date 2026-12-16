@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import openpilot.system.loggerd.deleter as deleter
 from openpilot.common.timeout import Timeout, TimeoutException
 from openpilot.system.loggerd.tests.loggerd_tests_common import UploaderTestCase
+from openpilot.system.loggerd.xattr_cache import _setxattr
 
 Stats = namedtuple("Stats", ['f_bavail', 'f_blocks', 'f_frsize'])
 
@@ -30,6 +31,63 @@ class TestDeleter(UploaderTestCase):
   def join_thread(self):
     self.end_event.set()
     self.del_thread.join()
+
+  def run_cycle(self, available_bytes: int) -> float:
+    class SingleCycle(threading.Event):
+      def wait(self, timeout=None):
+        self.timeout = timeout
+        self.set()
+        return True
+
+    self.fake_stats = Stats(f_bavail=available_bytes, f_blocks=90 * 1024**3, f_frsize=1)
+    event = SingleCycle()
+    deleter.deleter_thread(event)
+    return event.timeout
+
+  def test_locked_history_does_not_displace_completed_segments(self):
+    locked = [self.make_file_with_data(self.seg_format.format(i), "rlog.zst", 0, lock=True) for i in range(240)]
+    recent = [self.make_file_with_data(self.seg_format2.format(i), "rlog.zst", 0) for i in range(7)]
+    wait = self.run_cycle(22 * 1024**3)
+    assert all(path.exists() for path in locked + recent)
+    assert wait > .1
+
+    self.run_cycle(deleter.MIN_BYTES - 1)
+    assert not recent[0].exists()
+    assert all(path.exists() for path in locked + recent[1:])
+
+  def test_recent_window_skips_active_segments_and_respects_bookmarks(self):
+    older = [self.make_file_with_data(self.seg_format.format(i), "rlog.zst", 0,
+                                      preserve_xattr=deleter.PRESERVE_ATTR_VALUE if i == 2 else None) for i in range(4)]
+    special = [self.make_file_with_data(name, "log", 0) for name in ("boot", "crash")]
+    recent = [self.make_file_with_data(self.seg_format2.format(i), "rlog.zst", 0, lock=i == 60) for i in range(61)]
+    assert self.run_cycle(10 * 1024**3) == .1
+    assert not older[3].exists()
+    wait = self.run_cycle(10 * 1024**3)
+    assert all(path.exists() for path in older[:3] + special + recent)
+    assert wait > .1
+
+    Path(str(recent[-1]) + ".lock").unlink()
+    self.run_cycle(10 * 1024**3)
+    assert not recent[0].exists()
+    assert all(path.exists() for path in older[:3] + special + recent[1:])
+
+  def test_low_percent_overrides_recent_window_above_five_gib(self):
+    path = self.make_file_with_data(self.seg_format.format(0), "rlog.zst", 0)
+    self.run_cycle(8 * 1024**3)  # 8.9% free on the simulated 90 GiB device
+    assert path.exists()
+    self.run_cycle(7 * 1024**3)  # 7.8%, before the 7% no-entry threshold
+    assert not path.exists()
+
+  def test_bookmark_added_after_first_scan(self):
+    active = self.make_file_with_data(self.seg_format.format(0), "rlog.zst", 0, lock=True)
+    self.run_cycle(deleter.MIN_BYTES - 1)
+    # loggerd writes the attribute in a different process, without updating our cache.
+    _setxattr(str(active.parent), deleter.PRESERVE_ATTR_NAME, deleter.PRESERVE_ATTR_VALUE)
+    Path(str(active) + ".lock").unlink()
+    for i in range(60):
+      self.make_file_with_data(self.seg_format2.format(i), "rlog.zst", 0)
+    self.run_cycle(10 * 1024**3)
+    assert active.exists()
 
   def test_delete(self):
     f_path = self.make_file_with_data(self.seg_dir, self.f_type, 1)

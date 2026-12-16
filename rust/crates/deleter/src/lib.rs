@@ -13,6 +13,10 @@ use std::{
 
 pub const MIN_BYTES: u128 = 5 * 1024 * 1024 * 1024;
 pub const MIN_PERCENT: f64 = 30.0;
+// Leave margin above selfdrived's 7% no-entry threshold.
+const EMERGENCY_PERCENT: f64 = 8.0;
+const RECENT_SEGMENTS: usize = 60;
+const RETRY_PROTECTED: Duration = Duration::from_secs(5);
 
 /// Full-resolution camera files. A minute with RecordRoadCam 2 is about 150 MB
 /// of these against about 15 MB of rlog, qlog and qcamera, so dropping them
@@ -54,6 +58,15 @@ fn usage(path: &Path) -> io::Result<Usage> {
         }
     }
     Ok(usage)
+}
+
+fn locked(path: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(path)? {
+        if entry?.file_name().as_encoded_bytes().ends_with(b".lock") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,7 +130,9 @@ impl Deleter {
         let mut buffer = [0_u8; 1];
         match rustix::fs::getxattr(self.root.join(name), "user.preserve", &mut buffer[..]) {
             Ok(length) => Ok(&buffer[..length] == b"1"),
-            Err(rustix::io::Errno::NODATA | rustix::io::Errno::RANGE) => Ok(false),
+            Err(
+                rustix::io::Errno::NODATA | rustix::io::Errno::RANGE | rustix::io::Errno::NOENT,
+            ) => Ok(false),
             Err(error) => Err(io::Error::from(error).into()),
         }
     }
@@ -141,6 +156,28 @@ impl Deleter {
         self.preserved_from(&self.directories())
     }
 
+    // Protect a suffix of the creation-ordered list, counting only completed
+    // segments. A lock that disappears during this cycle stays in the suffix.
+    fn recent_start(&self, directories: &[OsString]) -> usize {
+        let mut complete = 0;
+        for (index, name) in directories.iter().enumerate().rev() {
+            let Some((route, number)) = name.to_str().and_then(|s| s.rsplit_once("--")) else {
+                continue;
+            };
+            if route.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            if matches!(locked(&self.root.join(name)), Ok(false)) {
+                complete += 1;
+                if complete == RECENT_SEGMENTS {
+                    return index;
+                }
+            }
+        }
+        0
+    }
+
     pub fn cycle(&mut self, available_bytes: u128, available_percent: f64) -> Result<Cycle, Error> {
         if !(available_bytes < MIN_BYTES || available_percent < MIN_PERCENT) {
             return Ok(Cycle {
@@ -149,11 +186,25 @@ impl Deleter {
             });
         }
         let mut directories = self.directories();
+        let emergency = available_bytes < MIN_BYTES || available_percent < EMERGENCY_PERCENT;
+        let limit = if emergency {
+            directories.len()
+        } else {
+            self.recent_start(&directories)
+        };
+        if !emergency && limit == 0 {
+            return Ok(Cycle {
+                deleted: None,
+                wait: RETRY_PROTECTED,
+            });
+        }
         let preserved = self.preserved_from(&directories)?;
-        directories
-            .sort_by_key(|name| (name == "boot" || name == "crash", preserved.contains(name)));
+        if emergency {
+            directories
+                .sort_by_key(|name| (name == "boot" || name == "crash", preserved.contains(name)));
+        }
         if !self.whole_segments {
-            if let Some(directory) = self.drop_oldest_video(&directories, &preserved) {
+            if let Some(directory) = self.drop_oldest_video(&directories, &preserved, limit) {
                 return Ok(Cycle {
                     deleted: Some(directory),
                     wait: Duration::from_millis(100),
@@ -161,13 +212,16 @@ impl Deleter {
             }
         }
         let mut deleted = None;
-        for directory in directories {
+        for directory in directories.into_iter().take(limit) {
+            if !emergency
+                && (directory == "boot" || directory == "crash" || preserved.contains(&directory))
+            {
+                continue;
+            }
             let path = self.root.join(&directory);
             let result = (|| -> io::Result<bool> {
-                for entry in fs::read_dir(&path)? {
-                    if entry?.file_name().as_encoded_bytes().ends_with(b".lock") {
-                        return Ok(false);
-                    }
+                if locked(&path)? {
+                    return Ok(false);
                 }
                 eprintln!("deleter: deleting {}", path.display());
                 if fs::symlink_metadata(&path)?.file_type().is_symlink() {
@@ -188,10 +242,12 @@ impl Deleter {
                 Err(error) => eprintln!("deleter: issue deleting {}: {error}", path.display()),
             }
         }
-        Ok(Cycle {
-            deleted,
-            wait: Duration::from_millis(100),
-        })
+        let wait = if !emergency && deleted.is_none() {
+            RETRY_PROTECTED
+        } else {
+            Duration::from_millis(100)
+        };
+        Ok(Cycle { deleted, wait })
     }
 
     /// Removes the videos of the oldest unlocked, unpreserved segment that has
@@ -201,11 +257,13 @@ impl Deleter {
         &self,
         directories: &[OsString],
         preserved: &HashSet<OsString>,
+        limit: usize,
     ) -> Option<OsString> {
         let mut total = 0;
         let mut stripped = 0;
         let mut candidate = None;
-        for directory in directories {
+        // The budget covers the entire log root, including recent segments.
+        for (index, directory) in directories.iter().enumerate() {
             if directory == "boot" || directory == "crash" {
                 continue;
             }
@@ -216,7 +274,11 @@ impl Deleter {
             total += usage.bytes;
             if !usage.video {
                 stripped += usage.bytes;
-            } else if candidate.is_none() && !usage.locked && !preserved.contains(directory) {
+            } else if index < limit
+                && candidate.is_none()
+                && !usage.locked
+                && !preserved.contains(directory)
+            {
                 candidate = Some(directory);
             }
         }
@@ -286,13 +348,106 @@ mod tests {
             .unwrap()
             .deleted
             .is_none());
-        let cycle = deleter.cycle(MIN_BYTES, MIN_PERCENT - 0.1).unwrap();
+        assert!(deleter
+            .cycle(MIN_BYTES, MIN_PERCENT - 0.1)
+            .unwrap()
+            .deleted
+            .is_none());
+        let cycle = deleter.cycle(MIN_BYTES - 1, MIN_PERCENT - 0.1).unwrap();
         assert_eq!(cycle.deleted.as_deref(), Some("00000001--a--1".as_ref()));
         assert!(!root.path().join("00000001--a--1").exists());
         assert_eq!(names(root.path(), "00000001--a--0"), ["rlog.lock"]);
         for name in ["00000001--a--2", "boot", "crash"] {
             assert_eq!(names(root.path(), name).len(), 2);
         }
+    }
+
+    #[test]
+    fn locked_history_does_not_displace_completed_segments() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..240 {
+            let name = format!("00000001--a--{index}");
+            segment(root.path(), &name, &[("rlog.lock", 0)]);
+        }
+        for index in 0..7 {
+            let name = format!("00000002--a--{index}");
+            segment(root.path(), &name, &[("fcamera.hevc", 10), ("rlog.zst", 1)]);
+        }
+        for mut deleter in [
+            Deleter::new(root.path()),
+            Deleter::new(root.path()).whole_segments(),
+        ] {
+            let cycle = deleter.cycle(22 * 1024 * 1024 * 1024, 24.5).unwrap();
+            assert!(cycle.deleted.is_none());
+            assert_eq!(cycle.wait, RETRY_PROTECTED);
+            assert_eq!(names(root.path(), "00000002--a--0").len(), 2);
+        }
+    }
+
+    #[test]
+    fn low_percent_overrides_recent_window_above_five_gib() {
+        let root = tempfile::tempdir().unwrap();
+        segment(root.path(), "00000001--a--0", &[("rlog.zst", 1)]);
+        let mut deleter = Deleter::new(root.path());
+        let bytes = 7 * 1024 * 1024 * 1024;
+        assert!(deleter.cycle(bytes, 8.0).unwrap().deleted.is_none());
+        assert!(deleter.cycle(bytes, 7.8).unwrap().deleted.is_some());
+    }
+
+    #[test]
+    fn lost_directory_during_bookmark_scan_is_not_fatal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut deleter = Deleter::new(root.path());
+        let name = "00000001--a--0";
+        fs::create_dir(root.path().join(name)).unwrap();
+        let initial = deleter.directories();
+        assert_eq!(initial.len(), 1);
+        fs::remove_dir(root.path().join(name)).unwrap();
+        assert!(deleter.preserved_from(&initial).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_window_skips_active_segments_and_respects_bookmarks() {
+        let root = tempfile::tempdir().unwrap();
+        let files = [("fcamera.hevc", 100), ("rlog.zst", 1)];
+        for name in [
+            "boot",
+            "crash",
+            "00000001--a--0",
+            "00000001--a--1",
+            "00000001--a--2",
+        ] {
+            segment(root.path(), name, &files);
+        }
+        rustix::fs::setxattr(
+            root.path().join("00000001--a--2"),
+            "user.preserve",
+            b"1",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        for index in 0..61 {
+            segment(root.path(), &format!("00000002--a--{index}"), &files);
+        }
+        let lock = root.path().join("00000002--a--60/rlog.lock");
+        fs::write(&lock, b"").unwrap();
+        let mut deleter = Deleter::new(root.path());
+        let mut whole = Deleter::new(root.path()).whole_segments();
+        for mode in [&mut deleter, &mut whole] {
+            assert!(mode.cycle(MIN_BYTES, 24.5).unwrap().deleted.is_none());
+        }
+        fs::remove_file(lock).unwrap();
+        let cycle = deleter.cycle(MIN_BYTES, 24.5).unwrap();
+        assert_eq!(cycle.deleted.as_deref(), Some("00000002--a--0".as_ref()));
+        assert_eq!(names(root.path(), "00000002--a--0"), ["rlog.zst"]);
+        let cycle = deleter.cycle(MIN_BYTES, 24.5).unwrap();
+        assert_eq!(cycle.deleted.as_deref(), Some("00000002--a--0".as_ref()));
+        assert!(!root.path().join("00000002--a--0").exists());
+        assert!(whole.cycle(MIN_BYTES, 24.5).unwrap().deleted.is_none());
+        assert_eq!(names(root.path(), "00000002--a--1").len(), 2);
+        assert_eq!(names(root.path(), "00000001--a--0").len(), 2);
+        assert_eq!(names(root.path(), "boot").len(), 2);
+        assert_eq!(names(root.path(), "crash").len(), 2);
     }
 
     #[test]
