@@ -27,6 +27,7 @@ mod http_server;
 mod http_shutdown;
 mod idle_trim;
 pub mod intro;
+mod jetlink_wifi;
 mod json_fields;
 pub mod live;
 pub mod mapbox_tokens;

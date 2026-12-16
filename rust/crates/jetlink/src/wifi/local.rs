@@ -54,14 +54,17 @@ fn read(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
 
 /// Call from a blocking worker, after the HTTP origin, body and parking checks.
 pub fn request(request: Request) -> Result<View, Fault> {
-    request_at(Path::new(SOCKET), request)
+    request_issued(request, crate::now_ns())
 }
 
-fn request_at(path: &Path, request: Request) -> Result<View, Fault> {
-    let bytes = serde_json::to_vec(&Call {
-        issued_ns: crate::now_ns(),
-        request,
-    })
+/// Like [`request`], stamped when the HTTP request arrived (`now_ns`), so time
+/// spent queued for a blocking worker counts against the command's freshness.
+pub fn request_issued(request: Request, issued_ns: u64) -> Result<View, Fault> {
+    request_at(Path::new(SOCKET), request, issued_ns)
+}
+
+fn request_at(path: &Path, request: Request, issued_ns: u64) -> Result<View, Fault> {
+    let bytes = serde_json::to_vec(&Call { issued_ns, request })
     .map_err(|_| Fault::Invalid)?;
     if bytes.len() > LIMIT {
         return Err(Fault::Invalid);
@@ -147,6 +150,7 @@ mod tests {
                     action: Action::View,
                     peer: None,
                 },
+                crate::now_ns(),
             )
             .unwrap()
         };
@@ -169,13 +173,31 @@ mod tests {
             );
         }
         assert_eq!(view().state, Stage::Off);
+        // Stamped at HTTP arrival within this USB session, but delivered after
+        // the 500 ms window (e.g. queued behind a blocking worker): refused by
+        // the age check, not by the session-replacement check, and not run late.
+        let issued = crate::now_ns();
+        std::thread::sleep(std::time::Duration::from_millis(600));
         assert_eq!(
             request_at(
                 &path,
                 Request {
                     action: Action::Find,
                     peer: None
-                }
+                },
+                issued,
+            ),
+            Err(Fault::Expired)
+        );
+        assert_eq!(view().state, Stage::Off);
+        assert_eq!(
+            request_at(
+                &path,
+                Request {
+                    action: Action::Find,
+                    peer: None
+                },
+                crate::now_ns(),
             )
             .unwrap()
             .state,
@@ -187,7 +209,8 @@ mod tests {
                 Request {
                     action: Action::Stop,
                     peer: None
-                }
+                },
+                crate::now_ns(),
             )
             .unwrap()
             .state,

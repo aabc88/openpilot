@@ -8,7 +8,7 @@ mod provision;
 
 pub use approval::{Action, Fault, Request, Service, Stage, View};
 pub(crate) use approval::{Job, Session};
-pub use local::{request, SOCKET};
+pub use local::{request, request_issued, SOCKET};
 pub(crate) use provision::prepare;
 
 mod publisher;
