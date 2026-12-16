@@ -199,8 +199,15 @@ impl CarrotServ {
         let Some(car) = car else {
             return (0., false);
         };
-        let speed = self.vehicle_curve_calculated_speed(car).clamp(0., 250.);
-        (speed, speed > 0. && car.vehicle_navi_curve_is_ramp)
+        let speed = self.vehicle_curve_calculated_speed(car);
+        // Match _vehicle_navi_curve_display_speed. A distant curve may still
+        // constrain the plan later, so filter only the displayed value.
+        let ego = car.v_ego.max(0.) * 3.6;
+        let cruise = car.cruise_speed_cluster.max(0.) * 3.6;
+        if !(speed > 0. && speed < 250.) || (ego > 5. && speed > ego.max(cruise) + 20.) {
+            return (0., false);
+        }
+        (speed, car.vehicle_navi_curve_is_ramp)
     }
     pub fn vehicle_junction_display(&self, car: Option<&CarState>) -> (u8, u8, i32) {
         let Some(car) = car else {
@@ -694,6 +701,43 @@ mod vehicle_curve_tests {
             vehicle_navi_curve_is_ramp: is_ramp,
             ..CarState::default()
         }
+    }
+
+    #[test]
+    fn distant_curve_display_uses_cluster_cruise_without_changing_control() {
+        let mut s = serv(true, true, true);
+        s.settings.vehicle_curve_speed_factor = 1.;
+        let mut car = curve_car(true, 1, true);
+        car.vehicle_navi_curve_distance = 0.;
+        car.vehicle_navi_curve_speed = 92.;
+        car.v_ego = 15.; // 54 km/h
+        car.cruise_speed = 30.; // raw cruise must not relax the display threshold
+        assert_eq!(s.vehicle_curve_display(Some(&car)), (0., false));
+        assert_eq!(s.vehicle_curve_speed(&car), 92.);
+        car.cruise_speed_cluster = 20.; // 72 km/h, exactly 20 below the target
+        assert_eq!(s.vehicle_curve_display(Some(&car)), (92., true));
+        car.vehicle_navi_curve_speed = 92.1;
+        assert_eq!(s.vehicle_curve_display(Some(&car)), (0., false));
+        car.v_ego = 21.;
+        assert_eq!(s.vehicle_curve_display(Some(&car)), (92.1, true));
+        s.speed.external_active = true;
+        assert_eq!(s.vehicle_curve_display(Some(&car)), (0., false));
+        assert_eq!(s.vehicle_curve_speed(&car), 250.);
+    }
+
+    #[test]
+    fn low_speed_curve_display_still_rejects_the_no_limit_sentinel() {
+        let mut s = serv(true, true, true);
+        s.settings.vehicle_curve_speed_factor = 1.;
+        let mut car = curve_car(true, 1, false);
+        car.vehicle_navi_curve_distance = 0.;
+        car.v_ego = 5. / 3.6;
+        assert_eq!(s.vehicle_curve_display(Some(&car)), (70., false));
+        car.v_ego = 5.01 / 3.6;
+        assert_eq!(s.vehicle_curve_display(Some(&car)), (0., false));
+        car.v_ego = 0.;
+        car.vehicle_navi_curve_speed = 250.;
+        assert_eq!(s.vehicle_curve_display(Some(&car)), (0., false));
     }
 
     #[test]

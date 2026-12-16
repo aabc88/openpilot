@@ -9,6 +9,7 @@ pub struct CarState {
     pub v_ego_cluster: f64,
     pub v_cruise: f64,
     pub cruise_speed: f64,
+    pub cruise_speed_cluster: f64,
     pub log_carrot: String,
     pub speed_limit: f64,
     pub speed_limit_distance: f64,

@@ -1,5 +1,6 @@
 use crate::{
-    sensor::{Kind, Sensor, Value},
+    loops::{Interrupt, Poll, Sink},
+    sensor::{Event, Kind, Sensor, Value},
     Bus, Clock, Error,
 };
 struct TestClock(f64, i128);
@@ -62,26 +63,26 @@ fn signed_samples_and_settling_when_native_boundaries_are_absent() {
     assert_eq!(sensor.expect("sensor").get_timestamp(), 55);
 }
 
+#[derive(Default)]
+struct Capture(Vec<(Kind, i64, u64)>);
+impl Sink for Capture {
+    fn send(&mut self, kind: Kind, event: &Event, sent: u64) -> Result<(), Error> {
+        self.0.push((kind, event.timestamp, sent));
+        Ok(())
+    }
+    fn log(&mut self, _: &str, _: &str, _: Option<&Error>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+fn data(stamp: u64) -> Poll {
+    let mut event = vec![0; 16];
+    event[..8].copy_from_slice(&stamp.to_ne_bytes());
+    Poll::Data(event)
+}
+
 #[test]
 fn imu_timeout_and_clock_jump_never_replay_the_previous_interrupt() {
-    use crate::loops::{Interrupt, Poll, Sink};
-    use crate::sensor::Event;
-    #[derive(Default)]
-    struct Capture(Vec<(Kind, i64, u64)>);
-    impl Sink for Capture {
-        fn send(&mut self, kind: Kind, event: &Event, sent: u64) -> Result<(), Error> {
-            self.0.push((kind, event.timestamp, sent));
-            Ok(())
-        }
-        fn log(&mut self, _: &str, _: &str, _: Option<&Error>) -> Result<(), Error> {
-            Ok(())
-        }
-    }
-    let data = |stamp: u64| {
-        let mut event = vec![0; 16];
-        event[..8].copy_from_slice(&stamp.to_ne_bytes());
-        Poll::Data(event)
-    };
     let mut clock = TestClock(1., 1_000_000_000);
     let mut irq = Interrupt::new(&mut clock);
     let mut accel = Sensor::new(Kind::Accelerometer, TestBus);
@@ -110,5 +111,46 @@ fn imu_timeout_and_clock_jump_never_replay_the_previous_interrupt() {
             (Kind::Accelerometer, 2_999_000_000, 3_000_000_000),
             (Kind::Gyroscope, 2_999_000_000, 3_000_000_000),
         ]
+    );
+}
+
+#[test]
+fn imu_rejects_reversed_duplicate_and_future_time_per_sensor() {
+    let mut clock = TestClock(1., 1_000_000_000);
+    let mut irq = Interrupt::new(&mut clock);
+    let mut accel = Sensor::new(Kind::Accelerometer, TestBus);
+    let mut gyro = Sensor::new(Kind::Gyroscope, TestBus);
+    let mut capture = Capture::default();
+    let mut step = |now, offset, stamp, both| {
+        clock = TestClock(now, offset);
+        let mut sensors = [&mut accel, &mut gyro];
+        let n = if both { 2 } else { 1 };
+        irq.step(data(stamp), &mut sensors[..n], &mut clock, &mut capture)
+            .unwrap();
+    };
+    step(1., 1_000_000_000, 1_999_000_000, true); // settling
+    step(2., 1_000_000_000, 2_999_000_000, true);
+    // A sub-10ms offset change can reverse an increasing raw GPIO timestamp.
+    step(2.01, 1_009_174_000, 3_008_000_000, true);
+    step(2.02, 1_000_000_000, 3_018_000_000, false);
+    step(2.03, 1_000_000_000, 3_010_109_000, true);
+    step(2.04, 1_000_000_000, 3_018_000_000, true);
+    step(2.05, 1_000_000_000, 4_000_000_000, true);
+    step(2.06, 1_000_000_000, 3_059_000_000, true);
+    let samples = |kind| {
+        capture
+            .0
+            .iter()
+            .filter(|v| v.0 == kind)
+            .map(|v| v.1)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        samples(Kind::Accelerometer),
+        [1_999_000_000, 2_018_000_000, 2_059_000_000]
+    );
+    assert_eq!(
+        samples(Kind::Gyroscope),
+        [1_999_000_000, 2_010_109_000, 2_018_000_000, 2_059_000_000]
     );
 }

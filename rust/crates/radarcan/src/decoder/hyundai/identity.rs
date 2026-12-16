@@ -143,3 +143,67 @@ pub fn position_valid(distance: f64, lateral: f64) -> bool {
         || ((0. ..=0.2).contains(&distance) && (1.4..=4.5).contains(&lateral.abs())))
         && lateral.abs() < 40.
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> Candidate {
+        Candidate {
+            slot: 200,
+            object_id: 7,
+            age: 10,
+            quality: 2,
+            distance: 18.,
+            lateral: 3.,
+            velocity: 1.,
+            lateral_velocity: 0.,
+            acceleration: 0.,
+        }
+    }
+
+    #[test]
+    fn missing_corner_candidates_are_not_published_and_reacquisition_is_bounded() {
+        let source = Source::Corner235;
+        for missing in 0..=3 {
+            let mut ids = TrackIds::default();
+            let first = ids.assign(source, &[target()]).unwrap()[&200];
+            for _ in 0..missing {
+                assert!(ids.assign(source, &[]).unwrap().is_empty());
+            }
+            let moved = Candidate {
+                slot: 202,
+                age: 14,
+                ..target()
+            };
+            let next = ids.assign(source, &[moved]).unwrap()[&202];
+            assert_eq!(first == next, missing < 3);
+            ids.clear_source(source);
+            assert_ne!(ids.assign(source, &[moved]).unwrap()[&202], next);
+        }
+    }
+
+    #[test]
+    fn recycled_or_discontinuous_corner_target_gets_a_new_identity() {
+        let source = Source::Corner235;
+        for changed in [
+            Candidate { age: 9, ..target() },
+            Candidate {
+                distance: 25.01,
+                ..target()
+            },
+            Candidate {
+                lateral: -0.21,
+                ..target()
+            },
+            Candidate {
+                object_id: 8,
+                ..target()
+            },
+        ] {
+            let mut ids = TrackIds::default();
+            let first = ids.assign(source, &[target()]).unwrap()[&200];
+            assert_ne!(ids.assign(source, &[changed]).unwrap()[&200], first);
+        }
+    }
+}

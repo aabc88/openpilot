@@ -2,8 +2,10 @@
 //! and consecutive rlog.zst files from one drive, beginning with CarParams.
 //! Only recorded batch metadata determines inputs. Outputs pair in publication
 //! order, never by searching for matching objects or the closest timestamp.
-//! Optional --first-processing-timeout before rust/bin injects one startup
-//! delay for a separate fault-recovery experiment. Never inferred from outputs.
+//! Optional --first-processing-delay-ns N before rust/bin injects one startup
+//! delay for a separate fault-recovery experiment. --first-processing-timeout
+//! is shorthand for the first nanosecond past the limit. Never infer timing
+//! from recorded outputs or change the comparison criteria.
 use capnp::{
     message::{Builder, ReaderOptions},
     serialize,
@@ -50,7 +52,8 @@ struct Offline {
     math: Numerics,
     profile: Profile,
     now: u64,
-    delay_first: bool,
+    first_delay_ns: Option<u64>,
+    expect_timeout: bool,
     timeout_seen: bool,
     actual: VecDeque<Vec<u8>>,
 }
@@ -90,11 +93,8 @@ impl Io for Offline {
             &mut self.math,
             &mut |_| {},
         )?;
-        if self.delay_first && !self.timeout_seen {
-            self.now = self
-                .now
-                .checked_add(MAX_AGE_NS + 1)
-                .ok_or(Error::IntegerOverflow)?;
+        if let Some(delay) = self.first_delay_ns.take() {
+            self.now = self.now.checked_add(delay).ok_or(Error::IntegerOverflow)?;
         }
         Ok(result)
     }
@@ -105,7 +105,7 @@ impl Io for Offline {
         Ok(())
     }
     fn input_error(&mut self, reason: Reason) -> std::result::Result<(), Error> {
-        if self.delay_first && !self.timeout_seen && reason == Reason::ProcessingTimeout {
+        if self.expect_timeout && !self.timeout_seen && reason == Reason::ProcessingTimeout {
             self.timeout_seen = true;
             return Ok(());
         }
@@ -115,6 +115,8 @@ impl Io for Offline {
 
 #[derive(Default, Serialize)]
 struct Audit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_processing_delay_ns: Option<u64>,
     injected_startup_timeout: bool,
     batches: usize,
     packets: usize,
@@ -215,18 +217,41 @@ impl Audit {
     }
 }
 
+fn first_delay(
+    args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
+) -> Result<Option<u64>> {
+    if args
+        .next_if(|s| s == "--first-processing-timeout")
+        .is_some()
+    {
+        return Ok(Some(MAX_AGE_NS + 1));
+    }
+    if args
+        .next_if(|s| s == "--first-processing-delay-ns")
+        .is_some()
+    {
+        let value = args.next().ok_or("missing first processing delay in ns")?;
+        return Ok(Some(
+            value
+                .to_str()
+                .ok_or("invalid first processing delay")?
+                .parse()?,
+        ));
+    }
+    Ok(None)
+}
+
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
-    let delay_first = args
-        .next_if(|s| s == "--first-processing-timeout")
-        .is_some();
+    let first_delay_ns = first_delay(&mut args)?;
     let bin = PathBuf::from(args.next().ok_or("missing rust/bin")?);
     let mut io = Offline {
         db: Databases::new(bin.join("radarcan-dbc")),
         math: Numerics::load(&bin.join("radarcan-numerics"))?,
         profile: Profile::default(),
         now: 0,
-        delay_first,
+        first_delay_ns,
+        expect_timeout: first_delay_ns.is_some_and(|ns| ns > MAX_AGE_NS),
         timeout_seen: false,
         actual: VecDeque::new(),
     };
@@ -235,7 +260,10 @@ fn main() -> Result<()> {
     let mut batches = VecDeque::new();
     let mut can = VecDeque::new();
     let mut refs = VecDeque::new();
-    let mut audit = Audit::default();
+    let mut audit = Audit {
+        first_processing_delay_ns: first_delay_ns,
+        ..Audit::default()
+    };
     let (mut last_state, mut last_track, mut last_can) = (0, 0, 0);
     for path in args {
         let mut buf = Vec::new();
@@ -319,7 +347,7 @@ fn main() -> Result<()> {
             engine = Some(Engine::new(
                 config.clone().ok_or("first segment needs carParams")?,
                 &mut io,
-                !delay_first,
+                first_delay_ns.is_none(),
             )?);
         }
         let state = engine.as_mut().unwrap();
@@ -333,8 +361,8 @@ fn main() -> Result<()> {
             io.now = io.now.max(ego.receive_ns);
             state.add_state(ego);
             let metrics = state.process(&mut io)?;
-            if delay_first && audit.batches == 0 && !io.timeout_seen {
-                return Err("startup processing timeout was not reproduced".into());
+            if audit.batches == 0 && io.expect_timeout != io.timeout_seen {
+                return Err("unexpected startup processing timeout result".into());
             }
             if metrics.processed_batches != 1 || metrics.pending_states != 0 {
                 return Err("unmatched CAN input".into());
@@ -377,6 +405,33 @@ fn advance(last: &mut u64, stamp: u64) -> Result<()> {
 mod tests {
     use super::*;
     use openpilot_radarcan::point::{Point, Source};
+
+    #[test]
+    fn startup_delay_is_explicit_and_preserves_the_binary_path() {
+        for (options, expected) in [
+            (vec![], None),
+            (vec!["--first-processing-timeout"], Some(MAX_AGE_NS + 1)),
+            (
+                vec!["--first-processing-delay-ns", "100000000"],
+                Some(MAX_AGE_NS),
+            ),
+        ] {
+            let mut args = options
+                .into_iter()
+                .chain(["rust/bin"])
+                .map(Into::into)
+                .peekable();
+            assert_eq!(first_delay(&mut args).unwrap(), expected);
+            assert_eq!(args.next().unwrap(), "rust/bin");
+        }
+        for arg in ["-1", "1.5", "18446744073709551616"] {
+            let mut args = ["--first-processing-delay-ns", arg]
+                .into_iter()
+                .map(Into::into)
+                .peekable();
+            assert!(first_delay(&mut args).is_err());
+        }
+    }
 
     #[test]
     fn time_must_increase_even_across_files() {

@@ -38,6 +38,7 @@ pub struct Controller {
     bluetooth: CommandReader,
     next_mode_check: f64,
     last_camera_ok: bool,
+    last_driver_stamp: u64,
     response_pending: bool,
     strict: bool,
     clear: bool,
@@ -190,6 +191,7 @@ impl Controller {
             last_fresh: f64::NEG_INFINITY,
             next_mode_check: now + 0.5,
             last_camera_ok: false,
+            last_driver_stamp: 0,
             response_pending: false,
             strict: true,
             clear: false,
@@ -375,15 +377,29 @@ impl Controller {
         let camera_ok = if paused || (!self.enabled && !self.demo) {
             false
         } else {
-            self.camera.update(
+            let topic = state.topic("driverStateV2")?;
+            let stamp = topic.log_mono_time;
+            let usable = wire::camera_usable(
+                state,
+                self.monitoring.monitor.wheel_on_right,
+                self.demo,
                 now,
-                wire::camera_usable(
-                    state,
-                    self.monitoring.monitor.wheel_on_right,
-                    self.demo,
-                    now,
-                )?,
-            )
+            )?;
+            if !usable || (topic.updated && stamp <= self.last_driver_stamp) {
+                // A repeated or reordered inference must not advance the policy.
+                self.camera.update(now, false)
+            } else if !topic.updated {
+                // Polling without a new sample cannot finish camera recovery.
+                self.last_camera_ok
+            } else {
+                // A stalled dispatcher can miss the entire camera timeout.
+                // Start a fresh health interval even if the new frame is current.
+                if stamp - self.last_driver_stamp >= 500_000_000 {
+                    self.camera = CameraAvailability::default();
+                }
+                self.last_driver_stamp = stamp;
+                self.camera.update(now, true)
+            }
         };
         self.last_camera_ok = camera_ok;
         if self.enabled && !paused {
@@ -710,18 +726,32 @@ mod tests {
         for frame in 217..=257 {
             assert_eq!(step(&mut dm, frame, 0., 1., 0., 0).0, frame < 257);
         }
+        // Redelivery and reordering are both younger than the age timeout.
+        assert!(step(&mut dm, 258, 0., 1., 0., 50).0);
+        for frame in 259..=299 {
+            assert_eq!(step(&mut dm, frame, 0., 1., 0., 0).0, frame < 299);
+        }
+        assert!(step(&mut dm, 300, 0., 1., 0., 100).0);
+        for frame in 301..=341 {
+            assert_eq!(step(&mut dm, frame, 0., 1., 0., 0).0, frame < 341);
+        }
+        // No controller poll during the 500ms gap. The first fresh frame
+        // alone is insufficient to restore the camera policy.
+        for frame in 351..=391 {
+            assert_eq!(step(&mut dm, frame, 0., 1., 0., 0).0, frame < 391);
+        }
         // Disable and reactivate at a settings refresh boundary. A recently
         // healthy camera still has to re-establish availability.
         params.put_bool("DriverMonitoringEnabled", false).unwrap();
-        dm.frame = 280;
+        dm.frame = 400;
         dm.refresh(&params).unwrap();
         assert!(!dm.enabled);
         params.put_bool("DriverMonitoringEnabled", true).unwrap();
         dm.refresh(&params).unwrap();
         assert!(dm.enabled);
-        assert!(step(&mut dm, 258, 0., 1., 0., 0).0);
+        assert!(step(&mut dm, 392, 0., 1., 0., 0).0);
         dm = new_controller();
-        assert!(step(&mut dm, 259, 0., 1., 0., 500).0);
-        assert!(step(&mut dm, 260, 0., 1., 0., 0).0);
+        assert!(step(&mut dm, 393, 0., 1., 0., 500).0);
+        assert!(step(&mut dm, 394, 0., 1., 0., 0).0);
     }
 }

@@ -14,11 +14,15 @@ pub enum Poll {
 }
 pub struct Interrupt {
     offset: i128,
+    last_accel: i64,
+    last_gyro: i64,
 }
 impl Interrupt {
     pub fn new(clock: &mut impl Clock) -> Self {
         Self {
             offset: clock.realtime_ns() - clock.monotonic_ns(),
+            last_accel: 0,
+            last_gyro: 0,
         }
     }
     pub fn step<B: Bus>(
@@ -53,13 +57,21 @@ impl Interrupt {
         }
         let timestamp = i128::from(timestamp) - current;
         for sensor in sensors {
-            if !sensor.kind.interrupt() {
-                continue;
-            }
+            let last = match sensor.kind {
+                Kind::Accelerometer => &mut self.last_accel,
+                Kind::Gyroscope => &mut self.last_gyro,
+                Kind::TemperatureSensor => continue,
+            };
             let result = (|| {
+                // Drain the device even for a late IRQ. A small clock-offset
+                // adjustment can reverse one measurement without a clock jump.
                 let event = sensor.get_event(clock, Some(timestamp))?;
-                if sensor.valid(clock) {
-                    sink.send(sensor.kind, &event, message_time(clock)?)?;
+                if sensor.valid(clock) && event.timestamp > *last {
+                    let sent = message_time(clock)?;
+                    if timestamp <= i128::from(sent) {
+                        sink.send(sensor.kind, &event, sent)?;
+                        *last = event.timestamp;
+                    }
                 }
                 Ok(())
             })();

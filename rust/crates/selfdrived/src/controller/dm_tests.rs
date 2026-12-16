@@ -3,6 +3,7 @@ use crate::{
     callbacks::{self, AlertParams},
     car_specific::CarSpecificParams,
     controller::{
+        car_frame::CarFrame,
         config::{Config, Mode},
         effects::Personality,
     },
@@ -14,6 +15,7 @@ use openpilot_msgq::VisionStream;
 
 #[derive(Default)]
 struct Params {
+    disengage_on_accelerator: bool,
     now: f64,
     writes: Vec<(String, bool)>,
     removed: Vec<String>,
@@ -28,8 +30,8 @@ impl AlertParams for Params {
     fn integer(&mut self, _: &str) -> Result<i32, callbacks::Error> {
         Ok(2)
     }
-    fn boolean(&mut self, _: &str) -> Result<bool, callbacks::Error> {
-        Ok(false)
+    fn boolean(&mut self, name: &str) -> Result<bool, callbacks::Error> {
+        Ok(name == "DisengageOnAccelerator" && self.disengage_on_accelerator)
     }
 }
 impl CarSpecificParams for Params {
@@ -449,4 +451,111 @@ fn road_camera_imu_and_radar_loss_and_recovery_are_observable() {
     }
     assert_eq!(events(11.02, true), [true; 3]);
     assert_eq!(events(11.03, false), [false; 3]);
+}
+
+#[test]
+fn pedal_events_follow_edges_standstill_and_accelerator_setting() {
+    use openpilot_cereal::car_capnp::car_state;
+    let (mut c, mut effects, _) = fixture();
+    c.initialized = true;
+    let (names, options) = c.subscription();
+    let mut state = State::new(&names, options).unwrap();
+    state.update(1., &[packet(1., false, false)]).unwrap();
+    // Drive update_events with actual consecutive CarState messages. Separate
+    // the pedal decision from unrelated missing services in this fixture.
+    for gas_mode in [false, true] {
+        effects.disengage_on_accelerator = gas_mode;
+        for pedal in ["brake", "regen", "gas"] {
+            c.previous = CarFrame::initial().unwrap();
+            for (pressed, stopped, expected) in [
+                (false, true, false),
+                (true, true, pedal != "gas" || gas_mode),
+                (true, true, false),
+                (true, false, pedal != "gas"),
+                (false, false, false),
+                (true, false, pedal != "gas" || gas_mode),
+            ] {
+                let mut msg = capnp::message::Builder::new_default();
+                let mut cs = msg.init_root::<car_state::Builder>();
+                cs.set_can_valid(true);
+                cs.set_standstill(stopped);
+                cs.set_brake_pressed(pressed && pedal == "brake");
+                cs.set_regen_braking(pressed && pedal == "regen");
+                cs.set_gas_pressed(pressed && pedal == "gas");
+                let frame = CarFrame::read(capnp::serialize::write_message_to_words(&msg)).unwrap();
+                c.update_events(frame.state().unwrap(), &state, false, &mut effects)
+                    .unwrap();
+                assert_eq!(
+                    c.events.names().contains(&E::PedalPressed),
+                    expected,
+                    "{pedal} pressed={pressed} stopped={stopped} gas_mode={gas_mode}"
+                );
+                c.previous = frame;
+            }
+        }
+    }
+}
+
+#[test]
+fn single_imu_loss_during_override_requires_fresh_enable_after_cancel() {
+    use crate::state::{EventType, State as DriveState};
+    for missing_gyro in [false, true] {
+        let (mut c, mut effects, _) = fixture();
+        let (names, options) = c.subscription();
+        let mut state = State::new(&names, options).unwrap();
+        let car = CarFrame::initial().unwrap();
+        let mut tick = |frame: usize, extra: &[E], expected| {
+            let now = 1. + frame as f64 * 0.01;
+            let mut batch = vec![];
+            for gyro in [true, false] {
+                if gyro == missing_gyro && (1..=1002).contains(&frame) {
+                    continue;
+                }
+                let mut msg = capnp::message::Builder::new_default();
+                let mut root = msg.init_root::<log_capnp::event::Builder>();
+                root.set_valid(true);
+                root.set_log_mono_time((now * 1e9) as u64);
+                if gyro {
+                    root.init_gyroscope();
+                } else {
+                    root.init_accelerometer();
+                }
+                batch.push(capnp::serialize::write_message_to_words(&msg));
+            }
+            effects.now = now;
+            state.update(now, &batch).unwrap();
+            c.events.clear();
+            c.motion_events(car.state().unwrap(), &state, &mut effects)
+                .unwrap();
+            assert_eq!(
+                c.events.names().contains(&E::SensorDataInvalid),
+                (1001..=1002).contains(&frame)
+            );
+            for name in extra {
+                c.events.add(*name, false);
+            }
+            let categories = c
+                .events
+                .names()
+                .iter()
+                .flat_map(|name| c.events.categories(*name).map(|item| item.category))
+                .collect::<Vec<_>>();
+            c.state_machine.update(&categories);
+            assert_eq!(c.state_machine.state, expected, "frame {frame}");
+            if frame == 1002 {
+                assert!(c
+                    .state_machine
+                    .current_alert_types
+                    .contains(&EventType::UserDisable));
+            }
+        };
+        tick(0, &[E::ButtonEnable], DriveState::Enabled);
+        for frame in 1..=1000 {
+            tick(frame, &[E::SteerOverride], DriveState::Overriding);
+        }
+        tick(1001, &[E::SteerOverride], DriveState::SoftDisabling);
+        tick(1002, &[E::ButtonCancel, E::CanError], DriveState::Disabled);
+        tick(1003, &[], DriveState::Disabled);
+        tick(1004, &[E::ButtonEnable], DriveState::Enabled);
+    }
 }
