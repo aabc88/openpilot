@@ -39,6 +39,7 @@ pub(super) async fn run(
             changed=stop.changed()=>if changed.is_err() || *stop.borrow()==Shutdown::Force {break;},
             command=commands.recv()=>match command {
                 Some(Command::RawClients(reply))=>{let _sent=reply.send(raw.borrow().clients.len());}
+                Some(Command::CarState(reply))=>{let _sent=reply.send(broker.as_mut().ok().and_then(Broker::car_state));}
                 Some(Command::Poll{force,reply})=>{
                     let response=match &mut broker {Ok(broker)=>broker.response(force),Err(error)=>Ok(Value::object([("ok",Value::Bool(false)),("error",Value::text(&error.to_string()))]))};
                     match reply.send(response) {Ok(())|Err(_)=>{}}

@@ -47,6 +47,12 @@ impl Store {
         jobs.truncate(limit);
         Ok(Value::Array(jobs.into_iter().map(Self::snapshot).collect()))
     }
+    pub fn has_running(&self) -> Result<bool, Error> {
+        Ok(self
+            .lock()?
+            .iter()
+            .any(|job| job.get("status").text_eq("running")))
+    }
     pub(super) fn sort(jobs: &mut [Value]) {
         jobs.sort_by(|a, b| {
             text::float(b.get("updated_at"))

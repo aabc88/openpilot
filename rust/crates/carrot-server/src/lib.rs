@@ -82,6 +82,7 @@ mod transport_test;
 mod ureq_raw_test;
 pub mod vision_diag;
 pub mod vision_test;
+pub mod viz_can;
 pub mod web_navi;
 pub mod web_settings;
 mod web_settings_http;

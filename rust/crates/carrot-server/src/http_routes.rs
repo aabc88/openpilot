@@ -58,6 +58,9 @@ pub(crate) async fn dispatch(
             crate::live::http::handle(request, app.live.clone(), app.live_error.as_deref()).await,
         );
     }
+    if crate::viz_can::http::matches(&path) {
+        return Ok(crate::viz_can::http::handle(request, app.viz_can.clone()).await);
+    }
     if crate::web_navi::http::matches(&path) {
         return Ok(crate::web_navi::http::handle(request, app.web_navi.clone()).await);
     }
@@ -106,6 +109,9 @@ pub(crate) async fn dispatch(
     if crate::bluetooth_http::matches(&path) {
         let service = Arc::clone(&app.bluetooth_http);
         return Ok(crate::bluetooth_http::handle(request, service).await);
+    }
+    if crate::assistant::http::matches(&path) {
+        return Ok(crate::assistant::http::handle(request, app, &path).await);
     }
     if crate::screenrecord::matches(request.uri().path()) {
         let service = Arc::clone(&app.screenrecord);

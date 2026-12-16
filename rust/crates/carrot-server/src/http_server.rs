@@ -72,6 +72,7 @@ async fn serve_local(
     drop(listener);
     let mut sync_changes = app.dashcam_sync_uploads.subscribe();
     let mut live_changes = app.live.as_ref().map(|service| service.subscribe());
+    let mut viz_changes = app.viz_can.as_ref().map(|service| service.subscribe());
     let mut navi_changes = app.web_navi.as_ref().map(|service| service.subscribe());
     let mut tools_changes = app.tools.as_ref().map(|service| service.changed());
     let mut terminal_changes = app.terminal.as_ref().map(|service| service.changed());
@@ -92,6 +93,9 @@ async fn serve_local(
     if let Some(service) = &app.live {
         service.quiesce();
     }
+    if let Some(service) = &app.viz_can {
+        service.quiesce();
+    }
     if let Some(service) = &app.web_navi {
         service.quiesce();
     }
@@ -106,6 +110,7 @@ async fn serve_local(
                 && sounds.is_empty()
                 && app.dashcam_sync_uploads.is_idle()
                 && app.live.as_ref().is_none_or(|service| service.is_idle())
+                && app.viz_can.as_ref().is_none_or(|service| service.is_idle())
                 && app
                     .web_navi
                     .as_ref()
@@ -127,6 +132,7 @@ async fn serve_local(
                 _ = sounds.join_next(), if !sounds.is_empty() => {}
                 _ = sync_changes.changed() => {}
                 _ = changed(&mut live_changes), if live_changes.is_some() => {}
+                _ = changed(&mut viz_changes), if viz_changes.is_some() => {}
                 _ = changed(&mut navi_changes), if navi_changes.is_some() => {}
                 _ = changed(&mut tools_changes), if tools_changes.is_some() => {}
                 _ = changed(&mut terminal_changes), if terminal_changes.is_some() => {}
@@ -145,6 +151,9 @@ async fn serve_local(
             service.force();
         }
         if let Some(service) = &app.live {
+            service.force();
+        }
+        if let Some(service) = &app.viz_can {
             service.force();
         }
         if let Some(service) = &app.web_navi {

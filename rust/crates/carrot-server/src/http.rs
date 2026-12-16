@@ -46,6 +46,7 @@ pub struct Application {
     pub auto_update: Option<Arc<crate::auto_update_runtime::Runtime>>,
     pub live: Option<Arc<crate::live::Service>>,
     pub live_error: Option<String>,
+    pub viz_can: Option<Arc<crate::viz_can::Service>>,
     pub web_navi: Option<Arc<crate::web_navi::Service>>,
     pub system: Arc<crate::system::Service>,
     pub network_refresh: bool,
@@ -56,6 +57,7 @@ pub struct Application {
     pub stream_proxy: Option<Arc<crate::stream_proxy::Service>>,
     pub vision_test: Option<crate::vision_test::Config>,
     pub vision_diag: Option<crate::vision_diag::Config>,
+    pub assistant: crate::assistant::http::State,
 }
 
 impl Application {
@@ -110,6 +112,7 @@ impl Application {
             Ok(service) => (Some(service), None),
             Err(error) => (None, Some(error.to_string())),
         };
+        let viz_can = crate::viz_can::Service::start(params.native_params().cloned()).ok();
         let web_navi = crate::web_navi::Service::start(params.native_params().cloned()).ok();
         if std::path::Path::new("/TICI").is_file() {
             openpilot_jetlink::park::spawn();
@@ -159,6 +162,7 @@ impl Application {
             auto_update: None,
             live,
             live_error,
+            viz_can,
             web_navi,
             history: History::new(Paths {
                 log: config.state.join("param_changes.jsonl"),
@@ -166,6 +170,7 @@ impl Application {
             }),
             live_snapshot: Mutex::new(None),
             settings: Mutex::new(SettingsCache::new(config.settings.clone())),
+            assistant: crate::assistant::http::State::new(config.state.clone()),
             config,
             params: Mutex::new(params),
         };
