@@ -1,6 +1,6 @@
 use crate::{
     estimator::Estimator,
-    types::{Event, HandleResult, Pose},
+    types::{Event, HandleResult, Input, Pose},
     wire, Error,
 };
 use openpilot_messaging::state::State;
@@ -22,6 +22,35 @@ pub struct LoopState {
     reasons: [&'static str; 3],
     last_print: f64,
     simulation: bool,
+    warmup: Warmup,
+}
+
+#[derive(Default)]
+struct Warmup {
+    first_imu: Option<f64>,
+    ready: bool,
+}
+
+impl Warmup {
+    fn waiting(&self, input: Input) -> bool {
+        // Only defer the startup prefix. Later out-of-order samples must
+        // still go through the normal rewind and timing checks.
+        !self.ready
+            && matches!(input, Input::Camera { time, .. }
+            if self.first_imu.is_none_or(|start| time < start && start - time <= 0.8))
+    }
+
+    fn accepted(&mut self, input: Input) {
+        match input {
+            Input::Sensor { time, .. } => {
+                self.first_imu.get_or_insert(time);
+            }
+            Input::Camera { time, .. } => {
+                self.ready = self.first_imu.is_some_and(|start| time >= start);
+            }
+            _ => (),
+        }
+    }
 }
 pub struct Output {
     pub pose: Pose,
@@ -51,6 +80,7 @@ impl LoopState {
             reasons: ["unknown"; 3],
             last_print: 0.,
             simulation,
+            warmup: Warmup::default(),
         })
     }
     fn sensor_checks(&mut self, sensors: [&[Event]; 2], now: f64) -> bool {
@@ -88,7 +118,7 @@ impl LoopState {
             messages.extend(&updated);
             messages.sort_by_key(|event| event.log_time_ns);
             for event in messages {
-                if !event.valid {
+                if !event.valid || self.simulation && self.warmup.waiting(event.input) {
                     continue;
                 }
                 let result = self
@@ -101,6 +131,9 @@ impl LoopState {
                     HandleResult::TimingInvalid => Some("timing check"),
                     HandleResult::InputInvalid => Some("sanity check"),
                     HandleResult::Success => {
+                        if self.simulation && !self.warmup.ready {
+                            self.warmup.accepted(event.input);
+                        }
                         self.invalid[index] *= self.decay[index];
                         None
                     }
@@ -154,7 +187,11 @@ impl LoopState {
             }
         };
         Ok(Some(Output {
-            pose: self.estimator.pose(sensors, inputs, self.initialized)?,
+            pose: self.estimator.pose(
+                sensors,
+                inputs,
+                self.initialized && (!self.simulation || self.warmup.ready),
+            )?,
             diagnostic,
         }))
     }
@@ -214,5 +251,30 @@ mod tests {
             let remaining = limit * state.decay[i].powf(10. * hz);
             assert!((remaining - state.thresholds[i]).abs() < 1e-10);
         }
+    }
+
+    #[test]
+    fn simulated_camera_requires_history_only_during_startup() {
+        let mut w = Warmup::default();
+        let camera = |time| Input::Camera {
+            time,
+            rotation: [0.; 3],
+            translation: [0.; 3],
+            rotation_std: [1.; 3],
+            translation_std: [1.; 3],
+        };
+        assert!(w.waiting(camera(1.)));
+        w.accepted(Input::Sensor {
+            kind: crate::types::Sensor::Acceleration,
+            time: 1.,
+            secondary: false,
+            values: [0.; 3],
+        });
+        assert!(w.waiting(camera(0.84)));
+        assert!(!w.waiting(camera(0.1)));
+        assert!(!w.waiting(camera(1.)));
+        w.accepted(camera(1.));
+        assert!(w.ready);
+        assert!(!w.waiting(camera(0.84)));
     }
 }

@@ -158,6 +158,7 @@ pub fn run(mut remaining: Option<u64>, memory_root: Option<PathBuf>) -> Result<(
     let mut state = LoopState {
         estimator,
         gps_service: gps.into(),
+        simulation: flag("SIMULATION")?,
         debug,
     };
     let memory_root = memory_root.unwrap_or_else(|| PathBuf::from("/dev/shm/params"));

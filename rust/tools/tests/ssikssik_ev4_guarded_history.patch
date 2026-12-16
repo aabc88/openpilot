@@ -45,7 +45,7 @@
 +        if let Some(r) = &i.ev4 {
 +            self.traffic.update(i, r, observe);
 +        } else {
-+            self.traffic = traffic::Traffic::default();
++            self.traffic.interrupt(i.indicator.now);
 +        }
          self.auto_hold = (self.auto_hold - DT).max(0.);
          let executing = matches!(state, State::Starting | State::Finishing);
@@ -88,7 +88,7 @@
          assert!(!p.clear_side(&i, i.ev4.as_ref().unwrap(), &sides[1], 1, Move::Overtake));
 --- /dev/null
 +++ b/rust/crates/desire/src/ev4/traffic.rs
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,311 @@
 +//! Offline parity study for Python EV4OvertakeTraffic. No runtime installation.
 +use super::{Road, Track};
 +use crate::types::Input;
@@ -146,6 +146,34 @@
 +    pub(super) changed: bool,
 +}
 +impl Traffic {
++    // Expiry belongs to the receiver clock. Losing the stream invalidates
++    // velocity history, but cannot cancel a previously armed veto.
++    fn lost(&mut self, now: f64, d: f64, v: f64) {
++        if d > 5. && d + v * 10. < 0. {
++            self.hold = self.hold.max(now + 2.);
++        }
++    }
++
++    pub(super) fn interrupt(&mut self, now: f64) {
++        // Retain the timestamp watermark so a repeated stale packet cannot
++        // become a new target and renew the deadline on every timeout.
++        if let Some((_, receipt)) = self.last {
++            if let Some(&(_, d, v)) = self.right.samples.back() {
++                self.lost(
++                    if now.is_finite() {
++                        now.max(receipt)
++                    } else {
++                        receipt
++                    },
++                    d,
++                    v,
++                );
++            }
++        }
++        self.right = Motion::default();
++        self.changed = true;
++    }
++
 +    pub(super) fn update(&mut self, i: &Input, r: &Road, enabled: bool) {
 +        let stamp = r.radar_model_ns as f64 * 1e-9;
 +        let now = i.indicator.now;
@@ -156,7 +184,7 @@
 +            && stamp > 0.
 +            && now.is_finite())
 +        {
-+            *self = Self::default();
++            self.interrupt(now);
 +            return;
 +        }
 +        if let Some((old, receipt)) = self.last {
@@ -165,25 +193,40 @@
 +                return;
 +            }
 +            if !(fresh && stamp > old && stamp - old < 0.2) {
-+                *self = Self::default();
++                self.interrupt(now);
++                if stamp <= old || now < receipt {
++                    return;
++                }
 +            }
 +        }
 +        self.last = Some((stamp, now));
 +        let prev = self.right.samples.back().copied();
++        let previous_id = self.right.id;
 +        self.right.update(stamp, &r.tracks[1]);
-+        let lost = prev.filter(|_| self.right.samples.len() <= 1);
-+        if lost.is_some_and(|(_, d, v)| d > 5. && d + v * 10. < 0.) {
-+            self.hold = stamp + 2.;
++        // A velocity correction resets the trend, but a continuous position
++        // with the same ID is not a disappearance. Check live gaps as usual.
++        let lost =
++            prev.filter(|&(last, d, v)| {
++                previous_id != self.right.id
++                    || self.right.samples.back().is_none_or(|&(_, current, _)| {
++                        (current - d - v * (stamp - last)).abs() > 1.5
++                    })
++            });
++        if let Some((_, d, v)) = lost {
++            self.lost(now, d, v);
 +        }
-+        self.changed = stamp < self.hold
-+            || lost.is_some_and(|(_, d, _)| d < 100.)
-+            || (self.right.samples.len() == 1 && self.right.samples[0].1 < 100.);
++        // Apply the same projected gap to transitions as to visible tracks.
++        let conflicts =
++            |&(_, d, v): &(f64, f64, f64)| d + v.min(0.) * 10. < (i.car.v_ego * 2.75).max(25.);
++        self.changed = now < self.hold
++            || lost.as_ref().is_some_and(conflicts)
++            || (self.right.samples.len() == 1 && conflicts(&self.right.samples[0]));
 +    }
 +    // History can only veto an otherwise permitted return.
 +    pub(super) fn closing(&self, track: &Track, ego: f64) -> bool {
-+        self.right.trend(track).is_some_and(|trend| {
-+            track.distance + trend.min(0.) * 10. < (ego * 2.75).max(25.)
-+        })
++        self.right
++            .trend(track)
++            .is_some_and(|trend| track.distance + trend.min(0.) * 10. < (ego * 2.75).max(25.))
 +    }
 +}
 +
@@ -242,10 +285,119 @@
 +            tick(&mut t, &mut i, &mut r, frame);
 +        }
 +        assert!(t.closing(&r.tracks[1][0], 20.));
-+        let other = Track { radar_id: Some(8), ..r.tracks[1][0] };
++        let other = Track {
++            radar_id: Some(8),
++            ..r.tracks[1][0]
++        };
 +        assert!(!t.closing(&other, 20.));
 +        tick(&mut t, &mut i, &mut r, 26);
 +        assert!(!t.closing(&r.tracks[1][0], 20.));
++    }
++
++    #[test]
++    fn dropout_cannot_clear_or_rearm_a_closing_hold() {
++        for fault in 0..6 {
++            let mut t = Traffic::default();
++            let mut i = Input::default();
++            let mut r = Road::default();
++            r.tracks[1].push(Track {
++                radar_id: Some(8),
++                distance: 30.,
++                relative: -4.,
++                ..Default::default()
++            });
++            tick(&mut t, &mut i, &mut r, 0);
++            tick(&mut t, &mut i, &mut r, 1);
++            r.tracks[1].clear();
++            tick(&mut t, &mut i, &mut r, 2);
++            i.indicator.now = 1.35;
++            match fault {
++                0 => r.radar_valid = false,
++                1 => r.radar_model_ns += 250_000_000,
++                2 => (),
++                3 => r.radar_model_ns -= 50_000_000,
++                4 => i.indicator.now = f64::NAN,
++                _ => i.indicator.now = 1.,
++            }
++            t.update(&i, &r, true);
++            for frame in 8..42 {
++                tick(&mut t, &mut i, &mut r, frame);
++                assert!(t.changed);
++            }
++            tick(&mut t, &mut i, &mut r, 42);
++            assert!(!t.changed);
++        }
++    }
++
++    #[test]
++    fn distant_track_does_not_reset_clear_time_but_direct_loss_can_arm() {
++        let mut t = Traffic::default();
++        let mut i = Input::default();
++        let mut r = Road::default();
++        i.car.v_ego = 26.;
++        r.tracks[1].push(Track {
++            radar_id: Some(9),
++            distance: 99.7,
++            relative: -2.3,
++            ..Default::default()
++        });
++        tick(&mut t, &mut i, &mut r, 0);
++        assert!(!t.changed);
++        r.tracks[1][0].distance = 20.;
++        tick(&mut t, &mut i, &mut r, 1);
++        assert!(t.changed);
++        t.interrupt(1.1);
++        r.tracks[1].clear();
++        tick(&mut t, &mut i, &mut r, 3);
++        assert!(t.changed);
++    }
++
++    #[test]
++    fn velocity_correction_is_not_loss_but_replacement_is() {
++        for replacement in [false, true] {
++            let mut t = Traffic::default();
++            let mut i = Input::default();
++            let mut r = Road::default();
++            i.car.v_ego = 25.;
++            r.tracks[1].push(Track {
++                radar_id: Some(9),
++                distance: 98.,
++                relative: -11.,
++                ..Default::default()
++            });
++            tick(&mut t, &mut i, &mut r, 0);
++            r.tracks[1][0].relative = -6.;
++            if replacement {
++                r.tracks[1][0].radar_id = Some(10);
++            }
++            tick(&mut t, &mut i, &mut r, 1);
++            assert!(t.changed);
++            assert_eq!(t.hold > 0., replacement);
++            assert_eq!(t.right.samples.len(), 1);
++        }
++    }
++
++    #[test]
++    fn stale_observation_cannot_become_a_new_target_after_timeout() {
++        let mut t = Traffic::default();
++        let mut i = Input::default();
++        let mut r = Road::default();
++        r.tracks[1].push(Track {
++            radar_id: Some(8),
++            distance: 30.,
++            relative: -4.,
++            ..Default::default()
++        });
++        tick(&mut t, &mut i, &mut r, 0);
++        for j in 1..=12 {
++            i.indicator.now = 1. + f64::from(j) * 0.25;
++            t.update(&i, &r, true);
++            assert!(t.changed && t.right.samples.is_empty());
++            assert_eq!(t.hold, 3.25);
++        }
++        r.tracks[1].clear();
++        tick(&mut t, &mut i, &mut r, 61);
++        assert!(!t.changed);
 +    }
 +}
 --- a/rust/crates/desire/src/helper.rs
