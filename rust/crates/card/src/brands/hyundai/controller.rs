@@ -46,6 +46,10 @@ pub struct Controller {
     pub lkas_active: bool,
     pub lane_check: i32,
     pub steering_template_ready: bool,
+    /// True when the carrot-wip KickOutput lease (`safetyParam & 32768`) owns CAN-FD SPAS.
+    pub kick_configured: bool,
+    pub aprk: super::aprk_blinkers::AprkBlinkers,
+    pub ev4_park_dtc: super::aprk_blinkers::Ev4ParkDtcClear,
     /// Comma Pedal command source on configured cars (carrot `PedalInterceptor`).
     pub pedal: Option<super::pedal::Interceptor>,
 }
@@ -89,6 +93,12 @@ impl Controller {
             lkas_active: false,
             lane_check: 0,
             steering_template_ready: false,
+            kick_configured: false,
+            aprk: super::aprk_blinkers::AprkBlinkers::default(),
+            ev4_park_dtc: super::aprk_blinkers::Ev4ParkDtcClear::new(
+                &state.config.candidate,
+                state.config.flags,
+            ),
         })
     }
 
@@ -174,6 +184,10 @@ impl Controller {
                 stopping.final_taper =
                     stopping.ev4 && state.settings.get_bool("SmoothFinalStop")?;
             }
+        }
+        if state.config.flags & f::CANFD != 0 {
+            self.aprk
+                .refresh(self.frame, &state.config.candidate, &state.settings)?;
         }
         if let Some(stopping) = &mut self.stopping {
             stopping.smooth_lead =
@@ -264,9 +278,14 @@ impl Controller {
             }
             can.extend(super::controller_fd::messages(
                 self,
-                (cc, state),
+                (cc, state, input.model),
                 (&command, &model, &captures),
             )?);
+            let cs = state.out.get_root_as_reader::<car_state::Reader<'_>>()?;
+            can.extend(
+                self.ev4_park_dtc
+                    .update(self.frame, state.config.bus, cc, cs)?,
+            );
         } else {
             can.extend(super::controller_legacy::messages(
                 self,

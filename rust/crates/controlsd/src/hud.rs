@@ -114,7 +114,7 @@ pub(crate) fn write(
     }
     Ok(())
 }
-/// carrot controlsd `lat_hud_state`: 0 lat off, 1 laneless, 2 lane mode,
+/// carrot controlsd `lat_hud_state`: 0 lat off, 1 active,
 /// 3 angle error over the 3 deg saturation threshold for 0.3 s, 4 saturated.
 fn lat_hud_state(controls: &mut Controls, command: &Command) -> u8 {
     let log = &command.log;
@@ -124,19 +124,26 @@ fn lat_hud_state(controls: &mut Controls, command: &Command) -> u8 {
     } else {
         (log.desired - log.angle).abs()
     };
-    controls.lat_err_frames = if command.lateral && error > 3. {
-        controls.lat_err_frames.saturating_add(1)
+    lat_hud_state_step(
+        &mut controls.lat_err_frames,
+        command.lateral,
+        error,
+        log.saturated,
+    )
+}
+
+fn lat_hud_state_step(lat_err_frames: &mut u32, lateral: bool, error: f64, saturated: bool) -> u8 {
+    *lat_err_frames = if lateral && error > 3. {
+        lat_err_frames.saturating_add(1)
     } else {
         0
     };
-    if !command.lateral {
+    if !lateral {
         0
-    } else if log.saturated {
+    } else if saturated {
         4
-    } else if controls.lat_err_frames >= 30 {
+    } else if *lat_err_frames >= 30 {
         3
-    } else if controls.lane_lines {
-        2
     } else {
         1
     }
@@ -202,4 +209,24 @@ fn narrow(value: i32) -> Result<i16, Error> {
     value
         .try_into()
         .map_err(|_| Error::Contract("HUD integer out of range"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lat_hud_state_step;
+
+    #[test]
+    fn lat_hud_state_matches_python_0_1_3_4_states() {
+        let mut frames = 0;
+        assert_eq!(lat_hud_state_step(&mut frames, false, 5.0, false), 0);
+        assert_eq!(frames, 0);
+        assert_eq!(lat_hud_state_step(&mut frames, true, 0.5, false), 1);
+        for _ in 0..29 {
+            assert_eq!(lat_hud_state_step(&mut frames, true, 3.5, false), 1);
+        }
+        assert_eq!(lat_hud_state_step(&mut frames, true, 3.5, false), 3);
+        assert_eq!(lat_hud_state_step(&mut frames, true, 3.5, true), 4);
+        assert_eq!(lat_hud_state_step(&mut frames, true, 2.0, false), 1);
+        assert_eq!(frames, 0);
+    }
 }

@@ -49,7 +49,7 @@ impl Hyundai {
                 now_ns: setup.now_ns,
             },
         )?;
-        let controller = Controller::new(&state)?;
+        let mut controller = Controller::new(&state)?;
         let spas = super::spas_signals::SpasSignals::new(
             state.config.flags & f::CANFD_SPAS_BLINKERS != 0,
             state.config.bus.ecan,
@@ -59,6 +59,7 @@ impl Hyundai {
             state.config.kick && state.config.flags & f::CANFD != 0,
             state.config.bus,
         );
+        controller.kick_configured = kick.configured;
         kick.no_lever = state.config.kick_no_lever;
         if state.config.kick_alt_stalk {
             kick.stalk_address = super::spas::ALT_STALK;

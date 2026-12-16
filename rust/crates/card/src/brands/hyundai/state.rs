@@ -89,6 +89,7 @@ pub struct State {
     pub pedal_cruise_blocked: bool,
     pub gear_values: BTreeMap<i64, String>,
     pub capabilities: Capabilities,
+    pub aprk_rx: super::aprk_blinkers::AprkRxState,
     pub time_zone: Option<&'static str>,
     pub zone: Option<super::local_time::Zone>,
 }
@@ -200,6 +201,7 @@ impl State {
             pedal_cruise_blocked: true,
             gear_values,
             capabilities,
+            aprk_rx: Default::default(),
             time_zone: None,
             zone: None,
         })
@@ -216,6 +218,14 @@ impl State {
         now: u64,
     ) -> Result<Builder<HeapAllocator>, Error> {
         self.inputs.update(packets)?;
+        if self.config.flags & f::CANFD != 0 {
+            self.aprk_rx.observe(
+                packets,
+                self.config.bus,
+                self.inputs.pt.last_update,
+                self.settings.get_bool("ControlsReady").unwrap_or(false),
+            );
+        }
         self.monitor
             .update(&mut self.inputs, &self.config, &self.settings, now)?;
         let mut message = Builder::new_default();

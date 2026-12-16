@@ -1,0 +1,1390 @@
+//! CAN-FD APRK blinker kick (`aprk_blinkers`, `kick_pulse`, `LaneCrossing`)
+//! and EV4 parked steering-mismatch DTC clear (`_ev4_park_dtc_clear_msgs`).
+//!
+//! Direct port of `opendbc/car/hyundai/carcontroller.py`, `lane_crossing.py`,
+//! and `hyundaicanfd.py` (`create_spas_messages`, `create_spas_steer`,
+//! `_blink_hold_change`, `hazard_request`).
+use super::{
+    bus::CanBus,
+    flags as f,
+    parameters::setting_int,
+    wire::{CanWriter, Values},
+    Error,
+};
+use openpilot_can::{Frame, Packet};
+use openpilot_cereal::{
+    car_capnp::{
+        car_control,
+        car_state::{self, GearShifter},
+    },
+    log_capnp::{model_data_v2, LaneChangeDirection, LaneChangeState},
+};
+use openpilot_params::Params;
+
+const APRK_ADDR: u32 = 0x7b1;
+const APRK_RESP_ADDR: u32 = 0x7b9;
+const APRK_EXT_SESSION: [u8; 8] = [0x02, 0x10, 0x03, 0, 0, 0, 0, 0];
+const APRK_COM_DISABLE: [u8; 8] = [0x03, 0x28, 0x83, 0x01, 0, 0, 0, 0];
+const APRK_DEFAULT_SESSION: [u8; 8] = [0x02, 0x10, 0x01, 0, 0, 0, 0, 0];
+const APRK_TESTER_PRESENT: [u8; 8] = [0x02, 0x3e, 0x80, 0, 0, 0, 0, 0];
+
+const APRK_REPLY_FRAMES: i64 = 40;
+const APRK_QUIET_NANOS: i64 = 100_000_000;
+const APRK_QUIET_FRAMES: i64 = 10;
+const APRK_NO_REPLY_CACHE_NANOS: i64 = 60_000_000_000;
+
+const SPAS2_BURST_OFF: i64 = 10;
+const HAZARD_ALT_FRAMES: i64 = 40;
+const HAZARD_STOCK_FRAMES: i64 = 35;
+const HAZARD_RAW_FIRST: i32 = 10;
+const HAZARD_SPAS2_READY: u32 = 122;
+const HAZARD_SHOT_HOLD_FRAMES: i64 = 3;
+const HAZARD_FAST_PERIOD: i64 = 30;
+const HAZARD_FAST_ON: i64 = 20;
+
+const SPAS_STEER_ASK_FRAMES: i64 = 10;
+const SPAS_STEER_RATE: f64 = 1.0;
+const STEER_ANGLE_TEST_MAX: f64 = 450.0;
+
+const BLINKER_PULSE_FRAMES: i64 = 100;
+const MODEL_HOLD_GAP_FRAMES: i64 = 20;
+const MODEL_HOLD_MAX_FRAMES: i64 = 1000;
+const TBT_TURN_HOLD_MAX_FRAMES: i64 = 30_000;
+const YELLOW_HOLD_FRAMES: i64 = 200;
+const MODEL_FLASH_FRAMES: i64 = 70;
+const REMOTE_FLASHES: i64 = 3;
+
+const NEAR_M: f64 = 0.9;
+const RATE_MPS: f64 = 0.4;
+const SEEN_S: f64 = 3.0;
+const RELABEL_M: f64 = 0.4;
+const RELABEL_HOLD_S: f64 = 2.0;
+const COOLDOWN_S: f64 = 5.0;
+const FROM_M: f64 = 1.2;
+const FROM_S: f64 = 2.0;
+const EDGE_ROOM_M: f64 = 2.0;
+const EDGE_ROOM_UNSEEN_M: f64 = 3.0;
+const OUTER_UNSEEN_S: f64 = 5.0;
+const TORQUE_S: f64 = 1.0;
+
+const BLINK_HOLD_CROSS_NEAR_M: f64 = 1.0;
+const BLINK_HOLD_CROSS_JUMP_M: f64 = 1.5;
+const BLINK_HOLD_RELEASE_PROGRESS: f64 = 0.6;
+
+/// Clear EV4 FR_CMR (0x7C4) & ADAS_DRV (0x730) steering-mismatch DTCs once parked.
+#[derive(Debug, Default)]
+pub struct Ev4ParkDtcClear {
+    enabled: bool,
+    dirty: bool,
+    start_frame: Option<u32>,
+}
+
+impl Ev4ParkDtcClear {
+    pub fn new(candidate: &str, flags: u32) -> Self {
+        let enabled = candidate == "KIA_EV4"
+            && flags & f::HDA2 != 0
+            && flags & f::CAMERA_SCC != 0;
+        Self {
+            enabled,
+            dirty: enabled,
+            start_frame: None,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        frame: u32,
+        bus: CanBus,
+        cc: car_control::Reader<'_>,
+        cs: car_state::Reader<'_>,
+    ) -> Result<Vec<Frame>, Error> {
+        self.step(
+            frame,
+            bus,
+            cc.get_enabled(),
+            cc.get_lat_active(),
+            cs.get_gear_shifter()? == GearShifter::Park,
+            cs.get_standstill(),
+        )
+    }
+
+    fn step(
+        &mut self,
+        frame: u32,
+        bus: CanBus,
+        enabled: bool,
+        lat_active: bool,
+        in_park: bool,
+        standstill: bool,
+    ) -> Result<Vec<Frame>, Error> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
+        if lat_active {
+            self.dirty = true;
+            self.start_frame = None;
+            return Ok(Vec::new());
+        }
+        let parked = in_park && standstill && !enabled && !lat_active;
+        if !parked {
+            self.start_frame = None;
+            return Ok(Vec::new());
+        }
+        if !self.dirty {
+            return Ok(Vec::new());
+        }
+        let start = *self.start_frame.get_or_insert(frame);
+        let elapsed = frame.saturating_sub(start);
+        const SCHEDULE: [(u32, [u8; 8]); 4] = [
+            (5, [0x04, 0x14, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00]),
+            (11, [0x02, 0x10, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            (16, [0x04, 0x14, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00]),
+            (21, [0x02, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        ];
+        for (index, &(step_frame, payload)) in SCHEDULE.iter().enumerate() {
+            if elapsed == step_frame {
+                if index + 1 == SCHEDULE.len() {
+                    self.dirty = false;
+                    self.start_frame = None;
+                }
+                return Ok(vec![
+                    Frame {
+                        address: 0x7c4,
+                        bus: bus.ecan,
+                        data: payload.to_vec(),
+                    },
+                    Frame {
+                        address: 0x730,
+                        bus: bus.cam,
+                        data: payload.to_vec(),
+                    },
+                ]);
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// CAN RX state tracked for CAN-FD `aprk_blinkers`.
+#[derive(Debug, Default)]
+pub struct AprkRxState {
+    pub can_nanos: u64,
+    pub stock_nanos: u64,
+    pub ack_nanos: u64,
+    pub seen_cam_1ea: bool,
+    pub controls_ready_count: u32,
+}
+
+impl AprkRxState {
+    pub fn observe(
+        &mut self,
+        packets: &[Packet],
+        bus: CanBus,
+        pt_last_update: u64,
+        controls_ready: bool,
+    ) {
+        self.can_nanos = pt_last_update;
+        if controls_ready {
+            self.controls_ready_count = self.controls_ready_count.saturating_add(1);
+        }
+        for packet in packets {
+            let ns = packet.mono_time;
+            for frame in &packet.frames {
+                if frame.bus == bus.ecan && (frame.address == 0x165 || frame.address == 0x16a) {
+                    self.stock_nanos = self.stock_nanos.max(ns);
+                } else if frame.address == APRK_RESP_ADDR
+                    && (frame.bus == bus.ecan || frame.bus == bus.acan)
+                    && frame.data.len() >= 3
+                    && frame.data[1] == 0x50
+                    && frame.data[2] == 0x03
+                {
+                    self.ack_nanos = self.ack_nanos.max(ns);
+                } else if frame.bus == bus.cam && frame.address == 0x1ea {
+                    self.seen_cam_1ea = true;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ModelHold {
+    crossed: bool,
+    released: bool,
+    y_min: Option<f64>,
+}
+
+impl ModelHold {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn active(&mut self, desire: u8, lanes: Option<[f64; 2]>) -> bool {
+        if desire != 3 && desire != 4 {
+            self.reset();
+            return false;
+        }
+        if self.released {
+            return false;
+        }
+        if let Some([left_y, right_y]) = lanes {
+            let (y_target, y_other) = if desire == 3 {
+                (left_y, right_y)
+            } else {
+                (right_y, left_y)
+            };
+            let target_abs = y_target.abs();
+            let y_min = self
+                .y_min
+                .map_or(target_abs, |prev| prev.min(target_abs));
+            self.y_min = Some(y_min);
+            if !self.crossed
+                && y_min < BLINK_HOLD_CROSS_NEAR_M
+                && target_abs - y_min > BLINK_HOLD_CROSS_JUMP_M
+            {
+                self.crossed = true;
+            }
+            let lane_width = target_abs + y_other.abs();
+            if self.crossed
+                && y_other.abs() >= (BLINK_HOLD_RELEASE_PROGRESS - 0.5) * lane_width
+            {
+                self.released = true;
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug)]
+struct LaneCrossing {
+    frame_id: Option<u32>,
+    prev: [Option<(f64, f64)>; 2],
+    hist: [Vec<(f64, f64)>; 2],
+    rate: [f64; 2],
+    seen: [f64; 2],
+    outer_seen: [f64; 2],
+    hold: f64,
+    last: f64,
+    torque: Vec<(f64, f64)>,
+}
+
+impl Default for LaneCrossing {
+    fn default() -> Self {
+        Self {
+            frame_id: None,
+            prev: [None, None],
+            hist: [Vec::new(), Vec::new()],
+            rate: [0.0, 0.0],
+            seen: [-99.0, -99.0],
+            outer_seen: [-99.0, -99.0],
+            hold: -99.0,
+            last: -99.0,
+            torque: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ModelSample {
+    frame_id: u32,
+    lanes: Option<[f64; 2]>,
+    probs: Option<[f64; 2]>,
+    outer_probs: Option<[f64; 2]>,
+    edges: Option<[f64; 2]>,
+    lc_state: Option<LaneChangeState>,
+    lc_dir_bit: u8,
+    auto_turn_bit: u8,
+    auto_turn_lane_change: bool,
+    iso_mask: u8,
+    city_request_ns: u64,
+}
+
+impl ModelSample {
+    fn read(model: Option<model_data_v2::Reader<'_>>) -> Result<Option<Self>, Error> {
+        let Some(model) = model else {
+            return Ok(None);
+        };
+        let meta = model.get_meta()?;
+        let lines = model.get_lane_lines()?;
+        let probs = model.get_lane_line_probs()?;
+        let lanes = if lines.len() >= 3 {
+            let l = lines.get(1).get_y()?;
+            let r = lines.get(2).get_y()?;
+            if !l.is_empty() && !r.is_empty() {
+                let ly = f64::from(l.get(0));
+                let ry = f64::from(r.get(0));
+                (ly.is_finite() && ry.is_finite()).then_some([ly, ry])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let inner_probs = if probs.len() >= 3 {
+            let lp = f64::from(probs.get(1));
+            let rp = f64::from(probs.get(2));
+            (lp.is_finite() && rp.is_finite()).then_some([lp, rp])
+        } else {
+            None
+        };
+        let outer_probs = if probs.len() > 3 {
+            Some([f64::from(probs.get(0)), f64::from(probs.get(3))])
+        } else {
+            None
+        };
+        let edges_list = model.get_road_edges()?;
+        let edges = if edges_list.len() >= 2 {
+            let l = edges_list.get(0).get_y()?;
+            let r = edges_list.get(1).get_y()?;
+            if !l.is_empty() && !r.is_empty() {
+                Some([f64::from(l.get(0)), f64::from(r.get(0))])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let dir_bit = |d: Result<LaneChangeDirection, capnp::NotInSchema>| match d {
+            Ok(LaneChangeDirection::Left) => 1,
+            Ok(LaneChangeDirection::Right) => 2,
+            _ => 0,
+        };
+        Ok(Some(Self {
+            frame_id: model.get_frame_id(),
+            lanes,
+            probs: inner_probs,
+            outer_probs,
+            edges,
+            lc_state: meta.get_lane_change_state().ok(),
+            lc_dir_bit: dir_bit(meta.get_lane_change_direction()),
+            auto_turn_bit: dir_bit(meta.get_auto_turn_signal()),
+            auto_turn_lane_change: meta.get_auto_turn_signal_lane_change(),
+            iso_mask: meta.get_indicator_isolation_mask(),
+            city_request_ns: meta.get_city_lane_signal_request_mono_time(),
+        }))
+    }
+}
+
+impl LaneCrossing {
+    fn update(
+        &mut self,
+        md: Option<&ModelSample>,
+        t: f64,
+        allowed: bool,
+        torque: f64,
+        torque_min: f64,
+    ) -> u8 {
+        self.torque.retain(|&(ht, _)| t - ht < TORQUE_S);
+        self.torque.push((t, torque));
+        let Some(md) = md else {
+            return 0;
+        };
+        if self.frame_id == Some(md.frame_id) {
+            return 0;
+        }
+        let (Some(lanes), Some(probs)) = (md.lanes, md.probs) else {
+            self.hold = t;
+            return 0;
+        };
+        self.frame_id = Some(md.frame_id);
+        let y = [lanes[0].abs(), lanes[1].abs()];
+        for i in 0..2 {
+            if let Some((py, pt)) = self.prev[i] {
+                if (py - y[i]).abs() > RELABEL_M {
+                    self.rate[i] = 0.0;
+                    self.hold = t;
+                } else {
+                    self.rate[i] =
+                        0.5 * self.rate[i] + 0.5 * (py - y[i]) / (t - pt).max(1e-3);
+                }
+            }
+            self.prev[i] = Some((y[i], t));
+            self.hist[i].retain(|&(ht, _)| t - ht < FROM_S);
+            self.hist[i].push((t, y[i]));
+            if probs[i] > 0.5 {
+                self.seen[i] = t;
+            }
+            if md.outer_probs.is_some_and(|op| op[i] > 0.3) {
+                self.outer_seen[i] = t;
+            }
+        }
+        if !allowed || t - self.hold < RELABEL_HOLD_S || t - self.last < COOLDOWN_S {
+            return 0;
+        }
+        if t - self.seen[0].min(self.seen[1]) >= SEEN_S {
+            return 0;
+        }
+        for i in 0..2 {
+            let max_hist = self.hist[i]
+                .iter()
+                .map(|&(_, hy)| hy)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if y[i] < NEAR_M
+                && self.rate[i] > RATE_MPS
+                && -self.rate[1 - i] > RATE_MPS
+                && max_hist >= FROM_M
+                && !self.no_lane_beyond(md, i, y[i], t)
+                && self.pushed(i, torque_min)
+            {
+                self.last = t;
+                return if i == 0 { 3 } else { 4 };
+            }
+        }
+        0
+    }
+
+    fn pushed(&self, i: usize, torque_min: f64) -> bool {
+        let sign = if i == 0 { 1.0 } else { -1.0 };
+        self.torque.iter().any(|&(_, q)| sign * q >= torque_min)
+    }
+
+    fn no_lane_beyond(&self, md: &ModelSample, i: usize, y: f64, t: f64) -> bool {
+        let Some(edges) = md.edges else {
+            return false;
+        };
+        let room = edges[i].abs() - y;
+        room < EDGE_ROOM_M
+            || (room < EDGE_ROOM_UNSEEN_M && t - self.outer_seen[i] >= OUTER_UNSEEN_S)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AprkState {
+    #[default]
+    Idle,
+    Ask,
+    WaitQuiet,
+    Active,
+    Failed,
+}
+
+#[derive(Debug)]
+pub struct AprkBlinkers {
+    city_enabled: bool,
+    blinker_control: bool,
+    blinker_kick_mode: i32,
+    spas2_only: i32,
+    blinker_kick_model: bool,
+    model_flashes: i64,
+    blinker_test: i32,
+    hazard_test: i32,
+    hazard_shot_sent: bool,
+    hazard_shot_frame: i64,
+    spas_steer_test: i32,
+    spas_angle: f64,
+    aprk_state: AprkState,
+    aprk_frame: i64,
+    aprk_nanos: u64,
+    aprk_acked: bool,
+    aprk_spas2_only: i32,
+    aprk_buses: Vec<u8>,
+    aprk_no_reply_at: u64,
+    spas2_sent: i64,
+    lane_crossing: LaneCrossing,
+    yellow_until: [i64; 2],
+    lane_change_prev: Option<LaneChangeState>,
+    blinker_side: u8,
+    blinker_pulse_start: i64,
+    blinker_pulse_end: i64,
+    model_pulse: bool,
+    model_hold: ModelHold,
+    tbt_turn_pulse: bool,
+    tbt_turn_timed_out: bool,
+    city_request: u64,
+    city_last_request: u64,
+    city_start: i64,
+    remote_blinker: u8,
+    remote_pulse: bool,
+}
+
+impl Default for AprkBlinkers {
+    fn default() -> Self {
+        Self {
+            city_enabled: false,
+            blinker_control: false,
+            blinker_kick_mode: 1,
+            spas2_only: 0,
+            blinker_kick_model: false,
+            model_flashes: 0,
+            blinker_test: 0,
+            hazard_test: 0,
+            hazard_shot_sent: false,
+            hazard_shot_frame: 0,
+            spas_steer_test: 0,
+            spas_angle: 0.0,
+            aprk_state: AprkState::Idle,
+            aprk_frame: 0,
+            aprk_nanos: 0,
+            aprk_acked: false,
+            aprk_spas2_only: 0,
+            aprk_buses: Vec::new(),
+            aprk_no_reply_at: 0,
+            spas2_sent: -SPAS2_BURST_OFF - 1,
+            lane_crossing: LaneCrossing::default(),
+            yellow_until: [0, 0],
+            lane_change_prev: Some(LaneChangeState::Off),
+            blinker_side: 0,
+            blinker_pulse_start: 0,
+            blinker_pulse_end: 0,
+            model_pulse: false,
+            model_hold: ModelHold::default(),
+            tbt_turn_pulse: false,
+            tbt_turn_timed_out: false,
+            city_request: 0,
+            city_last_request: 0,
+            city_start: 0,
+            remote_blinker: 0,
+            remote_pulse: false,
+        }
+    }
+}
+
+fn setting_int_or(params: &Params, key: &str, default: i32) -> Result<i32, Error> {
+    match params.get(key)? {
+        Some(bytes) if !bytes.is_empty() => setting_int(params, key),
+        _ => Ok(default),
+    }
+}
+
+fn hazard_request(mode: i32, frame: i64) -> bool {
+    mode == 1 || (mode == 2 && frame.rem_euclid(HAZARD_FAST_PERIOD) < HAZARD_FAST_ON)
+}
+
+fn spas2_burst_on(spas2_only: i32) -> Option<i64> {
+    match spas2_only {
+        3 => Some(35),
+        4 => Some(45),
+        _ => None,
+    }
+}
+
+fn create_spas_messages(
+    writer: &mut CanWriter,
+    bus: CanBus,
+    left: bool,
+    right: bool,
+    spas2_template: Option<&Values>,
+    hazard: bool,
+    spas1: bool,
+    raw: Option<i32>,
+) -> Result<Vec<Frame>, Error> {
+    let mut ret = Vec::new();
+    if spas1 {
+        ret.push(writer.frame("SPAS1", bus.ecan, &Values::new(), None)?);
+    }
+    let blink = if let Some(raw) = raw {
+        raw
+    } else if hazard {
+        1
+    } else if left {
+        3
+    } else if right {
+        4
+    } else {
+        0
+    };
+    let mut values = Values::new();
+    if let Some(template) = spas2_template {
+        for (k, &v) in template {
+            if !matches!(&**k, "CHECKSUM" | "COUNTER" | "BYTE18") {
+                values.insert(std::sync::Arc::clone(k), v);
+            }
+        }
+    }
+    values.insert("BLINKER_CONTROL".into(), f64::from(blink));
+    if spas2_template.is_some() && matches!(blink, 3 | 4) {
+        values.insert("BYTE18".into(), f64::from(0x40));
+    }
+    ret.push(writer.frame("SPAS2", bus.ecan, &values, None)?);
+    Ok(ret)
+}
+
+fn create_spas_steer(
+    writer: &mut CanWriter,
+    bus: CanBus,
+    mode: u8,
+    angle: f64,
+) -> Result<Vec<Frame>, Error> {
+    let mut values = Values::new();
+    values.insert("BYTE3".into(), f64::from(0x4b));
+    values.insert("NEW_SIGNAL_2".into(), f64::from(mode));
+    values.insert("NEW_SIGNAL_1".into(), angle);
+    Ok(vec![writer.frame("SPAS1", bus.ecan, &values, None)?])
+}
+
+pub struct UpdateContext<'a> {
+    pub frame: u32,
+    pub candidate: &'a str,
+    pub flags: u32,
+    pub bus: CanBus,
+    pub steer_threshold: f64,
+    pub angle_max: f64,
+    pub rx: &'a AprkRxState,
+    pub has_adrv_1ea: bool,
+    pub spas2_template: Option<&'a Values>,
+    pub cc: car_control::Reader<'a>,
+    pub cs: car_state::Reader<'a>,
+    pub model: Option<model_data_v2::Reader<'a>>,
+    pub kick_output_ready: bool,
+}
+
+impl AprkBlinkers {
+    pub fn refresh(
+        &mut self,
+        frame: u32,
+        candidate: &str,
+        params: &Params,
+    ) -> Result<(), Error> {
+        let phase = frame % 50;
+        if phase == 0 {
+            self.spas_steer_test = setting_int(params, "SpasSteerTest")?;
+            self.hazard_test = setting_int(params, "CanfdHazardTest")?;
+            if self.hazard_test != 3 {
+                self.hazard_shot_sent = false;
+            }
+        }
+        if phase == 25 || frame == 0 {
+            self.city_enabled = candidate == "KIA_EV4"
+                && setting_int(params, "AutoBlinkerControl")? == 2
+                && !params.get_bool("CanfdBlinkerControl")?;
+            self.blinker_control = params.get_bool("CanfdBlinkerKick")?;
+            self.blinker_kick_mode = setting_int_or(params, "CanfdBlinkerKickMode", 1)?;
+            self.spas2_only = setting_int(params, "CanfdBlinkerSpas2Only")?;
+            let model_mode = setting_int(params, "CanfdBlinkerKickModelMode")?;
+            self.blinker_kick_model = model_mode != 1;
+            self.model_flashes = match model_mode {
+                2 => 3,
+                3 => 5,
+                4 => 7,
+                _ => 0,
+            };
+            self.blinker_test = setting_int(params, "CanfdBlinkerMenuTest")?;
+        }
+        Ok(())
+    }
+
+    pub fn should_run(&self, flags: u32) -> bool {
+        flags & f::CANFD_SPAS_BLINKERS == 0
+            && (self.blinker_control
+                || self.blinker_test != 0
+                || self.aprk_state != AprkState::Idle
+                || self.spas_steer_test != 0
+                || self.remote_blinker != 0
+                || self.remote_pulse
+                || self.hazard_test != 0
+                || self.aprk_no_reply_at != 0)
+    }
+
+    pub fn update(
+        &mut self,
+        writer: &mut CanWriter,
+        ctx: UpdateContext<'_>,
+    ) -> Result<Vec<Frame>, Error> {
+        let frame = i64::from(ctx.frame);
+        let cs = ctx.cs;
+        let cc = ctx.cc;
+        let md = ModelSample::read(ctx.model)?;
+        let drive = cs.get_gear_shifter()? == GearShifter::Drive;
+
+        // Stock-navigation city pre-signal (`cityLaneSignalRequestMonoTime`).
+        let request = md.map_or(0, |m| m.city_request_ns);
+        let previous = self.city_request;
+        if request != 0 || previous != 0 {
+            let bit = md.map_or(0, |m| m.auto_turn_bit);
+            let fresh_request = request > self.city_last_request;
+            self.city_last_request = self.city_last_request.max(request);
+            let opposite_lamp = if bit == 1 {
+                cs.get_right_blinker()
+            } else {
+                cs.get_left_blinker()
+            };
+            let eligible = request != 0
+                && bit != 0
+                && self.city_enabled
+                && self.blinker_control
+                && self.blinker_kick_model
+                && cc.get_lat_active()
+                && drive
+                && cs.get_can_valid()
+                && cs.get_city_signal_inputs_valid()
+                && !cs.get_steering_pressed()
+                && !cs.get_steer_fault_temporary()
+                && !cs.get_steer_fault_permanent()
+                && !cs.get_navi_tunnel()
+                && !cs.get_navi_roundabout()
+                && !cs.get_cruise_cancel_state()
+                && !cs.get_trailer_connected()
+                && self.remote_blinker == 0
+                && self.blinker_test == 0
+                && self.hazard_test == 0
+                && self.spas_steer_test == 0
+                && md.is_some_and(|m| {
+                    m.lc_state == Some(LaneChangeState::PreLaneChange)
+                        && m.auto_turn_bit == m.lc_dir_bit
+                        && m.auto_turn_lane_change
+                        && (m.iso_mask & bit) != 0
+                })
+                && !opposite_lamp;
+            if previous != 0 {
+                if eligible
+                    && previous == request
+                    && bit + 2 == self.blinker_side
+                    && frame - self.city_start < 800
+                {
+                    self.blinker_pulse_end = frame + 2;
+                } else {
+                    self.city_request = 0;
+                    self.blinker_pulse_end = 0;
+                    if request == 0
+                        && md.is_some_and(|m| m.lc_state == Some(LaneChangeState::LaneChangeStarting))
+                        && bit != 0
+                        && bit + 2 == self.blinker_side
+                        && cc.get_lat_active()
+                    {
+                        self.model_pulse = true;
+                        self.blinker_pulse_start = frame;
+                        self.blinker_pulse_end = frame
+                            + if self.model_flashes != 0 {
+                                self.model_flashes * MODEL_FLASH_FRAMES
+                            } else {
+                                BLINKER_PULSE_FRAMES
+                            };
+                    }
+                }
+            } else if eligible
+                && fresh_request
+                && frame >= self.blinker_pulse_end
+                && !(cs.get_left_blinker()
+                    || cs.get_right_blinker()
+                    || cs.get_blinker_lamp() != 0)
+            {
+                self.city_request = request;
+                self.city_start = frame;
+                self.blinker_pulse_start = frame;
+                self.blinker_side = bit + 2;
+                self.blinker_pulse_end = frame + 2;
+                self.remote_pulse = false;
+                self.tbt_turn_pulse = false;
+                self.model_pulse = false;
+                self.model_hold.reset();
+            }
+        }
+
+        let pulse = self.kick_pulse(frame, cs, md.as_ref(), ctx.steer_threshold)?;
+        let spas_park = self.spas_steer_test != 0
+            && cs.get_gear_shifter()? == GearShifter::Park
+            && cs.get_standstill()
+            && !cs.get_steering_pressed();
+        let spas = spas_park;
+        let opposite = if self.blinker_side == 3 {
+            cs.get_right_blinker()
+        } else {
+            cs.get_left_blinker()
+        };
+        let kick = self.blinker_control && drive && pulse && !opposite;
+        let remote = self.remote_pulse && pulse;
+        if !(kick || remote) {
+            self.blinker_pulse_end = self.blinker_pulse_end.min(frame);
+            self.model_pulse = false;
+            self.tbt_turn_pulse = false;
+        }
+
+        let mut haz_mode = if ctx.has_adrv_1ea { 0 } else { self.hazard_test };
+        if !matches!(haz_mode, 0..=2)
+            && (ctx.rx.controls_ready_count <= HAZARD_SPAS2_READY || ctx.rx.seen_cam_1ea)
+        {
+            haz_mode = 0;
+        }
+        if haz_mode != 3 {
+            self.hazard_shot_sent = false;
+        }
+        let hazard = matches!(haz_mode, 1 | 2) || (haz_mode == 3 && !self.hazard_shot_sent);
+        let alternate = haz_mode == 4;
+        let mut raw = if (HAZARD_RAW_FIRST..=HAZARD_RAW_FIRST + 7).contains(&haz_mode) {
+            Some(haz_mode - HAZARD_RAW_FIRST)
+        } else {
+            None
+        };
+        if haz_mode == 5 {
+            raw = Some(
+                if ((frame - self.aprk_frame).div_euclid(HAZARD_STOCK_FRAMES))
+                    .rem_euclid(2)
+                    == 0
+                {
+                    2
+                } else {
+                    1
+                },
+            );
+        }
+        let want = matches!(self.blinker_test, 1 | 2)
+            || kick
+            || remote
+            || spas
+            || hazard
+            || alternate
+            || raw.is_some();
+        let spas2_only = if spas { 0 } else { self.spas2_only };
+        let now = ctx.rx.can_nanos;
+        let stock = ctx.rx.stock_nanos;
+        let ack = ctx.rx.ack_nanos;
+        let stock_age = now as i64 - stock as i64;
+        let cache_age = now as i64 - self.aprk_no_reply_at as i64;
+        if self.blinker_kick_mode == 0
+            || !self.blinker_control
+            || !ctx.kick_output_ready
+            || !(0..APRK_QUIET_NANOS).contains(&stock_age)
+            || ack > self.aprk_no_reply_at
+            || !(0..APRK_NO_REPLY_CACHE_NANOS).contains(&cache_age)
+        {
+            self.aprk_no_reply_at = 0;
+        }
+
+        let mut ret = Vec::new();
+        if spas && ctx.candidate == "KIA_EV4" && f64::from(cs.get_steering_angle_deg()).abs() > ctx.angle_max {
+            return Ok(self.give_back(want));
+        }
+        if !want {
+            return Ok(self.give_back(want));
+        }
+        if self.aprk_state != AprkState::Idle && spas2_only != self.aprk_spas2_only {
+            for &bus in &self.aprk_buses {
+                ret.push(Frame {
+                    address: APRK_ADDR,
+                    bus,
+                    data: APRK_DEFAULT_SESSION.to_vec(),
+                });
+            }
+            self.aprk_state = AprkState::Idle;
+            self.aprk_buses.clear();
+            return Ok(ret);
+        }
+        match self.aprk_state {
+            AprkState::Idle if matches!(spas2_only, 1 | 3 | 4) => {
+                let start = if spas2_burst_on(spas2_only).is_some() {
+                    frame.max(self.spas2_sent + SPAS2_BURST_OFF + 1)
+                } else {
+                    frame
+                };
+                self.aprk_state = AprkState::Active;
+                self.aprk_frame = start;
+                self.aprk_nanos = now;
+                self.aprk_acked = false;
+                self.aprk_spas2_only = spas2_only;
+            }
+            AprkState::Idle => {
+                if self.aprk_no_reply_at != 0 && !spas {
+                    self.aprk_state = AprkState::Active;
+                    self.aprk_frame = frame;
+                    self.aprk_nanos = now;
+                    self.aprk_acked = false;
+                    self.aprk_spas2_only = spas2_only;
+                } else {
+                    self.aprk_buses = vec![ctx.bus.ecan, ctx.bus.acan];
+                    self.aprk_spas2_only = spas2_only;
+                    for &bus in &self.aprk_buses {
+                        ret.push(Frame {
+                            address: APRK_ADDR,
+                            bus,
+                            data: APRK_EXT_SESSION.to_vec(),
+                        });
+                    }
+                    self.aprk_state = AprkState::Ask;
+                    self.aprk_frame = frame;
+                    self.aprk_nanos = now;
+                }
+            }
+            AprkState::Ask => {
+                if ack >= self.aprk_nanos && ack > 0 {
+                    self.aprk_no_reply_at = 0;
+                    for &bus in &self.aprk_buses {
+                        ret.push(Frame {
+                            address: APRK_ADDR,
+                            bus,
+                            data: APRK_COM_DISABLE.to_vec(),
+                        });
+                    }
+                    self.aprk_state = AprkState::WaitQuiet;
+                    self.aprk_frame = frame;
+                } else if frame - self.aprk_frame >= APRK_REPLY_FRAMES {
+                    if spas_park || self.blinker_kick_mode == 0 {
+                        return Ok(self.give_back(want));
+                    }
+                    self.aprk_state = AprkState::Active;
+                    self.aprk_frame = frame;
+                    self.aprk_nanos = now;
+                    self.aprk_acked = false;
+                    if pulse && !matches!(self.blinker_test, 1 | 2) {
+                        self.restart_pulse(frame);
+                    }
+                    if (0..APRK_QUIET_NANOS).contains(&stock_age) {
+                        self.aprk_no_reply_at = now;
+                    }
+                }
+            }
+            AprkState::WaitQuiet => {
+                if frame - self.aprk_frame >= APRK_QUIET_FRAMES && stock_age >= APRK_QUIET_NANOS {
+                    self.aprk_state = AprkState::Active;
+                    self.aprk_frame = frame;
+                    self.aprk_nanos = now;
+                    self.aprk_acked = true;
+                    if spas {
+                        self.spas_angle = f64::from(cs.get_steering_angle_deg());
+                    } else if pulse && !matches!(self.blinker_test, 1 | 2) {
+                        self.restart_pulse(frame);
+                    }
+                } else if frame - self.aprk_frame >= APRK_REPLY_FRAMES {
+                    return Ok(self.give_back(want));
+                }
+            }
+            AprkState::Active => {
+                if self.aprk_acked && stock > self.aprk_nanos {
+                    return Ok(self.give_back(want));
+                }
+                if frame.rem_euclid(100) == 0 {
+                    for &bus in &self.aprk_buses {
+                        ret.push(Frame {
+                            address: APRK_ADDR,
+                            bus,
+                            data: APRK_TESTER_PRESENT.to_vec(),
+                        });
+                    }
+                }
+                if spas {
+                    let mode = if frame - self.aprk_frame <= SPAS_STEER_ASK_FRAMES {
+                        4
+                    } else {
+                        5
+                    };
+                    let target =
+                        f64::from(self.spas_steer_test).clamp(-STEER_ANGLE_TEST_MAX, STEER_ANGLE_TEST_MAX);
+                    self.spas_angle = target.clamp(
+                        self.spas_angle - SPAS_STEER_RATE,
+                        self.spas_angle + SPAS_STEER_RATE,
+                    );
+                    if ctx.candidate == "KIA_EV4" {
+                        self.spas_angle = self.spas_angle.clamp(-ctx.angle_max, ctx.angle_max);
+                    }
+                    ret.extend(create_spas_steer(writer, ctx.bus, mode, self.spas_angle)?);
+                    return Ok(ret);
+                }
+                if haz_mode == 3
+                    && self.hazard_shot_sent
+                    && !self.aprk_acked
+                    && self.blinker_kick_mode == 1
+                    && frame - self.hazard_shot_frame < HAZARD_SHOT_HOLD_FRAMES
+                {
+                    return Ok(ret);
+                }
+                if !self.aprk_acked && self.blinker_kick_mode == 2 && frame.rem_euclid(4) != 0 {
+                    return Ok(ret);
+                }
+                if let Some(burst) = spas2_burst_on(spas2_only) {
+                    let k = frame - self.aprk_frame;
+                    if k < 0 || k.rem_euclid(burst + SPAS2_BURST_OFF) >= burst {
+                        return Ok(ret);
+                    }
+                }
+                let side = (frame.div_euclid(HAZARD_ALT_FRAMES)).rem_euclid(2);
+                let left = (pulse && self.blinker_side == 3)
+                    || self.blinker_test == 1
+                    || (alternate && side == 0);
+                let right = (pulse && self.blinker_side == 4)
+                    || self.blinker_test == 2
+                    || (alternate && side == 1);
+                let haz = hazard && (haz_mode == 3 || hazard_request(haz_mode, frame));
+                ret.extend(create_spas_messages(
+                    writer,
+                    ctx.bus,
+                    left,
+                    right,
+                    ctx.spas2_template,
+                    haz,
+                    spas2_only == 0,
+                    raw,
+                )?);
+                self.spas2_sent = frame;
+                if haz_mode == 3 && haz {
+                    self.hazard_shot_sent = true;
+                    self.hazard_shot_frame = frame;
+                }
+            }
+            AprkState::Failed => {}
+        }
+        Ok(ret)
+    }
+
+    fn give_back(&mut self, want: bool) -> Vec<Frame> {
+        let restore = self
+            .aprk_buses
+            .iter()
+            .map(|&bus| Frame {
+                address: APRK_ADDR,
+                bus,
+                data: APRK_DEFAULT_SESSION.to_vec(),
+            })
+            .collect();
+        self.aprk_state = if want {
+            AprkState::Failed
+        } else {
+            AprkState::Idle
+        };
+        self.aprk_buses.clear();
+        restore
+    }
+
+    fn restart_pulse(&mut self, frame: i64) {
+        let length = self.blinker_pulse_end - self.blinker_pulse_start;
+        self.blinker_pulse_start = frame;
+        self.blinker_pulse_end = frame + length;
+    }
+
+    fn kick_pulse(
+        &mut self,
+        frame: i64,
+        cs: car_state::Reader<'_>,
+        md: Option<&ModelSample>,
+        steer_threshold: f64,
+    ) -> Result<bool, Error> {
+        let drive = cs.get_gear_shifter()? == GearShifter::Drive
+            && !cs.get_cruise_cancel_state()
+            && cs.get_blinker_lever() == 0
+            && !cs.get_trailer_connected();
+        let lamp = cs.get_left_blinker() || cs.get_right_blinker();
+        let tunnel = cs.get_navi_tunnel() || cs.get_navi_roundabout();
+        let lc_state = md.and_then(|m| m.lc_state);
+        let changing = matches!(
+            lc_state,
+            Some(LaneChangeState::LaneChangeStarting | LaneChangeState::LaneChangeFinishing)
+        );
+        let mut side = self.lane_crossing.update(
+            md,
+            frame as f64 * 0.01,
+            self.blinker_control && drive && !lamp && !tunnel && !changing,
+            f64::from(cs.get_steering_torque()),
+            steer_threshold,
+        );
+        for (i, line) in [cs.get_left_lane_line(), cs.get_right_lane_line()]
+            .into_iter()
+            .enumerate()
+        {
+            if line.div_euclid(10) == 2 {
+                self.yellow_until[i] = frame + YELLOW_HOLD_FRAMES;
+            }
+        }
+        if self.city_request != 0 {
+            side = 0;
+        }
+        if side != 0 && frame < self.yellow_until[usize::from(side - 3)] {
+            side = 0;
+        }
+        let mut model = false;
+        if let (Some(md), Some(state)) = (md, lc_state) {
+            let prev = self.lane_change_prev;
+            let bit = md.lc_dir_bit;
+            model = state == LaneChangeState::LaneChangeStarting
+                && prev != Some(state)
+                && bit != 0
+                && self.blinker_control
+                && self.blinker_kick_model
+                && drive
+                && !lamp
+                && !tunnel
+                && !cs.get_cruise_cancel_state()
+                && (md.iso_mask & bit) != 0;
+            self.lane_change_prev = Some(state);
+            if model {
+                side = bit + 2;
+            } else if self.model_flashes != 0
+                && prev == Some(LaneChangeState::LaneChangeFinishing)
+                && Some(state) != prev
+            {
+                self.model_pulse = false;
+            } else if state == LaneChangeState::Off
+                && self.model_pulse
+                && frame < self.blinker_pulse_end
+            {
+                self.blinker_pulse_end = frame;
+                self.model_pulse = false;
+            } else if self.model_pulse
+                && self.model_flashes == 0
+                && changing
+                && frame < self.blinker_pulse_end
+                && frame - self.blinker_pulse_start < MODEL_HOLD_MAX_FRAMES
+                && self.model_hold.active(self.blinker_side, md.lanes)
+            {
+                self.blinker_pulse_end = self.blinker_pulse_end.max(frame + MODEL_HOLD_GAP_FRAMES);
+            }
+        }
+        let tbt_turn_bit = md
+            .filter(|m| !m.auto_turn_lane_change)
+            .map_or(0, |m| m.auto_turn_bit);
+        if tbt_turn_bit == 0 {
+            self.tbt_turn_timed_out = false;
+        }
+        let tbt_opposite = match tbt_turn_bit {
+            1 => cs.get_right_blinker(),
+            2 => cs.get_left_blinker(),
+            _ => false,
+        };
+        let tbt_turn_ok = tbt_turn_bit != 0
+            && !changing
+            && self.blinker_control
+            && self.blinker_kick_model
+            && drive
+            && !tunnel
+            && !tbt_opposite
+            && md.is_some_and(|m| (m.iso_mask & tbt_turn_bit) != 0);
+        if self.tbt_turn_pulse {
+            if !tbt_turn_ok || tbt_turn_bit + 2 != self.blinker_side {
+                self.blinker_pulse_end = self.blinker_pulse_end.min(frame);
+                self.tbt_turn_pulse = false;
+            } else if frame - self.blinker_pulse_start >= TBT_TURN_HOLD_MAX_FRAMES {
+                self.blinker_pulse_end = self.blinker_pulse_end.min(frame);
+                self.tbt_turn_pulse = false;
+                self.tbt_turn_timed_out = true;
+            } else if frame < self.blinker_pulse_end {
+                self.blinker_pulse_end = self.blinker_pulse_end.max(frame + MODEL_HOLD_GAP_FRAMES);
+            }
+        }
+        let mut tbt_turn_start = false;
+        if tbt_turn_ok
+            && !self.tbt_turn_pulse
+            && !self.tbt_turn_timed_out
+            && !model
+            && !self.model_pulse
+            && !self.remote_pulse
+            && (!lamp
+                || self.blinker_side == tbt_turn_bit + 2
+                || md.is_some_and(|m| (m.iso_mask & tbt_turn_bit) != 0))
+        {
+            side = tbt_turn_bit + 2;
+            tbt_turn_start = true;
+        }
+        let remote = std::mem::take(&mut self.remote_blinker);
+        if remote != 0 {
+            side = remote;
+        }
+        if side != 0 {
+            let length = if remote != 0 {
+                REMOTE_FLASHES * MODEL_FLASH_FRAMES
+            } else if tbt_turn_start {
+                BLINKER_PULSE_FRAMES
+            } else if self.model_flashes != 0 && model {
+                self.model_flashes * MODEL_FLASH_FRAMES
+            } else {
+                BLINKER_PULSE_FRAMES
+            };
+            self.blinker_side = side;
+            self.blinker_pulse_start = frame;
+            self.blinker_pulse_end = frame + length;
+            self.model_pulse = model;
+            self.tbt_turn_pulse = tbt_turn_start && remote == 0;
+            self.model_hold.reset();
+            self.remote_pulse = remote != 0;
+        }
+        if !drive && !self.remote_pulse {
+            self.blinker_pulse_end = self.blinker_pulse_end.min(frame);
+            self.model_pulse = false;
+            self.tbt_turn_pulse = false;
+        }
+        if frame >= self.blinker_pulse_end {
+            self.remote_pulse = false;
+            self.tbt_turn_pulse = false;
+        }
+        Ok(frame < self.blinker_pulse_end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::message::Builder;
+    use std::path::Path;
+
+    fn test_bus() -> CanBus {
+        CanBus {
+            ecan: 0,
+            acan: 1,
+            cam: 2,
+        }
+    }
+
+    fn test_writer() -> CanWriter {
+        let dbc = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        CanWriter::new(&dbc).expect("hyundai_canfd_generated.dbc")
+    }
+
+    #[test]
+    fn ev4_park_dtc_clear_emits_schedule_once_per_lat_active_cycle() {
+        let bus = test_bus();
+        let mut clear = Ev4ParkDtcClear::new("KIA_EV4", f::HDA2 | f::CAMERA_SCC);
+        let mut emitted = Vec::new();
+        for frame in 0..40 {
+            emitted.extend(
+                clear
+                    .step(frame, bus, false, false, true, true)
+                    .unwrap()
+                    .into_iter()
+                    .map(|m| (frame, m.bus, m.address, m.data)),
+            );
+        }
+        assert_eq!(emitted.len(), 8);
+        assert_eq!(
+            emitted[0],
+            (5, 0, 0x7c4, vec![0x04, 0x14, 0xff, 0xff, 0xff, 0, 0, 0])
+        );
+        assert_eq!(
+            emitted[1],
+            (5, 2, 0x730, vec![0x04, 0x14, 0xff, 0xff, 0xff, 0, 0, 0])
+        );
+        assert_eq!(emitted[2].0, 11);
+        assert_eq!(emitted[4].0, 16);
+        assert_eq!(
+            emitted[6],
+            (21, 0, 0x7c4, vec![0x02, 0x10, 0x01, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            emitted[7],
+            (21, 2, 0x730, vec![0x02, 0x10, 0x01, 0, 0, 0, 0, 0])
+        );
+        // Stays silent until lat_active sets dirty again.
+        assert!(clear.step(50, bus, false, false, true, true).unwrap().is_empty());
+        assert!(clear.step(51, bus, true, true, false, false).unwrap().is_empty());
+        let mut second = Vec::new();
+        for frame in 60..90 {
+            second.extend(clear.step(frame, bus, false, false, true, true).unwrap());
+        }
+        assert_eq!(second.len(), 8);
+    }
+
+    #[test]
+    fn ev4_park_dtc_clear_disabled_on_other_models_or_without_camera_scc() {
+        let bus = test_bus();
+        let mut other = Ev4ParkDtcClear::new("HYUNDAI_IONIQ_5", f::HDA2 | f::CAMERA_SCC);
+        let mut no_cam = Ev4ParkDtcClear::new("KIA_EV4", f::HDA2);
+        for frame in 0..30 {
+            assert!(other.step(frame, bus, false, false, true, true).unwrap().is_empty());
+            assert!(no_cam.step(frame, bus, false, false, true, true).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn aprk_tbt_turn_handshake_and_spas_output_match_python() {
+        let mut writer = test_writer();
+        let bus = test_bus();
+        let mut aprk = AprkBlinkers::default();
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put_bool("CanfdBlinkerKick", true).unwrap();
+        params.put("CanfdBlinkerKickMode", b"1").unwrap();
+        params.put("CanfdBlinkerKickModelMode", b"3").unwrap();
+        aprk.refresh(0, "KIA_EV4", &params).unwrap();
+        assert!(aprk.should_run(0));
+
+        let mut cc_msg = Builder::new_default();
+        cc_msg.init_root::<car_control::Builder<'_>>().set_lat_active(true);
+        let mut cs_msg = Builder::new_default();
+        {
+            let mut cs = cs_msg.init_root::<car_state::Builder<'_>>();
+            cs.set_gear_shifter(GearShifter::Drive);
+            cs.set_can_valid(true);
+        }
+        let mut md_msg = Builder::new_default();
+        {
+            let md = md_msg.init_root::<model_data_v2::Builder<'_>>();
+            let mut meta = md.init_meta();
+            meta.set_auto_turn_signal(LaneChangeDirection::Right);
+            meta.set_auto_turn_signal_lane_change(false);
+            meta.set_indicator_isolation_mask(2);
+        }
+
+        let rx = AprkRxState::default();
+        // Frame 0: sends 0x7b1 extended session on both ECAN(0) and ACAN(1).
+        let f0 = aprk
+            .update(
+                &mut writer,
+                UpdateContext {
+                    frame: 0,
+                    candidate: "KIA_EV4",
+                    flags: f::CANFD | f::HDA2 | f::CAMERA_SCC,
+                    bus,
+                    steer_threshold: 250.0,
+                    angle_max: 175.0,
+                    rx: &rx,
+                    has_adrv_1ea: true,
+                    spas2_template: None,
+                    cc: cc_msg.get_root_as_reader().unwrap(),
+                    cs: cs_msg.get_root_as_reader().unwrap(),
+                    model: Some(md_msg.get_root_as_reader().unwrap()),
+                    kick_output_ready: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(f0.len(), 2);
+        assert_eq!((f0[0].bus, f0[0].address, f0[0].data.as_slice()), (0, 0x7b1, &APRK_EXT_SESSION[..]));
+        assert_eq!((f0[1].bus, f0[1].address, f0[1].data.as_slice()), (1, 0x7b1, &APRK_EXT_SESSION[..]));
+
+        // After 40 frames with no reply, transitions to Active piggyback; frame 41 sends SPAS1 + SPAS2.
+        let mut spas_frames = Vec::new();
+        for frame in 1..=45 {
+            let out = aprk
+                .update(
+                    &mut writer,
+                    UpdateContext {
+                        frame,
+                        candidate: "KIA_EV4",
+                        flags: f::CANFD | f::HDA2 | f::CAMERA_SCC,
+                        bus,
+                        steer_threshold: 250.0,
+                        angle_max: 175.0,
+                        rx: &rx,
+                        has_adrv_1ea: true,
+                        spas2_template: None,
+                        cc: cc_msg.get_root_as_reader().unwrap(),
+                        cs: cs_msg.get_root_as_reader().unwrap(),
+                        model: Some(md_msg.get_root_as_reader().unwrap()),
+                        kick_output_ready: false,
+                    },
+                )
+                .unwrap();
+            if frame == 41 {
+                spas_frames = out;
+            }
+        }
+        assert_eq!(spas_frames.len(), 2);
+        assert_eq!((spas_frames[0].bus, spas_frames[0].address), (0, 0x165));
+        assert_eq!((spas_frames[1].bus, spas_frames[1].address), (0, 0x16a));
+        // BLINKER_CONTROL=4 (right) at bit 133 (byte 16 bits 5..7 -> 4 << 5 = 0x80).
+        assert_eq!(spas_frames[1].data[16], 0x80);
+
+        // When turn cue clears, restores default session 0x7b1 (10 01) on ECAN and ACAN.
+        let mut md_off = Builder::new_default();
+        md_off.init_root::<model_data_v2::Builder<'_>>().init_meta();
+        let end = aprk
+            .update(
+                &mut writer,
+                UpdateContext {
+                    frame: 46,
+                    candidate: "KIA_EV4",
+                    flags: f::CANFD | f::HDA2 | f::CAMERA_SCC,
+                    bus,
+                    steer_threshold: 250.0,
+                    angle_max: 175.0,
+                    rx: &rx,
+                    has_adrv_1ea: true,
+                    spas2_template: None,
+                    cc: cc_msg.get_root_as_reader().unwrap(),
+                    cs: cs_msg.get_root_as_reader().unwrap(),
+                    model: Some(md_off.get_root_as_reader().unwrap()),
+                    kick_output_ready: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(end.len(), 2);
+        assert_eq!((end[0].bus, end[0].address, end[0].data.as_slice()), (0, 0x7b1, &APRK_DEFAULT_SESSION[..]));
+        assert_eq!((end[1].bus, end[1].address, end[1].data.as_slice()), (1, 0x7b1, &APRK_DEFAULT_SESSION[..]));
+    }
+}

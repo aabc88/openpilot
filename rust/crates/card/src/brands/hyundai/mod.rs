@@ -1,3 +1,4 @@
+pub mod aprk_blinkers;
 pub mod authority;
 pub mod blink_hold;
 pub mod bluetooth_tap;

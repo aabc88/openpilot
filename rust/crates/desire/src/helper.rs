@@ -2262,8 +2262,10 @@ impl DesireHelper {
         } else {
             self.turn_near_wait
         };
+        let city_waiting =
+            self.ev4.city.request_ns() != 0 && self.lane_change_state == State::PreLaneChange;
         let (continuing, signal_side) = if self.auto_turn_signal_lane_change {
-            (changing, self.lane_change_direction)
+            (changing || city_waiting, self.lane_change_direction)
         } else {
             (turning, turn_side)
         };
@@ -2289,7 +2291,9 @@ impl DesireHelper {
             if turning && matches!(self.atc_type.as_str(), "turn left" | "turn right") {
                 self.auto_turn_signal = turn_side;
                 self.auto_turn_signal_lane_change = false;
-            } else if self.lane_change_state == State::Starting && atc_only {
+            } else if city_waiting
+                || (self.lane_change_state == State::Starting && (atc_only || city_side != 0))
+            {
                 self.auto_turn_signal = self.lane_change_direction;
                 self.auto_turn_signal_lane_change = true;
             }
@@ -4127,5 +4131,85 @@ mod turn_pulse_tests {
         }
         pulse.update(2, &state(2, false), 0.);
         assert!(!pulse.gap(), "a new turn starts its own interval");
+    }
+}
+
+#[cfg(test)]
+mod ev4_city_signal_tests {
+    use super::DesireHelper;
+    use crate::ev4::{Road, Settings};
+    use crate::types::{Config, Input, State};
+
+    const N: usize = 33;
+
+    #[test]
+    fn city_waiting_sets_auto_turn_signal_during_pre_lane_change() {
+        let mut helper = DesireHelper::new(false, None).with_ev4(true);
+        let cfg = || Config {
+            ev4: Settings {
+                city_signal: Some(true),
+                ..Settings::default()
+            },
+            ..Config::default()
+        };
+        let line = |y: f64| vec![y; N];
+        let mut now = 100.0;
+        let make_input = |t: f64, atc: &str, turn_info: i32| {
+            let mut input = Input {
+                lateral_active: true,
+                ..Input::default()
+            };
+            input.indicator.now = t;
+            input.indicator.valid = true;
+            input.indicator.assistant_valid = true;
+            input.indicator.navigation_valid = true;
+            input.car.v_ego = 50.0 / 3.6;
+            input.car.right_lane_line = 10;
+            input.car.lane_line_info_mono_time = ((t - 0.05) * 1e9) as u64;
+            input.navigation.atc_type = atc.into();
+            input.navigation.x_turn_info = turn_info;
+            input.navigation.x_dist_to_turn = 180.0;
+            input.model.lane_lines = [line(-5.25), line(-1.75), line(1.75), line(5.25)];
+            input.model.lane_line_probs = [0.0, 0.9, 0.9, 0.9];
+            input.model.road_edges = [line(-2.2), line(5.6)];
+            input.model.orientation_rate_z = vec![0.0; N];
+            input.ev4 = Some(Road {
+                stock: true,
+                controlled: false,
+                city_signal_valid: true,
+                radar_valid: true,
+                rear_available: true,
+                lane: 1,
+                count: 2,
+                ..Road::default()
+            });
+            input
+        };
+        // Settle right lane geometry so PreLaneChange sees lane_change_available_geom.
+        for _ in 0..25 {
+            now += 0.05;
+            helper
+                .update(&make_input(now, "", 0), cfg, |_| None)
+                .expect("valid model");
+        }
+        // Trigger right city ATC pre-signal: EV4 enters PreLaneChange then waits on CitySignal receipt.
+        for _ in 0..3 {
+            now += 0.05;
+            helper
+                .update(&make_input(now, "atc right", 2), cfg, |_| None)
+                .expect("valid model");
+        }
+        assert_eq!(helper.lane_change_state, State::PreLaneChange);
+        assert_ne!(helper.ev4.city.request_ns(), 0);
+        assert_eq!(helper.auto_turn_signal, 2);
+        assert!(helper.auto_turn_signal_lane_change);
+        // Next frame keeps the pre-signal lamp while city_waiting persists.
+        now += 0.05;
+        let mut next = make_input(now, "atc right", 2);
+        next.ev4.as_mut().unwrap().city_signal_sent = helper.ev4.city.request_ns();
+        helper.update(&next, cfg, |_| None).expect("valid model");
+        assert_eq!(helper.lane_change_state, State::PreLaneChange);
+        assert_eq!(helper.auto_turn_signal, 2);
+        assert!(helper.auto_turn_signal_lane_change);
     }
 }

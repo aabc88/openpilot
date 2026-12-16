@@ -15,15 +15,22 @@ use super::{
     Error,
 };
 use openpilot_can::Frame;
-use openpilot_cereal::car_capnp::{car_control, car_state};
+use openpilot_cereal::{
+    car_capnp::{car_control, car_state},
+    log_capnp::model_data_v2,
+};
 use std::collections::BTreeMap;
 
 pub fn messages(
     c: &mut Controller,
-    input: (car_control::Reader<'_>, &State),
+    input: (
+        car_control::Reader<'_>,
+        &State,
+        Option<model_data_v2::Reader<'_>>,
+    ),
     context: (&Command, &Model, &BTreeMap<&str, Values>),
 ) -> Result<Vec<Frame>, Error> {
-    let (cc, state) = input;
+    let (cc, state, raw_model) = input;
     let (command, model, captures) = context;
     let config = &state.config;
     let camera = config.flags & f::CAMERA_SCC != 0;
@@ -132,6 +139,26 @@ pub fn messages(
             config.bus,
             [cc.get_left_blinker(), cc.get_right_blinker()],
         )?);
+    } else if !c.kick_configured && c.aprk.should_run(config.flags) {
+        let cs = state.out.get_root_as_reader::<car_state::Reader<'_>>()?;
+        result.extend(c.aprk.update(
+            &mut c.writer,
+            super::aprk_blinkers::UpdateContext {
+                frame: c.frame,
+                candidate: &config.candidate,
+                flags: config.flags,
+                bus: config.bus,
+                steer_threshold: c.settings.limits.threshold,
+                angle_max: 175.0,
+                rx: &state.aprk_rx,
+                has_adrv_1ea: captures.contains_key("adrv_0x1ea"),
+                spas2_template: None,
+                cc,
+                cs,
+                model: raw_model,
+                kick_output_ready: false,
+            },
+        )?);
     }
     // Panda allows 0x400 on its bus 0 only (HDA1 / camera-SCC ECAN). An HDA2 harness puts ECAN on bus 1, where
     // every frame would be blocked, so the view is not sent there.
@@ -158,7 +185,7 @@ pub fn messages(
     }
     if config.longitudinal {
         let lateral = c.lateral.update(&model.leads, (&model.x, &model.y))?;
-        c.jerk(input, command)?;
+        c.jerk((cc, state), command)?;
         if c.frame.is_multiple_of(100) {
             c.lane_check = super::parameters::setting_int(&state.settings, "LaneLineCheck")?;
             c.ccnc_keys = (
@@ -317,7 +344,7 @@ pub fn messages(
             }
         }
     } else if c.settings.camera == 3 {
-        let button = c.buttons.spam(input, &c.settings, c.frame)?;
+        let button = c.buttons.spam((cc, state), &c.settings, c.frame)?;
         result.extend(canfd_buttons::forward(
             &mut c.writer,
             ForwardInput {
@@ -333,7 +360,7 @@ pub fn messages(
     } else {
         result.extend(c.buttons.messages(
             &mut c.writer,
-            input,
+            (cc, state),
             (&c.settings, c.frame, captures),
         )?);
     }

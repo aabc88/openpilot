@@ -666,6 +666,7 @@ fn replay(
     let mut stream_order = LegacyPoll::default();
     let mut model_queue = Stream::default();
     let mut plan_queue = Stream::default();
+    let mut output_queue = Stream::default();
     let mut anchors = None;
     let mut prior_control = None;
     let mut previous_accel_diff = false;
@@ -804,6 +805,16 @@ fn replay(
                             | "SmoothFinalStop"
                             | "SmoothLeadStop"
                             | "StopGoStartStrength"
+                            | "CanfdBlinkerKick"
+                            | "CanfdBlinkerKickMode"
+                            | "CanfdBlinkerKickModelMode"
+                            | "CanfdBlinkerSpas2Only"
+                            | "CanfdBlinkerControl"
+                            | "AutoBlinkerControl"
+                            | "CanfdBlinkerMenuTest"
+                            | "CanfdHazardTest"
+                            | "SpasSteerTest"
+                            | "SpasSteerAssist"
                     ) {
                         let value = entry.get_value()?;
                         if !std::str::from_utf8(value)?.parse::<f64>()?.is_finite() {
@@ -1134,6 +1145,10 @@ fn replay(
                 queues[i].push(ns, packet_bytes);
                 continue;
             }
+            if name == "carOutput" {
+                output_queue.push(ns, packet_bytes);
+                continue;
+            }
             if SERVICES.contains(&name) {
                 batch.insert(name, packet_bytes);
                 continue;
@@ -1256,6 +1271,17 @@ fn replay(
                         if let Some(b) = q.take(target)? {
                             batch.insert(OTHER[i], b);
                         }
+                    }
+                    let output_cutoff = times.map_or(poll, |(_, other, _, _)| other[3]);
+                    let output_cutoff = if output_cutoff != 0 { output_cutoff } else { ns };
+                    let output_target = output_queue
+                        .pending
+                        .iter()
+                        .rev()
+                        .find(|(t, _)| *t <= output_cutoff)
+                        .map_or(output_queue.consumed, |v| v.0);
+                    if let Some(b) = output_queue.take(output_target)? {
+                        batch.insert("carOutput", b);
                     }
                     stats.aligned += 1;
                     let now = times.map_or(ns, |v| v.2) as f64 * 1e-9;
