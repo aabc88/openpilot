@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: python -m pip install numpy pytest requests psutil scons cython setuptools aiohttp
+      - run: python -m pip install numpy pytest requests psutil scons cython setuptools aiohttp pyzmq pycapnp comma-deps-json11==20170411.0.post103
       - name: Execute the retained experimental Cheddar runtime on native CPU
         env:
           PYTHONPATH: .
@@ -44,6 +44,30 @@ jobs:
           cd "$raster_build"
           cythonize -i _rasterizer.pyx
           cp _rasterizer*.so "$GITHUB_WORKSPACE/openpilot/selfdrive/navigation/"
+      - name: Build native Params extension for Jetlink model selector checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends capnproto libcapnp-dev libzmq3-dev
+          mkdir -p openpilot/cereal/gen/cpp
+          capnpc \
+            --src-prefix=openpilot/cereal \
+            --src-prefix=opendbc_repo/opendbc/car \
+            --import-path=opendbc_repo/opendbc/car \
+            openpilot/cereal/log.capnp openpilot/cereal/deprecated.capnp openpilot/cereal/custom.capnp opendbc_repo/opendbc/car/car.capnp \
+            -o c++:openpilot/cereal/gen/cpp/
+          python -m cython --cplus -3 -I openpilot -o openpilot/common/params_pyx.cpp openpilot/common/params_pyx.pyx
+          PY_INC=$(python -c "import sysconfig; print(sysconfig.get_paths()['include'])")
+          J11_INC=$(python -c "import json11; print(json11.INCLUDE_DIR)")
+          J11_LIB=$(python -c "import json11; print(json11.LIB_DIR)")
+          g++ -O2 -fPIC -shared -std=c++17 \
+            -I openpilot -I openpilot/cereal/gen/cpp -I . -I "$PY_INC" -I "$J11_INC" \
+            openpilot/common/params_pyx.cpp \
+            openpilot/common/params.cc \
+            openpilot/common/swaglog.cc \
+            openpilot/common/util.cc \
+            openpilot/common/ratekeeper.cc \
+            "$J11_LIB/libjson11.a" -lzmq -lpthread \
+            -o openpilot/common/params_pyx.so
       - name: Check model contract, delivery and existing warp policy
         run: >-
           python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/selfdrive/modeld/tests -q

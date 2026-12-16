@@ -90,6 +90,7 @@ def step(f, lamp=False, owned=0, driver=0, active=True, prob=.5, valid=True, tra
          turn_hold_allowed=False, turn_pose=None, atc_ready=False, **state_overrides):
   # FSM unit cases assume a confirmed executor; coupled cases override with the real controller's readiness.
   cs = NS(canValid=valid, leftBlinker=lamp and owned != 2, rightBlinker=lamp and owned == 2, vEgo=speed, aEgo=0., trailerConnected=trailer,
+          leftBlindspot=False, rightBlindspot=False,
           steeringAngleDeg=angle,
           steeringTorque=0., steeringPressed=False, leftBlinkerStalkCount=0, rightBlinkerStalkCount=0,
           turnSignalDriverValid=True, turnSignalDriverDirection=driver, autoTurnSignalDirection=owned,

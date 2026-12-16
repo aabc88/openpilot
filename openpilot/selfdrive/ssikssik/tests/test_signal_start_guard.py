@@ -230,12 +230,21 @@ def test_production_output_veto_after_mpc_and_coasting(hold, accel):
   exec(compile(ast.Module([method], type_ignores=[]), str(path), 'exec'), ns)
   p = NS(output_should_stop=False, output_v_target_now=2., output_a_target=accel)
   p.apply_signal_start_guard = lambda ssikssik, speed: ns['apply_signal_start_guard'](p, ssikssik, speed)
-  # Execute the real last output operations, including the preceding coast call.
+  # Execute the real tail output operations, from coasting through post-guard hooks.
+  start_idx = next(
+    i for i, stmt in enumerate(update.body)
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+    and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr == 'update_coasting'
+  )
   p.update_coasting = lambda *a: setattr(p, 'output_a_target', accel)
+  p.apply_stop_go_assist = lambda *a: None
   p.apply_signal_stop_prepare = lambda *a: None
-  ns.update(self=p, ssikssik=NS(start_decision=NS(hold=hold)), sm={}, v_cruise_kph=80., v_ego=0.,
-            v_cruise=20., reset_state=False, force_slow_decel=False, coasting_turn_blocked=False, cutin_predecel_limit=None)
-  exec(compile(ast.Module(update.body[-3:], type_ignores=[]), str(path), 'exec'), ns)
+  p.limit_lane_change_acceleration = lambda *a: None
+  p.apply_closing_merge_coast = lambda *a: None
+  ns.update(self=p, ssikssik=NS(start_decision=NS(hold=hold)), sm={'carState': NS()}, v_cruise_kph=80., v_ego=0.,
+            v_cruise=20., reset_state=False, force_slow_decel=False, coasting_turn_blocked=False,
+            cutin_predecel_limit=None, accel_limits_turns=(0., 1.), lead_track_frames=0, previous_a_target=0.)
+  exec(compile(ast.Module(update.body[start_idx:], type_ignores=[]), str(path), 'exec'), ns)
   assert p.output_should_stop == hold
   assert p.output_v_target_now == (0. if hold else 2.)
   assert p.output_a_target == (min(accel, 0.) if hold else accel)
