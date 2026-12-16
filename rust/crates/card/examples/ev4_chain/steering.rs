@@ -313,6 +313,36 @@ mod tests {
     }
 
     #[test]
+    fn driver_release_uses_elapsed_apply_time_across_reused_commands() {
+        // Python SteeringHandover, same command throughout. The median makes
+        // tick 36 the first qualifying tick. A 1 ns shift at tick 38 changes
+        // the 30 ms decision and therefore the subsequent recovery history.
+        for (ns, expected) in [
+            (1_379_999_999_u64, [25, 26, 27, 32, 36]),
+            (1_380_000_001_u64, [26, 27, 28, 33, 37]),
+        ] {
+            let mut state = SteeringHandover::default();
+            let mut input = sample(25).rows[0].input;
+            for tick in 0..=42 {
+                let stamp = if tick == 38 {
+                    ns
+                } else {
+                    1_000_000_000 + tick * 10_000_000
+                };
+                input.now = stamp as f64 * 1e-9;
+                input.pressed = tick < 35;
+                input.driver = if input.pressed { 400. } else { 0. };
+                let cap = state.update(input);
+                if tick < 38 {
+                    assert_eq!(cap, 25.);
+                } else {
+                    assert_eq!(quantize(cap), expected[(tick - 38) as usize]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fixed_output_corruption_cannot_be_explained_by_time() {
         let t = sample(26);
         let d = t.analyze().unwrap();

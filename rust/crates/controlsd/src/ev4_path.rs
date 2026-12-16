@@ -230,6 +230,33 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(feature = "native")]
+    fn boundary_slew_uses_recorded_clamp_intervals_even_with_the_same_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut params = openpilot_params::Params::open(tmp.path(), "d").unwrap();
+        let mut input = Inputs::default();
+        input.car.speed = 15.;
+        input.model.path_x = vec![0., 30.];
+        input.model.path_y = vec![0.; 2];
+        input.model.lane_x = input.model.path_x.clone();
+        input.model.left_y = vec![-1.; 2];
+        input.model.left_prob = 0.6;
+        let mut path = Path::default();
+        // Evaluations are 10 ms apart, but the limiter actually ran at
+        // intervals of 9 and 11 ms. Both steps are below the target.
+        for (evaluation, clamp, correction) in [
+            (1., 1.002, 0.),
+            (1.010, 1.011, 0.00009),
+            (1.020, 1.022, 0.00020),
+        ] {
+            input.now = evaluation;
+            input.clamp_time = Some(clamp);
+            let actual = path.update(&input, &mut params).unwrap();
+            assert!((actual - correction).abs() < 1e-15);
+        }
+    }
+
+    #[test]
     fn boundary_fallback_and_hysteresis() {
         let mut s = Inputs::default();
         s.car.speed = 15.;
