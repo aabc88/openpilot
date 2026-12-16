@@ -48,14 +48,26 @@ fn check(reader: &impl Reader) -> Result<Health> {
     let mut raw = [0; Health::PACKET_SIZE];
     reader.status(0xd2, &mut raw)?;
     let h = Health::from_packet(&raw);
+    let model = u16::from(h.safety_model);
+    let read_only_model =
+        model == u16::from(SafetyModel::NoOutput) || model == u16::from(SafetyModel::Silent);
     if h.controls_allowed != 0
         || h.faults != 0
         || h.fault_status != 0
         || h.safety_rx_checks_invalid != 0
         || h.safety_param != 0
-        || u16::from(h.safety_model) != u16::from(SafetyModel::NoOutput)
+        || !read_only_model
     {
-        return Err("Panda is not in healthy noOutput mode".into());
+        return Err(format!(
+            "Panda is not in healthy noOutput/silent mode (safety_model={}, safety_param={}, controls_allowed={}, faults={}, fault_status={}, safety_rx_checks_invalid={})",
+            h.safety_model,
+            h.safety_param,
+            h.controls_allowed,
+            h.faults,
+            h.fault_status,
+            h.safety_rx_checks_invalid
+        )
+        .into());
     }
     Ok(h)
 }
@@ -143,7 +155,6 @@ fn competing_cmdline_target(token: &str) -> bool {
             | "openpilot-card"
             | "openpilot-obdd"
             | "ssikssik-obdd"
-            | "ssikssik_observe"
     )
 }
 
@@ -249,7 +260,10 @@ fn main() -> Result<()> {
     if !decoder.remaining().is_empty() {
         return Err("incomplete final CAN packet".into());
     }
-    println!("noOutput, received per bus: {counts:?}");
+    println!(
+        "noOutput/silent (model={}), received per bus: {counts:?}",
+        previous_health.safety_model
+    );
     if counts == [0; 4] {
         return Err("no CAN traffic observed".into());
     }
@@ -317,6 +331,10 @@ mod tests {
                 &b"openpilot.selfdrive.locationd.locationd\0"[..],
             ),
             ("ls\n", &b"ls\0openpilot/selfdrive/pandad\0"[..]),
+            (
+                "timeout\n",
+                &b"timeout\045\0/tmp/ssikssik_observe\0--observe-only\0fw\0"[..],
+            ),
         ] {
             assert!(
                 !competing_process(comm, cmdline),
@@ -421,6 +439,9 @@ mod tests {
         assert!(verify(&device, &[7; 129]).is_ok());
         assert!(verify(&device, &[8; 129]).is_err());
         assert!(verify(&device, &[7; 128]).is_err());
+        // Parked Panda transitions NoOutput -> Silent after 2s without 0xf3 heartbeat.
+        device.1 = u16::from(SafetyModel::Silent) as u8;
+        assert!(check(&device).is_ok());
         device.0 = 1;
         assert!(check(&device).is_err());
         device.0 = 0;
