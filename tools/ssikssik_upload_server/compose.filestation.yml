@@ -305,6 +305,7 @@ services:
                   car_name TEXT NOT NULL DEFAULT 'none',
                   git_branch TEXT NOT NULL DEFAULT 'unknown',
                   tmux_reason TEXT NOT NULL DEFAULT 'tmux',
+                  quota_binding BLOB,
                   created_at INTEGER NOT NULL,
                   expires_at INTEGER NOT NULL
                 );
@@ -339,6 +340,7 @@ services:
                 ("car_name", "TEXT NOT NULL DEFAULT 'none'"),
                 ("git_branch", "TEXT NOT NULL DEFAULT 'unknown'"),
                 ("tmux_reason", "TEXT NOT NULL DEFAULT 'tmux'"),
+                ("quota_binding", "BLOB"),
               ):
                 if name not in columns:
                   connection.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
@@ -368,24 +370,38 @@ services:
           def _storage_directory(session: sqlite3.Row) -> str:
             return f"{session['car_name']} {session['device_id']}"
 
-          def _archive_owner(self, folder: str) -> bool:
+          def _registration(self, folder: str | None = None) -> bytes:
             # This marker is provisioned locally on the NAS, never through the upload API.
             # Re-read it for each request so revocation also applies to existing sessions.
             path = self.config.storage_root / ARCHIVE_OWNER
             try:
               info = path.lstat()
               if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size not in (64, 65, 66):
-                return False
+                return b""
               with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as marker:
                 if self._identity(info) != self._identity(os.fstat(marker.fileno())):
-                  return False
+                  return b""
                 value = marker.read(67)
                 if self._identity(info) != self._identity(path.lstat()):
-                  return False
+                  return b""
             except OSError:
-              return False
-            expected = hashlib.sha256(folder.encode("utf-8")).hexdigest().encode("ascii")
-            return value[64:] in (b"", b"\n", b"\r\n") and secrets.compare_digest(value[:64], expected)
+              return b""
+            if not re.fullmatch(rb"[0-9a-f]{64}(?:\r?\n)?", value):
+              return b""
+            if folder is not None:
+              expected = hashlib.sha256(folder.encode("utf-8")).hexdigest().encode("ascii")
+              if not secrets.compare_digest(value[:64], expected):
+                return b""
+            return value[:64]
+
+          def _archive_owner(self, folder: str) -> bool:
+            return bool(self._registration(folder))
+
+          def _quota_binding(self, token_hash: str, folder: str | None = None) -> bytes | None:
+            # A session gets the exception only when its distinct hardware tag and
+            # device ID both match at issuance. Bind the approval to just this token.
+            current = self._registration(folder)
+            return hashlib.sha256(current + token_hash.encode("ascii")).digest() if current else None
 
           def source_ip(self, request: web.Request) -> str:
             remote = str(request.remote or "unknown")
@@ -483,6 +499,12 @@ services:
             source_ip = self.source_ip(request)
             self._check_session_rate(source_ip)
             token = secrets.token_urlsafe(32)
+            token_hash = self._token_hash(token)
+            tag = body.get("archiveTag")
+            binding = None
+            if (isinstance(tag, str) and re.fullmatch(r"private-[0-9a-f]{24}", tag) and device.lower() != "unregistereddevice"
+                and all(body[key] == device for key in ("deviceId", "device_id", "dongleId", "dongle_id") if key in body)):
+              binding = await asyncio.to_thread(self._quota_binding, token_hash, f"{tag} {device}")
             now = int(datetime.now(UTC).timestamp())
             expires = now + self.config.session_ttl_seconds
             async with self._db_lock:
@@ -490,16 +512,16 @@ services:
                 connection.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
                 connection.execute(
                   """INSERT INTO sessions(
-                       token_hash, device_id, source_ip, purpose, car_name, git_branch, tmux_reason, created_at, expires_at
-                     ) VALUES(?,?,?,?,?,?,?,?,?)""",
-                  (self._token_hash(token), device, source_ip, purpose, car_name, git_branch, tmux_reason, now, expires),
+                       token_hash, device_id, source_ip, purpose, car_name, git_branch, tmux_reason, quota_binding, created_at, expires_at
+                     ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                  (token_hash, device, source_ip, purpose, car_name, git_branch, tmux_reason, binding, now, expires),
                 )
             response = {
               "ok": True,
               "token": token,
               "expiresAt": expires,
               "expiresIn": self.config.session_ttl_seconds,
-              "dailyQuotaBytes": self.config.daily_device_quota,
+              "dailyQuotaBytes": None if binding is not None else self.config.daily_device_quota,
               "maxFileBytes": self.config.max_file_bytes,
             }
             if purpose == "dashcam" and await asyncio.to_thread(self._archive_owner, f"{car_name} {device}"):
@@ -534,14 +556,21 @@ services:
               raise web.HTTPForbidden(text="upload session purpose mismatch")
             return row
 
-          async def _reserve(self, device: str, source_ip: str, amount: int) -> str:
+          async def _reserve(self, device: str, source_ip: str, amount: int, *, session: sqlite3.Row | None = None) -> str:
+            # Keep charging usage even for the owner, both for the shared IP limit
+            # and for immediate return to the ordinary device cap after revocation.
+            device_quota: int | None = self.config.daily_device_quota
+            if session is not None and session["device_id"] == device and session["source_ip"] == source_ip and isinstance(session["quota_binding"], bytes):
+              current = await asyncio.to_thread(self._quota_binding, session["token_hash"])
+              if current and secrets.compare_digest(session["quota_binding"], current):
+                device_quota = None
             day = self._usage_day()
             amount = max(0, int(amount))
             async with self._db_lock:
               with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 for scope, scope_id, quota in (
-                  ("device", device, self.config.daily_device_quota),
+                  ("device", device, device_quota),
                   ("ip", source_ip, self.config.daily_ip_quota),
                 ):
                   connection.execute(
@@ -552,7 +581,7 @@ services:
                     "SELECT committed_bytes, reserved_bytes FROM daily_usage WHERE usage_day=? AND scope=? AND scope_id=?",
                     (day, scope, scope_id),
                   ).fetchone()
-                  if int(row["committed_bytes"]) + int(row["reserved_bytes"]) + amount > quota:
+                  if quota is not None and int(row["committed_bytes"]) + int(row["reserved_bytes"]) + amount > quota:
                     raise web.HTTPRequestEntityTooLarge(max_size=quota, actual_size=int(row["committed_bytes"]) + amount,
                                                         headers={"X-Archive-Quota": "daily"})
                 for scope, scope_id, _quota in (("device", device, 0), ("ip", source_ip, 0)):
@@ -630,7 +659,7 @@ services:
             reservation_day = self._usage_day()
             temp = target.with_name(f".{filename}.{secrets.token_hex(8)}.part")
             try:
-              reservation_day = await self._reserve(device, session["source_ip"], reserved)
+              reservation_day = await self._reserve(device, session["source_ip"], reserved, session=session)
               reservation_created = True
               written = 0
               with temp.open("xb") as output:
@@ -754,7 +783,7 @@ services:
               else:
                 if not await asyncio.to_thread(self._has_disk_space, size):
                   raise web.HTTPInsufficientStorage(text="not enough free storage")
-                day = await self._reserve(device, ip, size)
+                day = await self._reserve(device, ip, size, session=session)
                 await self._store_archive(request, folder, segment, filename, size, digests[0])
                 committed = size
               await asyncio.to_thread(self._verify_archive, folder, segment, filename, size, digests[0])
@@ -896,7 +925,7 @@ services:
             safe_body = dict(body) if isinstance(body, dict) else {}
             safe_body["receivedAt"] = datetime.now(UTC).isoformat()
             encoded = json.dumps(safe_body, ensure_ascii=False, indent=2).encode("utf-8")
-            reservation_day = await self._reserve(session["device_id"], session["source_ip"], len(encoded))
+            reservation_day = await self._reserve(session["device_id"], session["source_ip"], len(encoded), session=session)
             reserved = True
             temp = path.with_suffix(".json.part")
             try:
@@ -969,7 +998,7 @@ services:
                   metadata[str(part.name or "")[:64]] = self._clean_metadata(value.decode("utf-8", errors="replace"))
               if not files or files[0][0] != "tmux.log":
                 raise web.HTTPBadRequest(text="tmux.log is required")
-              reservation_day = await self._reserve(device, session["source_ip"], total)
+              reservation_day = await self._reserve(device, session["source_ip"], total, session=session)
               reserved = total
               reservation_created = True
               stamp = datetime.now(KST).strftime("%Y%m%d-%H%M%S")

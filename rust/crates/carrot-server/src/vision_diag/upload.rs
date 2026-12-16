@@ -45,10 +45,11 @@ async fn post(nas: &Nas, metadata: Metadata, report: &str) -> Result<u16, String
     .into_iter()
     .map(|(k, v)| (k.to_owned(), Field::Text(v)))
     .collect::<Fields>();
-    let payload = session_payload(&fields, "tmux")
-        .map_err(|e| e.to_string())?
-        .to_json()
-        .map_err(|e| e.to_string())?;
+    let mut payload = session_payload(&fields, "tmux").map_err(|e| e.to_string())?;
+    if let Some(tag) = openpilot_web_upload::archive::tag_for(nas::BASE) {
+        payload.insert("archiveTag".into(), Field::Text(tag));
+    }
+    let payload = payload.to_json().map_err(|e| e.to_string())?;
     let response = nas
         .request(Method::POST, "/api/v1/session")
         .timeout(Duration::from_secs(12))

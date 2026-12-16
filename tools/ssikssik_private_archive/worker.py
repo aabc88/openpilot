@@ -3,9 +3,7 @@ import argparse
 import fcntl
 import hashlib
 import os
-import re
 import secrets
-import stat
 import sys
 import time
 
@@ -13,42 +11,7 @@ import requests
 
 from .client import ArchiveClient, ArchiveConflict, ArchiveError, ArchiveQuota
 from .device import Device, _directory
-
-
-class OwnerDevice(Device):
-  @property
-  def config(self):
-    return self.data / "ssikssik-private-archive"
-
-  def enrolled(self):
-    with _directory(self.config) as directory:
-      fd = os.open("owner.sha256", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-      try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-          raise ValueError("invalid owner file")
-        marker = os.read(fd, 66).removesuffix(b"\n")
-      finally:
-        os.close(fd)
-    identity = self.identity()
-    if marker != identity.encode():
-      raise ValueError("wrong owner")
-    return identity
-
-  def session(self, owner):
-    if self.enrolled() != owner:
-      raise ValueError("owner changed")
-    return super().session(owner)
-
-  def metadata(self):
-    # Keep the same daily allowance as manual uploads. Separate the archive
-    # namespace per hardware unit without sending its serial or local marker.
-    params = self.data / "params/d"
-    device_id = (params / "DongleId").read_text().strip()
-    if device_id.lower() == "unregistereddevice" or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", device_id):
-      raise ValueError("missing device registration")
-    tag = hashlib.sha256(b"ssikssik-archive-v1:" + self.identity().encode()).hexdigest()[:24]
-    return {"dongleId": device_id, "carName": "private-" + tag}
+from .settings import OwnerDevice
 
 
 def registration_code(device):

@@ -1095,6 +1095,14 @@ def _send_tmux_dsm(payload: dict[str, str], raw: bytes) -> dict:
     session_payload = {key: str(value or "")[:160] for key, value in payload.items()}
     session_payload["deviceId"] = payload.get("dongle_id") or payload.get("device_serial") or "unknown"
     session_payload["purpose"] = "tmux"
+    session_payload.pop("archiveTag", None)
+    try:
+      from tools.ssikssik_private_archive.settings import session_tag  # noqa: TID251
+    except ImportError:
+      pass  # Standalone recovery continues without the optional helper.
+    else:
+      if tag := session_tag():
+        session_payload["archiveTag"] = tag
     session = _post_json(f"{base_url}/api/v1/session", session_payload)
     body = session.get("body") if isinstance(session.get("body"), dict) else {}
     token = str(body.get("token") or "").strip()

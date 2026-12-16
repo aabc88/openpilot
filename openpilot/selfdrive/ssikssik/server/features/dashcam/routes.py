@@ -1,4 +1,5 @@
 import asyncio
+import json
 import mimetypes
 import os
 import threading
@@ -557,6 +558,48 @@ async def api_dashcam_upload_start(request: web.Request) -> web.Response:
     return web.json_response({"ok": False, "error": str(e)}, status=500)
 
 
+async def api_dashcam_automatic(request: web.Request) -> web.Response:
+  def reply(status, enabled=None):
+    data = {"ok": True, "enabled": enabled} if status == 200 else {"ok": False}
+    return web.json_response(data, status=status, headers={"Cache-Control": "no-store"})
+
+  try:
+    from tools.ssikssik_private_archive.settings import OwnerDevice  # noqa: TID251
+  except ImportError:
+    return reply(404)
+  device = OwnerDevice()
+  current = await asyncio.to_thread(device.automatic)
+  if current is None:
+    return reply(404)
+  if request.method in ("GET", "HEAD"):
+    return reply(200, current)
+
+  headers = request.headers
+  if (request.content_type != "application/json" or len(headers.getall("Content-Type", [])) != 1 or
+      len(headers.getall("Origin", [])) > 1 or
+      any(origin not in (f"http://{request.host}", f"https://{request.host}") for origin in headers.getall("Origin", [])) or
+      any(site not in ("same-origin", "none") for site in headers.getall("Sec-Fetch-Site", []))):
+    return reply(403)
+  raw = bytearray()
+  async for chunk in request.content.iter_chunked(1024):
+    if len(raw) + len(chunk) > 1024:
+      return reply(413)
+    raw.extend(chunk)
+  try:
+    # Keep duplicate keys visible and reject arrays, extras and coerced booleans.
+    pairs = json.loads(raw.decode(), object_pairs_hook=tuple)
+    if not isinstance(pairs, tuple) or len(pairs) != 1 or pairs[0][0] != "enabled" or type(pairs[0][1]) is not bool:
+      return reply(400)
+  except (ValueError, RecursionError):
+    return reply(400)
+  try:
+    return reply(200, await asyncio.to_thread(device.set_automatic, pairs[0][1]))
+  except (FileNotFoundError, ValueError):
+    return reply(404)
+  except OSError:
+    return reply(500)
+
+
 async def api_dashcam_upload_test(request: web.Request) -> web.Response:
   try:
     base_url = DEFAULT_WEB_UPLOAD_URL
@@ -633,6 +676,8 @@ def register(app: web.Application) -> None:
   app.router.add_get("/api/dashcam/replay-source/{segment}/{kind}", api_dashcam_replay_source_file)
   app.router.add_get("/api/dashcam/download/{segment}/{kind}", api_dashcam_download)
   app.router.add_post("/api/dashcam/upload/summary", api_dashcam_upload_summary)
+  app.router.add_get("/api/dashcam/upload/automatic", api_dashcam_automatic)
+  app.router.add_post("/api/dashcam/upload/automatic", api_dashcam_automatic)
   app.router.add_post("/api/dashcam/upload/test", api_dashcam_upload_test)
   app.router.add_post("/api/dashcam/upload/start", api_dashcam_upload_start)
   app.router.add_get("/api/dashcam/upload/job", api_dashcam_upload_job)

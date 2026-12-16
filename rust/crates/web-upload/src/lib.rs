@@ -4,6 +4,7 @@
 //! choose routes, start jobs, read Params, delete source files, or select runtime daemons.
 #![forbid(unsafe_code)]
 mod api;
+pub mod archive;
 mod compatibility;
 mod connection;
 mod folder;

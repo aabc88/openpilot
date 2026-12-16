@@ -117,6 +117,9 @@ pub(crate) async fn dispatch(
         let service = Arc::clone(&app.screenrecord);
         return Ok(crate::screenrecord::handle(request, service).await);
     }
+    if path == crate::dashcam::automatic::ROUTE {
+        return Ok(crate::dashcam::automatic::handle(request).await);
+    }
     if crate::dashcam::share::matches(request.uri().path()) {
         return Ok(crate::dashcam::share::handle(request, app).await);
     }

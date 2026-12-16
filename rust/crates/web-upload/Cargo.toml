@@ -14,6 +14,7 @@ openpilot-logging = { path = "../logging" }
 openpilot-runtime-core = { path = "../runtime-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
 thiserror = "2"
 ureq = { version = "=3.4.2", features = ["gzip", "brotli", "rustls", "cookies"] }
 url = "2"

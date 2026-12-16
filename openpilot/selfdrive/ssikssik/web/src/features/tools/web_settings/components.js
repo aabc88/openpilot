@@ -40,6 +40,60 @@ globalThis.WebSettingsComponents = (() => {
   return Object.freeze({ register, isVisible, render, bind });
 })();
 
+// This device-only switch never enters the shared settings or backup schema.
+async function automaticUpload(enabled) {
+  const options = { method: "GET", mode: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout?.(8000) };
+  if (enabled !== undefined) {
+    options.method = "POST";
+    options.headers = { "Content-Type": "application/json" };
+    options.body = JSON.stringify({ enabled });
+  }
+  const response = await fetch("/api/dashcam/upload/automatic", options);
+  if (response.status === 404) return null;
+  if (response.status !== 200) throw new Error("Automatic upload unavailable");
+  const payload = await response.json();
+  if (payload?.ok !== true || typeof payload.enabled !== "boolean") throw new Error("Invalid automatic upload state");
+  return payload.enabled;
+}
+
+async function bindAutomaticUpload(container) {
+  let committed = await automaticUpload().catch(() => null);
+  if (committed === null || !container.isConnected) return;
+
+  const row = container.ownerDocument.createElement("label");
+  row.className = "web-settings-row web-settings-row--toggle";
+  row.innerHTML = `
+    <span class="web-settings-row__copy">
+      <span class="web-settings-row__title" id="auto-upload-title">${escapeHtml(getUIText("web_upload_automatic", "Automatically upload drive logs"))}</span>
+      <span class="web-settings-row__desc" id="auto-upload-desc">${escapeHtml(getUIText("web_upload_automatic_desc"))}</span>
+    </span>
+    <span class="c-switch c-switch--sm">
+      <input class="c-switch__input" type="checkbox" role="switch" aria-labelledby="auto-upload-title" aria-describedby="auto-upload-desc" />
+      <span class="c-switch__track" aria-hidden="true"></span>
+    </span>`;
+  const input = row.querySelector("input");
+  input.checked = committed;
+  input.addEventListener("change", async () => {
+    if (input.disabled) return;
+    const next = input.checked;
+    input.disabled = true;
+    try {
+      const saved = await automaticUpload(next);
+      if (saved === null) return row.remove();
+      if (saved !== next) throw new Error("Automatic upload change not confirmed");
+      committed = saved;
+    } catch {
+      if (container.isConnected) {
+        globalThis.showAppToast?.(getUIText("web_upload_automatic_failed", "Could not save automatic upload settings."), { tone: "error" });
+      }
+    } finally {
+      input.checked = committed;
+      input.disabled = false;
+    }
+  });
+  container.append(row);
+}
+
 globalThis.WebSettingsComponents.register("web-upload", {
   settingKeys: ["web_upload_url"],
   render() {
@@ -80,5 +134,6 @@ globalThis.WebSettingsComponents.register("web-upload", {
         button.disabled = false;
       }
     });
+    return bindAutomaticUpload(container);
   },
 });

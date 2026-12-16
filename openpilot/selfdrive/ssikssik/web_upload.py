@@ -46,10 +46,18 @@ def upload_device_id(metadata: Mapping[str, Any]) -> str:
   return "unknown"
 
 
-def _session_payload(metadata: Mapping[str, Any], purpose: str) -> dict[str, str]:
+def _session_payload(metadata: Mapping[str, Any], purpose: str, base_url: str) -> dict[str, str]:
   payload = {str(key): str(value or "")[:160] for key, value in metadata.items()}
   payload["deviceId"] = upload_device_id(metadata)
   payload["purpose"] = purpose
+  payload.pop("archiveTag", None)
+  if base_url == DEFAULT_WEB_UPLOAD_URL:
+    try:
+      from tools.ssikssik_private_archive.settings import session_tag  # noqa: TID251
+    except ImportError:
+      return payload
+    if tag := session_tag():
+      payload["archiveTag"] = tag
   return payload
 
 
@@ -67,7 +75,7 @@ async def create_web_upload_session(
 ) -> str:
   timeout = ClientTimeout(total=12)
   async with ClientSession(timeout=timeout) as session:
-    async with session.post(api_url(base_url, "session"), json=_session_payload(metadata, purpose), allow_redirects=False) as resp:
+    async with session.post(api_url(base_url, "session"), json=_session_payload(metadata, purpose, base_url), allow_redirects=False) as resp:
       text = await resp.text()
       try:
         body = json.loads(text)
@@ -87,7 +95,7 @@ def create_web_upload_session_sync(
 ) -> str:
   response = post(
     api_url(base_url, "session"),
-    json=_session_payload(metadata, purpose),
+    json=_session_payload(metadata, purpose, base_url),
     allow_redirects=False,
     timeout=12,
   )

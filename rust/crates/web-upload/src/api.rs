@@ -62,12 +62,11 @@ pub fn create_session_with_purpose(
         SessionMode::Async => Client::total(),
         SessionMode::Sync => Client::socket(12),
     };
-    let response = json_request(
-        &client,
-        &api_url(base, &["session"])?,
-        "",
-        &session_payload(metadata, purpose)?,
-    )?;
+    let mut payload = session_payload(metadata, purpose)?;
+    if let Some(tag) = crate::archive::tag_for(base) {
+        payload.insert("archiveTag".into(), crate::Value::Text(tag));
+    }
+    let response = json_request(&client, &api_url(base, &["session"])?, "", &payload)?;
     let (_, body) = response.mapping_with_mode(matches!(mode, SessionMode::Sync))?;
     if !(200..300).contains(&response.status)
         || !matches!(body.get("ok"), Some(crate::Value::Bool(true)))

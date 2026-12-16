@@ -152,6 +152,7 @@ pub fn device_id(metadata: &Fields) -> Result<String, Error> {
 pub fn session_payload(metadata: &Fields, purpose: &str) -> Result<Fields, Error> {
     let mut output = metadata
         .iter()
+        .filter(|(key, _)| key.as_str() != "archiveTag")
         .map(|(key, value)| {
             Ok((
                 key.clone(),

@@ -832,3 +832,60 @@ def test_vision_diagnostics_use_one_nas_report(monkeypatch):
   asyncio.run(run())
   assert len(received) == 1
   assert all(text in received[0] for text in ("bundle-data", "console-data", "snapshot-data"))
+
+
+def test_automatic_upload_only_visible_on_registered_hardware(monkeypatch, tmp_path):
+  import hashlib
+  from aiohttp.test_utils import TestClient
+  from tools.ssikssik_private_archive import settings  # noqa: TID251
+
+  data = tmp_path / "data"
+  proc = tmp_path / "proc"
+  proc.mkdir()
+  cmdline = proc / "cmdline"
+  cmdline.write_text("androidboot.serialno=test-only")
+  device = settings.OwnerDevice(data, proc)
+  monkeypatch.setattr(settings, "OwnerDevice", lambda: device)
+  path = "/api/dashcam/upload/automatic"
+
+  async def run():
+    app = web.Application()
+    routes.register(app)
+    async with TestClient(TestServer(app)) as client:
+      assert (await client.get(path + "?deviceId=fixture")).status == 404
+      assert (await client.post(path, json={"enabled": True})).status == 404
+      assert not device.config.exists()
+      device.config.mkdir(parents=True)
+      (device.config / "owner.sha256").write_text(hashlib.sha256(b"test-only").hexdigest())
+      current = await client.get(path)
+      assert current.headers["Cache-Control"] == "no-store"
+      assert await current.json() == {"ok": True, "enabled": True}
+      for enabled in (False, True, False):
+        response = await client.post(path, json={"enabled": enabled}, headers={"Origin": str(client.make_url("/")).rstrip("/")})
+        assert response.status == 200 and await response.json() == {"ok": True, "enabled": enabled}
+        assert device.automatic() is enabled
+      for headers in ({"Origin": "https://other.invalid"}, {"Sec-Fetch-Site": "cross-site"}, {"Content-Type": "text/plain"}):
+        assert (await client.post(path, json={"enabled": True}, headers=headers)).status == 403
+      for body in ("{}", "[true]", '{"enabled":1}', '{"enabled":"true"}', '{"enabled":true,"dongleId":"fixture"}',
+                   '{"enabled":false,"enabled":true}', 'null'):
+        assert (await client.post(path, data=body, headers={"Content-Type": "application/json"})).status == 400
+      assert (await client.post(path, data=" " * 1025, headers={"Content-Type": "application/json"})).status == 413
+      assert device.automatic() is False
+      cmdline.write_text("androidboot.serialno=other")
+      assert (await client.get(path)).status == 404
+      assert (await client.post(path, json={"enabled": True})).status == 404
+      assert (device.config / "automatic").read_bytes() == b"0\n"
+
+  asyncio.run(run())
+
+
+def test_archive_tag_is_local_and_only_for_fixed_nas(monkeypatch):
+  from tools.ssikssik_private_archive import settings  # noqa: TID251
+  metadata = {"archiveTag": "supplied-by-caller", "dongleId": "fixture-test"}
+  monkeypatch.setattr(settings, "session_tag", lambda: None)
+  assert "archiveTag" not in web_upload._session_payload(metadata, "dashcam", web_upload.DEFAULT_WEB_UPLOAD_URL)
+  monkeypatch.setattr(settings, "session_tag", lambda: "private-" + "a" * 24)
+  for purpose in ("tmux", "dashcam", "test"):
+    assert web_upload._session_payload(metadata, purpose, web_upload.DEFAULT_WEB_UPLOAD_URL)["archiveTag"] == "private-" + "a" * 24
+    assert "archiveTag" not in web_upload._session_payload(metadata, purpose, "https://other.invalid")
+  assert metadata["archiveTag"] == "supplied-by-caller"

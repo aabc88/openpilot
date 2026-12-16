@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 
@@ -172,6 +172,9 @@ class Device:
     _check(self.snapshot(owner, session, segment) == snapshot, "segment changed")
     return digests
 
+  def cleanup_lock(self):
+    return nullcontext()
+
   def remove(self, owner, session, segment, snapshot, digests) -> None:
     self._guard(owner, session)
     _check(_SEGMENT.fullmatch(segment), "invalid segment name")
@@ -180,16 +183,17 @@ class Device:
       current = self.hashes(owner, session, segment, snapshot)
       _check(self._files(root, segment, directory) == snapshot, "segment changed")
       _check(current == digests, "archive digest mismatch")
-      # Keep the route data until the videos are removed. No recursive removal.
-      remaining = set(snapshot)
-      for name in sorted(snapshot, key=lambda item: (item in _REQUIRED, item)):
+      with self.cleanup_lock():
+        # Keep the route data until the videos are removed. No recursive removal.
+        remaining = set(snapshot)
+        for name in sorted(snapshot, key=lambda item: (item in _REQUIRED, item)):
+          self._guard(owner, session)
+          _check(os.path.samestat(os.fstat(directory), os.stat(segment, dir_fd=root, follow_symlinks=False)), "segment moved")
+          _check(set(os.listdir(directory)) == remaining, "segment changed during cleanup")
+          info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+          _check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _metadata(info) == snapshot[name], "file changed during cleanup")
+          os.unlink(name, dir_fd=directory)
+          remaining.remove(name)
         self._guard(owner, session)
-        _check(os.path.samestat(os.fstat(directory), os.stat(segment, dir_fd=root, follow_symlinks=False)), "segment moved")
-        _check(set(os.listdir(directory)) == remaining, "segment changed during cleanup")
-        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-        _check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _metadata(info) == snapshot[name], "file changed during cleanup")
-        os.unlink(name, dir_fd=directory)
-        remaining.remove(name)
-      self._guard(owner, session)
-      _check(os.path.samestat(os.fstat(directory), os.stat(segment, dir_fd=root, follow_symlinks=False)), "segment replaced")
-      os.rmdir(segment, dir_fd=root)
+        _check(os.path.samestat(os.fstat(directory), os.stat(segment, dir_fd=root, follow_symlinks=False)), "segment replaced")
+        os.rmdir(segment, dir_fd=root)

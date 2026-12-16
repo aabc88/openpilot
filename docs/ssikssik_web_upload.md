@@ -70,6 +70,10 @@ File Station의 `docker/ssikssik-upload/logs/clips/<ID>/`에 `video.mp4`와 `dat
 [NAS와 콤마의 일회 등록 안내](../tools/ssikssik_private_archive/README.md)에 따라 등록한 기기만
 주행을 마치면 기존 업로드 주소로 직접 전송합니다. 모든 파일의 SHA-256을 NAS에서 다시 검증하고
 기기 원본이 그대로인지 확인한 구간만 지웁니다. 보관 경로는 `logs/archive`이며 공개 링크를 만들지 않습니다.
+등록 기기에서만 **도구 → 웹 설정 → 웹 업로드 → 주행 로그 자동 전송**이 보입니다.
+꺼도 미전송 자료는 보존됩니다. NAS가 등록한 동글 ID와 시리얼 기반 식별값이 모두 일치하면
+자동·수동 로그와 진단 전송에 기기당 하루 1 GiB 한도를 적용하지 않습니다.
+IP당 하루 8 GiB 한도와 파일 크기 제한, 익명 클립 공유 한도는 유지합니다.
 등록하지 않은 기기의 수동 전송과 저장 정책은 유지됩니다.
 
 ## API and protection policy

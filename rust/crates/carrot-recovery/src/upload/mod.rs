@@ -138,6 +138,9 @@ fn dsm(config: &Config, fields: &[(&str, String)], raw: &[u8]) -> Result<Value, 
             .map_or("unknown", |(_, value)| value);
         put(&mut payload, "deviceId", Value::text(id));
         put(&mut payload, "purpose", Value::text("tmux"));
+        if let Some(tag) = openpilot_web_upload::archive::tag_for(&base) {
+            put(&mut payload, "archiveTag", Value::text(&tag));
+        }
         let mut session = network::post(
             &format!("{base}/api/v1/session"),
             &[("Content-Type", "application/json")],

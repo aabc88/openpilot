@@ -7,9 +7,10 @@ from unittest.mock import Mock, patch  # noqa: TID251
 import requests
 from aiohttp.test_utils import TestServer
 
+from openpilot.selfdrive.ssikssik import web_upload
 from tools.ssikssik_upload_server.server import create_app  # noqa: TID251
 from tools.ssikssik_upload_server.tests.test_server import config  # noqa: TID251
-from . import client
+from . import client, settings
 from .test_device import Fixture, ROUTE, SEGMENT
 from .worker import OwnerDevice, drain, enable, main, registration_code
 
@@ -97,6 +98,60 @@ class WorkerTest(Fixture, unittest.TestCase):
     self.assertEqual(drain(self.device, self.http), 0)
     self.assertFalse(self.http.mock_calls)
 
+  def test_pausing_is_persistent_and_keeps_enrollment_and_manual_uploads(self):
+    with patch.object(settings, "OwnerDevice", return_value=self.device):
+      self.assertIsNone(self.device.automatic())
+      self.assertIsNone(settings.session_tag())
+      enable(self.device, self.http)
+      self.assertTrue(self.device.automatic())
+      self.assertFalse(self.device.set_automatic(False))
+      self.assertFalse(OwnerDevice(self.data, self.proc).automatic())
+      self.assertEqual(settings.session_tag(), "private-79ea8a91af2613d20cf393dd")
+      self.http.reset_mock()
+      with self.assertRaises(ValueError):
+        drain(self.device, self.http)
+      self.assertFalse(self.http.mock_calls)
+      self.assertEqual(self.device.enrolled(), self.owner)
+      self.assertTrue(self.segment.exists())
+      (self.proc / "cmdline").write_text("androidboot.serialno=other")
+      self.assertIsNone(self.device.automatic())
+      self.assertIsNone(settings.session_tag())
+      with self.assertRaises(ValueError):
+        self.device.set_automatic(True)
+      self.assertEqual((self.device.config / "automatic").read_bytes(), b"0\n")
+
+  def test_quick_pause_invalidates_both_stream_and_pending_removal(self):
+    enable(self.device, self.http)
+    args = self.owner, self.device.session(self.owner), SEGMENT
+    stream = self.device.chunks(*args, self.snapshot, "rlog.zst")
+    next(stream)
+    self.device.set_automatic(False)
+    self.device.set_automatic(True)
+    with self.assertRaises(ValueError):
+      next(stream)
+    with self.assertRaises(ValueError):
+      self.device.remove(*args, self.snapshot, self.digests)
+    self.assertEqual(self.device.listing(self.owner, self.device.session(self.owner)), [SEGMENT])
+
+  def test_switch_refuses_links_partial_writes_and_invalid_values(self):
+    enable(self.device, self.http)
+    switch = self.device.config / "automatic"
+    with patch("os.fsync", side_effect=OSError()):
+      with self.assertRaises(OSError):
+        self.device.set_automatic(False)
+    self.assertFalse(switch.exists())
+    for value in (b"", b"1", b"true", b"1\n0"):
+      switch.write_bytes(value)
+      self.assertIsNone(self.device.automatic())
+      with self.assertRaises(ValueError):
+        drain(self.device, self.http)
+    switch.unlink()
+    switch.symlink_to(self.device.config / "owner.sha256")
+    self.assertIsNone(self.device.automatic())
+    with self.assertRaises(OSError):
+      self.device.set_automatic(False)
+    self.assertEqual(self.device.enrolled(), self.owner)
+
   def test_reject_receipt_errors_and_redirects(self):
     enable(self.device, self.http)
     receipt = {"ok": True, "filename": "qcamera.ts", "size": 3, "sha256": self.digests["qcamera.ts"], "segment": SEGMENT}
@@ -114,7 +169,7 @@ class WorkerTest(Fixture, unittest.TestCase):
 
   def test_recheck_after_completion(self):
     enable(self.device, self.http)
-    for mutation in ("lost", "restart", "disable", "missing", "reject"):
+    for mutation in ("lost", "restart", "disable", "missing", "reject", "pause"):
       state = {"completed": False}
 
       def post(url, state=state, mutation=mutation, **kwargs):
@@ -125,6 +180,8 @@ class WorkerTest(Fixture, unittest.TestCase):
             self.flag("IsOnroad", "1")
           elif mutation == "disable":
             (self.device.config / "owner.sha256").unlink()
+          elif mutation == "pause":
+            self.device.set_automatic(False)
           elif mutation == "lost":
             raise requests.Timeout()
           elif mutation == "reject":
@@ -145,14 +202,20 @@ class WorkerTest(Fixture, unittest.TestCase):
       self.assertEqual(set(self.snapshot), {f.name for f in self.segment.iterdir()})
       self.flag("IsOnroad", "0")
       (self.device.config / "owner.sha256").write_text(self.owner)
+      self.device.set_automatic(True)
 
   def test_real_server_retry_corruption_and_full_file_set(self):
     asyncio.run(self.exercise_server())
 
   async def exercise_server(self):
-    settings = config(self.base / "server", quota=4 * 1024**2)
+    from dataclasses import replace
+    # The ordinary allowance would not fit the rlog. Only a registered
+    # session can complete, even after the first upload was interrupted.
+    settings = replace(config(self.base / "server", quota=4 * 1024**2), daily_device_quota=10)
     async with TestServer(create_app(settings)) as server:
-      with patch.object(client, "DEFAULT_WEB_UPLOAD_URL", str(server.make_url("/")).rstrip("/")):
+      url = str(server.make_url("/")).rstrip("/")
+      with (patch.object(client, "DEFAULT_WEB_UPLOAD_URL", url), patch.object(web_upload, "DEFAULT_WEB_UPLOAD_URL", url),
+            patch("tools.ssikssik_private_archive.settings.OwnerDevice", return_value=self.device)):
         await asyncio.to_thread(self.transfer, settings)
 
   def transfer(self, settings):
