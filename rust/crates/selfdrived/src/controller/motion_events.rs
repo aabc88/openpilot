@@ -117,6 +117,9 @@ impl Controller {
                 self.events.add(E::SteerSaturated, false);
             }
         }
+        if controls.get_clamp_steer_active() {
+            self.events.add(E::ClampSteerActive, false);
+        }
         let stock_braking = self.enabled
             && !self.config.car.openpilot_longitudinal_control
             && cs.get_a_ego() < -1.25;

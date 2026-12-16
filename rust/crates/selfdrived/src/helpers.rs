@@ -111,7 +111,7 @@ impl ExcessiveActuationCheck {
         } else {
             0
         };
-        let lateral = self.engaged_counter > 100 && lateral_acceleration.abs() > 3.0 * 2.0;
+        let lateral = self.engaged_counter > 100 && lateral_acceleration.abs() > 3.0 * 2.5;
         let valid = (input.ego_acceleration - acceleration).abs() < 2.0;
         self.excessive_counter = if valid && (longitudinal || lateral) {
             self.excessive_counter + 1
@@ -141,4 +141,62 @@ pub fn camera_packets(
         packets.push("wideRoadCameraState");
     }
     packets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lateral_sample(lateral_accel: f64) -> (ActuationInput, Pose) {
+        let input = ActuationInput {
+            longitudinal_active: false,
+            lateral_active: true,
+            steering_pressed: false,
+            ego_acceleration: 0.0,
+            ego_speed: 20.0,
+            roll: 0.0,
+        };
+        let pose = Pose {
+            angular_velocity: Measurement {
+                xyz: [0.0, 0.0, lateral_accel / 20.0],
+                xyz_std: [0.0; 3],
+            },
+            ..Pose::default()
+        };
+        (input, pose)
+    }
+
+    #[test]
+    fn lateral_excessive_actuation_uses_iso_2_5x_threshold() {
+        for accel in [6.5, -6.5] {
+            let mut check = ExcessiveActuationCheck::default();
+            let (input, pose) = lateral_sample(accel);
+            for frame in 0..200 {
+                assert_eq!(
+                    check.update(&input, &pose).unwrap(),
+                    None,
+                    "accel={accel} frame={frame}"
+                );
+            }
+        }
+
+        for accel in [8.0, -8.0] {
+            let mut check = ExcessiveActuationCheck::default();
+            let (input, pose) = lateral_sample(accel);
+            // Frames 1..=100 fill engaged_counter (needs > 100);
+            // frames 101..=125 fill excessive_counter (needs > 25).
+            for frame in 1..=125 {
+                assert_eq!(
+                    check.update(&input, &pose).unwrap(),
+                    None,
+                    "accel={accel} frame={frame}"
+                );
+            }
+            assert_eq!(
+                check.update(&input, &pose).unwrap(),
+                Some(ExcessiveActuation::Lateral),
+                "accel={accel} should trigger on frame 126"
+            );
+        }
+    }
 }

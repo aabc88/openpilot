@@ -4237,12 +4237,287 @@
     {
       "event": 130,
       "name": "teslaTrafficStopWarning",
-      "definitions": []
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "BRAKE! Tesla CAN Red Light",
+              "alert_text_2": "Stopping Distance May Be Insufficient",
+              "alert_status": 2,
+              "alert_size": 3,
+              "priority": "high",
+              "visual_alert": 1,
+              "audible_alert": 4,
+              "duration": 200,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
     },
     {
       "event": 131,
       "name": "teslaTrafficStopTakeover",
-      "definitions": []
+      "definitions": [
+        {
+          "category": "softDisable",
+          "definition": {
+            "kind": "callback",
+            "callback": {
+              "name": "soft_disable_alert",
+              "text": "Tesla CAN Traffic Signal Lost or Inconsistent"
+            }
+          }
+        },
+        {
+          "category": "noEntry",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "openpilot Unavailable",
+              "alert_text_2": "Tesla CAN Traffic Signal Lost or Inconsistent",
+              "alert_status": 0,
+              "alert_size": 2,
+              "priority": "low",
+              "visual_alert": 0,
+              "audible_alert": 3,
+              "duration": 300,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 134,
+      "name": "clampSteerActive",
+      "definitions": [
+        {
+          "category": "permanent",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "클램프 조향 보정 작동",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lowest",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 20,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 135,
+      "name": "sleepWarning",
+      "definitions": [
+        {
+          "category": "permanent",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "PAY ATTENTION",
+              "alert_text_2": "Sleep Detected",
+              "alert_status": 1,
+              "alert_size": 3,
+              "priority": "high",
+              "visual_alert": 2,
+              "audible_alert": 6,
+              "duration": 300,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 136,
+      "name": "autoOvertake",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Overtaking on the Left",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lower",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 10,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 137,
+      "name": "autoOvertakeReturn",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Returning to the Right Lane",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lower",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 10,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 138,
+      "name": "keepRightLane",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Returning to Lane 2",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lower",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 10,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 139,
+      "name": "jetlinkFallback",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "JetLink Disconnected",
+              "alert_text_2": "Using Onboard Model",
+              "alert_status": 1,
+              "alert_size": 2,
+              "priority": "mid",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 10,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 140,
+      "name": "jetlinkSwitching",
+      "definitions": [
+        {
+          "category": "noEntry",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "openpilot Unavailable",
+              "alert_text_2": "Switching to JetLink Model",
+              "alert_status": 0,
+              "alert_size": 2,
+              "priority": "low",
+              "visual_alert": 0,
+              "audible_alert": 3,
+              "duration": 300,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 141,
+      "name": "checkExitLane",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Check Exit Lane",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lower",
+              "visual_alert": 0,
+              "audible_alert": 0,
+              "duration": 300,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 142,
+      "name": "checkRouteGuidance",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Check Route Guidance",
+              "alert_text_2": "",
+              "alert_status": 1,
+              "alert_size": 1,
+              "priority": "low",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 200,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
     }
   ],
   "mici": [
@@ -8477,12 +8752,287 @@
     {
       "event": 130,
       "name": "teslaTrafficStopWarning",
-      "definitions": []
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "BRAKE! Tesla CAN Red Light",
+              "alert_text_2": "Stopping Distance May Be Insufficient",
+              "alert_status": 2,
+              "alert_size": 3,
+              "priority": "high",
+              "visual_alert": 1,
+              "audible_alert": 4,
+              "duration": 200,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
     },
     {
       "event": 131,
       "name": "teslaTrafficStopTakeover",
-      "definitions": []
+      "definitions": [
+        {
+          "category": "softDisable",
+          "definition": {
+            "kind": "callback",
+            "callback": {
+              "name": "soft_disable_alert",
+              "text": "Tesla CAN Traffic Signal Lost or Inconsistent"
+            }
+          }
+        },
+        {
+          "category": "noEntry",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Tesla CAN Traffic Signal Lost or Inconsistent",
+              "alert_text_2": "openpilot Unavailable",
+              "alert_status": 0,
+              "alert_size": 2,
+              "priority": "low",
+              "visual_alert": 0,
+              "audible_alert": 3,
+              "duration": 300,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 134,
+      "name": "clampSteerActive",
+      "definitions": [
+        {
+          "category": "permanent",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "클램프 조향 보정 작동",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lowest",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 20,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 135,
+      "name": "sleepWarning",
+      "definitions": [
+        {
+          "category": "permanent",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "PAY ATTENTION",
+              "alert_text_2": "Sleep Detected",
+              "alert_status": 1,
+              "alert_size": 3,
+              "priority": "high",
+              "visual_alert": 2,
+              "audible_alert": 6,
+              "duration": 300,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 136,
+      "name": "autoOvertake",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Overtaking on the Left",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lower",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 10,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 137,
+      "name": "autoOvertakeReturn",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Returning to the Right Lane",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lower",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 10,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 138,
+      "name": "keepRightLane",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Returning to Lane 2",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lower",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 10,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 139,
+      "name": "jetlinkFallback",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "JetLink Disconnected",
+              "alert_text_2": "Using Onboard Model",
+              "alert_status": 1,
+              "alert_size": 2,
+              "priority": "mid",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 10,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 140,
+      "name": "jetlinkSwitching",
+      "definitions": [
+        {
+          "category": "noEntry",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Switching to JetLink Model",
+              "alert_text_2": "openpilot Unavailable",
+              "alert_status": 0,
+              "alert_size": 2,
+              "priority": "low",
+              "visual_alert": 0,
+              "audible_alert": 3,
+              "duration": 300,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 141,
+      "name": "checkExitLane",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Check Exit Lane",
+              "alert_text_2": "",
+              "alert_status": 0,
+              "alert_size": 1,
+              "priority": "lower",
+              "visual_alert": 0,
+              "audible_alert": 0,
+              "duration": 300,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "event": 142,
+      "name": "checkRouteGuidance",
+      "definitions": [
+        {
+          "category": "warning",
+          "definition": {
+            "kind": "static",
+            "alert": {
+              "alert_text_1": "Check Route Guidance",
+              "alert_text_2": "",
+              "alert_status": 1,
+              "alert_size": 1,
+              "priority": "low",
+              "visual_alert": 0,
+              "audible_alert": 6,
+              "duration": 200,
+              "creation_delay": 0.0,
+              "alert_type": "",
+              "event_type": null
+            }
+          }
+        }
+      ]
     }
   ],
   "dm2_event_mapping": {

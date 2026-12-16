@@ -259,4 +259,86 @@ mod tests {
             assert!(!machine.update(&types).enabled);
         }
     }
+
+    #[test]
+    fn added_and_fixed_catalog_events_resolve_alerts_on_both_devices() {
+        const ALL_TYPES: &[EventType] = &[
+            EventType::Enable,
+            EventType::PreEnable,
+            EventType::OverrideLateral,
+            EventType::OverrideLongitudinal,
+            EventType::NoEntry,
+            EventType::Warning,
+            EventType::UserDisable,
+            EventType::SoftDisable,
+            EventType::ImmediateDisable,
+            EventType::Permanent,
+        ];
+        let expected: &[(EventName, &[EventType])] = &[
+            (EventName::TeslaTrafficStopWarning, &[EventType::Warning]),
+            (
+                EventName::TeslaTrafficStopTakeover,
+                &[EventType::SoftDisable, EventType::NoEntry],
+            ),
+            (EventName::ClampSteerActive, &[EventType::Permanent]),
+            (EventName::SleepWarning, &[EventType::Permanent]),
+            (EventName::AutoOvertake, &[EventType::Warning]),
+            (EventName::AutoOvertakeReturn, &[EventType::Warning]),
+            (EventName::KeepRightLane, &[EventType::Warning]),
+            (EventName::JetlinkFallback, &[EventType::Warning]),
+            (EventName::JetlinkSwitching, &[EventType::NoEntry]),
+            (EventName::CheckExitLane, &[EventType::Warning]),
+            (EventName::CheckRouteGuidance, &[EventType::Warning]),
+        ];
+        for mici in [false, true] {
+            let mut events = Events::new(Catalog::load(mici).unwrap());
+            for &(event, categories) in expected {
+                events.clear();
+                events.add(event, false);
+                let actual: Vec<_> = events.categories(event).map(|c| c.category).collect();
+                assert_eq!(actual, categories, "mici={mici} event={event:?}");
+                let alerts = events
+                    .create_alerts(
+                        ALL_TYPES,
+                        |callback| match callback {
+                            Callback::SoftDisableAlert { text } => Ok::<_, ()>(Alert {
+                                alert_text_1: "TAKE CONTROL IMMEDIATELY".into(),
+                                alert_text_2: Some(text.clone()),
+                                ..Alert::default()
+                            }),
+                            other => panic!("unexpected callback {other:?}"),
+                        },
+                        |text| text.to_owned(),
+                    )
+                    .unwrap_or_else(|err| panic!("mici={mici} event={event:?}: {err:?}"));
+                assert_eq!(
+                    alerts.len(),
+                    categories.len(),
+                    "mici={mici} event={event:?}"
+                );
+                if event == EventName::TeslaTrafficStopTakeover {
+                    let no_entry = alerts
+                        .iter()
+                        .find(|a| a.event_type == Some(EventType::NoEntry))
+                        .unwrap();
+                    if mici {
+                        assert_eq!(
+                            no_entry.alert_text_1,
+                            "Tesla CAN Traffic Signal Lost or Inconsistent"
+                        );
+                        assert_eq!(
+                            no_entry.alert_text_2.as_deref(),
+                            Some("openpilot Unavailable")
+                        );
+                    } else {
+                        assert_eq!(no_entry.alert_text_1, "openpilot Unavailable");
+                        assert_eq!(
+                            no_entry.alert_text_2.as_deref(),
+                            Some("Tesla CAN Traffic Signal Lost or Inconsistent")
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
