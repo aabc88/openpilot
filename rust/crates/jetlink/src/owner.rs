@@ -266,6 +266,11 @@ impl Server {
             stop_invoked: false,
         })
     }
+    pub fn has_client(&self) -> bool {
+        self.connection
+            .lock()
+            .is_ok_and(|slot| slot.is_some())
+    }
     /// A kernel-stuck USB worker is detached after the bound; it never blocks modeld shutdown.
     pub fn stop(&mut self, timeout: Duration) -> Result<(), Error> {
         self.stop_invoked = true;

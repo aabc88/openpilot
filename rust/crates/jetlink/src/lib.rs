@@ -9,6 +9,7 @@ pub mod ffs;
 pub mod gadget;
 pub mod hud;
 pub mod jetson_pick;
+pub mod lifecycle;
 pub mod mobile;
 pub mod model_spec;
 pub mod owner;

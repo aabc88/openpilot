@@ -1,5 +1,6 @@
 use openpilot_jetlink::{
     ffs::Session,
+    lifecycle::{self, Dormancy, DormancyAction, DormancyInput, PresenceHold},
     mobile::{
         self,
         backend::{Cancel, MobileBackend, Options as BackendOptions},
@@ -82,15 +83,33 @@ fn usb_helper(args: &[&str]) -> std::io::Result<bool> {
     }
 }
 
-fn setup_backoff(detail: &str) -> Duration {
-    if detail.contains("already owns the controller")
+const GADGET_HELD_RETRY: Duration = Duration::from_secs(2);
+const GADGET_SETUP_BACKOFF: Duration = Duration::from_secs(60);
+
+fn is_controller_held(detail: &str) -> bool {
+    detail.contains("already owns the controller")
         || detail.contains("already holds the device controller")
-    {
-        Duration::from_secs(2)
+        || detail.contains("[adb-handoff:")
+}
+
+fn setup_backoff(detail: &str) -> Duration {
+    if is_controller_held(detail) {
+        GADGET_HELD_RETRY
     } else {
-        // Carrot retries a failed session after 2 s.
-        Duration::from_secs(2)
+        GADGET_SETUP_BACKOFF
     }
+}
+
+fn should_fallback_to_usb(
+    transport_mode: TransportMode,
+    effective_transport: TransportMode,
+    has_link: bool,
+    detail: &str,
+) -> bool {
+    transport_mode == TransportMode::Auto
+        && effective_transport.composite()
+        && !has_link
+        && !is_controller_held(detail)
 }
 fn setup_plain_gadget() -> Result<(), Error> {
     let mut output = tempfile::tempfile()?;
@@ -401,6 +420,10 @@ fn run() -> Result<(), EntryError> {
     let mut input_power = InputPower::default();
     let clock = Instant::now();
     let mut recovery = Recovery::default();
+    lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), false);
+    let mut presence = PresenceHold::default();
+    let mut dormancy = Dormancy::default();
+    let mut server_sleeps = true;
     let agnos = Path::new("/AGNOS").is_file();
     let mut link: Option<Link> = None;
     let mut usb_probes = 0usize;
@@ -409,10 +432,11 @@ fn run() -> Result<(), EntryError> {
     let mut failure_detail = String::new();
     let mut count = 0;
     while !stop.load(Ordering::Acquire) {
+        let now = clock.elapsed().as_secs_f64();
         // Carrot: no setting gates the link; a USB host attaching starts it.
         if agnos {
             input_power.step(
-                clock.elapsed().as_secs_f64(),
+                now,
                 fs::read_to_string(jetlink_power::POWER_ROLE)
                     .ok()
                     .as_deref()
@@ -420,21 +444,70 @@ fn run() -> Result<(), EntryError> {
                 cut_input,
             );
         }
-        if agnos
-            && matches!(transport_mode, TransportMode::Auto | TransportMode::Usb)
-            && (recovery.held() || params.get_bool(openpilot_ssikssik::USB).unwrap_or(false))
+        if let Some(peer) = link
+            .as_ref()
+            .and_then(|peer| peer.status.lock().ok().map(|s| s["peer"].clone()))
+            .filter(serde_json::Value::is_object)
         {
+            if peer.get("sleep_after").is_some() {
+                server_sleeps = lifecycle::server_sleeps(peer.get("sleep_after"));
+            }
+        }
+        let offroad = params.get("IsOffroad").ok().flatten().as_deref() == Some(b"1")
+            && params.get("IsOnroad").ok().flatten().as_deref() == Some(b"0");
+        let in_park = openpilot_jetlink::park::in_park();
+        let active_client = link
+            .as_ref()
+            .and_then(|peer| peer.server.as_ref())
+            .is_some_and(Server::has_client);
+        let selected_model = openpilot_ssikssik::selected(&params)
+            .ok()
+            .flatten()
+            .map(|m| m.0);
+        let ios_composite = transport_mode == TransportMode::Ios
+            || (effective_transport.composite()
+                && link
+                    .as_ref()
+                    .is_some_and(|peer| peer.tcp.load(Ordering::Acquire)));
+        match dormancy.step(
+            now,
+            DormancyInput {
+                offroad,
+                in_park,
+                ios_composite,
+                server_sleeps,
+                active_client,
+                shutdown_requested: lifecycle::shutdown_requested(Path::new(
+                    lifecycle::SHUTDOWN_REQUEST_PATH,
+                )),
+                model_selection: selected_model,
+            },
+        ) {
+            DormancyAction::GoDormant => {
+                lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), true);
+                if owner.enabled() {
+                    if let Some(current) = link.as_mut() {
+                        owner.disable(|| current.teardown())?;
+                    }
+                    link = None;
+                }
+                presence.clear();
+            }
+            DormancyAction::Wake => {
+                lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), false);
+                reconnect_at = Instant::now();
+                failed = false;
+            }
+            DormancyAction::None => {}
+        }
+        if agnos && matches!(transport_mode, TransportMode::Auto | TransportMode::Usb) {
             let connected = link.as_ref().is_some_and(|peer| {
                 peer.hello.load(Ordering::Acquire)
                     || peer.tcp.load(Ordering::Acquire)
                     || peer.session.configured().unwrap_or(true)
             });
-            let cable = recovery::observe(!connected && parked(&params), connected);
-            recovery.step(clock.elapsed().as_secs_f64(), cable, |action| {
+            recovery.clear_stale_hold(connected || recovery::host_attached(), |action| {
                 let stamp = openpilot_jetlink::now_ns();
-                if !parked(&params) {
-                    return false;
-                }
                 usb_helper(&["--recover-cable", action.name(), &stamp.to_string()]).unwrap_or_else(
                     |err| {
                         eprintln!("Jetlink USB {action:?}: {err}");
@@ -442,11 +515,28 @@ fn run() -> Result<(), EntryError> {
                     },
                 )
             });
+            if !dormancy.is_dormant()
+                && (recovery.held() || params.get_bool(openpilot_ssikssik::USB).unwrap_or(false))
+            {
+                let cable = recovery::observe(!connected && parked(&params), connected);
+                recovery.step(now, cable, |action| {
+                    let stamp = openpilot_jetlink::now_ns();
+                    if !parked(&params) {
+                        return false;
+                    }
+                    usb_helper(&["--recover-cable", action.name(), &stamp.to_string()])
+                        .unwrap_or_else(|err| {
+                            eprintln!("Jetlink USB {action:?}: {err}");
+                            false
+                        })
+                });
+            }
         }
         if failed && Instant::now() >= reconnect_at {
             failed = false;
         }
-        let attached = openpilot_jetlink::physical::device_attached(transport_mode);
+        let raw_attached = openpilot_jetlink::physical::device_attached(transport_mode);
+        let attached = presence.observe(now, raw_attached);
         let lost = link
             .as_ref()
             .and_then(|link| link.server.as_ref())
@@ -464,6 +554,9 @@ fn run() -> Result<(), EntryError> {
             } else {
                 owner.disable(|| current.teardown())?;
                 link = None;
+                if !raw_attached {
+                    presence.clear();
+                }
                 if !attached {
                     protocol = openpilot_jetlink::protocol_choice::ProtocolChoice::parse(
                         if legacy_native {
@@ -497,7 +590,9 @@ fn run() -> Result<(), EntryError> {
             reconnect_at = Instant::now() + Duration::from_secs(5);
             failed = false;
         }
-        let result = if attached && !failed && Instant::now() >= reconnect_at {
+        let result =
+            if raw_attached && !failed && !dormancy.is_dormant() && Instant::now() >= reconnect_at
+            {
             if owner.enabled() {
                 if let Some(link) = &mut link {
                     if link.server.is_none() {
@@ -575,11 +670,12 @@ fn run() -> Result<(), EntryError> {
             failed = true;
             failure_detail = error.to_string();
             reconnect_at = Instant::now() + setup_backoff(&failure_detail);
-            if transport_mode == TransportMode::Auto
-                && effective_transport.composite()
-                && link.is_none()
-                && setup_backoff(&failure_detail) != Duration::from_secs(2)
-            {
+            if should_fallback_to_usb(
+                transport_mode,
+                effective_transport,
+                link.is_some(),
+                &failure_detail,
+            ) {
                 // Optional NCM setup must not disable the existing bulk path.
                 // The root helper verifies the gadget is detached and owns the
                 // network resources before a fresh USB-only attempt is allowed.
@@ -661,6 +757,18 @@ fn run() -> Result<(), EntryError> {
     if let Some(link) = &mut link {
         link.teardown()?;
     }
+    lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), false);
+    if agnos {
+        recovery.release_on_shutdown(|action| {
+            let stamp = openpilot_jetlink::now_ns();
+            usb_helper(&["--recover-cable", action.name(), &stamp.to_string()]).unwrap_or_else(
+                |err| {
+                    eprintln!("Jetlink USB {action:?}: {err}");
+                    false
+                },
+            )
+        });
+    }
     Ok(())
 }
 
@@ -689,7 +797,66 @@ mod tests {
             setup_backoff("a USB gadget already owns the controller"),
             Duration::from_secs(2)
         );
-        // Carrot's daemon sleeps 2 s after every failed session, whatever the cause.
-        assert_eq!(setup_backoff("USB mount failed"), Duration::from_secs(2));
+        assert_eq!(
+            setup_backoff("[adb-handoff:opt_in_missing] ADB handoff permission is missing"),
+            Duration::from_secs(2)
+        );
+        assert_eq!(setup_backoff("USB mount failed"), Duration::from_secs(60));
+        assert_eq!(
+            setup_backoff("mobile helper gadget: unexpected NCM configuration link"),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn ncm_fallback_triggers_only_for_non_transient_auto_composite_failures() {
+        assert!(should_fallback_to_usb(
+            TransportMode::Auto,
+            TransportMode::Auto,
+            false,
+            "mobile helper gadget: NCM unsupported"
+        ));
+        assert!(should_fallback_to_usb(
+            TransportMode::Auto,
+            TransportMode::Auto,
+            false,
+            "USB mount failed"
+        ));
+        // Transient controller conflicts must retry NCM rather than abandoning it.
+        for transient in [
+            "USB gadget 'g1' already holds the device controller (a600000.dwc3)",
+            "a USB gadget already owns the controller",
+            "[adb-handoff:offroad] Offroad required",
+        ] {
+            assert!(
+                !should_fallback_to_usb(TransportMode::Auto, TransportMode::Auto, false, transient),
+                "{transient}"
+            );
+        }
+        // Non-Auto modes, already-fallback USB transport, and live links never fall back.
+        assert!(!should_fallback_to_usb(
+            TransportMode::Ios,
+            TransportMode::Ios,
+            false,
+            "mobile helper gadget: NCM unsupported"
+        ));
+        assert!(!should_fallback_to_usb(
+            TransportMode::Usb,
+            TransportMode::Usb,
+            false,
+            "USB mount failed"
+        ));
+        assert!(!should_fallback_to_usb(
+            TransportMode::Auto,
+            TransportMode::Usb,
+            false,
+            "USB mount failed"
+        ));
+        assert!(!should_fallback_to_usb(
+            TransportMode::Auto,
+            TransportMode::Auto,
+            true,
+            "mobile helper gadget: NCM unsupported"
+        ));
     }
 }

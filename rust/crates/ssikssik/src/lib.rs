@@ -114,18 +114,34 @@ pub struct DriveSelection {
 }
 impl DriveSelection {
     pub fn update(&mut self, p: &Params, started: bool) -> Result<bool, Error> {
+        let now = boot_id();
+        self.update_with_boot_and_parked(p, started, &now, false)
+    }
+
+    pub fn update_with_boot_and_parked(
+        &mut self,
+        p: &Params,
+        started: bool,
+        current_boot: &str,
+        parked: bool,
+    ) -> Result<bool, Error> {
         let old = self.previous.replace(started);
-        if (started && old == Some(true)) || !p.get_bool(USB)? {
+        let parked_window = started && parked;
+        if (started && old == Some(true) && !parked_window) || !p.get_bool(USB)? {
             return Ok(false);
         }
         let pending = slot(p, NEXT)?;
         let Some((sha, name, _)) = identity(&pending) else {
             return Ok(false);
         };
-        if started && old.is_none() {
+        if started && old.is_none() && !parked_window {
             let origin = pending["boot"].as_str().unwrap_or_default();
-            let now = boot_id();
-            if origin.is_empty() || origin == now || now == "desktop" || origin == "desktop" {
+            if origin.is_empty()
+                || origin == current_boot
+                || current_boot.is_empty()
+                || current_boot == "desktop"
+                || origin == "desktop"
+            {
                 return Ok(false);
             }
         }
@@ -261,5 +277,100 @@ mod tests {
         fs::write(path.join("idVendor"), "abcd").unwrap();
         assert!(!chestnut_present(d.path()).unwrap());
         assert!(!UsbAvailability::default().available(&d.path().join("unknown")));
+    }
+
+    #[test]
+    fn cold_boot_promotes_only_when_origin_differs_from_current_boot() {
+        let directory = tempfile::tempdir().unwrap();
+        let p = Params::open(directory.path(), "d").unwrap();
+        p.put_bool(USB, true).unwrap();
+        let default_sha = selected(&p).unwrap().unwrap().0;
+        let target = model("n16-kr-v8").unwrap();
+        assert_ne!(default_sha, target.0);
+
+        // Same boot, missing boot, or "desktop" boot must never promote on a started cold check.
+        for (origin, current) in [
+            ("boot-a", "boot-a"),
+            ("", "boot-b"),
+            ("boot-a", ""),
+            ("desktop", "boot-b"),
+            ("boot-a", "desktop"),
+        ] {
+            p.put(
+                NEXT,
+                &serde_json::to_vec(&json!({"sha256": target.0, "boot": origin})).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                !DriveSelection::default()
+                    .update_with_boot_and_parked(&p, true, current, false)
+                    .unwrap(),
+                "origin={origin} current={current}"
+            );
+            assert_eq!(selected(&p).unwrap().unwrap().0, default_sha);
+        }
+
+        // Different non-desktop boot promotes on the first started check (cold boot).
+        p.put(
+            NEXT,
+            &serde_json::to_vec(&json!({"sha256": target.0, "boot": "boot-a"})).unwrap(),
+        )
+        .unwrap();
+        let mut selection = DriveSelection::default();
+        assert!(selection
+            .update_with_boot_and_parked(&p, true, "boot-b", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, target.0);
+        // Repeating the same selection is idempotent.
+        assert!(!selection
+            .update_with_boot_and_parked(&p, true, "boot-b", false)
+            .unwrap());
+    }
+
+    #[test]
+    fn parked_window_promotes_during_started_drive() {
+        let directory = tempfile::tempdir().unwrap();
+        let p = Params::open(directory.path(), "d").unwrap();
+        p.put_bool(USB, true).unwrap();
+        let default_sha = selected(&p).unwrap().unwrap().0;
+        let first = model("n16-kr-v5").unwrap();
+        let second = model("n16-kr-t6w5").unwrap();
+        assert_ne!(default_sha, first.0);
+
+        let mut selection = DriveSelection::default();
+        // Enter a started drive while not parked.
+        assert!(!selection
+            .update_with_boot_and_parked(&p, true, "boot-1", false)
+            .unwrap());
+        p.put(
+            NEXT,
+            &serde_json::to_vec(&json!({"sha256": first.0, "boot": "boot-1"})).unwrap(),
+        )
+        .unwrap();
+        // Driving (not parked): pending selection stays unpromoted.
+        assert!(!selection
+            .update_with_boot_and_parked(&p, true, "boot-1", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, default_sha);
+
+        // Entering the parked window while started promotes immediately.
+        assert!(selection
+            .update_with_boot_and_parked(&p, true, "boot-1", true)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, first.0);
+        assert!(!selection
+            .update_with_boot_and_parked(&p, true, "boot-1", true)
+            .unwrap());
+
+        // Even a fresh DriveSelection promotes on same boot when in the parked window.
+        p.put(
+            NEXT,
+            &serde_json::to_vec(&json!({"sha256": second.0, "boot": "boot-1"})).unwrap(),
+        )
+        .unwrap();
+        assert!(DriveSelection::default()
+            .update_with_boot_and_parked(&p, true, "boot-1", true)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, second.0);
     }
 }

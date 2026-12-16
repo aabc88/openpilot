@@ -33,6 +33,7 @@ pub enum Action {
     Hold,
     Retry,
     Release,
+    Off,
     Restart,
     Start,
 }
@@ -43,6 +44,7 @@ impl Action {
             Self::Hold => "hold",
             Self::Retry => "retry",
             Self::Release => "release",
+            Self::Off => "off",
             Self::Restart => "restart",
             Self::Start => "start",
         }
@@ -53,6 +55,7 @@ impl Action {
 pub struct Recovery {
     role: Role,
     since: f64,
+    cleared: bool,
     held: bool,
     settled: bool,
     retried: bool,
@@ -88,6 +91,7 @@ impl Recovery {
                 *self = Self {
                     role: Role::Empty,
                     since: self.since,
+                    cleared: self.cleared,
                     ..Self::default()
                 };
             }
@@ -146,6 +150,34 @@ impl Recovery {
     pub fn held(&self) -> bool {
         self.held
     }
+
+    pub fn cleared(&self) -> bool {
+        self.cleared
+    }
+
+    /// Clear any stale role hold left behind by an owner killed mid-hold,
+    /// once no host is attached to the gadget (`port.py`: `if not self.cleared`).
+    pub fn clear_stale_hold(
+        &mut self,
+        host_attached: bool,
+        mut apply: impl FnMut(Action) -> bool,
+    ) -> bool {
+        if self.cleared || host_attached {
+            return false;
+        }
+        self.cleared = true;
+        apply(Action::Off)
+    }
+
+    /// Release an active role hold on clean shutdown (`port.py`: `Port.off`).
+    pub fn release_on_shutdown(&mut self, mut apply: impl FnMut(Action) -> bool) -> bool {
+        let released = if self.held { apply(Action::Off) } else { false };
+        *self = Self {
+            cleared: self.cleared,
+            ..Self::default()
+        };
+        released
+    }
 }
 
 fn read(path: impl AsRef<Path>) -> String {
@@ -171,6 +203,15 @@ fn jetson(usb: &Path) -> bool {
             && read(d.path().join("idVendor")) == "0955"
             && read(d.path().join("idProduct")) == "7020"
     })
+}
+
+pub fn host_attached() -> bool {
+    let udc = read(Path::new(GADGET).join("UDC"));
+    if udc.is_empty() || udc.contains('/') {
+        return false;
+    }
+    let state = read(Path::new("/sys/class/udc").join(&udc).join("state"));
+    state != "not attached"
 }
 
 pub fn observe(parked: bool, connected: bool) -> Cable {
@@ -222,11 +263,12 @@ pub fn apply(name: &str, observed: u64) -> io::Result<()> {
             .is_some_and(|elapsed| elapsed < 250_000_000)
     };
     let c = observe(true, false);
-    if !valid() || c.busy || (c.egpu && name != "release") || roles() != c.role {
+    if !valid() || c.busy || (c.egpu && !matches!(name, "release" | "off")) || roles() != c.role {
         return Err(io::Error::other("USB recovery interlock"));
     }
     match name {
         "release" if c.role == Role::Empty => fs::write(voter.join("force_active"), "0\n"),
+        "off" => fs::write(voter.join("force_active"), "0\n"),
         "hold" | "retry" if c.role == Role::Source && (name == "hold" || c.jetson) => {
             fs::write(voter.join("force_val"), "1\n")?;
             fs::write(voter.join("force_active"), "1\n")
@@ -351,5 +393,95 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn startup_clears_stale_hold_only_once_no_host_is_attached() {
+        let mut recovery = Recovery::default();
+        let mut actions = Vec::new();
+
+        // While a host is still attached on the gadget, defer stale-hold cleanup.
+        assert!(!recovery.clear_stale_hold(true, |a| {
+            actions.push(a);
+            true
+        }));
+        assert!(!recovery.cleared());
+        assert!(actions.is_empty());
+
+        // Once the host detaches, clear the stale hold exactly once.
+        assert!(recovery.clear_stale_hold(false, |a| {
+            actions.push(a);
+            true
+        }));
+        assert!(recovery.cleared());
+        assert_eq!(actions, [Action::Off]);
+
+        // Subsequent cycles do not re-run cleanup, even after an empty-port reset.
+        assert!(!recovery.clear_stale_hold(false, |a| {
+            actions.push(a);
+            true
+        }));
+        recovery.step(
+            0.,
+            Cable {
+                role: Role::Empty,
+                parked: true,
+                ..Default::default()
+            },
+            |_| panic!("unexpected step action"),
+        );
+        recovery.step(
+            2.,
+            Cable {
+                role: Role::Empty,
+                parked: true,
+                ..Default::default()
+            },
+            |_| panic!("unexpected step action"),
+        );
+        assert!(recovery.cleared());
+        assert!(!recovery.clear_stale_hold(false, |a| {
+            actions.push(a);
+            true
+        }));
+        assert_eq!(actions, [Action::Off]);
+    }
+
+    #[test]
+    fn clean_shutdown_releases_active_hold_and_skips_when_unheld() {
+        let mut recovery = Recovery::default();
+        let mut actions = Vec::new();
+        // No hold active -> shutdown release is a no-op.
+        assert!(!recovery.release_on_shutdown(|a| {
+            actions.push(a);
+            true
+        }));
+        assert!(actions.is_empty());
+
+        // Establish a hold, then cleanly shut down.
+        let source = Cable {
+            role: Role::Source,
+            parked: true,
+            ..Default::default()
+        };
+        recovery.step(0., source, |_| true);
+        recovery.step(3., source, |a| {
+            actions.push(a);
+            true
+        });
+        assert!(recovery.held());
+        assert!(recovery.release_on_shutdown(|a| {
+            actions.push(a);
+            true
+        }));
+        assert!(!recovery.held());
+        assert_eq!(actions, [Action::Hold, Action::Off]);
+
+        // Second shutdown call is a no-op.
+        assert!(!recovery.release_on_shutdown(|a| {
+            actions.push(a);
+            true
+        }));
+        assert_eq!(actions, [Action::Hold, Action::Off]);
     }
 }
