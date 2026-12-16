@@ -27,7 +27,7 @@
       "kind": "bundle",
       "source": "src/entries/traverse_pretty.js",
       "path": "js/generated/traverse-pretty.js",
-      "hash": "8d31707917b4d8dc866c1c9d206d01be575ea7dee014dd7f63d9b2c18981d65b"
+      "hash": "1b55d1dfc78dafa1a0e5a1206470ad749d3029162a1abe66ea2827c41267796f"
     },
     {
       "id": "replay.runtime",
