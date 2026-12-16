@@ -278,6 +278,9 @@ impl CitySignal {
     pub(crate) fn pending(&self) -> bool {
         self.request != 0
     }
+    pub(crate) fn request_ns(&self) -> u64 {
+        self.request
+    }
 
     pub(crate) fn cue(&mut self, i: &Input, enabled: bool) -> u8 {
         let n = &i.navigation;

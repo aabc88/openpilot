@@ -166,6 +166,7 @@ pub fn run(
         parameters::float(&params, "CameraYawTrimDeg")? * 0.01,
     );
     let mut calibration = DrivingCalibration::default();
+    let mut next_wide_fov_poll = 0.0_f64;
     let mut drops = DropTracker::default();
     let fingerprint = car_params
         .get_root::<car_params::Reader>()?
@@ -269,6 +270,12 @@ pub fn run(
         runtime.validate_frame(&extra_frame.buffer.layout)?;
         subscribers.update(Duration::ZERO)?;
         let sources = Inputs::read(&subscribers.state)?;
+        if loop_start >= next_wide_fov_poll {
+            next_wide_fov_poll = loop_start + 0.25;
+            calibration.set_wide_fov_selection(
+                parameters::integer(&params, "ModelWideFov").unwrap_or(0),
+            );
+        }
         sources.update_calibration(
             &subscribers.state,
             &mut calibration,

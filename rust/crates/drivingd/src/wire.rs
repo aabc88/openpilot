@@ -217,6 +217,10 @@ pub fn apply_desire(
     meta.set_auto_turn_signal(direction(helper.auto_turn_signal)?);
     meta.set_auto_turn_signal_lane_change(helper.auto_turn_signal_lane_change);
     meta.set_atc_lane_change(helper.atc_lane_change);
+    meta.set_auto_overtake_direction(direction(helper.auto_overtake_direction)?);
+    meta.set_keep_right_lane_change(helper.keep_right_lane_change);
+    meta.set_lane_change_double(helper.lane_change_double);
+    meta.set_city_lane_signal_request_mono_time(helper.city_lane_signal_request_ns);
     meta.set_auto_turn_signal_direction(direction(helper.tesla.signal_direction)?);
     meta.set_auto_turn_signal_request_id(helper.tesla.signal_request_id);
     meta.set_assistant_lane_signal_id(helper.assistant.signal_id());
@@ -381,6 +385,54 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn apply_desire_roundtrips_overtake_keep_right_double_and_city_signal_fields(
+    ) -> Result<(), Error> {
+        use capnp::message::Builder;
+
+        let mut helper = DesireHelper::default();
+        helper.auto_overtake_direction = 1;
+        helper.keep_right_lane_change = true;
+        helper.lane_change_double = true;
+        helper.city_lane_signal_request_ns = 12_345_678_900;
+
+        let mut model = Builder::new_default();
+        model.init_root::<model_data_v2::Builder>().init_meta();
+        apply_desire(model.get_root()?, &helper)?;
+
+        let wire = capnp::serialize::write_message_to_words(&model);
+        let read = capnp::serialize::read_message(&wire[..], Default::default())?;
+        let meta = read.get_root::<model_data_v2::Reader>()?.get_meta()?;
+        assert_eq!(
+            meta.get_auto_overtake_direction()?,
+            log_capnp::LaneChangeDirection::Left
+        );
+        assert!(meta.get_keep_right_lane_change());
+        assert!(meta.get_lane_change_double());
+        assert_eq!(
+            meta.get_city_lane_signal_request_mono_time(),
+            12_345_678_900
+        );
+
+        // Also verify right-return direction and false/zero defaults.
+        helper.auto_overtake_direction = 2;
+        helper.keep_right_lane_change = false;
+        helper.lane_change_double = false;
+        helper.city_lane_signal_request_ns = 0;
+        apply_desire(model.get_root()?, &helper)?;
+        let wire = capnp::serialize::write_message_to_words(&model);
+        let read = capnp::serialize::read_message(&wire[..], Default::default())?;
+        let meta = read.get_root::<model_data_v2::Reader>()?.get_meta()?;
+        assert_eq!(
+            meta.get_auto_overtake_direction()?,
+            log_capnp::LaneChangeDirection::Right
+        );
+        assert!(!meta.get_keep_right_lane_change());
+        assert!(!meta.get_lane_change_double());
+        assert_eq!(meta.get_city_lane_signal_request_mono_time(), 0);
         Ok(())
     }
 }

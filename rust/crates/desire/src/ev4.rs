@@ -475,6 +475,12 @@ impl Policy {
             self.position.confidence,
         )
     }
+    pub(crate) fn pass_direction(&self) -> u8 {
+        self.pass
+    }
+    pub(crate) fn keep_right_active(&self) -> bool {
+        self.keep_right.active
+    }
     pub fn crossed_lane(&mut self, direction: u8, cfg: &Settings) {
         self.position.completed(direction);
         if direction == 2 && cfg.pass {

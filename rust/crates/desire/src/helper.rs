@@ -82,6 +82,26 @@ pub struct DesireHelper {
     #[serde(skip)]
     queued_lane_change: u8,
     #[serde(skip)]
+    double_tap_side: u8,
+    #[serde(skip)]
+    queued_from_double: bool,
+    #[serde(skip)]
+    last_press_side: u8,
+    #[serde(skip)]
+    last_press_frame: Option<u64>,
+    /// modelV2.meta.laneChangeDouble: double one-touch queued a second lane change.
+    #[serde(skip)]
+    pub lane_change_double: bool,
+    /// modelV2.meta.autoOvertakeDirection: left (1) for pass, right (2) for return.
+    #[serde(skip)]
+    pub auto_overtake_direction: u8,
+    /// modelV2.meta.keepRightLaneChange: timed lane 1 to lane 2 return, latched at start.
+    #[serde(skip)]
+    pub keep_right_lane_change: bool,
+    /// modelV2.meta.cityLaneSignalRequestMonoTime: active stock-navigation pre-signal attempt.
+    #[serde(skip)]
+    pub city_lane_signal_request_ns: u64,
+    #[serde(skip)]
     finishing_timer: f64,
     /// Seconds the driver has been steering against an ATC fork change.
     #[serde(skip)]
@@ -248,6 +268,14 @@ impl Default for DesireHelper {
             fork_against: 0.0,
             stalk_counts: None,
             queued_lane_change: 0,
+            double_tap_side: 0,
+            queued_from_double: false,
+            last_press_side: 0,
+            last_press_frame: None,
+            lane_change_double: false,
+            auto_overtake_direction: 0,
+            keep_right_lane_change: false,
+            city_lane_signal_request_ns: 0,
             finishing_timer: 0.0,
             queued_wait: 0.0,
             lever_wait: LeverRequestWait::default(),
@@ -1153,6 +1181,19 @@ impl DesireHelper {
             self.boundary_indicator.filter_lamp(physical_stalk_press)
         };
         let lever = car.blinker_lever;
+        const DOUBLE_TAP_S: f64 = 0.3;
+        if stalk_press != 0 {
+            if stalk_press == self.last_press_side
+                && lever != crate::lever::LEVER_LATCHED
+                && self.last_press_frame.is_some_and(|prev| {
+                    self.frame.saturating_sub(prev) as f64 * DT <= DOUBLE_TAP_S + 1e-6
+                })
+            {
+                self.double_tap_side = stalk_press;
+            }
+            self.last_press_side = stalk_press;
+            self.last_press_frame = Some(self.frame);
+        }
         if self.ev4_enabled
             && self.ev4.mask_bsd_echo(
                 input,
@@ -1541,6 +1582,9 @@ impl DesireHelper {
             && [0_usize, 5, 10, 15]
                 .into_iter()
                 .all(|i| input.model.orientation_rate_z[i].is_finite());
+        if risk_veto {
+            self.double_tap_side = 0;
+        }
         if blocked {
             self.lane_change_state = State::Off;
             self.lane_change_direction = 0;
@@ -2089,6 +2133,23 @@ impl DesireHelper {
         {
             self.queued_lane_change = 0;
         }
+        if self.double_tap_side != 0 {
+            let changing = matches!(self.lane_change_state, State::Starting | State::Finishing);
+            let since_press = self
+                .last_press_frame
+                .map_or(f64::INFINITY, |prev| self.frame.saturating_sub(prev) as f64 * DT);
+            if (self.lane_change_state == State::Off && since_press > 1.0)
+                || (blinker != 0 && blinker != self.double_tap_side)
+            {
+                self.double_tap_side = 0;
+            } else if changing && previous_state != State::PreLaneChange {
+                self.queued_lane_change = self.double_tap_side;
+                self.double_tap_side = 0;
+                self.queued_from_double = true;
+            }
+        }
+        self.queued_from_double = self.queued_from_double && self.queued_lane_change != 0;
+        self.lane_change_double = self.double_tap_side != 0 || self.queued_from_double;
         let hold = self.lever_wait.update_hold(self.lane_change_state, blinker);
         self.blinker_hold_direction = if self.queued_lane_change != 0 {
             self.queued_lane_change
@@ -2166,7 +2227,25 @@ impl DesireHelper {
         // (carrot 1aebc9dc4).
         if !changing {
             self.atc_lane_change = false;
+            self.auto_overtake_direction = 0;
+            self.keep_right_lane_change = false;
         } else if !matches!(previous_state, State::Starting | State::Finishing) {
+            self.auto_overtake_direction = 0;
+            self.keep_right_lane_change = false;
+            if self.ev4_enabled
+                && !driver_enabled
+                && physical_stalk_press == 0
+                && remote.is_none()
+                && self.tesla.app_direction == 0
+            {
+                if self.ev4.pass_direction() == 1 && self.lane_change_direction == 1 {
+                    self.auto_overtake_direction = 1;
+                } else if self.ev4.pass_direction() == 2 && self.lane_change_direction == 2 {
+                    self.auto_overtake_direction = 2;
+                } else if self.ev4.keep_right_active() && self.lane_change_direction == 2 {
+                    self.keep_right_lane_change = true;
+                }
+            }
             self.atc_lane_change = assistant_direction.is_none()
                 && self.tesla.app_direction == 0
                 && self.carrot_lane_change_count == 0
@@ -2256,6 +2335,7 @@ impl DesireHelper {
                 );
             }
         }
+        self.city_lane_signal_request_ns = self.ev4.city.request_ns();
         Ok(self.desire)
     }
 }
