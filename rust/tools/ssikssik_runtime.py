@@ -332,6 +332,52 @@ def check_native_files(root, artifacts):
           chunk = chunk[-8:] + more
 
 
+def _optional_libraries(bin_dir):
+  # Match carrot-server's QR bundle contract and carrot-man's compiled ARM64 pins.
+  brotli = bin_dir / "brotli"
+  path = brotli / "manifest.json"
+  if path.is_symlink() or path.stat().st_size > 65536:
+    raise ValueError("invalid Brotli manifest")
+  data = json.loads(path.read_bytes())
+  names = {"libbrotlienc.so.1", "libbrotlidec.so.1", "libbrotlicommon.so.1"}
+  if (not isinstance(data, dict) or data.keys() != {"abi_version", "target", "brotli_version", "files"}
+      or type(data["abi_version"]) is not int or data["abi_version"] != 1 or data["target"] != "aarch64-unknown-linux-gnu"
+      or type(data["brotli_version"]) is not int or data["brotli_version"] >> 24 != 1
+      or not isinstance(data["files"], dict) or data["files"].keys() != names):
+    raise ValueError("invalid Brotli manifest")
+  libraries = []
+  for name, expected in data["files"].items():
+    path = brotli / name
+    if path.is_symlink() or path.stat().st_size > 16 * 1024 * 1024:
+      raise ValueError(f"invalid Brotli library: {path}")
+    with path.open("rb") as stream:
+      header = stream.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or header[16:20] != b"\x03\x00\xb7\x00":
+      raise ValueError(f"invalid Brotli ARM64 ELF: {path}")
+    libraries.append(checked(path, expected))
+
+  geos = bin_dir / "carrot-geos"
+  pins = json.loads((ROOT / "rust/crates/carrot-man/geos-aarch64.json").read_bytes())
+  data = json.loads((geos / "manifest.json").read_bytes())
+  if (not isinstance(data, dict) or type(data.get("schemaVersion")) is not int
+      or any(data.get(k) != pins[k] for k in ("schemaVersion", "architecture", "geosVersion"))
+      or not isinstance(data.get("libraries"), list) or len(data["libraries"]) != len(pins["libraries"])
+      or any(lib not in data["libraries"] for lib in pins["libraries"])):
+    raise ValueError("invalid GEOS manifest")
+  for lib in pins["libraries"]:
+    libraries.append(checked(geos / lib["name"], lib["sha256"]))
+  return libraries
+
+
+def _check_dependencies(bin_dir, name, deps):
+  if "libpython" in deps:
+    raise ValueError(f"Python dependency in standalone runtime: {name}")
+  if "/sdk/" in deps:
+    raise ValueError(f"build SDK leaked into runtime dependencies: {name}")
+  if "libx264.so.164 =>" in deps and f"libx264.so.164 => {bin_dir}/lib/libx264.so.164 " not in deps:
+    raise ValueError(f"host libx264 leaked into runtime dependencies: {name}")
+
+
 def verify(root, release):
   bin_dir = root / "rust/bin"
   for target, (_, expected) in X264_FILES.items():
@@ -342,6 +388,7 @@ def verify(root, release):
   subprocess.run([release / "openpilot-launch", "--verify-package", "--root", root], env=dict(os.environ, LD_LIBRARY_PATH=""), check=True)
   data = json.loads((root / "rust/runtime-manifest.json").read_text())
   check_native_files(root, data["files"])
+  libraries = _optional_libraries(bin_dir)
   expected = digest(ROOT / "rust/tools/ssikssik_launch.sh")
   for name in ENTRYPOINTS:
     checked(root / name, expected)
@@ -352,22 +399,10 @@ def verify(root, release):
   loader = "/lib/ld-linux-aarch64.so.1"
   for name in sorted(manager.binary_names() | {"ffmpeg", "ffprobe", "openssl"}):
     deps = subprocess.check_output([loader, "--list", bin_dir / name], env=env, text=True)
-    if "libpython" in deps:
-      raise ValueError(f"Python dependency in standalone runtime: {name}")
-    if "/sdk/" in deps:
-      raise ValueError(f"build SDK leaked into runtime dependencies: {name}")
-    if "libx264.so.164 =>" in deps and f"libx264.so.164 => {bin_dir}/lib/libx264.so.164 " not in deps:
-      raise ValueError(f"host libx264 leaked into runtime dependencies: {name}")
-  for directory, key in (("brotli", "files"), ("carrot-geos", "libraries")):
-    source = bin_dir / directory
-    libs = json.loads((source / "manifest.json").read_text())[key]
-    if isinstance(libs, list):
-      libs = {lib["name"]: lib["sha256"] for lib in libs}
-    if not libs:
-      raise ValueError(f"empty library manifest: {directory}")
-    for name, expected in libs.items():
-      path = checked(source / name, expected)
-      subprocess.run([loader, "--library-path", source, "--list", path], env=env, check=True, stdout=subprocess.DEVNULL)
+    _check_dependencies(bin_dir, name, deps)
+  for path in libraries:
+    deps = subprocess.check_output([loader, "--library-path", path.parent, "--list", path], env=env, text=True)
+    _check_dependencies(bin_dir, path.name, deps)
   for name, flag in (("ffmpeg", "-version"), ("ffprobe", "-version"), ("openssl", "version")):
     subprocess.run([bin_dir / name, flag], env=env, check=True, stdout=subprocess.DEVNULL)
   print("ARM64 dependencies, Brotli, GEOS and media tools verified")

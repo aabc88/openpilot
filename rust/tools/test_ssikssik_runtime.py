@@ -330,3 +330,70 @@ def test_documentation_and_shell_mentioning_python_are_not_interpreters(tmp_path
   (tmp_path / "launch").write_bytes(b"#!/bin/sh\n# no python\n")
   (tmp_path / "guide.md").write_text("libpython")
   runtime.check_native_files(tmp_path, [{"path": "launch"}, {"path": "guide.md"}])
+
+
+@pytest.fixture
+def optional_bundle(tmp_path, monkeypatch):
+  monkeypatch.setattr(runtime, "ROOT", tmp_path)
+  pins = tmp_path / "rust/crates/carrot-man/geos-aarch64.json"
+  pins.parent.mkdir(parents=True)
+  bin_dir = tmp_path / "rust/bin"
+  brotli, geos = bin_dir / "brotli", bin_dir / "carrot-geos"
+  brotli.mkdir(parents=True)
+  geos.mkdir()
+
+  def library(folder, name):
+    path = folder / name
+    path.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\xb7\x00" + name.encode())
+    return runtime.digest(path)
+
+  files = {name: library(brotli, name) for name in ("libbrotlienc.so.1", "libbrotlidec.so.1", "libbrotlicommon.so.1")}
+  (brotli / "manifest.json").write_text(json.dumps({
+    "abi_version": 1, "target": "aarch64-unknown-linux-gnu", "brotli_version": 16781312, "files": files,
+  }))
+  libraries = [{"name": name, "sha256": library(geos, name)} for name in ("libgeos.so", "libgeos_c.so")]
+  pins.write_text(json.dumps({"schemaVersion": 1, "geosVersion": "test", "architecture": "aarch64", "libraries": libraries}))
+  (geos / "manifest.json").write_bytes(pins.read_bytes())
+  assert len(runtime._optional_libraries(bin_dir)) == 5
+  return bin_dir
+
+
+@pytest.mark.parametrize(("directory", "fault"), [
+  ("brotli", "partial"), ("brotli", "version"), ("brotli", "target"), ("brotli", "symlink"), ("brotli", "elf"),
+  ("carrot-geos", "partial"), ("carrot-geos", "duplicate"), ("carrot-geos", "repinned"),
+])
+def test_optional_library_contract(optional_bundle, directory, fault):
+  folder = optional_bundle / directory
+  manifest = folder / "manifest.json"
+  data = json.loads(manifest.read_text())
+  if fault == "partial":
+    if directory == "brotli":
+      data["files"].pop("libbrotlidec.so.1")
+    else:
+      data["libraries"].pop()
+  elif fault == "version":
+    data["brotli_version"] = 2 << 24
+  elif fault == "target":
+    data["target"] = "x86_64-unknown-linux-gnu"
+  elif fault == "symlink":
+    path = folder / "libbrotlidec.so.1"
+    path.symlink_to(path.rename(folder / "copy"))
+  elif fault == "elf":
+    path = folder / "libbrotlidec.so.1"
+    path.write_bytes(b"wrong architecture")
+    data["files"][path.name] = runtime.digest(path)
+  elif fault == "duplicate":
+    data["libraries"].append(data["libraries"][0])
+  elif fault == "repinned":
+    path = folder / data["libraries"][0]["name"]
+    path.write_bytes(b"changed")
+    data["libraries"][0]["sha256"] = runtime.digest(path)
+  manifest.write_text(json.dumps(data))
+  with pytest.raises(ValueError, match="Brotli|GEOS"):
+    runtime._optional_libraries(optional_bundle)
+
+
+@pytest.mark.parametrize("deps", ["libpython3.so => /lib/libpython3.so", "libm.so => /sdk/libm.so"])
+def test_optional_library_indirect_dependencies(tmp_path, deps):
+  with pytest.raises(ValueError, match="Python|SDK"):
+    runtime._check_dependencies(tmp_path, "optional.so", deps)
