@@ -38,14 +38,23 @@ export class TraverseLiveLink {
     this.timers = new Set();
   }
   start() {
-    this.stop(); this.running = true; this.legacy = false; this.stat = { viz: 'idle' }; this.open('viz');
+    if (this.running) return;
+    this.running = true;
+    this.open('viz');
   }
   stop() {
+    if (!this.running) return;
     this.running = false;
+    this.legacy = false;
+    this.stat = { viz: 'idle' };
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
-    for (const s of this.sockets) { s.onclose = null; s.onmessage = null; try { s.close(); } catch (_) { /* ignore */ } }
+    for (const s of this.sockets) {
+      s.onopen = s.onmessage = s.onclose = s.onerror = null;
+      try { s.close(); } catch (_) { /* ignore */ }
+    }
     this.sockets = [];
+    this.h.status?.(this.stat);
   }
   path(kind) {
     if (kind === 'viz') return this.navi ? '/ws/viz?navi=1' : '/ws/viz';
@@ -58,27 +67,41 @@ export class TraverseLiveLink {
     let opened = false;
     const ws = new this.WebSocketCtor(`${this.base}${path}`);
     ws.binaryType = 'arraybuffer';
-    this.stat[kind] = 'connecting'; this.h.status?.(this.stat);
-    ws.onopen = () => { opened = true; this.stat[kind] = 'open'; this.h.status?.(this.stat); };
+    const stat = this.stat;  // stop() replaces this object, even if a status handler restarts the link.
+    const current = () => this.running && this.sockets.includes(ws);
+    ws.onopen = () => {
+      if (!current()) return;
+      opened = true; stat[kind] = 'open'; this.h.status?.(stat);
+    };
     ws.onmessage = (ev) => {
-      if (typeof ev.data === 'string') return;            // hello
+      if (!current() || typeof ev.data === 'string') return;  // stale socket or hello
       const t = performance.now() / 1000; const u8 = new Uint8Array(ev.data); this.bytes += u8.length;
       if (kind === 'can') this.onCan(u8, t); else this.onRaw(u8, t);
     };
     ws.onclose = () => {
-      this.stat[kind] = 'closed'; this.h.status?.(this.stat);
+      if (!current()) return;
       this.sockets = this.sockets.filter((s) => s !== ws);
-      if (!this.running) return;
+      stat[kind] = 'closed'; this.h.status?.(stat);
+      if (stat !== this.stat) return;
       if (kind === 'viz' && !opened && !this.legacy) {        // endpoint missing on this comma build
-        this.legacy = true; delete this.stat.viz; this.open('raw'); this.open('can'); return;
+        this.legacy = true; delete stat.viz; this.open('raw');
+        if (stat === this.stat) this.open('can');
+        return;
       }
-      const timer = setTimeout(() => { this.timers.delete(timer); this.open(kind); }, 1000);
+      const timer = setTimeout(() => {
+        if (stat === this.stat && this.timers.delete(timer)) this.open(kind);
+      }, 1000);
       this.timers.add(timer);
     };
-    ws.onerror = () => { try { ws.close(); } catch (_) { /* ignore */ } };
+    ws.onerror = () => {
+      if (!current()) return;
+      try { ws.close(); } catch (_) { /* ignore */ }
+    };
     this.sockets.push(ws);
+    stat[kind] = 'connecting'; this.h.status?.(stat);
   }
   isOpen() {
+    if (!this.running) return false;
     return this.legacy ? (this.stat.raw === 'open' && this.stat.can === 'open') : this.stat.viz === 'open';
   }
   onRaw(u8, t) {
