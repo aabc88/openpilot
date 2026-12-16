@@ -98,7 +98,7 @@ async fn sender(sink: socket::Sink, params: Option<Params>, tizi: bool) -> Resul
 /// Run under a LocalSet; the caller owns the HTTP upgrade and shutdown tracking.
 pub async fn run(upgraded: Upgraded, context: Context) -> Result<(), Error> {
     let config = WebSocketConfig::default()
-        .max_message_size(Some(65535))
+        .max_message_size(Some(64 * 1024))
         .max_frame_size(None)
         .reply_with_normal_close(true);
     let transport = Transport::new(upgraded, context.shutdown.clone());
