@@ -12,6 +12,7 @@ export const toolPanelButtons = Object.freeze({
 });
 // File/clipboard/camera APIs require a human gesture; repository reset has side effects.
 const manualPanels = new Set(['git_reset_repo', 'restore_settings', 'qr_restore_settings', 'copy_settings']);
+const pendingPanels = new Map();
 
 async function local(operation, body = {}, token = credential) {
   const response = await fetch(`/api/assistant/tools/${operation}`, {
@@ -70,20 +71,26 @@ async function openNaverMap(id, expiresAt) {
     window.location.assign(`carrotassist://phone/naver_map/${id}?expires=${expiresAt}`);
   });
 }
-export async function openToolPanel(action) {
+function checkPanelRequest(expiresAt) {
   if (document.hidden) throw new Error('Keep ssikssik Web visible');
+  if (expiresAt <= Date.now()) throw new Error('Tools request expired');
   if (document.querySelector('.app-dialog:not([hidden]), dialog[open]')) throw new Error('Close the current dialog first');
+}
+export async function openToolPanel(action, expiresAt = Infinity) {
+  checkPanelRequest(expiresAt);
   if (action !== 'tools' && action !== 'egpu' && !Object.hasOwn(toolPanelButtons, action)) throw new Error('Unknown Tools panel');
   globalThis.showPage('tools', true);
   globalThis.SsikssikToolsRuntime?.init?.();
   if (document.getElementById('pageTools')?.hidden !== false) throw new Error('Tools page did not open');
-  const button = action === 'egpu' ? document.getElementById('btnChangeModel') : document.getElementById(toolPanelButtons[action]);
+  checkPanelRequest(expiresAt);
   if (action === 'tools') return 'opened';
+  const button = action === 'egpu' ? document.getElementById('btnChangeModel') : document.getElementById(toolPanelButtons[action]);
   if (!button || button.hidden || button.disabled) throw new Error('This panel is unavailable on this device');
   const group = button.closest('.tools-group');
   if (group && !group.classList.contains('is-open')) group.querySelector('.tools-group__toggle')?.click();
   button.scrollIntoView({ block: 'center' }); button.focus();
   if (manualPanels.has(action)) return 'needs_input';
+  checkPanelRequest(expiresAt);
   button.click();
   // Event handlers can fetch data before opening a dialog. Do not call this an applied change.
   for (let i = 0; i < 30; i++) {
@@ -95,12 +102,26 @@ export async function openToolPanel(action) {
 export async function executeToolsCommand(command) {
   if (!validToolsCommand(command) || document.hidden) return null;
   if (completed?.id === command.id) return completed;
+  if (command.operation !== 'open' || command.action === 'naver_map') return runToolsCommand(command);
+  // The server can return the same open_requested response to two concurrent polls.
+  const { id } = command;
+  if (pendingPanels.has(id)) return pendingPanels.get(id);
+  const request = runToolsCommand(command);
+  pendingPanels.set(id, request);
+  try { return await request; }
+  finally { pendingPanels.delete(id); }
+}
+async function runToolsCommand(command) {
+  const expiresAt = command.expires_at;
   let result;
   try {
     if (!credential) throw new Error(t('tools_required', 'Allow Tools access in ssikssik Web > Tools > ChatGPT assistant first.'));
     const { ok, ...value } = await local('execute', { command });
     result = value;
-    if (result.status === 'open_requested') result = { ...result, status: result.action === 'naver_map' ? await openNaverMap(command.id, command.expires_at) : await openToolPanel(result.action) };
+    if (result.status === 'open_requested') {
+      const status = result.action === 'naver_map' ? await openNaverMap(command.id, command.expires_at) : await openToolPanel(result.action, expiresAt);
+      result = { ...result, status };
+    }
     if (['running', 'requested'].includes(result.status)) {
       try { globalThis.SsikssikToolsRuntime?.logNotice?.(t('tools_started', 'Voice Tools request accepted. Check the Tools history for progress.'), { label: result.action }); } catch {}
     }
