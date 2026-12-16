@@ -159,4 +159,101 @@ mod tests {
         power.voltage = 11800.;
         assert!(!power.should_shutdown(&input));
     }
+
+    #[test]
+    fn capacity_bounds_floor_clamps_and_error_guards() {
+        // Initial capacity floors at CAR_BATTERY_CAPACITY_uWh / 10 (3e6).
+        let floor = PowerMonitoring::new(0.);
+        assert_eq!(floor.capacity, 3e6);
+        let kept = PowerMonitoring::new(10e6);
+        assert_eq!(kept.capacity, 10e6);
+
+        // Upper clamp caps pre-integration capacity at 30e6 and saves every >= 10s.
+        let mut high = PowerMonitoring::new(30e6);
+        assert_eq!(high.calculate(10., Some(12000.), true, 0.), (Some(30_000_000), None));
+        assert_eq!(high.calculate(11., Some(12000.), true, 0.), (None, None));
+        assert!(high.capacity > 30e6);
+        // Next tick clamps back to 30e6 before saving/integrating.
+        assert_eq!(high.calculate(20., Some(12000.), true, 0.), (Some(30_000_000), None));
+
+        // Lower clamp floors pre-integration capacity at 0.0 on the following tick.
+        let mut low = PowerMonitoring::new(3e6);
+        low.capacity = 1000.;
+        assert_eq!(low.calculate(1., Some(12000.), false, 4.), (None, None));
+        assert_eq!(low.calculate(3601., Some(12000.), false, 4.), (Some(1000), None));
+        assert!(low.capacity < 0.);
+        assert_eq!(low.calculate(3611., Some(12000.), false, 0.), (Some(0), None));
+        assert_eq!(low.capacity, 0.);
+
+        // Negative elapsed time and negative power return errors without corrupting state.
+        let mut err_pm = PowerMonitoring::new(5e6);
+        err_pm.calculate(100., Some(12000.), true, 0.);
+        let (_, neg_ign) = err_pm.calculate(99., Some(12000.), true, 0.);
+        assert!(neg_ign.is_some());
+        let (_, neg_power) = err_pm.calculate(101., Some(12000.), false, -1.);
+        assert!(neg_power.is_some());
+        assert_eq!(err_pm.used, 0.);
+    }
+
+    #[test]
+    fn force_power_down_max_offroad_and_zero_capacity_shutdown_rules() {
+        let mut power = PowerMonitoring::new(5e6);
+        power.voltage = 12400.;
+
+        // ForcePowerDown bypasses ignition, in_car, disable, and 300s delay,
+        // but still requires off_ts.is_some() and (started_seen || now > 3600s).
+        let mut force_input = Shutdown {
+            now: 3600.,
+            ignition: true,
+            in_car: false,
+            off_ts: Some(3599.),
+            started_seen: false,
+            max_offroad_minutes: 60,
+            disable: true,
+            force: true,
+        };
+        assert!(!power.should_shutdown(&force_input)); // exact 3600.0 is not > 3600.0
+        force_input.now = 3600.1;
+        assert!(power.should_shutdown(&force_input));
+        force_input.now = 50.;
+        force_input.started_seen = true;
+        assert!(power.should_shutdown(&force_input));
+        force_input.off_ts = None;
+        assert!(!power.should_shutdown(&force_input));
+
+        // MaxTimeOffroadMin strict > boundary.
+        let mut max_time = Shutdown {
+            now: 3610.,
+            ignition: false,
+            in_car: true,
+            off_ts: Some(10.),
+            started_seen: true,
+            max_offroad_minutes: 60,
+            disable: false,
+            force: false,
+        };
+        assert!(!power.should_shutdown(&max_time)); // elapsed == 3600 == 60 * 60
+        max_time.now = 3610.1;
+        assert!(power.should_shutdown(&max_time));
+
+        // Zero capacity triggers shutdown strictly after the 300s offroad delay.
+        let mut zero_cap = Shutdown {
+            now: 310.,
+            ignition: false,
+            in_car: true,
+            off_ts: Some(10.),
+            started_seen: true,
+            max_offroad_minutes: 60,
+            disable: false,
+            force: false,
+        };
+        power.capacity = 0.1;
+        zero_cap.now = 310.1;
+        assert!(!power.should_shutdown(&zero_cap));
+        power.capacity = 0.;
+        zero_cap.now = 310.;
+        assert!(!power.should_shutdown(&zero_cap)); // elapsed == 300.0 is not > 300.0
+        zero_cap.now = 310.1;
+        assert!(power.should_shutdown(&zero_cap));
+    }
 }

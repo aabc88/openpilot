@@ -1,6 +1,8 @@
 use crate::{
+    clock::{apply_cpu_max_freq, apply_gpu_pwrlevel},
     io_policy::{check_output, gpio_init, gpio_set, shell, strings, sudo_write},
-    AmplifierAction, Command, Error, HardwareControl, Platform,
+    AmplifierAction, Command, Error, HardwareControl, Platform, CPU_CLOCK_MODE_STOCK,
+    GPU_CLOCK_MODE_STOCK,
 };
 
 impl HardwareControl {
@@ -27,6 +29,13 @@ impl HardwareControl {
                 if enabled { "0" } else { "1" },
             )?;
         }
+        let (cpu_mode, gpu_mode) = if enabled {
+            (CPU_CLOCK_MODE_STOCK, GPU_CLOCK_MODE_STOCK)
+        } else {
+            platform
+                .clock_modes()
+                .unwrap_or((CPU_CLOCK_MODE_STOCK, GPU_CLOCK_MODE_STOCK))
+        };
         for policy in ["0", "4"] {
             if enabled && policy == "4" {
                 continue;
@@ -37,12 +46,11 @@ impl HardwareControl {
                 if enabled { "ondemand" } else { "performance" },
             )?;
             if !enabled {
-                sudo_write(
-                    platform,
-                    &format!("/sys/devices/system/cpu/cpufreq/policy{policy}/scaling_max_freq"),
-                    "1689600",
-                )?;
+                apply_cpu_max_freq(platform, policy, false, cpu_mode)?;
             }
+        }
+        if !enabled {
+            apply_gpu_pwrlevel(platform, false, gpu_mode)?;
         }
         self.affine_irq(platform, 7, "kgsl-3d0")?;
         for action in [
@@ -75,20 +83,22 @@ impl HardwareControl {
         sudo_write(platform, "/proc/irq/default_smp_affinity", "f")?;
         self.affine_irq(platform, 1, "msm_vidc")?;
         self.affine_irq(platform, 1, "i2c_geni")?;
-        self.affine_irq(platform, 5, "fts_ts")?;
-        self.affine_irq(platform, 5, "msm_drm")?;
+        // Keep touch/display IRQs off card's core5 and on an always-online little core.
+        self.affine_irq(platform, 2, "fts_ts")?;
+        self.affine_irq(platform, 2, "msm_drm")?;
         for (name, value) in [
-            ("min_pwrlevel", "1"),
-            ("max_pwrlevel", "1"),
             ("force_bus_on", "1"),
             ("force_clk_on", "1"),
             ("force_rail_on", "1"),
             ("idle_timer", "1000"),
-            ("devfreq/governor", "performance"),
             ("max_clock_mhz", "710"),
         ] {
             sudo_write(platform, &format!("/sys/class/kgsl/kgsl-3d0/{name}"), value)?;
         }
+        let (_, gpu_mode) = platform
+            .clock_modes()
+            .unwrap_or((CPU_CLOCK_MODE_STOCK, GPU_CLOCK_MODE_STOCK));
+        apply_gpu_pwrlevel(platform, false, gpu_mode)?;
         for name in [
             "soc:qcom,cpubw",
             "soc:qcom,memlat-cpu0",
@@ -125,5 +135,215 @@ impl HardwareControl {
             Err(error) => return Err(error),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CommandOutput, GPU_CLOCK_MODE_AUTO, GPU_CLOCK_MODE_UNLOCK, GPU_GOVERNOR_AUTO,
+        GPU_GOVERNOR_FIXED, GPU_THERMAL_CAP_PWRLEVEL, GPU_UNLOCK_PWRLEVEL,
+    };
+    use std::{collections::HashMap, io};
+
+    const KGSL_MIN: &str = "/sys/class/kgsl/kgsl-3d0/min_pwrlevel";
+    const KGSL_MAX: &str = "/sys/class/kgsl/kgsl-3d0/max_pwrlevel";
+    const KGSL_GOV: &str = "/sys/class/kgsl/kgsl-3d0/devfreq/governor";
+
+    struct InitPlatform {
+        files: HashMap<String, String>,
+        writes: Vec<(String, String)>,
+        clock_modes: (i32, i32),
+        kgsl_min: u32,
+        kgsl_max: u32,
+    }
+
+    impl InitPlatform {
+        fn new(gpu_mode: i32, kgsl_min: u32, kgsl_max: u32) -> Self {
+            let mut files = HashMap::new();
+            files.insert(
+                "/proc/interrupts".into(),
+                " 10: 0 msm_vidc\n 11: 0 i2c_geni\n 12: 0 fts_ts\n 13: 0 msm_drm\n 14: 0 spi_geni\n"
+                    .into(),
+            );
+            files.insert("/sys/kernel/irq/10/actions".into(), "msm_vidc\n".into());
+            files.insert("/sys/kernel/irq/11/actions".into(), "i2c_geni\n".into());
+            files.insert("/sys/kernel/irq/12/actions".into(), "fts_ts\n".into());
+            files.insert("/sys/kernel/irq/13/actions".into(), "msm_drm\n".into());
+            files.insert("/sys/kernel/irq/14/actions".into(), "spi_geni\n".into());
+            Self {
+                files,
+                writes: Vec::new(),
+                clock_modes: (CPU_CLOCK_MODE_STOCK, gpu_mode),
+                kgsl_min,
+                kgsl_max,
+            }
+        }
+    }
+
+    impl Platform for InitPlatform {
+        fn read(&mut self, path: &str) -> Result<String, Error> {
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| Error::io(io::Error::from(io::ErrorKind::NotFound), path))
+        }
+
+        fn write(&mut self, path: &str, value: &str) -> Result<(), Error> {
+            if path == KGSL_MIN {
+                let next = value.parse::<u32>().unwrap();
+                if next > self.kgsl_max {
+                    return Err(Error::io(
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "min_pwrlevel exceeds max_pwrlevel",
+                        ),
+                        path,
+                    ));
+                }
+                self.kgsl_min = next;
+            } else if path == KGSL_MAX {
+                let next = value.parse::<u32>().unwrap();
+                if self.kgsl_min > next {
+                    return Err(Error::io(
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "max_pwrlevel below min_pwrlevel",
+                        ),
+                        path,
+                    ));
+                }
+                self.kgsl_max = next;
+            }
+            self.writes.push((path.into(), value.into()));
+            Ok(())
+        }
+
+        fn command(&mut self, command: &Command) -> Result<CommandOutput, Error> {
+            match command {
+                Command::Output(argv) if argv.first().map(String::as_str) == Some("pgrep") => {
+                    Ok(CommandOutput {
+                        status: 0,
+                        stdout: b"42\n".to_vec(),
+                    })
+                }
+                _ => Ok(CommandOutput {
+                    status: 0,
+                    stdout: Vec::new(),
+                }),
+            }
+        }
+
+        fn print(&mut self, _value: &str) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn sleep(&mut self, _seconds: f64) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn monotonic(&mut self) -> Result<f64, Error> {
+            Ok(0.0)
+        }
+
+        fn touch(&mut self, _path: &str) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn sync(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn c3x_lite(&mut self) -> Result<bool, Error> {
+            Ok(false)
+        }
+
+        fn amplifier(&mut self, _action: AmplifierAction<'_>) -> Result<bool, Error> {
+            Ok(true)
+        }
+
+        fn clock_modes(&mut self) -> Result<(i32, i32), Error> {
+            Ok(self.clock_modes)
+        }
+    }
+
+    #[test]
+    fn initialize_hardware_places_touch_display_irqs_on_core_2_and_writes_kgsl_safely() {
+        let mut control = HardwareControl::board("mici");
+        // Start kgsl in unlocked (0, 0) to verify stock init writes max_pwrlevel before min_pwrlevel.
+        let mut platform = InitPlatform::new(GPU_CLOCK_MODE_STOCK, 0, 0);
+
+        control.initialize_hardware(&mut platform).unwrap();
+
+        let irq_writes: Vec<(&str, &str)> = platform
+            .writes
+            .iter()
+            .filter(|(path, _)| path.starts_with("/proc/irq/") && path.ends_with("/smp_affinity_list"))
+            .map(|(path, value)| (path.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            irq_writes,
+            vec![
+                ("/proc/irq/10/smp_affinity_list", "1"), // msm_vidc
+                ("/proc/irq/11/smp_affinity_list", "1"), // i2c_geni
+                ("/proc/irq/12/smp_affinity_list", "2"), // fts_ts (off core 5)
+                ("/proc/irq/13/smp_affinity_list", "2"), // msm_drm (off core 5)
+                ("/proc/irq/14/smp_affinity_list", "3"), // spi_geni
+            ]
+        );
+
+        let kgsl_writes: Vec<(&str, &str)> = platform
+            .writes
+            .iter()
+            .filter(|(path, _)| path.contains("kgsl-3d0"))
+            .map(|(path, value)| (path.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            kgsl_writes,
+            vec![
+                ("/sys/class/kgsl/kgsl-3d0/force_bus_on", "1"),
+                ("/sys/class/kgsl/kgsl-3d0/force_clk_on", "1"),
+                ("/sys/class/kgsl/kgsl-3d0/force_rail_on", "1"),
+                ("/sys/class/kgsl/kgsl-3d0/idle_timer", "1000"),
+                ("/sys/class/kgsl/kgsl-3d0/max_clock_mhz", "710"),
+                (KGSL_MAX, GPU_THERMAL_CAP_PWRLEVEL),
+                (KGSL_MIN, GPU_THERMAL_CAP_PWRLEVEL),
+                (KGSL_GOV, GPU_GOVERNOR_FIXED),
+            ]
+        );
+    }
+
+    #[test]
+    fn initialize_hardware_applies_configured_gpu_clock_modes_in_safe_order() {
+        for (gpu_mode, expected_tail) in [
+            (
+                GPU_CLOCK_MODE_AUTO,
+                vec![
+                    (KGSL_MIN, GPU_UNLOCK_PWRLEVEL),
+                    (KGSL_MAX, GPU_THERMAL_CAP_PWRLEVEL),
+                    (KGSL_GOV, GPU_GOVERNOR_AUTO),
+                ],
+            ),
+            (
+                GPU_CLOCK_MODE_UNLOCK,
+                vec![
+                    (KGSL_MIN, GPU_UNLOCK_PWRLEVEL),
+                    (KGSL_MAX, GPU_UNLOCK_PWRLEVEL),
+                    (KGSL_GOV, GPU_GOVERNOR_FIXED),
+                ],
+            ),
+        ] {
+            let mut control = HardwareControl::board("mici");
+            let mut platform = InitPlatform::new(gpu_mode, 1, 1);
+            control.initialize_hardware(&mut platform).unwrap();
+            let kgsl_tail: Vec<(&str, &str)> = platform
+                .writes
+                .iter()
+                .filter(|(path, _)| matches!(path.as_str(), KGSL_MIN | KGSL_MAX | KGSL_GOV))
+                .map(|(path, value)| (path.as_str(), value.as_str()))
+                .collect();
+            assert_eq!(kgsl_tail, expected_tail);
+        }
     }
 }

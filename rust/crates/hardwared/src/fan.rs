@@ -67,4 +67,52 @@ mod tests {
             assert_eq!(actual, expected, "{device}");
         }
     }
+
+    #[test]
+    fn c3_and_mici_fan_curves_and_limits() {
+        // C3/C3X (tici/tizi) temperature feed-forward curve onroad: 60C->30, 80C->50, 90C->75, 100C->100.
+        for device in ["tici", "tizi"] {
+            let mut fan = FanController::new(2, device);
+            assert_eq!(fan.update(60., true), 30);
+            assert_eq!(fan.update(70., true), 30);
+            assert!(fan.update(80., true) >= 50);
+            assert!(fan.update(90., true) >= 75);
+            assert_eq!(fan.update(100., true), 100);
+
+            // Offroad clamps to [0, 30] and drops to 0 when cold (no fan wear).
+            for _ in 0..1000 {
+                fan.update(100., true);
+            }
+            assert_eq!(fan.update(100., true), 100);
+            assert!(fan.update(100., false) <= 30);
+            for _ in 0..1000 {
+                fan.update(10., false);
+            }
+            assert_eq!(fan.update(10., false), 0);
+
+            // Fast wind-up from cold soak onroad.
+            for _ in 0..1000 {
+                fan.update(10., true);
+            }
+            for _ in 0..10 {
+                fan.update(90., true);
+            }
+            assert!(fan.update(90., true) >= 60);
+        }
+
+        // C4 (mici) keeps pure integral profile without temperature feed-forward.
+        // With k_f=0, control_no_i clamps to neg_limit=30 so integral caps at pos_limit-30=70.
+        let mut mici = FanController::new(2, "mici");
+        assert_eq!(mici.update(60., true), 30);
+        assert_eq!(mici.update(90., true), 30);
+        for _ in 0..2000 {
+            mici.update(100., true);
+        }
+        assert_eq!(mici.update(100., true), 70);
+        assert!(mici.update(100., false) <= 30);
+        for _ in 0..1000 {
+            mici.update(10., false);
+        }
+        assert_eq!(mici.update(10., false), 0);
+    }
 }

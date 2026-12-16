@@ -21,6 +21,21 @@ pub(crate) fn shell(platform: &mut impl Platform, command: &str) -> Result<(), E
     Ok(())
 }
 
+pub fn sudo_read(platform: &mut impl Platform, path: &str) -> String {
+    match platform.read(path) {
+        Ok(text) => text.trim().to_owned(),
+        Err(error) if error.is_permission() => {
+            match check_output(platform, &["/bin/sh", "-c", &format!("sudo cat {path}")]) {
+                Ok(bytes) => String::from_utf8(bytes)
+                    .map(|text| text.trim().to_owned())
+                    .unwrap_or_default(),
+                Err(_) => String::new(),
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
 pub fn sudo_write(platform: &mut impl Platform, path: &str, value: &str) -> Result<(), Error> {
     match platform.write(path, value) {
         Ok(()) => Ok(()),
