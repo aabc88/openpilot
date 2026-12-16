@@ -3,6 +3,7 @@ use crate::layouts::{
     home::Home,
     sidebar::{Sidebar, WIDTH},
 };
+use crate::onroad::robot_face::{replaces_main_content, RobotFace};
 use crate::settings::layout::Settings;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Mode {
@@ -22,6 +23,7 @@ pub(super) struct Big {
     home: Home,
     pub settings: Settings,
     pub road: Road,
+    pub robot_face: RobotFace,
     sidebar: Sidebar,
     sidebar_rect: Rect,
     content_rect: Rect,
@@ -62,15 +64,21 @@ impl Big {
             crate::context::Event::InteractiveTimeout,
             Callback::new(move |()| request.borrow_mut().mode_for_state = true),
         );
-        let mut road = Road::with_camera(context, canvas, recording, camera)?;
+        let mut road = Road::with_camera(context.clone(), canvas, recording, camera)?;
         let request = requests.clone();
         road.state_mut().click = Some(Box::new(move || request.borrow_mut().toggle_sidebar = true));
+        let mut robot_face = RobotFace::new(context);
+        let request = requests.clone();
+        robot_face.state_mut().click = Some(Box::new(move || {
+            request.borrow_mut().toggle_sidebar = true;
+        }));
         Ok(Self {
             mode: Mode::Home,
             previous_onroad: false,
             home,
             settings,
             road,
+            robot_face,
             sidebar,
             sidebar_rect: Rect::default(),
             content_rect: Rect::default(),
@@ -158,7 +166,13 @@ impl Big {
         } else {
             state.rect
         };
-        let child = self.layout_widget();
+        let face_mode =
+            replaces_main_content(self.robot_face.is_face_mode(), self.mode == Mode::Settings);
+        let child: &mut dyn Widget = if face_mode {
+            &mut self.robot_face
+        } else {
+            self.layout_widget()
+        };
         child.set_rect(rect);
         child.state_mut().enabled = state.enabled.get().into();
         let result = child.render(frame, draw)?;
