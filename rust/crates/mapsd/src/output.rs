@@ -1,5 +1,9 @@
 //! The rendered route map handed to the model link: one shared-memory file,
 //! replaced atomically per render. carrot's mapsd served it over VisionIPC.
+pub use crate::vehicle_navi_route::{
+    ramp_status_path, read_ramp_status, read_turn_status, turn_status_path, write_ramp_status,
+    write_turn_status, RampStatus, TurnStatus, RAMP_STATUS_PATH, TURN_STATUS_PATH,
+};
 use std::{
     fs,
     io::{self, Read},
@@ -20,6 +24,12 @@ pub struct Map {
     pub rendered_ns: u64,
     pub valid: bool,
     pub image: Vec<u8>,
+}
+
+impl Map {
+    pub fn is_blank(&self) -> bool {
+        self.image.iter().all(|&pixel| pixel == 0)
+    }
 }
 
 pub fn write(path: &Path, map: &Map) -> io::Result<()> {
@@ -220,5 +230,54 @@ mod tests {
         assert_eq!(super::pixels(file).unwrap(), map.image);
         assert_eq!(super::read(&path).unwrap(), next);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn turn_and_ramp_status_json_schemas_match_carrot_man_contract() {
+        let dir = std::env::temp_dir().join(format!("mapsd-output-json-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let turn_path = dir.join("carrot_navi_turn.json");
+        let ramp_path = dir.join("carrot_navi_ramp.json");
+
+        let turn = super::TurnStatus {
+            maneuver_type: "turn".into(),
+            modifier: "right".into(),
+            distance: 80.0,
+            angle: 45.5,
+            mono: 12.25,
+        };
+        super::write_turn_status(Some(&turn), &turn_path).unwrap();
+        let turn_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&turn_path).unwrap()).unwrap();
+        assert_eq!(turn_json["type"].as_str(), Some("turn"));
+        assert_eq!(turn_json["modifier"].as_str(), Some("right"));
+        assert_eq!(turn_json["distance"].as_f64(), Some(80.0));
+        assert_eq!(turn_json["angle"].as_f64(), Some(45.5));
+        assert_eq!(turn_json["mono"].as_f64(), Some(12.25));
+        assert_eq!(super::read_turn_status(&turn_path).as_ref(), Some(&turn));
+
+        super::write_turn_status(None, &turn_path).unwrap();
+        assert_eq!(std::fs::read_to_string(&turn_path).unwrap(), "{}");
+        assert_eq!(super::read_turn_status(&turn_path), None);
+
+        let ramp = super::RampStatus {
+            mono: 12.5,
+            curves: vec![[175.3, 60.2], [240.0, 95.5]],
+        };
+        super::write_ramp_status(Some(&ramp), &ramp_path).unwrap();
+        let ramp_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ramp_path).unwrap()).unwrap();
+        assert_eq!(ramp_json["mono"].as_f64(), Some(12.5));
+        let curves = ramp_json["curves"].as_array().unwrap();
+        assert_eq!(curves.len(), 2);
+        assert_eq!(curves[0][0].as_f64(), Some(175.3));
+        assert_eq!(curves[0][1].as_f64(), Some(60.2));
+        assert_eq!(super::read_ramp_status(&ramp_path).as_ref(), Some(&ramp));
+
+        super::write_ramp_status(None, &ramp_path).unwrap();
+        assert_eq!(std::fs::read_to_string(&ramp_path).unwrap(), "{}");
+        assert_eq!(super::read_ramp_status(&ramp_path), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

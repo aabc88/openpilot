@@ -18,9 +18,17 @@ use openpilot_mapsd::{
     renderer::{MapRenderer, Position},
     route::{car_pose, RouteSelection, RouteTracker, MAX_ROUTE_POINTS},
     tiles::{retry_delay, HybridTiles, Remote},
+    vehicle_navi_route::{
+        next_render_interval, ramp_status_path, stock_area_requested, stock_navi_map_active,
+        turn_status_path, write_ramp_status, write_turn_status, Maneuver, NavInstruction,
+        RampStatus, StockNaviInput, TurnStatus, VehicleNaviRouteSynthesizer, TURN_PROBE_INTERVAL_S,
+    },
     Error,
 };
-use openpilot_messaging::{runtime::SubMaster, state::Options};
+use openpilot_messaging::{
+    runtime::{PubMaster, SubMaster},
+    state::{Options, State},
+};
 use openpilot_navd::position::{CarPark, CarrotFix, GpsFix, ParkedPosition, Sample};
 use std::{
     path::{Path, PathBuf},
@@ -288,18 +296,162 @@ fn sample(sub: &SubMaster, now: f64) -> Sample {
     sample
 }
 
-/// mapsd.py's demand, checked once a second: an eGPU, a Jetlink/driving nav
-/// graph (DEMAND_PATH), the cluster HUD's nav-model view, or a web page.
-fn demand(params: &openpilot_params::Params) -> bool {
+/// mapsd.py's demand & display flags, checked once a second: an eGPU, a
+/// Jetlink/driving nav graph (DEMAND_PATH), the cluster HUD's nav-model view,
+/// or a web page. Returns `(wanted, display)`.
+fn demand_flags(params: &openpilot_params::Params) -> (bool, bool) {
+    let display = text(params, "ClusterHudScreenMode") == "7"
+        || preview::fresh(Path::new(preview::WEB_DEMAND_PATH));
     let model = std::fs::metadata(DEMAND_PATH)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
         .is_some_and(|age| age < Duration::from_secs(3));
-    params.get_bool("UsbGpuActive").unwrap_or(false)
-        || model
-        || text(params, "ClusterHudScreenMode") == "7"
-        || preview::fresh(Path::new(preview::WEB_DEMAND_PATH))
+    let wanted = display || params.get_bool("UsbGpuActive").unwrap_or(false) || model;
+    (wanted, display)
+}
+
+fn stock_navi_input(state: &State) -> StockNaviInput {
+    let mut input = StockNaviInput::default();
+    if let Ok(topic) = state.topic("carrotNavi") {
+        if topic.seen && topic.alive && topic.valid {
+            if let Some(event::Which::CarrotNavi(Ok(navi))) =
+                topic.event().ok().and_then(|e| e.which().ok())
+            {
+                input.carrot_navi_connected = navi.get_connected();
+            }
+        }
+    }
+    if let Ok(topic) = state.topic("carrotMan") {
+        if topic.seen {
+            input.carrot_man_valid = topic.valid;
+            input.carrot_man_recv_time = topic.receive_time;
+            if let Some(event::Which::CarrotMan(Ok(cm))) =
+                topic.event().ok().and_then(|e| e.which().ok())
+            {
+                input.vehicle_navi_available = cm.get_vehicle_navi_available();
+                input.x_turn_info = cm.get_x_turn_info();
+                input.n_go_pos_dist = cm.get_n_go_pos_dist();
+                input.n_go_pos_time = cm.get_n_go_pos_time();
+                input.external_route_active = Some(cm.get_external_route_active());
+                input.remote = cm
+                    .get_remote()
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                input.active_carrot = cm.get_active_carrot();
+            }
+        }
+    }
+    if let Ok(topic) = state.topic("carState") {
+        if topic.seen {
+            input.car_state_valid = topic.valid;
+            input.car_state_recv_time = topic.receive_time;
+            if let Some(event::Which::CarState(Ok(cs))) =
+                topic.event().ok().and_then(|e| e.which().ok())
+            {
+                input.can_valid = cs.get_can_valid();
+                input.vehicle_navi_turn_info = cs.get_vehicle_navi_turn_info();
+                input.vehicle_navi_turn_source = cs.get_vehicle_navi_turn_source();
+                input.vehicle_navi_turn_display_type = cs.get_vehicle_navi_turn_display_type();
+            }
+        }
+    }
+    input
+}
+
+fn read_nav_instruction(state: &State) -> Option<NavInstruction> {
+    let topic = state.topic("navInstructionCarrot").ok()?;
+    if !topic.seen || !topic.valid {
+        return None;
+    }
+    let event::Which::NavInstructionCarrot(Ok(inst)) = topic.event().ok()?.which().ok()? else {
+        return None;
+    };
+    let maneuver_type = inst
+        .get_maneuver_type()
+        .ok()
+        .and_then(|s| s.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let maneuver_modifier = inst
+        .get_maneuver_modifier()
+        .ok()
+        .and_then(|s| s.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let maneuver_distance = f64::from(inst.get_maneuver_distance());
+    let mut all_maneuvers = Vec::new();
+    if let Ok(list) = inst.get_all_maneuvers() {
+        all_maneuvers.reserve(list.len() as usize);
+        for m in list.iter() {
+            all_maneuvers.push(Maneuver {
+                maneuver_type: m
+                    .get_type()
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned(),
+                modifier: m
+                    .get_modifier()
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned(),
+                distance: f64::from(m.get_distance()),
+            });
+        }
+    }
+    Some(NavInstruction {
+        maneuver_type,
+        maneuver_modifier,
+        maneuver_distance,
+        all_maneuvers,
+    })
+}
+
+fn build_nav_missing_branch(
+    route_id: u64,
+    map_mono_time: u64,
+    turn_info: u8,
+    log_mono_time: u64,
+) -> Vec<u8> {
+    let mut msg = capnp::message::Builder::new_default();
+    let mut ev = msg.init_root::<event::Builder<'_>>();
+    ev.set_valid(true);
+    ev.set_log_mono_time(log_mono_time);
+    let mut branch = ev.init_nav_missing_branch();
+    branch.set_route_id(route_id);
+    branch.set_map_mono_time(map_mono_time);
+    branch.set_turn_info(turn_info);
+    capnp::serialize::write_message_to_words(&msg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_tile_error(
+    error: &Error,
+    label: &str,
+    config: &TileConfig,
+    failures: &mut u32,
+    renderer: &mut MapRenderer,
+    tiles: &mut HybridTiles<Source>,
+    synthesizer: &mut VehicleNaviRouteSynthesizer,
+    retry_at: &mut f64,
+) {
+    *failures = failures.saturating_add(1);
+    let delay = retry_delay(*failures);
+    if *failures >= 5 || matches!(error, Error::Format(_)) {
+        *renderer = MapRenderer::default();
+        if let Ok(new_tiles) =
+            HybridTiles::new(&store_root(), config.connect(), Box::new(monotonic))
+        {
+            *tiles = new_tiles;
+        }
+        synthesizer.reset();
+    }
+    eprintln!("mapsd: {label}; retry in {delay} seconds: {error}");
+    *retry_at = monotonic() + delay;
 }
 
 /// The map panel's downloads on their own thread (it inherits the little
@@ -379,6 +531,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sub = SubMaster::for_runtime(
         &[
             "carrotMan",
+            "carrotNavi",
             "gpsLocation",
             "gpsLocationExternal",
             "navRoute",
@@ -387,26 +540,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
         Options::default(),
     )?;
+    let mut pub_master = PubMaster::for_runtime(&["navMissingBranch"])?;
     let mut renderer = MapRenderer::default();
     let mut config = TileConfig::read(&params);
     let clock: Box<dyn FnMut() -> f64 + Send> = Box::new(monotonic);
     let mut tiles = HybridTiles::new(&store_root(), config.connect(), clock)?;
     let mut failures = 0u32;
+    let mut area_failures = 0u32;
+    let mut area_retry_at = 0f64;
     let mut coordinates = Vec::new();
     let mut route_id = 0u64;
     let mut selection = RouteSelection::default();
     let mut status = Status::default();
     let mut logger = Factory::for_runtime().ok().map(|factory| factory.logger());
     let mut tracker: Option<RouteTracker> = None;
+    let mut synthesizer = VehicleNaviRouteSynthesizer::new();
     let mut position = ParkedPosition::default();
     let panel = PanelTiles::start(Arc::clone(&stop))?;
     panel.set_token(&config);
     let mut panel_style: Option<display::Style> = None;
     let (mut route_generation, mut panel_route) = (0u64, None::<u64>);
     let (mut next_render, mut next_config, mut was_ready) = (0f64, 0f64, false);
-    let (mut demand_checked, mut wanted, mut retry_at, mut next_preview) =
-        (0f64, false, 0f64, 0f64);
+    let (mut demand_checked, mut wanted, mut display, mut retry_at, mut next_preview) =
+        (0f64, false, false, 0f64, 0f64);
+    let mut next_turn_probe = 0f64;
+    let (mut vehicle_navi_route_drive, mut experimental) = (false, false);
     let (mut car_heading, mut route_align) = (true, false);
+    let mut last_turn_status: Option<TurnStatus> = None;
+    let mut last_ramp_status: Option<RampStatus> = None;
+    let turn_path = turn_status_path();
+    let ramp_path = ramp_status_path();
     let out = Path::new(output::PATH);
     let preview_dir = Path::new(preview::PREVIEW_PATH)
         .parent()
@@ -424,7 +587,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tiles = HybridTiles::new(&store_root(), config.connect(), clock)?;
                 // Decoded roads and cached gaps belong to the previous source.
                 renderer = MapRenderer::default();
+                synthesizer.reset();
                 failures = 0;
+                area_failures = 0;
+                area_retry_at = 0.;
                 retry_at = 0.;
                 next_render = 0.;
             }
@@ -450,6 +616,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         route_id = id;
                         route_generation += 1;
                         tracker = RouteTracker::new(selected);
+                        synthesizer.reset();
                         next_render = 0.;
                     }
                 }
@@ -462,9 +629,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .is_some_and(|t| instruction_fresh(t, now));
         if now >= demand_checked {
-            wanted = demand(&params);
+            (wanted, display) = demand_flags(&params);
             let mode = text(&params, "MapCarHeading");
             (car_heading, route_align) = heading(&mode);
+            vehicle_navi_route_drive = params.get_bool("VehicleNaviRouteDrive").unwrap_or(false);
+            experimental = vehicle_navi_route_drive && text(&params, "NavModelCommand") == "2";
             demand_checked = now + 1.;
             panel_style = display::read_demand(Path::new(display::DEMAND_PATH));
         }
@@ -483,122 +652,287 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             panel_route = None;
         }
         panel.aim(panel_style.zip(fix.as_ref().map(|f| (f.longitude, f.latitude))));
-        let ready = wanted && tracker.is_some() && fix.is_some() && instruction;
+        let stock_input = stock_navi_input(&sub.state);
+        let stock_navi_mode = stock_navi_map_active(
+            &stock_input,
+            route_id,
+            tracker.is_some(),
+            instruction,
+            vehicle_navi_route_drive,
+        );
+        let area = stock_area_requested(
+            &stock_input,
+            now,
+            tracker.is_some(),
+            vehicle_navi_route_drive,
+            display,
+            stock_navi_mode,
+        );
+        if !stock_navi_mode {
+            synthesizer.reset();
+        }
+        let ready = wanted && (tracker.is_some() || stock_navi_mode) && fix.is_some() && instruction;
+        if stock_navi_mode
+            && !ready
+            && fix.is_some()
+            && now >= next_turn_probe
+            && now >= retry_at
+        {
+            next_turn_probe = now + TURN_PROBE_INTERVAL_S;
+            let nav_inst = read_nav_instruction(&sub.state);
+            if let Err(error) = synthesizer.synthesize_with_renderer(
+                fix.as_ref(),
+                nav_inst.as_ref(),
+                &mut renderer,
+                &mut tiles,
+                now,
+            ) {
+                handle_tile_error(
+                    &error,
+                    "turn probe map unavailable",
+                    &config,
+                    &mut failures,
+                    &mut renderer,
+                    &mut tiles,
+                    &mut synthesizer,
+                    &mut retry_at,
+                );
+            }
+        }
         let action = render_action(now, next_render, retry_at, was_ready, ready);
         was_ready = ready;
-        if action == Render::Wait {
-            continue;
-        }
-        let started = monotonic();
-        let cpu_started = cpu_time();
-        let mut map = Map {
-            route_id,
-            rendered_ns: (started * 1e9) as u64,
-            valid: false,
-            image: Vec::new(),
-        };
-        let mut reason = if !wanted {
-            "idle"
-        } else if tracker.is_none() {
-            "route"
-        } else if fix.is_none() {
-            "position"
-        } else if !instruction {
-            "instruction"
-        } else {
-            "tiles"
-        };
-        if action == Render::Draw {
-            let fix = fix.expect("ready");
-            let advance = fix.speed * (now - fix.time).max(0.);
-            let tracker = tracker.as_mut().expect("ready");
-            match tracker.update_pose(fix.longitude, fix.latitude, advance, 50.) {
-                Some(pose) => {
-                    let (lon, lat, bearing) = if car_heading {
-                        car_pose(
-                            pose,
-                            fix.longitude,
-                            fix.latitude,
-                            fix.bearing,
-                            fix.speed,
-                            advance,
-                        )
-                    } else {
-                        pose
-                    };
-                    let aligned =
-                        route_align.then(|| tracker.aligned_window(tracker.center(), bearing));
-                    match renderer.render(
-                        &mut tiles,
-                        Position {
-                            latitude: lat,
-                            longitude: lon,
-                            bearing,
-                        },
-                        Some(aligned.as_deref().unwrap_or_else(|| tracker.route())),
-                    ) {
-                        Ok(result) if result.valid() => {
-                            failures = 0;
-                            map.valid = true;
-                            map.image = result.image;
-                            reason = "ready";
-                        }
-                        Ok(_) => reason = "tiles",
-                        Err(error) => {
-                            failures = failures.saturating_add(1);
-                            let delay = retry_delay(failures);
-                            if failures >= 5 || matches!(error, Error::Format(_)) {
-                                renderer = MapRenderer::default();
-                                if let Ok(new_tiles) = HybridTiles::new(
-                                    &store_root(),
-                                    config.connect(),
-                                    Box::new(monotonic),
-                                ) {
-                                    tiles = new_tiles;
+        if action != Render::Wait {
+            let started = monotonic();
+            let cpu_started = cpu_time();
+            let mut map = Map {
+                route_id,
+                rendered_ns: (started * 1e9) as u64,
+                valid: false,
+                image: Vec::new(),
+            };
+            let mut missing_branch = 0u8;
+            let mut reason = if !wanted {
+                "idle"
+            } else if tracker.is_none() && !stock_navi_mode {
+                "route"
+            } else if fix.is_none() {
+                "position"
+            } else if !instruction {
+                "instruction"
+            } else {
+                "tiles"
+            };
+            if action == Render::Draw {
+                let fix = fix.expect("ready");
+                if let Some(tracker) = tracker.as_mut() {
+                    let advance = fix.speed * (now - fix.time).max(0.);
+                    match tracker.update_pose(fix.longitude, fix.latitude, advance, 50.) {
+                        Some(pose) => {
+                            let (lon, lat, bearing) = if car_heading {
+                                car_pose(
+                                    pose,
+                                    fix.longitude,
+                                    fix.latitude,
+                                    fix.bearing,
+                                    fix.speed,
+                                    advance,
+                                )
+                            } else {
+                                pose
+                            };
+                            let aligned = route_align
+                                .then(|| tracker.aligned_window(tracker.center(), bearing));
+                            match renderer.render(
+                                &mut tiles,
+                                Position {
+                                    latitude: lat,
+                                    longitude: lon,
+                                    bearing,
+                                },
+                                Some(aligned.as_deref().unwrap_or_else(|| tracker.route())),
+                            ) {
+                                Ok(result) if result.valid() => {
+                                    failures = 0;
+                                    map.valid = true;
+                                    map.image = result.image;
+                                    reason = "ready";
+                                }
+                                Ok(_) => reason = "tiles",
+                                Err(error) => {
+                                    handle_tile_error(
+                                        &error,
+                                        "map unavailable",
+                                        &config,
+                                        &mut failures,
+                                        &mut renderer,
+                                        &mut tiles,
+                                        &mut synthesizer,
+                                        &mut retry_at,
+                                    );
                                 }
                             }
-                            eprintln!("mapsd: map unavailable; retry in {delay} seconds: {error}");
-                            retry_at = monotonic() + delay;
+                        }
+                        None => reason = "route_position",
+                    }
+                } else {
+                    let nav_inst = read_nav_instruction(&sub.state);
+                    match synthesizer.synthesize_with_renderer(
+                        Some(&fix),
+                        nav_inst.as_ref(),
+                        &mut renderer,
+                        &mut tiles,
+                        started,
+                    ) {
+                        Ok(Some((render_route, (lon, lat, bearing)))) => {
+                            match renderer.render(
+                                &mut tiles,
+                                Position {
+                                    latitude: lat,
+                                    longitude: lon,
+                                    bearing,
+                                },
+                                Some(&render_route),
+                            ) {
+                                Ok(result) if result.valid() => {
+                                    failures = 0;
+                                    map.valid = true;
+                                    map.image = result.image;
+                                    reason = "ready";
+                                }
+                                Ok(_) => reason = "tiles",
+                                Err(error) => {
+                                    handle_tile_error(
+                                        &error,
+                                        "map unavailable",
+                                        &config,
+                                        &mut failures,
+                                        &mut renderer,
+                                        &mut tiles,
+                                        &mut synthesizer,
+                                        &mut retry_at,
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            missing_branch = synthesizer.missing_branch();
+                            reason = if synthesizer.last_failure() == Some("tiles") {
+                                "tiles"
+                            } else {
+                                "route_match"
+                            };
+                        }
+                        Err(error) => {
+                            handle_tile_error(
+                                &error,
+                                "map unavailable",
+                                &config,
+                                &mut failures,
+                                &mut renderer,
+                                &mut tiles,
+                                &mut synthesizer,
+                                &mut retry_at,
+                            );
                         }
                     }
                 }
-                None => reason = "route_position",
+            }
+            if !map.valid {
+                map.image.resize(MAP_BYTES, 0);
+            }
+            let finished = monotonic();
+            let elapsed = finished - started;
+            if elapsed >= 0.5 {
+                map.valid = false;
+                map.image.fill(0);
+                reason = "slow";
+            }
+            let cpu = cpu_time() - cpu_started;
+            let gap = missing_branch != 0 && reason == "route_match" && elapsed < 0.5;
+            next_render = finished + next_render_interval(cpu, map.valid, gap, experimental);
+            if wanted {
+                status.count(reason, config.label(), finished, logger.as_mut());
+            }
+            if should_write_map(wanted, ready, action) {
+                if let Err(error) = output::write(out, &map) {
+                    eprintln!("mapsd: write map: {error}");
+                }
+            }
+            if gap {
+                let bytes = build_nav_missing_branch(
+                    route_id,
+                    map.rendered_ns,
+                    missing_branch,
+                    (finished * 1e9) as u64,
+                );
+                if let Err(error) = pub_master.send("navMissingBranch", &bytes) {
+                    eprintln!("mapsd: send navMissingBranch: {error}");
+                }
+            }
+            // The shared preview for Carrot Web and the cluster HUD, twice a
+            // second. Both of its readers create demand, so with none nobody can
+            // be looking and the PNG work is skipped.
+            if wanted && finished >= next_preview {
+                let mut preview_img: Option<Vec<u8>> = None;
+                let mut preview_status = reason;
+                if area && matches!(reason, "route" | "route_match") {
+                    if let Some(fix) = fix.as_ref() {
+                        if finished < retry_at.max(area_retry_at) {
+                            preview_status = "tiles";
+                        } else {
+                            let pos = Position {
+                                latitude: fix.latitude,
+                                longitude: fix.longitude,
+                                bearing: fix.bearing,
+                            };
+                            match preview::area_preview(&mut renderer, &mut tiles, pos) {
+                                Ok((img, status_str)) => {
+                                    preview_img = img;
+                                    preview_status = status_str;
+                                    area_failures = 0;
+                                }
+                                Err(error) => {
+                                    preview_status = "tiles";
+                                    area_failures = area_failures.saturating_add(1);
+                                    let delay = retry_delay(area_failures);
+                                    area_retry_at = monotonic() + delay;
+                                    eprintln!("mapsd: area preview unavailable: {error}");
+                                }
+                            }
+                            if preview_img.is_some() && monotonic() - started >= 0.5 {
+                                preview_img = None;
+                                preview_status = "slow";
+                            }
+                        }
+                    } else {
+                        preview_status = "position";
+                    }
+                }
+                let img_bytes = preview_img.as_deref().unwrap_or(&map.image);
+                if let Err(error) = preview::write(img_bytes, 256, 256, preview_status, preview_dir)
+                {
+                    eprintln!("mapsd: write preview: {error}");
+                }
+                next_preview = finished + 0.5;
             }
         }
-        if !map.valid {
-            map.image.resize(MAP_BYTES, 0);
-        }
-        let finished = monotonic();
-        let elapsed = finished - started;
-        if elapsed >= 0.5 {
-            map.valid = false;
-            map.image.fill(0);
-            reason = "slow";
-        }
-        // At most 10 Hz, ~10% of one core (carrot render_interval).
-        let interval = ((cpu_time() - cpu_started) * 10.).max(0.1);
-        next_render = finished
-            + if map.valid {
-                interval
-            } else {
-                interval.max(1.)
-            };
-        if wanted {
-            status.count(reason, config.label(), finished, logger.as_mut());
-        }
-        if should_write_map(wanted, ready, action) {
-            if let Err(error) = output::write(out, &map) {
-                eprintln!("mapsd: write map: {error}");
+        let turn_status = stock_navi_mode
+            .then(|| synthesizer.turn_status().cloned())
+            .flatten();
+        if turn_status != last_turn_status {
+            if let Err(error) = write_turn_status(turn_status.as_ref(), &turn_path) {
+                eprintln!("mapsd: write turn status: {error}");
             }
+            last_turn_status = turn_status;
         }
-        // The shared preview for Carrot Web and the cluster HUD, twice a
-        // second. Both of its readers create demand, so with none nobody can
-        // be looking and the PNG work is skipped.
-        if wanted && finished >= next_preview {
-            if let Err(error) = preview::write(&map.image, 256, 256, reason, preview_dir) {
-                eprintln!("mapsd: write preview: {error}");
+        let ramp_status = stock_navi_mode
+            .then(|| synthesizer.ramp_status().cloned())
+            .flatten();
+        if ramp_status != last_ramp_status {
+            if let Err(error) = write_ramp_status(ramp_status.as_ref(), &ramp_path) {
+                eprintln!("mapsd: write ramp status: {error}");
             }
-            next_preview = finished + 0.5;
+            last_ramp_status = ramp_status;
         }
     }
     Ok(())
@@ -733,5 +1067,228 @@ mod tests {
         assert_eq!(flushed.image, vec![0; MAP_BYTES]);
         assert!(!output::live(&path, 1_200_000_000));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stock_navi_input_and_instruction_extract_from_cereal_state() {
+        let make_navi = |connected: bool| {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut ev = msg.init_root::<event::Builder<'_>>();
+            ev.set_valid(true);
+            ev.set_log_mono_time(9_900_000_000);
+            let mut navi = ev.init_carrot_navi();
+            navi.set_connected(connected);
+            capnp::serialize::write_message_to_words(&msg)
+        };
+        let make_cm = |available: bool, x_turn: i32, external: bool| {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut ev = msg.init_root::<event::Builder<'_>>();
+            ev.set_valid(true);
+            ev.set_log_mono_time(9_900_000_000);
+            let mut cm = ev.init_carrot_man();
+            cm.set_vehicle_navi_available(available);
+            cm.set_x_turn_info(x_turn);
+            cm.set_external_route_active(external);
+            capnp::serialize::write_message_to_words(&msg)
+        };
+        let make_cs = |turn_info: i8, source: u8, display_type: u8| {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut ev = msg.init_root::<event::Builder<'_>>();
+            ev.set_valid(true);
+            ev.set_log_mono_time(9_900_000_000);
+            let mut cs = ev.init_car_state();
+            cs.set_can_valid(true);
+            cs.set_vehicle_navi_turn_info(turn_info);
+            cs.set_vehicle_navi_turn_source(source);
+            cs.set_vehicle_navi_turn_display_type(display_type);
+            capnp::serialize::write_message_to_words(&msg)
+        };
+        let make_inst = |mtype: &str, mmod: &str, dist: f32| {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut ev = msg.init_root::<event::Builder<'_>>();
+            ev.set_valid(true);
+            ev.set_log_mono_time(9_900_000_000);
+            let mut inst = ev.init_nav_instruction_carrot();
+            inst.set_maneuver_type(mtype);
+            inst.set_maneuver_modifier(mmod);
+            inst.set_maneuver_distance(dist);
+            let mut list = inst.init_all_maneuvers(1);
+            let mut m0 = list.reborrow().get(0);
+            m0.set_type(mtype);
+            m0.set_modifier(mmod);
+            m0.set_distance(dist);
+            capnp::serialize::write_message_to_words(&msg)
+        };
+
+        let mut state = State::new(
+            &[
+                "carrotNavi",
+                "carrotMan",
+                "carState",
+                "navInstructionCarrot",
+            ],
+            Options::default(),
+        )
+        .unwrap();
+        state
+            .update(
+                9.9,
+                &[
+                    make_navi(false),
+                    make_cm(true, 2, false),
+                    make_cs(2, 1, 0x43),
+                    make_inst("turn", "right", 80.0),
+                ],
+            )
+            .unwrap();
+        let input = stock_navi_input(&state);
+        assert!(stock_navi_map_active(&input, 777, false, true, true));
+        assert!(stock_area_requested(&input, 10.0, false, true, true, true));
+
+        let inst = read_nav_instruction(&state).expect("instruction decoded");
+        assert_eq!(inst.all_maneuvers.len(), 1);
+        assert_eq!(inst.all_maneuvers[0].maneuver_type, "turn");
+        assert_eq!(inst.all_maneuvers[0].modifier, "right");
+        assert!((inst.all_maneuvers[0].distance - 80.0).abs() < 1e-3);
+
+        // Connected carrotNavi blocks both stock-navi synthesis and EV4 off-route area preview.
+        state
+            .update(
+                9.95,
+                &[make_navi(true), make_cm(true, -1, false), make_cs(-1, 1, 2)],
+            )
+            .unwrap();
+        let blocked = stock_navi_input(&state);
+        assert!(!stock_navi_map_active(&blocked, 777, false, true, true));
+        assert!(!stock_area_requested(&blocked, 10.0, false, true, true, false));
+
+        // Disconnected carrotNavi with EV4 off-route 0x02 requests display-only area preview.
+        state
+            .update(
+                9.98,
+                &[make_navi(false), make_cm(true, -1, false), make_cs(-1, 1, 2)],
+            )
+            .unwrap();
+        let off_route = stock_navi_input(&state);
+        assert!(!stock_navi_map_active(&off_route, 777, false, true, true));
+        assert!(stock_area_requested(&off_route, 10.0, false, true, true, false));
+    }
+
+    #[test]
+    fn nav_missing_branch_capnp_round_trips_into_unmapped_turn() {
+        use openpilot_mapsd::unmapped_turn::{
+            CameraObservation, CarStateSnapshot, MissingBranchSnapshot, RoadEdge, TopicTiming,
+            UnmappedTurn, UnmappedTurnInput,
+        };
+
+        let bytes = build_nav_missing_branch(123, 10_000_000_000, 2, 10_010_000_000);
+        let mut state = State::new(&["navMissingBranch"], Options::default()).unwrap();
+        state.update(10.02, &[bytes]).unwrap();
+        let topic = state.topic("navMissingBranch").unwrap();
+        assert!(topic.seen && topic.valid);
+        let event::Which::NavMissingBranch(Ok(decoded)) = topic.event().unwrap().which().unwrap()
+        else {
+            panic!("expected navMissingBranch event");
+        };
+        assert_eq!(decoded.get_route_id(), 123);
+        assert_eq!(decoded.get_map_mono_time(), 10_000_000_000);
+        assert_eq!(decoded.get_turn_info(), 2);
+
+        let branch = MissingBranchSnapshot {
+            valid: topic.valid,
+            route_id: decoded.get_route_id(),
+            map_mono_time_ns: decoded.get_map_mono_time(),
+            turn_info: decoded.get_turn_info(),
+        };
+        let mut detector = UnmappedTurn::new();
+        let xs: Vec<f64> = (0..33i32).map(f64::from).collect();
+        let cam = |t: f64| CameraObservation {
+            valid: true,
+            timestamp_eof_ns: ((t - 0.04) * 1e9) as u64,
+            lane_change_off: true,
+            road_edges: vec![
+                RoadEdge {
+                    x: xs.clone(),
+                    y: xs.iter().map(|&x| -3.0 + 0.025 * x * x).collect(),
+                },
+                RoadEdge {
+                    x: xs.clone(),
+                    y: xs.iter().map(|&x| 3.0 + 0.025 * x * x).collect(),
+                },
+            ],
+            road_edge_stds: vec![0.4, 0.4],
+        };
+        let mut cs = CarStateSnapshot {
+            can_valid: true,
+            gear_drive: true,
+            v_ego: 4.0,
+            yaw_rate: 0.0,
+            steering_pressed: false,
+            left_blinker: false,
+            right_blinker: true,
+            left_blindspot: false,
+            right_blindspot: false,
+            vehicle_navi_turn_source: 1,
+            vehicle_navi_turn_display_type: 0x43,
+            vehicle_navi_turn_info: 2,
+            vehicle_navi_turn_distance: 30.0,
+            vehicle_navi_turn_distance_unconfirmed: false,
+            vehicle_navi_curve_route_state: 1,
+            vehicle_navi_controlled_access_road: false,
+            vehicle_navi_right_branch_confirmed: false,
+            vehicle_navi_stock_tbt_mono_time_ns: 0,
+        };
+        let mut step = Maneuver {
+            maneuver_type: "turn".into(),
+            modifier: "right".into(),
+            distance: 30.0,
+        };
+        for i in 0..101i32 {
+            let t = 4.99 + f64::from(i) * 0.05;
+            let d = 30.0 - f64::from(i) * 0.2;
+            cs.vehicle_navi_turn_distance = d;
+            cs.vehicle_navi_stock_tbt_mono_time_ns = ((t - 0.1) * 1e9) as u64;
+            step.distance = d;
+            let timing = TopicTiming {
+                valid: true,
+                log_mono_time_ns: ((t - 0.01) * 1e9) as u64,
+                recv_time: t - 0.01,
+            };
+            let input = UnmappedTurnInput {
+                nav_instruction_timing: timing,
+                car_state_timing: timing,
+                carrot_man_timing: timing,
+                nav_route_timing: timing,
+                nav_route_coordinates_len: 0,
+                vehicle_navi_available: true,
+                external_route_active: false,
+                car_state: &cs,
+                first_maneuver: Some(&step),
+                missing_branch: &branch,
+            };
+            assert!(!detector.update(&input, t, 123, 10_000_000_000, true));
+            detector.observe(&cam(t));
+        }
+        cs.vehicle_navi_turn_distance = 9.8;
+        cs.vehicle_navi_stock_tbt_mono_time_ns = (9.95 * 1e9) as u64;
+        step.distance = 9.8;
+        let timing = TopicTiming {
+            valid: true,
+            log_mono_time_ns: (10.04 * 1e9) as u64,
+            recv_time: 10.04,
+        };
+        let input = UnmappedTurnInput {
+            nav_instruction_timing: timing,
+            car_state_timing: timing,
+            carrot_man_timing: timing,
+            nav_route_timing: timing,
+            nav_route_coordinates_len: 0,
+            vehicle_navi_available: true,
+            external_route_active: false,
+            car_state: &cs,
+            first_maneuver: Some(&step),
+            missing_branch: &branch,
+        };
+        assert!(detector.update(&input, 10.05, 123, 10_000_000_000, true));
     }
 }

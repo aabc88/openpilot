@@ -12,11 +12,14 @@ pub struct Road {
     pub detail: String,
     pub tunnel: bool,
     pub bridge: bool,
+    /// `1` forward oneway, `-1` reverse oneway, `0` bidirectional.
+    pub oneway: i8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value<'a> {
     Text(&'a [u8]),
+    Int(i64),
     Bool(bool),
     Other,
 }
@@ -109,11 +112,39 @@ fn decode_value(data: &[u8]) -> Result<Value<'_>, Error> {
     for field in fields(data) {
         match field? {
             (1, Field::Bytes(text)) => return Ok(Value::Text(text)),
+            (4, Field::Varint(v)) => return Ok(Value::Int(v as i64)),
+            (5, Field::Varint(v)) => {
+                return Ok(Value::Int(i64::try_from(v).unwrap_or(i64::MAX)));
+            }
+            (6, Field::Varint(v)) => {
+                let signed = ((v >> 1) as i64) ^ -((v & 1) as i64);
+                return Ok(Value::Int(signed));
+            }
             (7, Field::Varint(v)) => return Ok(Value::Bool(v != 0)),
             _ => {}
         }
     }
     Ok(Value::Other)
+}
+
+fn parse_oneway(value: Option<&Value<'_>>) -> i8 {
+    match value {
+        Some(Value::Bool(true) | Value::Int(1)) => 1,
+        Some(Value::Int(-1)) => -1,
+        Some(Value::Text(bytes)) => {
+            if bytes.eq_ignore_ascii_case(b"yes")
+                || bytes.eq_ignore_ascii_case(b"true")
+                || *bytes == b"1"
+            {
+                1
+            } else if *bytes == b"-1" {
+                -1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn string<'a>(value: Option<&Value<'a>>) -> Cow<'a, str> {
@@ -222,7 +253,7 @@ pub fn decode_roads(data: &[u8]) -> Result<Vec<Road>, Error> {
                     (keys[k] == key.as_bytes()).then(|| &values[v])
                 })
             };
-            let (kind, detail, tunnel, bridge) = if name == b"road" {
+            let (kind, detail, tunnel, bridge, oneway) = if name == b"road" {
                 // Mapbox Streets v8: class/structure instead of Protomaps kind.
                 let detail = string(text("class"));
                 let kind = match detail.as_ref() {
@@ -234,11 +265,13 @@ pub fn decode_roads(data: &[u8]) -> Result<Vec<Road>, Error> {
                     _ => continue,
                 };
                 let structure = string(text("structure"));
+                let oneway = parse_oneway(text("oneway"));
                 (
                     Cow::Borrowed(kind),
                     detail,
                     structure == "tunnel",
                     structure == "bridge",
+                    oneway,
                 )
             } else {
                 let kind = string(text("kind"));
@@ -251,7 +284,11 @@ pub fn decode_roads(data: &[u8]) -> Result<Vec<Road>, Error> {
                 let detail = string(text("kind_detail"));
                 let tunnel = text("is_tunnel") == Some(&Value::Bool(true));
                 let bridge = text("is_bridge") == Some(&Value::Bool(true));
-                (kind, detail, tunnel, bridge)
+                let oneway = match parse_oneway(text("is_oneway")) {
+                    0 => parse_oneway(text("oneway")),
+                    dir => dir,
+                };
+                (kind, detail, tunnel, bridge, oneway)
             };
             for points in decode_lines(&geometry)? {
                 roads.push(Road {
@@ -261,6 +298,7 @@ pub fn decode_roads(data: &[u8]) -> Result<Vec<Road>, Error> {
                     detail: detail.to_string(),
                     tunnel,
                     bridge,
+                    oneway,
                 });
             }
         }
@@ -410,6 +448,82 @@ mod tests {
         assert_eq!(roads[0].points, vec![[2., 3.], [6., 3.]]);
         assert_eq!(roads[0].kind, "highway");
         assert!(roads[0].bridge && !roads[0].tunnel);
+        assert_eq!(roads[0].oneway, 0);
         assert_eq!(roads[0].extent, 4096);
+    }
+
+    #[test]
+    fn decodes_oneway_tags_on_mapbox_and_protomaps_layers() {
+        let build_mapbox_value = |val_bytes: &[u8]| {
+            let mut layer = Vec::new();
+            bytes(1, b"road", &mut layer);
+            bytes(3, b"class", &mut layer);
+            bytes(3, b"oneway", &mut layer);
+            let mut cls = Vec::new();
+            bytes(1, b"primary", &mut cls);
+            bytes(4, &cls, &mut layer);
+            bytes(4, val_bytes, &mut layer);
+
+            let mut feature = Vec::new();
+            bytes(2, &[0, 0, 1, 1], &mut feature);
+            feature.extend_from_slice(&[3 << 3, 2]);
+            bytes(4, &[9, 4, 6, 10, 8, 0], &mut feature);
+            bytes(2, &feature, &mut layer);
+
+            let mut tile = Vec::new();
+            bytes(3, &layer, &mut tile);
+            decode_roads(&tile).unwrap()[0].oneway
+        };
+
+        let text_val = |s: &[u8]| {
+            let mut v = Vec::new();
+            bytes(1, s, &mut v);
+            v
+        };
+        let int_val = |field: u64, raw: u64| {
+            let mut v = Vec::new();
+            varint(field << 3, &mut v);
+            varint(raw, &mut v);
+            v
+        };
+
+        assert_eq!(build_mapbox_value(&text_val(b"yes")), 1);
+        assert_eq!(build_mapbox_value(&text_val(b"true")), 1);
+        assert_eq!(build_mapbox_value(&text_val(b"1")), 1);
+        assert_eq!(build_mapbox_value(&int_val(4, 1)), 1);
+        assert_eq!(build_mapbox_value(&int_val(5, 1)), 1);
+        assert_eq!(build_mapbox_value(&int_val(6, 2)), 1); // sint64 zigzag(1) = 2
+        assert_eq!(build_mapbox_value(&int_val(7, 1)), 1); // bool true
+        assert_eq!(build_mapbox_value(&text_val(b"-1")), -1);
+        assert_eq!(build_mapbox_value(&int_val(4, (-1i64) as u64)), -1);
+        assert_eq!(build_mapbox_value(&int_val(6, 1)), -1); // sint64 zigzag(-1) = 1
+        assert_eq!(build_mapbox_value(&text_val(b"false")), 0);
+        assert_eq!(build_mapbox_value(&text_val(b"no")), 0);
+        assert_eq!(build_mapbox_value(&text_val(b"0")), 0);
+        assert_eq!(build_mapbox_value(&int_val(4, 0)), 0);
+        assert_eq!(build_mapbox_value(&int_val(7, 0)), 0);
+
+        // Protomaps "roads" layer: is_oneway bool true -> 1, oneway "-1" -> -1.
+        let mut layer = Vec::new();
+        bytes(1, b"roads", &mut layer);
+        bytes(3, b"kind", &mut layer);
+        bytes(3, b"is_oneway", &mut layer);
+        bytes(3, b"oneway", &mut layer);
+        bytes(4, &text_val(b"major_road"), &mut layer);
+        bytes(4, &int_val(7, 1), &mut layer);
+        bytes(4, &text_val(b"-1"), &mut layer);
+        for tags in [[0u8, 0, 1, 1], [0, 0, 2, 2]] {
+            let mut feature = Vec::new();
+            bytes(2, &tags, &mut feature);
+            feature.extend_from_slice(&[3 << 3, 2]);
+            bytes(4, &[9, 4, 6, 10, 8, 0], &mut feature);
+            bytes(2, &feature, &mut layer);
+        }
+        let mut tile = Vec::new();
+        bytes(3, &layer, &mut tile);
+        let roads = decode_roads(&tile).unwrap();
+        assert_eq!(roads.len(), 2);
+        assert_eq!(roads[0].oneway, 1);
+        assert_eq!(roads[1].oneway, -1);
     }
 }

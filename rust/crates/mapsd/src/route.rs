@@ -138,6 +138,21 @@ impl RouteTracker {
         self.center
     }
 
+    /// Monotonic progress (m) along the route of the last committed pose.
+    pub fn progress(&self) -> f64 {
+        self.progress
+    }
+
+    /// Total length (m) of the route.
+    pub fn total_distance(&self) -> f64 {
+        self.end()
+    }
+
+    /// Project a `(longitude, latitude)` point onto the entire route.
+    pub fn project_full(&self, longitude: f64, latitude: f64) -> f64 {
+        self.project(longitude, latitude, 0..self.route.len() - 1)
+    }
+
     /// `MapCarHeading` 2: the route from `ALIGN_WINDOW.0` to `ALIGN_WINDOW.1` m
     /// around `center`, turned about the map centre so its first `ALIGN_AHEAD` m
     /// head along `bearing` (the map heading). Replays of 117 held-out drives

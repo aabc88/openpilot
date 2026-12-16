@@ -11,7 +11,9 @@ pub mod remote;
 pub mod renderer;
 pub mod route;
 pub mod tiles;
+pub mod unmapped_turn;
 pub mod vector_tile;
+pub mod vehicle_navi_route;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

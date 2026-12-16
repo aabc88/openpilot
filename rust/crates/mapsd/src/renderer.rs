@@ -3,20 +3,25 @@
 //! white roads whose casings widen the stroke, bridges cutting over the
 //! roads beneath, a grey route and a white ego arrow.
 use crate::{vector_tile::Road, Error};
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 pub const SIZE: usize = 256;
 pub const ZOOM: u8 = 15;
 const METERS_PER_PIXEL: f64 = 1.0;
 const FORWARD_OFFSET: f64 = 64.0;
-const EARTH_CIRCUMFERENCE: f64 = 40_075_016.685_578_49;
+pub const EARTH_CIRCUMFERENCE: f64 = 40_075_016.685_578_49;
 const ROAD_INTENSITY: u8 = 255;
-const ROUTE_INTENSITY: u8 = 128;
+pub const ROUTE_INTENSITY: u8 = 128;
 const ROUTE_WIDTH: f64 = 5.0;
 const CUT_WIDTH: f64 = 3.0;
 const MAX_ROAD_DISTANCE: f64 = 100.0;
 const ARROW: [[f64; 2]; 4] = [[0., -9.], [7., 7.], [0., 3.], [-7., 7.]];
 const ARROW_OUTLINE: f64 = 2.0;
+
+static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(1);
 
 fn interpolate_width(zoom: f64, stops: &[f64]) -> f64 {
     let mut pairs = stops.chunks_exact(2);
@@ -70,6 +75,17 @@ fn road_style(road: &Road) -> Option<usize> {
         return Some(3);
     }
     Some(2)
+}
+
+/// Draw order: tunnels (-1), ground roads (0), bridges (1).
+pub fn road_level(road: &Road) -> i8 {
+    if road.bridge {
+        1
+    } else if road.tunnel {
+        -1
+    } else {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -213,6 +229,9 @@ fn nearest_distance(point: [f64; 2], segments: impl Iterator<Item = ([f64; 2], [
         .fold(f64::INFINITY, f64::min)
 }
 
+/// One decoded road polyline in normalized Web Mercator coordinates paired with its metadata.
+pub type MercatorRoad = (Vec<[f64; 2]>, Road);
+
 /// Decompressed MVT tiles at ZOOM, from wherever they are kept.
 pub trait TileSource {
     /// Ok(Some(Vec::new())): valid empty tile (e.g. Mapbox 404 water/coastal tile).
@@ -226,6 +245,7 @@ pub struct RenderResult {
     pub complete: bool,
     pub route_present: bool,
     pub road_distance: f64,
+    pub roads_visible: bool,
 }
 
 impl RenderResult {
@@ -234,15 +254,22 @@ impl RenderResult {
     }
 }
 
-/// Decoded segments per tile; a small LRU.
+struct CachedTile {
+    roads: Vec<Road>,
+    segments: Vec<Segment>,
+}
+
+/// Decoded roads and segments per tile; a small LRU.
 pub struct MapRenderer {
-    cache: HashMap<(u64, u64), Option<Vec<Segment>>>,
+    id: u64,
+    cache: HashMap<(u64, u64), Option<CachedTile>>,
     order: VecDeque<(u64, u64)>,
 }
 
 impl Default for MapRenderer {
     fn default() -> Self {
         Self {
+            id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
             cache: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -250,39 +277,39 @@ impl Default for MapRenderer {
 }
 
 impl MapRenderer {
-    fn roads(
+    /// Unique identifier for this renderer instance (changes when rebuilt).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn load_tile(
         &mut self,
         source: &mut dyn TileSource,
         x: u64,
         y: u64,
-    ) -> Result<Option<&Vec<Segment>>, Error> {
+    ) -> Result<Option<&CachedTile>, Error> {
         let key = (x, y);
         if let Some(index) = self.order.iter().rposition(|&tile| tile == key) {
             self.order.remove(index);
             self.order.push_back(key);
         } else {
-            let segments = match source.tile(ZOOM, x, y)? {
+            let entry = match source.tile(ZOOM, x, y)? {
                 None => None,
                 Some(data) => {
                     let scale = (1u64 << ZOOM) as f64;
+                    let mut roads = Vec::new();
                     let mut segments = Vec::new();
                     for road in crate::vector_tile::decode_roads(&data)? {
                         let Some(style) = road_style(&road) else {
                             continue;
                         };
-                        let level = if road.bridge {
-                            1
-                        } else if road.tunnel {
-                            -1
-                        } else {
-                            0
-                        };
                         if road.points.len() < 2 {
                             continue;
                         }
+                        let level = road_level(&road);
                         let n = road.points.len() - 1;
+                        let extent = f64::from(road.extent);
                         let to = |p: [f64; 2]| {
-                            let extent = f64::from(road.extent);
                             [
                                 (p[0] / extent + x as f64) / scale,
                                 (p[1] / extent + y as f64) / scale,
@@ -297,8 +324,9 @@ impl MapRenderer {
                                 caps: [i == 0, i == n - 1],
                             });
                         }
+                        roads.push(road);
                     }
-                    Some(segments)
+                    Some(CachedTile { roads, segments })
                 }
             };
             if self.order.len() >= 128 {
@@ -307,9 +335,51 @@ impl MapRenderer {
                 }
             }
             self.order.push_back(key);
-            self.cache.insert(key, segments);
+            self.cache.insert(key, entry);
         }
         Ok(self.cache[&key].as_ref())
+    }
+
+    fn roads(
+        &mut self,
+        source: &mut dyn TileSource,
+        x: u64,
+        y: u64,
+    ) -> Result<Option<&Vec<Segment>>, Error> {
+        Ok(self.load_tile(source, x, y)?.map(|tile| &tile.segments))
+    }
+
+    /// Decoded visible road polylines in normalized Web Mercator for the current view.
+    pub fn view_roads(
+        &mut self,
+        source: &mut dyn TileSource,
+        longitude: f64,
+        latitude: f64,
+    ) -> Result<(Vec<MercatorRoad>, bool), Error> {
+        let (wanted, mut complete) = Self::view_tiles(longitude, latitude);
+        let scale = (1u64 << ZOOM) as f64;
+        let mut result = Vec::new();
+        for (x, y) in wanted {
+            let Some(tile) = self.load_tile(source, x, y)? else {
+                complete = false;
+                continue;
+            };
+            for road in &tile.roads {
+                let extent = f64::from(road.extent);
+                let points = road
+                    .points
+                    .iter()
+                    .map(|p| {
+                        [
+                            (p[0] / extent + x as f64) / scale,
+                            (p[1] / extent + y as f64) / scale,
+                        ]
+                    })
+                    .collect();
+                result.push((points, road.clone()));
+            }
+        }
+        Ok((result, complete))
     }
 
     /// Tiles covering the view for every heading, and whether all exist on the map.
@@ -355,6 +425,7 @@ impl MapRenderer {
                 complete: false,
                 route_present: false,
                 road_distance: f64::INFINITY,
+                roads_visible: false,
             });
         }
         let origin = mercator(position.longitude, position.latitude);
@@ -412,6 +483,7 @@ impl MapRenderer {
                 );
             }
         }
+        let roads_visible = image.iter().any(|&p| p != 0);
         let route_present = route.is_some_and(|r| r.len() >= 2);
         if let Some(route) = route.filter(|r| r.len() >= 2) {
             let mut previous = project(mercator(route[0][0], route[0][1]));
@@ -435,8 +507,25 @@ impl MapRenderer {
             complete,
             route_present,
             road_distance,
+            roads_visible,
         })
     }
+}
+
+/// Render a display-only area preview without snapping to a road or inventing a route.
+pub fn area_preview(
+    renderer: &mut MapRenderer,
+    source: &mut dyn TileSource,
+    position: Position,
+) -> Result<(Option<Vec<u8>>, &'static str), Error> {
+    let result = renderer.render(source, position, None)?;
+    if !result.complete {
+        return Ok((None, "tiles"));
+    }
+    if !result.roads_visible {
+        return Ok((None, "no_roads"));
+    }
+    Ok((Some(result.image), "area"))
 }
 
 #[cfg(test)]
@@ -496,7 +585,7 @@ mod tests {
         };
         let route = [[127.0, 37.499], [127.0, 37.501]];
         let result = renderer.render(&mut Empty, position, Some(&route)).unwrap();
-        assert!(result.complete && result.route_present);
+        assert!(result.complete && result.route_present && !result.roads_visible);
         assert!(!result.valid(), "no road near the ego");
         // The route runs straight up the centre column; the arrow is white.
         assert_eq!(result.image[100 * SIZE + 128], ROUTE_INTENSITY);
