@@ -67,9 +67,9 @@ C4_TIMING_SCHEMA = "82edae91d916e780c8521719fd6216a1e7a7a5f10cc8dc672d05270fdeeb
 C4_APPLY_SCHEMA = "6185ef3fb9ef5bafa4c46b04280e15eaaa1ec86b176f76b58d73f8cf887881ff"
 PULL_RELEASES = {
   C4_APPLY_SCHEMA: (
-    "90dac30b581c1aecafb21fdcfd2c5394da52e8f15e8aac0c3eacf994d6e35310",
-    "38d2fd5aa8bcb2d642f5c54c9cd002b4d868a39cfbff1dda3142c5872a0f0bf3",
-    "38de98183b505eaad149eadb5dd1810b7c4c2dea4bdb30c18df2eabd34bcf61d",
+    "ab75917fdb2857d153f6020bc27053026cfd61f3cf31024b7b862130fe742024",
+    "35dc292dca551e413fdbd7319cb6e2129a6d131d285e3862b0265bffbbc3669d",
+    "87e5e0c283428a660e6030358ba4c76dddf03d121a7665d8520fa5fe04b0c6a0",
   ),
   C4_TIMING_SCHEMA: (
     "f0a9587252b4f140e12a6c6bf906bf02c4e1555a4694f5e19e2e940b9c0a5b1b",
@@ -85,7 +85,7 @@ PULL_RELEASES = {
 # Optional bundles use the same schema as their verified base, with independent receipts.
 PULL_ADDONS = {
   C4_APPLY_SCHEMA: {
-    "obd": "f573a31746de29ba5aabcc86708f1a591d24186a1bccefbe65172cb544fafda6",
+    "obd": "b59109ff5d45888ea4c3d1f851c7aad810f076fe723a13fd16346918cb5037bb",
     "ccnc": "91c8be7645c7208c84cb49f83bde8e620e199b6e3c04fa687a368e89678a68f2",
     "xiaoge": "cefb32f14bccc996165493475943a4d85d69452ab219c73128d0c1d84db48177",
     "receiver": "d4c3f33217b1536ca1b7cdd60da4d2daa68db3044b6fb4663071e8b67fc48f33",
