@@ -353,7 +353,7 @@ async def api_recalibrate(request: web.Request) -> web.Response:
   try:
     params = Params()
     for key in ("CalibrationParams", "LiveTorqueParameters",
-                "LiveParameters", "LiveParametersV2", "LiveDelay"):
+                "LiveParameters", "LiveParametersV2", "LiveDelay", "LiveDelayRust"):
       try:
         params.remove(key)
       except Exception:

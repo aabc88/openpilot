@@ -98,6 +98,54 @@ def test_fresh_disengaged_evidence_is_allowed_after_a_new_poll(monkeypatch, hand
   assert broker.polls == 1
 
 
+def test_recalibrate_clears_live_delay_rust_and_learned_params_when_disengaged(monkeypatch):
+  broker = FakeBroker(submaster(device=(SECOND // 2, False)))
+  status, body, writes = call(system.api_recalibrate, monkeypatch, broker)
+  assert (status, body) == (200, {"ok": True})
+  assert writes == [
+    ("remove", "CalibrationParams"),
+    ("remove", "LiveTorqueParameters"),
+    ("remove", "LiveParameters"),
+    ("remove", "LiveParametersV2"),
+    ("remove", "LiveDelay"),
+    ("remove", "LiveDelayRust"),
+    ("OnroadCycleRequested", True),
+    ("DoReboot", True),
+  ]
+  assert broker.polls == 1
+
+
+def test_recalibrate_tolerates_unknown_live_delay_rust_key(monkeypatch):
+  class LegacyParams(RecordingParams):
+    def remove(self, key):
+      if key == "LiveDelayRust":
+        raise KeyError(key)
+      super().remove(key)
+
+  params = LegacyParams()
+  broker = FakeBroker(submaster(device=(SECOND // 2, False)))
+  monkeypatch.setattr(system, "HAS_PARAMS", True)
+  monkeypatch.setattr(system, "Params", lambda: params)
+  monkeypatch.setattr(system, "spawn_reboot", lambda: pytest.fail("must not spawn a reboot"))
+  monkeypatch.setattr(system.time, "monotonic_ns", lambda: NOW_NS)
+
+  async def run():
+    app = {"realtime_broker": broker, "realtime_broker_poll_lock": asyncio.Lock()}
+    return await system.api_recalibrate(NS(app=app))
+
+  response = asyncio.run(run())
+  assert (response.status, json.loads(response.body)) == (200, {"ok": True})
+  assert params.writes == [
+    ("remove", "CalibrationParams"),
+    ("remove", "LiveTorqueParameters"),
+    ("remove", "LiveParameters"),
+    ("remove", "LiveParametersV2"),
+    ("remove", "LiveDelay"),
+    ("OnroadCycleRequested", True),
+    ("DoReboot", True),
+  ]
+
+
 @pytest.mark.parametrize("handler", [system.api_reboot, system.api_poweroff, system.api_recalibrate])
 @pytest.mark.parametrize("broker,code", [
   (FakeBroker(submaster(selfdrive=(0, True))), "engaged"),

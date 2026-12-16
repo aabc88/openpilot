@@ -3,7 +3,7 @@ import math
 
 from openpilot.cereal import messaging, log
 from openpilot.common.basedir import BASEDIR
-from openpilot.common.params import Params
+from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.onroad.driver_camera_dialog import DriverCameraDialog
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -106,6 +106,10 @@ class DeviceLayout(Widget):
       self._params.remove("LiveParameters")
       self._params.remove("LiveParametersV2")
       self._params.remove("LiveDelay")
+      try:
+        self._params.remove("LiveDelayRust")
+      except UnknownKeyName:
+        pass
       self._params.put_bool("OnroadCycleRequested", True)
       self._update_calib_description()
 

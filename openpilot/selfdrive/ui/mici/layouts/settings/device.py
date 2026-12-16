@@ -5,7 +5,7 @@ from enum import IntEnum
 from collections.abc import Callable
 
 from openpilot.common.basedir import BASEDIR
-from openpilot.common.params import Params
+from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.system.ui.widgets.scroller import NavRawScrollPanel, NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigCircleButton
@@ -305,6 +305,10 @@ class DeviceLayoutMici(NavScroller):
       params.remove("LiveParameters")
       params.remove("LiveParametersV2")
       params.remove("LiveDelay")
+      try:
+        params.remove("LiveDelayRust")
+      except UnknownKeyName:
+        pass
       params.put_bool("OnroadCycleRequested", True)
 
     def uninstall_openpilot_callback():
