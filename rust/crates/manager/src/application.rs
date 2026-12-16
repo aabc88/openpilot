@@ -20,7 +20,12 @@ use openpilot_manager_catalog::binding::Installation;
 use openpilot_params::Params;
 use openpilot_registration::Spinner;
 use openpilot_startup_ui::{children::TextWindow, native_children::NativeLaunch};
-use std::{os::unix::net::UnixStream, path::Path, time::Duration};
+use std::{
+    ffi::OsStr,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub fn run(installation: &Installation) -> Result<(), Error> {
     std::env::set_current_dir(&installation.root)?;
@@ -128,6 +133,7 @@ pub fn run(installation: &Installation) -> Result<(), Error> {
         &InitPaths {
             shm: Path::new(paths.shm_path()),
             params: params.directory(),
+            memory_params: Path::new(openpilot_manager::parameters::DEFAULT_MEMORY_PARAMS_ROOT),
         },
     );
     let update_status = startup.update_status.take();
@@ -148,10 +154,13 @@ pub fn run(installation: &Installation) -> Result<(), Error> {
         {
             ui.stop(openpilot_process_supervision::StopOptions::default())?;
         }
-        let mut window = TextWindow::new(windows, &format!("Manager failed to start\n\n{error}"));
-        window
-            .wait_for_exit()
-            .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+        if show_startup_error_window(std::env::var_os("CARROT_STARTUP_RECOVERY").as_deref()) {
+            let mut window =
+                TextWindow::new(windows, &format!("Manager failed to start\n\n{error}"));
+            window
+                .wait_for_exit()
+                .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+        }
         return Err(error);
     }
     let environment = Environment::capture();
@@ -178,6 +187,11 @@ pub fn run(installation: &Installation) -> Result<(), Error> {
         bt2: Default::default(),
         usb: Default::default(),
         drive_model: Default::default(),
+        park_window: Default::default(),
+        park_shm_root: PathBuf::from("/dev/shm"),
+        memory_params_root: PathBuf::from(
+            openpilot_manager::parameters::DEFAULT_MEMORY_PARAMS_ROOT,
+        ),
         params: Params::for_runtime()?,
         processes,
         subscriber,
@@ -191,4 +205,33 @@ pub fn run(installation: &Installation) -> Result<(), Error> {
         xiaoge_startup: Default::default(),
     };
     lifecycle::run(&params, &mut runtime, &environment)
+}
+
+/// `manager.py`: skip the blocking `TextWindow` when `CARROT_STARTUP_RECOVERY=1`
+/// so startup recovery owns the screen instead of waiting for manual dismissal.
+fn show_startup_error_window(startup_recovery: Option<&OsStr>) -> bool {
+    startup_recovery != Some(OsStr::new("1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::show_startup_error_window;
+    use std::{
+        ffi::{OsStr, OsString},
+        os::unix::ffi::OsStringExt,
+    };
+
+    #[test]
+    fn startup_recovery_env_controls_blocking_error_window() {
+        assert!(show_startup_error_window(None));
+        assert!(!show_startup_error_window(Some(OsStr::new("1"))));
+        for value in ["", "0", "true", " 1", "1 ", "2"] {
+            assert!(
+                show_startup_error_window(Some(OsStr::new(value))),
+                "value={value:?}"
+            );
+        }
+        let non_utf8 = OsString::from_vec(vec![0xff]);
+        assert!(show_startup_error_window(Some(non_utf8.as_os_str())));
+    }
 }

@@ -3,7 +3,7 @@ use openpilot_logging::{
     log_site,
     record::{Level, Record},
 };
-use rustix::process::{kill_process, Pid};
+use rustix::process::{getpgid, kill_process, kill_process_group, Pid};
 use std::{
     os::unix::process::ExitStatusExt,
     process::ExitStatus,
@@ -136,7 +136,11 @@ impl ManagedProcess {
                 format!("sending signal {} to {}", signal.as_raw(), self.name),
             ),
         )?;
-        kill_process(pid, signal).map_err(std::io::Error::from)?;
+        if getpgid(Some(pid)).map_err(std::io::Error::from)? == pid {
+            kill_process_group(pid, signal).map_err(std::io::Error::from)?;
+        } else {
+            kill_process(pid, signal).map_err(std::io::Error::from)?;
+        }
         Ok(())
     }
 
@@ -231,5 +235,152 @@ impl ManagedProcess {
             ),
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_logging::producer::Factory;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+    };
+
+    struct KillGuard(Option<Pid>);
+    impl KillGuard {
+        fn new(pid: Pid) -> Self {
+            Self(Some(pid))
+        }
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                let _ = kill_process(pid, Signal::KILL);
+            }
+        }
+    }
+
+    fn managed_with_child(
+        name: &str,
+        child: std::process::Child,
+    ) -> (tempfile::TempDir, ManagedProcess) {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = ProcessLog::new(
+            Factory::new(format!("ipc://{}/log.sock", dir.path().display()))
+                .unwrap()
+                .logger(),
+        );
+        let mut process = ManagedProcess::new(
+            name.into(),
+            Execution::Native(NativeCommand {
+                launcher: dir.path().join("unused-launcher"),
+                basedir: dir.path().to_path_buf(),
+                cwd: dir.path().to_path_buf(),
+                argv: Vec::new(),
+            }),
+            logger,
+        );
+        process.child = Some(crate::launch::ChildHandle::for_test(child).unwrap());
+        (dir, process)
+    }
+
+    fn process_exited(pid: Pid) -> bool {
+        if matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        ) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero())) {
+            return stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| matches!(state, "Z" | "X"));
+        }
+        false
+    }
+
+    #[test]
+    fn signal_terminates_process_group_leader_and_grandchild() {
+        let mut child = Command::new("/bin/sh")
+            .process_group(0)
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let leader_pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let mut leader_guard = KillGuard::new(leader_pid);
+
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let grandchild_raw: i32 = line.trim().parse().unwrap();
+        let grandchild_pid = Pid::from_raw(grandchild_raw).unwrap();
+        let mut grandchild_guard = KillGuard::new(grandchild_pid);
+
+        assert_eq!(getpgid(Some(leader_pid)).unwrap(), leader_pid);
+        assert_eq!(getpgid(Some(grandchild_pid)).unwrap(), leader_pid);
+
+        let (_dir, mut managed) = managed_with_child("pgroup_leader", child);
+        managed.signal(Signal::TERM).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let leader_status = loop {
+            if let Some(code) = managed.exit_code().unwrap() {
+                break code;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "process group leader did not exit after SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        leader_guard.disarm();
+        assert_eq!(leader_status, -Signal::TERM.as_raw());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !process_exited(grandchild_pid) {
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {grandchild_raw} survived process-group SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        grandchild_guard.disarm();
+    }
+
+    #[test]
+    fn signal_terminates_non_leader_child_with_single_process_kill() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .spawn()
+            .unwrap();
+        let child_pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        let mut child_guard = KillGuard::new(child_pid);
+        assert_ne!(getpgid(Some(child_pid)).unwrap(), child_pid);
+
+        let (_dir, mut managed) = managed_with_child("non_leader", child);
+        managed.signal(Signal::TERM).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(code) = managed.exit_code().unwrap() {
+                break code;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "non-leader child did not exit after SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        child_guard.disarm();
+        assert_eq!(status, -Signal::TERM.as_raw());
     }
 }

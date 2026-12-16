@@ -28,6 +28,7 @@ pub fn initialize(
     startup.save_bootlog()?;
     let metadata = startup.build_metadata()?;
     startup.checkout_status()?;
+    crate::parameters::migrate_jetlink_params(paths.params)?;
     for flags in [
         openpilot_params::CLEAR_ON_MANAGER_START,
         openpilot_params::CLEAR_ON_ONROAD_TRANSITION,
@@ -36,6 +37,7 @@ pub fn initialize(
     ] {
         params.clear(flags)?;
     }
+    crate::parameters::remove_temporary_nav_destination(paths.memory_params)?;
     if metadata.release_channel() {
         params.clear(openpilot_params::DEVELOPMENT_ONLY)?;
     }
@@ -46,6 +48,7 @@ pub fn initialize(
     crate::parameters::migrate_atc(params)?;
     crate::parameters::migrate_lateral_geometry(params)?;
     crate::parameters::migrate_jetlink_join(params)?;
+    crate::parameters::migrate_new_ui(params)?;
     std::env::remove_var("CARROT_DM_MODE");
     set_defaults(params, false)?;
     crate::parameters::configure_stopping_speed(params)?;
@@ -121,6 +124,7 @@ fn string(value: &JsonValue) -> Result<String, Error> {
 pub struct InitPaths<'a> {
     pub shm: &'a Path,
     pub params: &'a Path,
+    pub memory_params: &'a Path,
 }
 
 pub const SUPPORTED_CARS: &[(&str, &str)] = &[
@@ -164,4 +168,179 @@ pub fn initialize_main(
         .and_then(|_| write_supported_cars(startup, paths.params));
     startup.release_boot_lock()?;
     result.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_params::Params;
+    use openpilot_runtime_version::OpenpilotMetadata;
+    use std::sync::Mutex;
+
+    static INIT_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct FakeStartup;
+
+    impl Startup for FakeStartup {
+        fn save_bootlog(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn build_metadata(&mut self) -> Result<BuildMetadata, Error> {
+            Ok(BuildMetadata {
+                channel: JsonValue::parse("\"devel\"").unwrap(),
+                openpilot: OpenpilotMetadata {
+                    version: JsonValue::parse("\"0.9.8\"").unwrap(),
+                    release_notes: JsonValue::parse("\"\"").unwrap(),
+                    git_commit: JsonValue::parse("\"deadbeef\"").unwrap(),
+                    git_origin: JsonValue::parse(
+                        "\"https://github.com/ssikssik/ssikssik-pilot.git\"",
+                    )
+                    .unwrap(),
+                    git_commit_date: JsonValue::parse("\"2026-12-16\"").unwrap(),
+                    build_style: JsonValue::parse("\"debug\"").unwrap(),
+                    is_dirty: false,
+                },
+            })
+        }
+        fn checkout_status(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn serial(&mut self) -> Result<String, Error> {
+            Ok("test-serial".into())
+        }
+        fn register(&mut self) -> Result<String, Error> {
+            Ok("test-dongle".into())
+        }
+        fn initialize_logging(
+            &mut self,
+            _metadata: &BuildMetadata,
+            _dongle: &str,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        fn prepare_processes(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn supported_cars(&mut self, _brand: &str) -> Result<Vec<String>, Error> {
+            Ok(Vec::new())
+        }
+        fn exception(&mut self, _message: &str, _error: &Error) -> Result<(), Error> {
+            Ok(())
+        }
+        fn release_boot_lock(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn initialize_migrates_legacy_jetlink_before_clear_new_ui_and_clears_temp_nav() {
+        let _guard = INIT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let params_root = root.path().join("params");
+        let memory_root = root.path().join("memory_params");
+        let shm_path = root.path().join("shm");
+        let params = Params::open(&params_root, "d").unwrap();
+        let memory = Params::for_runtime_at(&memory_root).unwrap();
+
+        std::fs::write(params.directory().join("SsikJetlinkUSB"), b"1").unwrap();
+        std::fs::write(
+            params.directory().join("SsikJetlinkModel"),
+            br#"{"sha256":"legacy-model"}"#,
+        )
+        .unwrap();
+        std::fs::write(params.directory().join("SsikJetlinkSpec"), br#"{"v":1}"#).unwrap();
+        params.put("NewUi", b"0").unwrap();
+        memory
+            .put(
+                "NavDestinationTemporary",
+                br#"{"latitude":37.5,"longitude":127.0}"#,
+            )
+            .unwrap();
+
+        let mut startup = FakeStartup;
+        initialize(
+            &params,
+            &mut startup,
+            &InitPaths {
+                shm: &shm_path,
+                params: params.directory(),
+                memory_params: &memory_root,
+            },
+        )
+        .unwrap();
+
+        assert!(!params.directory().join("SsikJetlinkUSB").exists());
+        assert!(!params.directory().join("SsikJetlinkModel").exists());
+        assert!(!params.directory().join("SsikJetlinkSpec").exists());
+        assert_eq!(
+            params.get("SsikssikJetlinkUSB").unwrap().as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            params.get("SsikssikJetlinkModel").unwrap().as_deref(),
+            Some(&br#"{"sha256":"legacy-model"}"#[..])
+        );
+        assert_eq!(
+            params.get("SsikssikJetlinkSpec").unwrap().as_deref(),
+            Some(&br#"{"v":1}"#[..])
+        );
+        assert_eq!(params.get("NewUi").unwrap().as_deref(), Some(&b"1"[..]));
+        assert_eq!(
+            Params::for_runtime_at(&memory_root)
+                .unwrap()
+                .get("NavDestinationTemporary")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn initialize_does_not_clobber_existing_jetlink_targets_or_clock_new_ui() {
+        let _guard = INIT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let params_root = root.path().join("params");
+        let memory_root = root.path().join("memory_params");
+        let shm_path = root.path().join("shm");
+        let params = Params::open(&params_root, "d").unwrap();
+
+        params.put("SsikssikJetlinkUSB", b"0").unwrap();
+        params
+            .put("SsikssikJetlinkModel", br#"{"sha256":"current"}"#)
+            .unwrap();
+        params.put("SsikssikJetlinkSpec", br#"{"v":2}"#).unwrap();
+        std::fs::write(params.directory().join("SsikJetlinkUSB"), b"1").unwrap();
+        std::fs::write(
+            params.directory().join("SsikJetlinkModel"),
+            br#"{"sha256":"legacy"}"#,
+        )
+        .unwrap();
+        std::fs::write(params.directory().join("SsikJetlinkSpec"), br#"{"v":1}"#).unwrap();
+        params.put("NewUi", b"2").unwrap();
+
+        let mut startup = FakeStartup;
+        initialize(
+            &params,
+            &mut startup,
+            &InitPaths {
+                shm: &shm_path,
+                params: params.directory(),
+                memory_params: &memory_root,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            params.get("SsikssikJetlinkUSB").unwrap().as_deref(),
+            Some(&b"0"[..])
+        );
+        assert_eq!(
+            params.get("SsikssikJetlinkModel").unwrap().as_deref(),
+            Some(&br#"{"sha256":"current"}"#[..])
+        );
+        assert_eq!(
+            params.get("SsikssikJetlinkSpec").unwrap().as_deref(),
+            Some(&br#"{"v":2}"#[..])
+        );
+        assert_eq!(params.get("NewUi").unwrap().as_deref(), Some(&b"2"[..]));
+    }
 }

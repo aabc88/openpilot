@@ -24,6 +24,9 @@ pub trait Runtime {
     fn poll(&mut self) -> Result<Input, Error>;
     fn initial_not_car(&self) -> Result<bool, Error>;
     fn stop_monitoring(&mut self) -> Result<(), Error>;
+    fn memory_params_root(&self) -> &std::path::Path {
+        std::path::Path::new(crate::parameters::DEFAULT_MEMORY_PARAMS_ROOT)
+    }
     fn xiaoge_ready(&mut self, started: bool, controls_ready: bool) -> Result<bool, Error>;
     fn ensure_running(
         &mut self,
@@ -107,6 +110,7 @@ pub fn manager_thread(
             params.clear(openpilot_params::CLEAR_ON_ONROAD_TRANSITION)?;
         } else if !input.started && started_prev {
             params.clear(openpilot_params::CLEAR_ON_OFFROAD_TRANSITION)?;
+            crate::parameters::remove_temporary_nav_destination(runtime.memory_params_root())?;
         }
         if input.ignition && !ignition_prev {
             // Drain the old monitor's asynchronous session-disable writes first.
@@ -185,4 +189,135 @@ pub fn run(
         runtime.exit(action)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_params::Params;
+    use std::{collections::VecDeque, path::PathBuf};
+
+    struct FakeRuntime {
+        params: Params,
+        memory_root: PathBuf,
+        polls: VecDeque<Input>,
+        observed_temp_nav: Vec<Option<Vec<u8>>>,
+    }
+
+    impl Runtime for FakeRuntime {
+        fn start(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn cleanup_finished(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn poll(&mut self) -> Result<Input, Error> {
+            self.polls
+                .pop_front()
+                .ok_or(Error::Contract("unexpected extra poll"))
+        }
+        fn initial_not_car(&self) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn stop_monitoring(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn memory_params_root(&self) -> &std::path::Path {
+            &self.memory_root
+        }
+        fn xiaoge_ready(&mut self, _started: bool, _controls_ready: bool) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn ensure_running(
+            &mut self,
+            _started: bool,
+            _not_car: bool,
+            _ignore: &[String],
+        ) -> Result<(), Error> {
+            let current = Params::for_runtime_at(&self.memory_root)?
+                .get("NavDestinationTemporary")?;
+            self.observed_temp_nav.push(current);
+            if self.polls.is_empty() {
+                self.params.put_bool("DoShutdown", true)?;
+            }
+            Ok(())
+        }
+        fn states(&mut self) -> Result<Vec<ProcessState>, Error> {
+            Ok(Vec::new())
+        }
+        fn publish(&mut self, _states: &[ProcessState]) -> Result<(), Error> {
+            Ok(())
+        }
+        fn watchdog(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn timestamp(&mut self) -> String {
+            "2026-12-16 00:00:00.000000".into()
+        }
+        fn log_running(&mut self, _states: &[ProcessState], _print: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn warning(&mut self, _message: &str) -> Result<(), Error> {
+            Ok(())
+        }
+        fn stop(&mut self, _block: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn capture_exception(&mut self, _error: &Error) -> Result<(), Error> {
+            Ok(())
+        }
+        fn exit(&mut self, _action: ExitAction) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn offroad_transition_removes_temporary_nav_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let params_root = root.path().join("params");
+        let memory_root = root.path().join("memory_params");
+        let params = Params::open(&params_root, "d").unwrap();
+        let memory = Params::for_runtime_at(&memory_root).unwrap();
+        let dest = br#"{"latitude":37.5,"longitude":127.0}"#.to_vec();
+        memory.put("NavDestinationTemporary", &dest).unwrap();
+
+        let mut runtime = FakeRuntime {
+            params: params.clone(),
+            memory_root: memory_root.clone(),
+            polls: VecDeque::from([
+                Input {
+                    started: false,
+                    ..Input::default()
+                },
+                Input {
+                    started: true,
+                    ..Input::default()
+                },
+                Input {
+                    started: false,
+                    ..Input::default()
+                },
+            ]),
+            observed_temp_nav: Vec::new(),
+        };
+
+        manager_thread(&params, &mut runtime, &Environment::default()).unwrap();
+
+        assert_eq!(
+            runtime.observed_temp_nav,
+            vec![
+                Some(dest.clone()),
+                Some(dest.clone()),
+                Some(dest),
+                None,
+            ]
+        );
+        assert_eq!(
+            Params::for_runtime_at(&memory_root)
+                .unwrap()
+                .get("NavDestinationTemporary")
+                .unwrap(),
+            None
+        );
+    }
 }

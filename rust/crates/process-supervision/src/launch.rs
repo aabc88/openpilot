@@ -90,6 +90,16 @@ pub(crate) struct ChildHandle {
     _descriptor: tempfile::NamedTempFile,
 }
 
+impl ChildHandle {
+    #[cfg(test)]
+    pub(crate) fn for_test(process: Child) -> Result<Self, Error> {
+        Ok(Self {
+            process,
+            _descriptor: tempfile::NamedTempFile::new()?,
+        })
+    }
+}
+
 enum StreamMode {
     PipedStdin,
     Captured,

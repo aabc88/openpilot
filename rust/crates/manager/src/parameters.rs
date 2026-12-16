@@ -1,5 +1,6 @@
 use crate::Error;
 use openpilot_params::{KeyInfo, Params, KEYS};
+use std::path::Path;
 
 pub trait Parameters {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, Error>;
@@ -169,6 +170,75 @@ pub fn migrate_jetlink_join(params: &impl Parameters) -> Result<(), Error> {
     Ok(())
 }
 
+pub const DEFAULT_MEMORY_PARAMS_ROOT: &str = "/dev/shm/params";
+
+/// Remove session-scoped `NavDestinationTemporary` from memory-backed Params
+/// (`/dev/shm/params` at runtime). Missing keys or inaccessible RAM stores are ignored.
+pub fn remove_temporary_nav_destination(memory_params_root: &Path) -> Result<(), Error> {
+    match Params::for_runtime_at(memory_params_root) {
+        Ok(memory) => match memory.remove("NavDestinationTemporary") {
+            Ok(()) | Err(openpilot_params::Error::Io(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        },
+        Err(openpilot_params::Error::Io(_)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// `jetlink_adapter.migrate_jetlink_params`: `clear_all` removes unregistered files.
+/// Publish legacy persistent Jetlink keys before clearing, without clobbering newer targets.
+pub fn migrate_jetlink_params(params_dir: &Path) -> Result<(), Error> {
+    const MIGRATIONS: &[(&str, &str)] = &[
+        ("SsikJetlinkUSB", "SsikssikJetlinkUSB"),
+        ("SsikJetlinkModel", "SsikssikJetlinkModel"),
+        ("SsikJetlinkSpec", "SsikssikJetlinkSpec"),
+    ];
+    for &(legacy, key) in MIGRATIONS {
+        let old = params_dir.join(legacy);
+        let Ok(meta) = std::fs::symlink_metadata(&old) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let target = params_dir.join(key);
+        match std::fs::hard_link(&old, &target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                let bytes = std::fs::read(&old)?;
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                {
+                    Ok(mut file) => {
+                        std::io::Write::write_all(&mut file, &bytes)?;
+                        file.sync_all()?;
+                    }
+                    Err(copy_err) if copy_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err(error.into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keep the saved clock and robot modes. Older builds used 0 for the retired C4 layout.
+pub fn migrate_new_ui(params: &impl Parameters) -> Result<(), Error> {
+    if let Some(raw) = params.get("NewUi")? {
+        if std::str::from_utf8(raw.trim_ascii())
+            .ok()
+            .and_then(|text| text.parse::<i64>().ok())
+            == Some(0)
+        {
+            params.put("NewUi", b"1")?;
+        }
+    }
+    Ok(())
+}
+
 pub fn write_onroad(params: &impl Parameters, started: bool) -> Result<(), Error> {
     params.put_bool("IsOnroad", started)?;
     params.put_bool("IsOffroad", !started)
@@ -307,6 +377,82 @@ mod tests {
         let new = Store::with(&[]);
         migrate_jetlink_join(&new).unwrap();
         assert_eq!(new.value("JetlinkJoinDriving").as_deref(), Some(&b"1"[..]));
+    }
+
+    #[test]
+    fn retired_new_ui_zero_migrates_to_one_while_preserving_other_modes() {
+        for zero in [b"0".as_slice(), b" 0\n".as_slice()] {
+            let store = Store::with(&[("NewUi", zero)]);
+            migrate_new_ui(&store).unwrap();
+            assert_eq!(store.value("NewUi").as_deref(), Some(&b"1"[..]));
+        }
+        for keep in [b"1".as_slice(), b"2".as_slice(), b"3".as_slice(), b"bad".as_slice()] {
+            let store = Store::with(&[("NewUi", keep)]);
+            migrate_new_ui(&store).unwrap();
+            assert_eq!(store.value("NewUi").as_deref(), Some(keep));
+        }
+        let unset = Store::with(&[]);
+        migrate_new_ui(&unset).unwrap();
+        assert_eq!(unset.value("NewUi"), None);
+    }
+
+    #[test]
+    fn legacy_jetlink_params_survive_clear_without_clobbering_or_following_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let params = Params::open(root.path(), "d").unwrap();
+        let dir = params.directory();
+        std::fs::write(dir.join("SsikJetlinkUSB"), b"1").unwrap();
+        std::fs::write(dir.join("SsikJetlinkModel"), br#"{"sha256":"legacy"}"#).unwrap();
+        std::fs::write(dir.join("SsikJetlinkSpec"), br#"{"spec":1}"#).unwrap();
+
+        migrate_jetlink_params(dir).unwrap();
+        params
+            .clear(openpilot_params::CLEAR_ON_MANAGER_START)
+            .unwrap();
+
+        assert!(!dir.join("SsikJetlinkUSB").exists());
+        assert!(!dir.join("SsikJetlinkModel").exists());
+        assert!(!dir.join("SsikJetlinkSpec").exists());
+        assert_eq!(params.get("SsikssikJetlinkUSB").unwrap().as_deref(), Some(&b"1"[..]));
+        assert_eq!(
+            params.get("SsikssikJetlinkModel").unwrap().as_deref(),
+            Some(&br#"{"sha256":"legacy"}"#[..])
+        );
+        assert_eq!(
+            params.get("SsikssikJetlinkSpec").unwrap().as_deref(),
+            Some(&br#"{"spec":1}"#[..])
+        );
+
+        // Existing targets must never be clobbered by older legacy files.
+        params.put("SsikssikJetlinkUSB", b"0").unwrap();
+        params
+            .put("SsikssikJetlinkModel", br#"{"sha256":"newer"}"#)
+            .unwrap();
+        params.put("SsikssikJetlinkSpec", br#"{"spec":2}"#).unwrap();
+        std::fs::write(dir.join("SsikJetlinkUSB"), b"1").unwrap();
+        std::fs::write(dir.join("SsikJetlinkModel"), br#"{"sha256":"older"}"#).unwrap();
+        std::fs::write(dir.join("SsikJetlinkSpec"), br#"{"spec":1}"#).unwrap();
+
+        migrate_jetlink_params(dir).unwrap();
+        assert_eq!(params.get("SsikssikJetlinkUSB").unwrap().as_deref(), Some(&b"0"[..]));
+        assert_eq!(
+            params.get("SsikssikJetlinkModel").unwrap().as_deref(),
+            Some(&br#"{"sha256":"newer"}"#[..])
+        );
+        assert_eq!(
+            params.get("SsikssikJetlinkSpec").unwrap().as_deref(),
+            Some(&br#"{"spec":2}"#[..])
+        );
+
+        // Legacy symlinks must be ignored.
+        let sym_root = tempfile::tempdir().unwrap();
+        let sym_params = Params::open(sym_root.path(), "d").unwrap();
+        let outside = sym_root.path().join("outside");
+        std::fs::write(&outside, b"1").unwrap();
+        std::os::unix::fs::symlink(&outside, sym_params.directory().join("SsikJetlinkUSB"))
+            .unwrap();
+        migrate_jetlink_params(sym_params.directory()).unwrap();
+        assert_eq!(sym_params.get("SsikssikJetlinkUSB").unwrap(), None);
     }
 }
 
