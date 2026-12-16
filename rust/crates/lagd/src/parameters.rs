@@ -89,3 +89,121 @@ impl Drop for Writer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{read, retrieve, TARGET_DELAY};
+    use crate::{wire, Error};
+    use openpilot_cereal::{
+        car_capnp::car_params,
+        log_capnp::{event, live_delay_data},
+    };
+    use openpilot_logging::producer::Factory;
+    use openpilot_params::Params;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Result<Self, Error> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("lagd-{label}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn car_bytes(fingerprint: &str) -> Vec<u8> {
+        let mut message = capnp::message::Builder::new_default();
+        message
+            .init_root::<car_params::Builder<'_>>()
+            .set_car_fingerprint(fingerprint);
+        capnp::serialize::write_message_to_words(&message)
+    }
+
+    fn delay_bytes(from_controls_target: bool) -> Vec<u8> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut root = message.init_root::<event::Builder<'_>>();
+        root.set_valid(true);
+        let mut delay = root.init_live_delay();
+        delay.set_lateral_delay(0.25);
+        delay.set_lateral_delay_estimate(0.25);
+        delay.set_valid_blocks(5);
+        delay.set_status(live_delay_data::Status::Estimated);
+        delay.set_from_controls_target(from_controls_target);
+        capnp::serialize::write_message_to_words(&message)
+    }
+
+    #[test]
+    fn legacy_from_controls_target_false_deletes_only_live_delay_rust() -> Result<(), Error> {
+        let dir = TempDir::new("legacy")?;
+        let params = Params::open(dir.path(), "d")?;
+        let previous = car_bytes("test car");
+        let current = wire::car(&previous)?;
+        let python_delay = b"python-live-delay";
+        params.put("CarParamsPrevRoute", &previous)?;
+        params.put("LiveDelay", python_delay)?;
+        params.put(TARGET_DELAY, &delay_bytes(false))?;
+
+        let mut logger = Factory::new(format!("ipc://{}/l.sock", dir.path().display()))?.logger();
+        assert_eq!(retrieve(&params, &current, &mut logger)?, None);
+        assert_eq!(params.get(TARGET_DELAY)?, None);
+        assert_eq!(
+            params.get("LiveDelay")?.as_deref(),
+            Some(python_delay.as_slice())
+        );
+        assert_eq!(
+            params.get("CarParamsPrevRoute")?.as_deref(),
+            Some(previous.as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_cache_deletes_only_live_delay_rust_and_read_tolerates_io_errors() -> Result<(), Error>
+    {
+        let dir = TempDir::new("corrupt")?;
+        let params = Params::open(dir.path(), "d")?;
+        let previous = car_bytes("test car");
+        let current = wire::car(&previous)?;
+        let python_delay = b"keep-python-delay";
+        params.put("CarParamsPrevRoute", &previous)?;
+        params.put("LiveDelay", python_delay)?;
+        params.put(TARGET_DELAY, b"corrupt-cache")?;
+
+        let mut logger = Factory::new(format!("ipc://{}/l.sock", dir.path().display()))?.logger();
+        assert_eq!(retrieve(&params, &current, &mut logger)?, None);
+        assert_eq!(params.get(TARGET_DELAY)?, None);
+        assert_eq!(
+            params.get("LiveDelay")?.as_deref(),
+            Some(python_delay.as_slice())
+        );
+        assert_eq!(
+            params.get("CarParamsPrevRoute")?.as_deref(),
+            Some(previous.as_slice())
+        );
+
+        params.put(TARGET_DELAY, b"")?;
+        assert_eq!(read(&params, TARGET_DELAY)?, None);
+
+        let io_dir = TempDir::new("io")?;
+        let io_params = Params::open(io_dir.path(), "d")?;
+        fs::create_dir(io_params.directory().join(TARGET_DELAY))?;
+        assert_eq!(read(&io_params, TARGET_DELAY)?, None);
+        Ok(())
+    }
+}

@@ -218,4 +218,105 @@ mod tests {
         assert!(e.evaluate(false)?.is_none());
         Ok(())
     }
+
+    #[test]
+    fn gating_rejects_low_speed_steering_pressed_and_enforces_recovery_buffer() -> Result<(), Error>
+    {
+        use crate::{
+            motion::Input,
+            pose::{Measurement, Pose},
+        };
+
+        let mut e = estimator()?;
+        let pose = Pose {
+            angular_velocity: Measurement {
+                xyz: [0., 0., 0.02],
+                std: [0., 0., 0.01],
+            },
+            ..Pose::default()
+        };
+        let feed = |e: &mut Estimator, t: f64, active: bool, speed: f64, pressed: bool| {
+            e.motion.handle(
+                t,
+                Input::Calibration {
+                    rpy: [0.; 3],
+                    valid: true,
+                },
+            );
+            e.motion.handle(t, Input::Control { active });
+            e.motion.handle(
+                t,
+                Input::Controls {
+                    saturated: false,
+                    curvature: 0.001,
+                },
+            );
+            e.motion.handle(t, Input::State { speed, pressed });
+            e.motion.handle(t, Input::Pose { pose, valid: true });
+            e.update_points();
+            e.points.rows.back().expect("updated point").okay
+        };
+
+        // Initial 2s recovery window from t = 0 blocks samples before t = 2.0.
+        assert!(!feed(&mut e, 1.0, true, 20., false));
+        // vEgo <= 15 is gated out, including the exact 15 m/s boundary.
+        assert!(!feed(&mut e, 2.0, true, 15., false));
+        assert!(!feed(&mut e, 2.05, true, 14.9, false));
+        // Above 15 m/s and recovered from initial t = 0 passes.
+        assert!(feed(&mut e, 2.1, true, 20., false));
+
+        // steeringPressed blocks immediately and starts a 2s recovery buffer.
+        assert!(!feed(&mut e, 3.0, true, 20., true));
+        assert!(!feed(&mut e, 4.95, true, 20., false));
+        assert!(feed(&mut e, 5.0, true, 20., false));
+
+        // Disengaging lat_active also enforces the 2s recovery buffer.
+        assert!(!feed(&mut e, 6.0, false, 20., false));
+        assert!(!feed(&mut e, 7.95, true, 20., false));
+        assert!(feed(&mut e, 8.0, true, 20., false));
+        Ok(())
+    }
+
+    #[test]
+    fn status_transitions_from_unestimated_to_estimated_to_invalid() -> Result<(), Error> {
+        use crate::message::{packet, Status};
+
+        let mut e = Estimator::new(
+            Settings {
+                block_count: 6,
+                min_valid_block_count: 5,
+                block_size: 1,
+                ..Settings::default()
+            },
+            0.2,
+        )?;
+
+        let initial = packet(&e, false)?;
+        assert_eq!(initial.status, Status::Unestimated);
+        assert_eq!(initial.delay, e.initial_lag);
+        assert_eq!(initial.percent, 0);
+
+        for _ in 0..4 {
+            e.blocks.update(0.30)?;
+        }
+        let partial = packet(&e, false)?;
+        assert_eq!(partial.status, Status::Unestimated);
+        assert_eq!(partial.delay, e.initial_lag);
+        assert_eq!(partial.percent, 80);
+
+        e.blocks.update(0.30)?;
+        let estimated = packet(&e, false)?;
+        assert_eq!(estimated.status, Status::Estimated);
+        assert!((estimated.delay - 0.30).abs() < 1e-12);
+        assert_eq!(estimated.percent, 100);
+
+        // Large spread across completed blocks (> 0.1 s std) transitions to Invalid
+        // and falls back to initial_lag.
+        e.blocks.update(0.90)?;
+        let invalid = packet(&e, false)?;
+        assert_eq!(invalid.status, Status::Invalid);
+        assert_eq!(invalid.delay, e.initial_lag);
+        assert_eq!(invalid.percent, 100);
+        Ok(())
+    }
 }

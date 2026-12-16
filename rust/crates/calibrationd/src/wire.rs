@@ -143,4 +143,95 @@ mod tests {
             assert_eq!(seed.valid_blocks, if ok { blocks } else { 0 });
         }
     }
+
+    #[test]
+    fn corrupt_truncated_wrong_variant_and_nonfinite_cache_fall_back_to_default()
+    -> Result<(), Error> {
+        let mut valid_msg = Builder::new_default();
+        {
+            let mut cal = valid_msg
+                .init_root::<event::Builder<'_>>()
+                .init_live_calibration();
+            cal.set_valid_blocks(5);
+            let mut rpy = cal.reborrow().init_rpy_calib(3);
+            rpy.set(0, 0.0);
+            rpy.set(1, 0.02);
+            rpy.set(2, -0.01);
+        }
+        let good = serialize::write_message_to_words(&valid_msg);
+        let (seed, err) = saved(&good);
+        assert!(err.is_none());
+        assert_eq!(seed.valid_blocks, 5);
+
+        // Empty, truncated, and corrupt payloads all fall back to default Seed.
+        for bad in [
+            &[][..],
+            &good[..4],
+            &good[..good.len() / 2],
+            &[0xffu8; 32][..],
+        ] {
+            let (seed, err) = saved(bad);
+            assert!(err.is_some());
+            assert_eq!(seed.valid_blocks, 0);
+            assert_eq!(seed.rpy, vec![0.0; 3]);
+        }
+
+        // Wrong cereal Event variant falls back to default Seed.
+        let mut wrong = Builder::new_default();
+        wrong.init_root::<event::Builder<'_>>().init_live_pose();
+        let (seed, err) = saved(&serialize::write_message_to_words(&wrong));
+        assert!(err.is_some());
+        assert_eq!(seed.valid_blocks, 0);
+
+        // Non-finite rpy_calib and negative valid_blocks fall back to default Seed.
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut msg = Builder::new_default();
+            {
+                let mut cal = msg
+                    .init_root::<event::Builder<'_>>()
+                    .init_live_calibration();
+                cal.set_valid_blocks(5);
+                let mut rpy = cal.init_rpy_calib(3);
+                rpy.set(0, 0.0);
+                rpy.set(1, bad_val);
+                rpy.set(2, 0.0);
+            }
+            let (seed, err) = saved(&serialize::write_message_to_words(&msg));
+            assert!(err.is_some());
+            assert_eq!(seed.valid_blocks, 0);
+            assert_eq!(seed.rpy, vec![0.0; 3]);
+        }
+
+        let mut neg_blocks = Builder::new_default();
+        {
+            let mut cal = neg_blocks
+                .init_root::<event::Builder<'_>>()
+                .init_live_calibration();
+            cal.set_valid_blocks(-1);
+            cal.init_rpy_calib(3);
+        }
+        let (seed, err) = saved(&serialize::write_message_to_words(&neg_blocks));
+        assert!(err.is_some());
+        assert_eq!(seed.valid_blocks, 0);
+
+        // Non-finite wide/height fall back to defaults inside Calibrator::new.
+        let mut bad_aux = Builder::new_default();
+        {
+            let mut cal = bad_aux
+                .init_root::<event::Builder<'_>>()
+                .init_live_calibration();
+            cal.set_valid_blocks(5);
+            cal.reborrow().init_rpy_calib(3);
+            let mut wide = cal.reborrow().init_wide_from_device_euler(3);
+            wide.set(0, f32::NAN);
+            let mut height = cal.init_height(1);
+            height.set(0, f32::INFINITY);
+        }
+        let (seed, err) = saved(&serialize::write_message_to_words(&bad_aux));
+        assert!(err.is_none());
+        let calibrator = Calibrator::new(crate::Limits::standard(), seed)?;
+        assert_eq!(calibrator.wide, [0.0; 3]);
+        assert_eq!(calibrator.height, 1.22);
+        Ok(())
+    }
 }

@@ -78,3 +78,94 @@ impl Buckets {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_use_half_open_intervals_and_ignore_out_of_range() {
+        let mut buckets = Buckets::new(false);
+        for out in [-0.5001, 0.5, 0.5001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            buckets.add(out, 0.1);
+        }
+        assert!(buckets.is_empty());
+
+        for x in [-0.5, -0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4999] {
+            buckets.add(x, 0.1);
+        }
+        assert_eq!(buckets.counts(), [1, 1, 1, 1, 1, 1, 1, 2]);
+        assert_eq!(buckets.len(), 9);
+    }
+
+    #[test]
+    fn fifo_evicts_oldest_points_past_1500_per_bucket() {
+        let mut buckets = Buckets::new(false);
+        for i in 0_i32..1505 {
+            buckets.add(0.05, f64::from(i) * 1e-4);
+        }
+        assert_eq!(buckets.counts()[4], 1500);
+        assert_eq!(buckets.len(), 1500);
+        let points = buckets.points();
+        assert_eq!(points.len(), 1500);
+        assert!((points[0][2] - 5e-4).abs() < 1e-12);
+        assert!((points[1499][2] - 1504e-4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn calculable_valid_and_percent_require_both_bucket_and_total_minimums() {
+        let centers = [-0.4, -0.25, -0.15, -0.05, 0.05, 0.15, 0.25, 0.4];
+
+        let mut decimated = Buckets::new(true);
+        assert!(!decimated.calculable());
+        assert!(!decimated.valid());
+        assert_eq!(decimated.percent(), 0);
+
+        for &x in &centers[..7] {
+            decimated.add(x, 0.1);
+        }
+        assert!(!decimated.calculable());
+        decimated.add(centers[7], 0.1);
+        assert!(decimated.calculable());
+        assert!(!decimated.valid());
+
+        for (&x, min) in centers.iter().zip(MINIMUM) {
+            let need = min / 10 - 1;
+            for _ in 0..need {
+                decimated.add(x, 0.1);
+            }
+        }
+        assert_eq!(decimated.len(), 280);
+        assert!(decimated.calculable());
+        assert!(!decimated.valid());
+        assert!(decimated.percent() < 100);
+
+        for _ in 0..319 {
+            decimated.add(0.05, 0.1);
+        }
+        assert_eq!(decimated.len(), 599);
+        assert!(!decimated.valid());
+
+        decimated.add(0.05, 0.1);
+        assert_eq!(decimated.len(), 600);
+        assert!(decimated.valid());
+        assert_eq!(decimated.percent(), 100);
+
+        let mut full = Buckets::new(false);
+        for (&x, min) in centers.iter().zip(MINIMUM) {
+            for _ in 0..min {
+                full.add(x, 0.1);
+            }
+        }
+        assert_eq!(full.len(), 2800);
+        assert!(full.calculable());
+        assert!(!full.valid());
+        for _ in 0..600 {
+            full.add(0.05, 0.1);
+            full.add(-0.05, 0.1);
+        }
+        assert_eq!(full.len(), 4000);
+        assert!(full.valid());
+        assert_eq!(full.percent(), 100);
+    }
+}

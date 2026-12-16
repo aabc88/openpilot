@@ -1,5 +1,7 @@
 use crate::{
-    estimator::{Car, Estimator, Identity, Packet},
+    estimator::{
+        Car, Estimator, Identity, Packet, LAT_ACC_THRESHOLD, MAX_FILTER_DECAY, MIN_FILTER_DECAY,
+    },
     history::Input,
     Error,
 };
@@ -49,7 +51,10 @@ pub fn restore(
 ) -> Result<Option<Error>, Error> {
     let mut values = estimator.filters.each_ref().map(|filter| filter.value());
     let result = (|| -> Result<(), Error> {
-        if let (Some(previous), Some(saved)) = (previous, saved) {
+        if let (Some(previous), Some(saved)) = (
+            previous.filter(|bytes| !bytes.is_empty()),
+            saved.filter(|bytes| !bytes.is_empty()),
+        ) {
             let mut remaining = saved;
             let reader = serialize::read_message(&mut remaining, ReaderOptions::new())?;
             if !remaining.is_empty() {
@@ -64,16 +69,30 @@ pub fn restore(
             let old = car(previous)?;
             if old.identity == estimator.car.identity && message.get_version() == 1 {
                 if message.get_live_valid() {
-                    values = [
-                        message.get_lat_accel_factor_filtered(),
-                        message.get_lat_accel_offset_filtered(),
-                        message.get_friction_coefficient_filtered(),
-                    ]
-                    .map(f64::from);
+                    let factor = message.get_lat_accel_factor_filtered();
+                    let offset = message.get_lat_accel_offset_filtered();
+                    let friction = message.get_friction_coefficient_filtered();
+                    values = [factor, offset, friction].map(f64::from);
+                    let bounds = estimator.bounds();
+                    let in_bounds = |value: f32, [low, high]: [f64; 2]| {
+                        value.is_finite()
+                            && low.is_finite()
+                            && high.is_finite()
+                            && (low as f32..=high as f32).contains(&value)
+                    };
+                    if !in_bounds(factor, bounds[0])
+                        || !offset.is_finite()
+                        || !in_bounds(friction, bounds[1])
+                    {
+                        return Err(Error::Contract("cached torque parameters out of bounds"));
+                    }
                 }
                 let points = message.get_points()?;
                 let decay = f64::from(message.get_decay());
-                if !decay.is_finite() || decay < 0.0 || !values.iter().all(|v| v.is_finite()) {
+                if !decay.is_finite()
+                    || !(MIN_FILTER_DECAY..=MAX_FILTER_DECAY).contains(&decay)
+                    || !values.iter().all(|v| v.is_finite())
+                {
                     return Err(Error::Contract("invalid cached torque calibration"));
                 }
                 // Validate the entire packet before changing any filter or bucket.
@@ -86,8 +105,8 @@ pub fn restore(
                         ));
                     }
                     let pair = [point.get(0), point.get(1)].map(f64::from);
-                    if !pair.iter().all(|v| v.is_finite()) {
-                        return Err(Error::Contract("non-finite torque point"));
+                    if !pair.iter().all(|v| v.is_finite()) || pair[1].abs() > LAT_ACC_THRESHOLD {
+                        return Err(Error::Contract("invalid torque point"));
                     }
                     samples.push(pair);
                 }
@@ -185,13 +204,44 @@ mod tests {
     use super::*;
     use crate::random::RandomState;
 
-    #[test]
-    fn invalid_last_point_cannot_partially_restore_torque() -> Result<(), Error> {
+    fn torque_car_bytes(fingerprint: &str, factor: f32, friction: f32) -> Vec<u8> {
+        let mut cp = Builder::new_default();
+        {
+            let mut root = cp.init_root::<car_params::Builder<'_>>();
+            root.set_car_fingerprint(fingerprint);
+            let mut torque = root.init_lateral_tuning().init_torque();
+            torque.set_lat_accel_factor(factor);
+            torque.set_friction(friction);
+        }
+        serialize::write_message_to_words(&cp)
+    }
+
+    fn pid_car_bytes(fingerprint: &str) -> Vec<u8> {
         let mut cp = Builder::new_default();
         cp.init_root::<car_params::Builder<'_>>()
-            .set_car_fingerprint("test");
-        let previous = serialize::write_message_to_words(&cp);
+            .set_car_fingerprint(fingerprint);
+        serialize::write_message_to_words(&cp)
+    }
+
+    fn base_packet() -> Packet {
+        Packet {
+            raw: [0.; 3],
+            filtered: [3.0, 0.05, 0.1],
+            live_valid: true,
+            use_params: true,
+            points: Some(vec![[0.2, 1., 1.0], [-0.2, 1., -1.0]]),
+            count: 2,
+            percent: 0,
+            decay: 100.,
+            resets: 1.,
+        }
+    }
+
+    #[test]
+    fn invalid_last_point_cannot_partially_restore_torque() -> Result<(), Error> {
+        let previous = torque_car_bytes("test", 1.2, 0.2);
         let mut estimator = Estimator::new(car(&previous)?, (false, false), RandomState::seeded(0));
+        let initial_factor = estimator.filters[0].value();
         let mut packet = Packet {
             raw: [0.; 3],
             filtered: [1., 0.1, 0.2],
@@ -207,7 +257,7 @@ mod tests {
         assert!(restore(&mut estimator, Some(&previous), Some(&bad))?.is_some());
         assert_eq!(estimator.decay, 50.);
         assert!(estimator.buckets.is_empty());
-        assert_eq!(estimator.filters[0].value(), 0.);
+        assert_eq!(estimator.filters[0].value(), initial_factor);
         packet.points = Some(vec![[0.2, 1., 0.3]]);
         let good = encode(&packet, 2, true)?;
         let joined = [good.as_slice(), bad.as_slice()].concat();
@@ -218,6 +268,130 @@ mod tests {
         assert_eq!(estimator.buckets.len(), 1);
         assert_eq!(estimator.decay, 80.);
         assert_eq!(estimator.filters[0].value(), 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_byte_previous_car_params_preserves_valid_cache() -> Result<(), Error> {
+        let previous = torque_car_bytes("test", 2.5, 0.1);
+        let mut estimator = Estimator::new(car(&previous)?, (false, false), RandomState::seeded(0));
+        let good = encode(
+            &Packet {
+                raw: [0.; 3],
+                filtered: [2.4, 0.02, 0.11],
+                live_valid: true,
+                use_params: true,
+                points: Some(vec![[0.2, 1., 0.3]]),
+                count: 1,
+                percent: 0,
+                decay: 90.,
+                resets: 1.,
+            },
+            1,
+            true,
+        )?;
+        assert!(restore(&mut estimator, Some(&[]), Some(&good))?.is_none());
+        assert!(restore(&mut estimator, Some(&previous), Some(&[]))?.is_none());
+        assert!(estimator.buckets.is_empty());
+        assert_eq!(estimator.decay, MIN_FILTER_DECAY);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_out_of_range_decay_points_and_filtered_bounds() -> Result<(), Error> {
+        // factor = 3.0 exercises f32 boundary rounding (0.7*3.0=2.1 and 1.3*3.0=3.9).
+        let previous = torque_car_bytes("test", 3.0, 0.1);
+        let base_car = car(&previous)?;
+
+        // Exact boundary values (including f32-rounded factor bounds, decay 50/250, |y| == 1.0)
+        // must never be falsely rejected.
+        let bounds =
+            Estimator::new(base_car.clone(), (false, false), RandomState::seeded(0)).bounds();
+        for (factor, friction, decay) in [
+            (bounds[0][0], bounds[1][0], MIN_FILTER_DECAY),
+            (bounds[0][1], bounds[1][1], MAX_FILTER_DECAY),
+        ] {
+            let mut est = Estimator::new(base_car.clone(), (false, false), RandomState::seeded(0));
+            let mut packet = base_packet();
+            packet.filtered = [factor, -0.02, friction];
+            packet.decay = decay;
+            let bytes = encode(&packet, 1, true)?;
+            assert!(restore(&mut est, Some(&previous), Some(&bytes))?.is_none());
+            assert_eq!(est.decay, decay);
+            assert_eq!(est.buckets.len(), 2);
+        }
+
+        // Out-of-range decay must be rejected without mutating state.
+        for bad_decay in [0., 49.9, 250.1, -10., f64::NAN, f64::INFINITY] {
+            let mut est = Estimator::new(base_car.clone(), (false, false), RandomState::seeded(0));
+            let mut packet = base_packet();
+            packet.decay = bad_decay;
+            let bytes = encode(&packet, 1, true)?;
+            assert!(restore(&mut est, Some(&previous), Some(&bytes))?.is_some());
+            assert_eq!(est.decay, MIN_FILTER_DECAY);
+            assert!(est.buckets.is_empty());
+        }
+
+        // Points with |y| > 1.0 must be rejected without mutating state.
+        for bad_y in [1.01, -1.01, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let mut est = Estimator::new(base_car.clone(), (false, false), RandomState::seeded(0));
+            let mut packet = base_packet();
+            packet.points = Some(vec![[0.2, 1., 0.3], [0.1, 1., bad_y]]);
+            let bytes = encode(&packet, 1, true)?;
+            assert!(restore(&mut est, Some(&previous), Some(&bytes))?.is_some());
+            assert_eq!(est.decay, MIN_FILTER_DECAY);
+            assert!(est.buckets.is_empty());
+        }
+
+        // Out-of-bounds or non-finite filtered values when live_valid == true must be rejected.
+        for bad_filtered in [
+            [2.0, 0.0, 0.1],
+            [4.0, 0.0, 0.1],
+            [f64::INFINITY, 0.0, 0.1],
+            [3.0, f64::INFINITY, 0.1],
+            [3.0, f64::NEG_INFINITY, 0.1],
+            [3.0, f64::NAN, 0.1],
+            [3.0, 0.0, 0.04],
+            [3.0, 0.0, 0.16],
+            [3.0, 0.0, f64::NAN],
+        ] {
+            let mut est = Estimator::new(base_car.clone(), (false, false), RandomState::seeded(0));
+            let initial = est.filters.each_ref().map(|f| f.value());
+            let mut packet = base_packet();
+            packet.filtered = bad_filtered;
+            let bytes = encode(&packet, 1, true)?;
+            assert!(restore(&mut est, Some(&previous), Some(&bytes))?.is_some());
+            assert_eq!(est.filters.each_ref().map(|f| f.value()), initial);
+            assert_eq!(est.decay, MIN_FILTER_DECAY);
+            assert!(est.buckets.is_empty());
+        }
+
+        // When live_valid == false, filtered values are ignored while valid decay/points restore.
+        let mut est = Estimator::new(base_car.clone(), (false, false), RandomState::seeded(0));
+        let initial = est.filters.each_ref().map(|f| f.value());
+        let mut packet = base_packet();
+        packet.live_valid = false;
+        packet.filtered = [999., f64::NAN, 999.];
+        let bytes = encode(&packet, 1, true)?;
+        assert!(restore(&mut est, Some(&previous), Some(&bytes))?.is_none());
+        assert_eq!(est.filters.each_ref().map(|f| f.value()), initial);
+        assert_eq!(est.decay, 100.);
+        assert_eq!(est.buckets.len(), 2);
+
+        // Non-torque (PID) cars have zero bounds: [0, offset, 0] restores, nonzero factor rejects.
+        let pid_prev = pid_car_bytes("pid_car");
+        let mut pid_est = Estimator::new(car(&pid_prev)?, (false, false), RandomState::seeded(0));
+        let mut pid_bad_pkt = base_packet();
+        pid_bad_pkt.filtered = [1.0, 0.05, 0.0];
+        pid_bad_pkt.points = Some(vec![[0.2, 1., 0.3]]);
+        let pid_bad = encode(&pid_bad_pkt, 1, true)?;
+        assert!(restore(&mut pid_est, Some(&pid_prev), Some(&pid_bad))?.is_some());
+        let mut pid_good_pkt = base_packet();
+        pid_good_pkt.filtered = [0.0, 0.05, 0.0];
+        pid_good_pkt.points = Some(vec![[0.2, 1., 0.3]]);
+        let pid_good = encode(&pid_good_pkt, 2, true)?;
+        assert!(restore(&mut pid_est, Some(&pid_prev), Some(&pid_good))?.is_none());
+        assert_eq!(pid_est.buckets.len(), 1);
         Ok(())
     }
 }

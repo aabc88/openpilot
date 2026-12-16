@@ -61,15 +61,12 @@ fn run(frames: Option<NonZeroU64>) -> Result<(), Error> {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if let Some(bytes) = params.get("CarParams")?.filter(|bytes| !bytes.is_empty()) {
+        if let Some(bytes) = parameters::read(&params, "CarParams")? {
             break wire::not_car(&bytes)?;
         }
         thread::sleep(Duration::from_millis(100));
     };
-    let seed = match params
-        .get("CalibrationParams")?
-        .filter(|bytes| !bytes.is_empty())
-    {
+    let seed = match parameters::read(&params, "CalibrationParams")? {
         Some(bytes) => {
             let (seed, error) = wire::saved(&bytes);
             if let Some(error) = error {

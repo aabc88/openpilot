@@ -174,7 +174,9 @@ pub fn encode(packet: &Packet, timestamp: u64, valid: bool) -> Result<Vec<u8>, E
 
 #[cfg(test)]
 mod tests {
-    use super::{car, car_params, encode, event, input, saved, Error, Input, Packet, Status};
+    use super::{
+        car, car_params, encode, event, input, live_delay_data, saved, Error, Input, Packet, Status,
+    };
 
     #[test]
     fn pose_needs_sensor_validity_even_when_the_angular_rate_is_valid() -> Result<(), Error> {
@@ -236,6 +238,83 @@ mod tests {
         assert_eq!(read(&packet, true)?, (0.375, 0));
         packet.status = Status::Invalid;
         assert!(read(&packet, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_legacy_truncated_corrupt_and_wrong_variant_caches() -> Result<(), Error> {
+        let mut cp = capnp::message::Builder::new_default();
+        cp.init_root::<car_params::Builder<'_>>()
+            .set_car_fingerprint("test car");
+        let previous = capnp::serialize::write_message_to_words(&cp);
+        let current = car(&previous)?;
+
+        // Legacy LiveDelay without from_controls_target must be rejected.
+        let mut legacy = capnp::message::Builder::new_default();
+        {
+            let mut root = legacy.init_root::<event::Builder<'_>>();
+            root.set_valid(true);
+            let mut delay = root.init_live_delay();
+            delay.set_lateral_delay(0.25);
+            delay.set_lateral_delay_estimate(0.25);
+            delay.set_valid_blocks(5);
+            delay.set_status(live_delay_data::Status::Estimated);
+            delay.set_from_controls_target(false);
+        }
+        let legacy_bytes = capnp::serialize::write_message_to_words(&legacy);
+        assert!(matches!(
+            saved(&legacy_bytes, &previous, &current),
+            Err(Error::Contract(
+                "Lag estimate predates desiredCurvatureTarget"
+            ))
+        ));
+
+        let good = encode(
+            &Packet {
+                delay: 0.25,
+                estimate: 0.25,
+                std: 0.,
+                valid_blocks: 5,
+                percent: 100,
+                status: Status::Estimated,
+                points: None,
+            },
+            42,
+            true,
+        )?;
+        assert_eq!(saved(&good, &previous, &current)?, (0.25, 5));
+
+        // Truncated and corrupt payloads must fail.
+        for bad in [
+            &[][..],
+            &good[..4],
+            &good[..good.len() / 2],
+            &[0xffu8; 32][..],
+        ] {
+            assert!(saved(bad, &previous, &current).is_err());
+        }
+
+        // Wrong cereal Event variant must fail.
+        let mut wrong = capnp::message::Builder::new_default();
+        {
+            let mut root = wrong.init_root::<event::Builder<'_>>();
+            root.set_valid(true);
+            root.init_live_pose();
+        }
+        let wrong_bytes = capnp::serialize::write_message_to_words(&wrong);
+        assert!(matches!(
+            saved(&wrong_bytes, &previous, &current),
+            Err(Error::Contract("cached Event is not liveDelay"))
+        ));
+
+        // Mismatched or missing previous CarParams must fail.
+        let mut other_cp = capnp::message::Builder::new_default();
+        other_cp
+            .init_root::<car_params::Builder<'_>>()
+            .set_car_fingerprint("other car");
+        let other = capnp::serialize::write_message_to_words(&other_cp);
+        assert!(saved(&good, &other, &current).is_err());
+        assert!(saved(&good, &[], &current).is_err());
         Ok(())
     }
 }

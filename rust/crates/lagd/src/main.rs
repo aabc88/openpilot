@@ -83,7 +83,7 @@ fn run() -> Result<(), Error> {
     }
     let writer = Writer::new(Params::for_runtime()?)?;
     while !stop.load(Ordering::Relaxed) {
-        subscriber.update(Duration::from_millis(1000))?;
+        subscriber.update(Duration::from_millis(100))?;
         if stop.load(Ordering::Relaxed) {
             break;
         }

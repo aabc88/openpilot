@@ -195,7 +195,7 @@ fn cached(
         return Err(Error::Contract("Vehicle geometry changed"));
     }
     let ratio = f64::from(value.get_steer_ratio());
-    if !(0.5 * car.ratio <= ratio && ratio <= 2. * car.ratio) {
+    if !ratio.is_finite() || !(0.5 * car.ratio <= ratio && ratio <= 2. * car.ratio) {
         return Err(Error::Contract("Invalid starting values"));
     }
     let stiffness = f64::from(value.get_stiffness_factor());
@@ -356,6 +356,129 @@ mod tests {
             p.init_debug_filter_state().init_std(n);
             let bytes = serialize::write_message_to_words(&msg);
             assert_eq!(cached(&bytes, &previous, &car, true, 0.5).is_ok(), valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_json_migrates_to_live_parameters_v2_without_overwriting_existing()
+    -> Result<(), Error> {
+        let previous = car_bytes(3.);
+        let car = crate::wire::car(&previous)?;
+        let mut store = MemoryStore::default();
+        store.put("CarParamsPrevRoute", previous.clone());
+        store.put(
+            "LiveParameters",
+            br#"{"steerRatio": 16.25, "stiffnessFactor": 0.95, "angleOffsetAverageDeg": -0.75}"#
+                .to_vec(),
+        );
+
+        let mut logs = Vec::new();
+        migrate(&mut store, 1234, &mut logs);
+        assert!(logs.is_empty());
+        let migrated = store
+            .get("LiveParametersV2")
+            .expect("migrated LiveParametersV2");
+        let reader = serialize::read_message(migrated.as_slice(), ReaderOptions::new())?;
+        let root = reader.get_root::<event::Reader<'_>>()?;
+        assert_eq!(root.get_log_mono_time(), 1234);
+        assert!(!root.get_valid());
+        let event::LiveParameters(params) = root.which()? else {
+            panic!("expected liveParameters");
+        };
+        let params = params?;
+        assert!(params.get_valid());
+        assert_eq!(params.get_steer_ratio(), 16.25);
+        assert_eq!(params.get_stiffness_factor(), 0.95);
+        assert_eq!(params.get_angle_offset_average_deg(), -0.75);
+
+        let init_replay = retrieve(&mut store, &car, true, false, 0.5, &mut Vec::new());
+        assert_eq!(init_replay.ratio, 16.25);
+        assert!((init_replay.stiffness - f64::from(0.95_f32)).abs() < 1e-12);
+        assert_eq!(init_replay.offset_degrees, -0.75);
+        let init_live = retrieve(&mut store, &car, false, false, 0.5, &mut Vec::new());
+        assert_eq!(init_live.ratio, 16.25);
+        assert_eq!(init_live.stiffness, 1.);
+
+        // Existing LiveParametersV2 must not be overwritten by a subsequent migrate().
+        store.put(
+            "LiveParameters",
+            br#"{"steerRatio": 19.0, "stiffnessFactor": 1.1, "angleOffsetAverageDeg": 1.0}"#
+                .to_vec(),
+        );
+        migrate(&mut store, 5678, &mut logs);
+        assert_eq!(store.get("LiveParametersV2"), Some(migrated));
+
+        // Null legacy JSON is treated as absent with no error logs.
+        let mut null_store = MemoryStore::default();
+        null_store.put("LiveParameters", b"null".to_vec());
+        let mut null_logs = Vec::new();
+        migrate(&mut null_store, 1, &mut null_logs);
+        assert!(null_logs.is_empty());
+        assert_eq!(null_store.get("LiveParametersV2"), None);
+
+        // Malformed JSON logs a warning and leaves LiveParametersV2 absent.
+        let mut corrupt_store = MemoryStore::default();
+        corrupt_store.put("LiveParameters", b"{not-json".to_vec());
+        let mut corrupt_logs = Vec::new();
+        migrate(&mut corrupt_store, 1, &mut corrupt_logs);
+        assert!(corrupt_logs.iter().any(|(level, _)| level == "warning"));
+        assert_eq!(corrupt_store.get("LiveParametersV2"), None);
+
+        // Valid JSON with missing/non-numeric fields logs an error and removes LiveParameters.
+        let mut bad_fields = MemoryStore::default();
+        bad_fields.put("LiveParameters", br#"{"steerRatio": "bad"}"#.to_vec());
+        let mut field_logs = Vec::new();
+        migrate(&mut bad_fields, 1, &mut field_logs);
+        assert!(field_logs.iter().any(|(level, _)| level == "error"));
+        assert_eq!(bad_fields.get("LiveParameters"), None);
+        assert_eq!(bad_fields.get("LiveParametersV2"), None);
+
+        // Python-style NaN in legacy JSON migrates then gets rejected on retrieve().
+        let mut nan_store = MemoryStore::default();
+        nan_store.put("CarParamsPrevRoute", previous.clone());
+        nan_store.put(
+            "LiveParameters",
+            br#"{"steerRatio": NaN, "stiffnessFactor": 1.0, "angleOffsetAverageDeg": 0.0}"#
+                .to_vec(),
+        );
+        migrate(&mut nan_store, 1, &mut Vec::new());
+        assert!(nan_store.get("LiveParametersV2").is_some());
+        let init = retrieve(&mut nan_store, &car, true, false, 0.5, &mut Vec::new());
+        assert_eq!(init.ratio, car.ratio);
+        assert_eq!(nan_store.get("LiveParametersV2"), None);
+        assert_eq!(nan_store.get("CarParamsPrevRoute"), Some(previous));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_finite_and_out_of_range_steer_ratio() -> Result<(), Error> {
+        let previous = car_bytes(3.);
+        let car = crate::wire::car(&previous)?;
+        for bad_ratio in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 7.4, 30.1] {
+            let mut msg = capnp::message::Builder::new_default();
+            {
+                let mut p = msg.init_root::<event::Builder<'_>>().init_live_parameters();
+                p.set_center_to_front_ratio(0.5);
+                p.set_steer_ratio(bad_ratio);
+                p.set_stiffness_factor(1.0);
+                p.set_angle_offset_average_deg(0.0);
+            }
+            let bytes = serialize::write_message_to_words(&msg);
+            assert!(matches!(
+                cached(&bytes, &previous, &car, false, 0.5),
+                Err(Error::Contract("Invalid starting values"))
+            ));
+
+            let mut store = MemoryStore::default();
+            store.put("CarParamsPrevRoute", previous.clone());
+            store.put("LiveParametersV2", bytes);
+            let init = retrieve(&mut store, &car, true, false, 0.5, &mut Vec::new());
+            assert_eq!(init.ratio, car.ratio);
+            assert_eq!(init.stiffness, 1.);
+            assert_eq!(init.offset_degrees, 0.);
+            assert_eq!(store.get("LiveParametersV2"), None);
+            assert_eq!(store.get("CarParamsPrevRoute"), Some(previous.clone()));
         }
         Ok(())
     }

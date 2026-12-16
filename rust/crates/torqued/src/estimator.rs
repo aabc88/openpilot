@@ -6,6 +6,10 @@ use crate::{
 };
 use openpilot_runtime_core::filters::FirstOrderFilter;
 
+pub const MIN_FILTER_DECAY: f64 = 50.;
+pub const MAX_FILTER_DECAY: f64 = 250.;
+pub const LAT_ACC_THRESHOLD: f64 = 1.;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Identity {
     pub fingerprint: String,
@@ -51,10 +55,11 @@ impl Estimator {
             car,
             buckets: Buckets::new(decimated),
             history: History::default(),
-            decay: 50.,
+            decay: MIN_FILTER_DECAY,
             resets: 1.,
             all_points: Vec::new(),
-            filters: [factor, 0., friction].map(|x| FirstOrderFilter::new(x, 50., 0.05, true)),
+            filters: [factor, 0., friction]
+                .map(|x| FirstOrderFilter::new(x, MIN_FILTER_DECAY, 0.05, true)),
             decimated,
             track_all,
             bounds: [
@@ -64,9 +69,12 @@ impl Estimator {
             random,
         }
     }
+    pub fn bounds(&self) -> [[f64; 2]; 2] {
+        self.bounds
+    }
     pub fn reset(&mut self) {
         self.resets += 1.;
-        self.decay = 50.;
+        self.decay = MIN_FILTER_DECAY;
         self.buckets = Buckets::new(self.decimated);
         self.history.clear_samples();
         self.all_points.clear();
@@ -74,7 +82,7 @@ impl Estimator {
     pub fn handle(&mut self, input: Input) -> Result<Option<[f64; 2]>, Error> {
         let point = self.history.handle(input)?;
         if let Some([x, y]) = point {
-            if y.abs() <= 1. {
+            if y.abs() <= LAT_ACC_THRESHOLD {
                 self.buckets.add(x, y);
             }
             if self.track_all {
@@ -89,12 +97,16 @@ impl Estimator {
         if self.buckets.calculable() {
             raw = fit.estimate(&self.buckets.sample(&mut self.random)?)?;
             if self.buckets.valid() {
-                if raw.iter().any(|v| v.is_nan()) {
+                if raw.iter().any(|v| !v.is_finite()) {
                     self.reset();
                 } else {
                     live_valid = true;
                     let value = self.decay + 0.05;
-                    self.decay = if value > 250. { 250. } else { value };
+                    self.decay = if value > MAX_FILTER_DECAY {
+                        MAX_FILTER_DECAY
+                    } else {
+                        value
+                    };
                     let values = [
                         clip(raw[0], self.bounds[0]),
                         raw[1],
@@ -125,5 +137,83 @@ fn clip(value: f64, [low, high]: [f64; 2]) -> f64 {
         f64::NAN
     } else {
         value.max(low).min(high)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubFit([f64; 3]);
+    impl Fit for StubFit {
+        fn estimate(&mut self, _points: &[[f64; 3]]) -> Result<[f64; 3], Error> {
+            Ok(self.0)
+        }
+    }
+
+    fn torque_car() -> Car {
+        Car {
+            identity: Identity {
+                fingerprint: "TEST_CAR".to_owned(),
+                tuning: 3,
+                torque: Some([0.1, 2.5]),
+            },
+            allowed_brand: true,
+        }
+    }
+
+    fn fill_valid_decimated(estimator: &mut Estimator) {
+        let centers = [-0.4, -0.25, -0.15, -0.05, 0.05, 0.15, 0.25, 0.4];
+        let counts = [10, 30, 50, 50, 50, 50, 30, 330];
+        for (x, count) in centers.into_iter().zip(counts) {
+            for _ in 0..count {
+                estimator.buckets.add(x, 0.2);
+            }
+        }
+        assert!(estimator.buckets.valid());
+    }
+
+    #[test]
+    fn non_finite_raw_estimates_trigger_reset_without_poisoning_filters() -> Result<(), Error> {
+        for bad in [
+            [2.5, f64::INFINITY, 0.1],
+            [2.5, f64::NEG_INFINITY, 0.1],
+            [f64::INFINITY, 0.0, 0.1],
+            [2.5, 0.0, f64::NAN],
+        ] {
+            let mut estimator = Estimator::new(torque_car(), (true, false), RandomState::seeded(7));
+            fill_valid_decimated(&mut estimator);
+
+            let first = estimator.message(&mut StubFit([2.6, 0.05, 0.11]), false)?;
+            assert!(first.live_valid);
+            assert_eq!(estimator.resets, 1.);
+            assert!(estimator.decay > MIN_FILTER_DECAY);
+            let before = estimator.filters.each_ref().map(|f| f.value());
+
+            let rejected = estimator.message(&mut StubFit(bad), false)?;
+            assert!(!rejected.live_valid);
+            assert_eq!(estimator.resets, 2.);
+            assert_eq!(estimator.decay, MIN_FILTER_DECAY);
+            assert!(estimator.buckets.is_empty());
+            assert_eq!(estimator.filters.each_ref().map(|f| f.value()), before);
+            assert!(estimator.filters.iter().all(|f| f.value().is_finite()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finite_estimate_clips_to_bounds_and_caps_decay() -> Result<(), Error> {
+        let mut estimator = Estimator::new(torque_car(), (true, false), RandomState::seeded(3));
+        fill_valid_decimated(&mut estimator);
+        estimator.decay = MAX_FILTER_DECAY;
+        let bounds = estimator.bounds();
+
+        let packet = estimator.message(&mut StubFit([100., 0.25, 100.]), false)?;
+        assert!(packet.live_valid);
+        assert_eq!(packet.decay, MAX_FILTER_DECAY);
+        assert!(packet.filtered[0] <= bounds[0][1]);
+        assert!(packet.filtered[2] <= bounds[1][1]);
+        assert!(packet.filtered[1] > 0.);
+        Ok(())
     }
 }

@@ -162,8 +162,7 @@ pub fn run(mut remaining: Option<u64>, memory_root: Option<PathBuf>) -> Result<(
         debug,
     };
     let memory_root = memory_root.unwrap_or_else(|| PathBuf::from("/dev/shm/params"));
-    let prefix = std::env::var("OPENPILOT_PREFIX").unwrap_or_else(|_| "d".into());
-    let mut memory = Params::open(&memory_root, &prefix)?;
+    let mut memory = Params::for_runtime_at(&memory_root)?;
     Store::remove(&mut memory, "LastGPSPosition");
     let memory = PendingWrites::new(memory, "LastGPSPosition")?;
     let mut geometry_params = Params::for_runtime()?;
@@ -171,6 +170,9 @@ pub fn run(mut remaining: Option<u64>, memory_root: Option<PathBuf>) -> Result<(
     let mut last_geometry_time = monotonic() as f64 * 1e-9;
     while !stop.load(Ordering::Relaxed) {
         subscriber.update(Duration::from_millis(100))?;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         let geometry_time = monotonic() as f64 * 1e-9;
         if !replay {
             let target = requested_ratio(&mut geometry_params);

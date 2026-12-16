@@ -7,7 +7,7 @@ use openpilot_torqued::{
     estimator::Estimator,
     loop_state::{self, TOPICS},
     numerics::Numerics,
-    parameters::PendingWrites,
+    parameters::{self, PendingWrites},
     platform,
     random::RandomState,
     wire, Error,
@@ -87,24 +87,14 @@ fn run(args: Arguments) -> Result<(), Error> {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if let Some(bytes) = params.get("CarParams")?.filter(|bytes| !bytes.is_empty()) {
+        if let Some(bytes) = parameters::read(&params, "CarParams")? {
             break wire::car(&bytes)?;
         }
         thread::sleep(Duration::from_millis(100));
     };
     let mut estimator = Estimator::new(car, (false, false), RandomState::entropy()?);
-    if let Some(error) = wire::restore(
-        &mut estimator,
-        params.get("CarParamsPrevRoute")?.as_deref(),
-        params.get("LiveTorqueParameters")?.as_deref(),
-    )? {
+    if let Some(error) = parameters::restore(&mut estimator, &params)? {
         eprintln!("torqued: failed to restore cached torque parameters: {error}");
-        match params.remove("LiveTorqueParameters") {
-            Ok(()) => (),
-            Err(openpilot_params::Error::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
     }
     let writer = PendingWrites::new(Params::for_runtime()?)?;
     let mut remaining = args.frames.map(NonZeroU64::get);

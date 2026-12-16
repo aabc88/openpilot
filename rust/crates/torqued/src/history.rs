@@ -119,3 +119,110 @@ impl History {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_sample(
+        history: &mut History,
+        time: f64,
+        active: bool,
+        speed: f64,
+        pressed: bool,
+        torque: f64,
+    ) -> Result<(), Error> {
+        history.handle(Input::Control { time, active })?;
+        history.handle(Input::Output { time, torque })?;
+        history.handle(Input::State {
+            time,
+            speed,
+            pressed,
+        })?;
+        Ok(())
+    }
+
+    fn pose(time: f64, valid: bool) -> Input {
+        Input::Pose {
+            time,
+            roll: 0.0,
+            angular: [0.0, 0.0, 0.02],
+            valid,
+        }
+    }
+
+    #[test]
+    fn requires_full_history_and_valid_pose_then_computes_steer_and_lat_accel() -> Result<(), Error>
+    {
+        let mut history = History::default();
+        for i in 0_i32..99 {
+            push_sample(&mut history, f64::from(i) * 0.05, true, 20.0, false, -0.25)?;
+        }
+        assert_eq!(history.handle(pose(4.90, true))?, None);
+
+        push_sample(&mut history, 4.95, true, 20.0, false, -0.25)?;
+        assert_eq!(history.handle(pose(4.95, false))?, None);
+
+        let point = history
+            .handle(pose(4.95, true))?
+            .expect("valid point after 100 samples");
+        assert!((point[0] - 0.25).abs() < 1e-12);
+        assert!((point[1] - 0.4).abs() < 1e-12);
+
+        history.clear_samples();
+        assert_eq!(history.handle(pose(4.95, true))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn gates_speed_steer_threshold_override_engagement_and_calibration_len() -> Result<(), Error> {
+        // vEgo <= 15.0 is rejected.
+        let mut low_speed = History::default();
+        for i in 0_i32..100 {
+            push_sample(&mut low_speed, f64::from(i) * 0.05, true, 15.0, false, -0.25)?;
+        }
+        assert_eq!(low_speed.handle(pose(4.95, true))?, None);
+
+        // |steer| <= 0.02 is rejected.
+        let mut low_steer = History::default();
+        for i in 0_i32..100 {
+            push_sample(&mut low_steer, f64::from(i) * 0.05, true, 20.0, false, -0.02)?;
+        }
+        assert_eq!(low_steer.handle(pose(4.95, true))?, None);
+
+        // Steering override anywhere inside the 2s engagement window is rejected.
+        let mut override_hist = History::default();
+        for i in 0_i32..100 {
+            push_sample(
+                &mut override_hist,
+                f64::from(i) * 0.05,
+                true,
+                20.0,
+                i == 70,
+                -0.25,
+            )?;
+        }
+        assert_eq!(override_hist.handle(pose(4.95, true))?, None);
+
+        // Disengagement anywhere inside the 2s engagement window is rejected.
+        let mut inactive_hist = History::default();
+        for i in 0_i32..100 {
+            push_sample(
+                &mut inactive_hist,
+                f64::from(i) * 0.05,
+                !(70..=71).contains(&i),
+                20.0,
+                false,
+                -0.25,
+            )?;
+        }
+        assert_eq!(inactive_hist.handle(pose(4.95, true))?, None);
+
+        // Calibration RPY with wrong length errors cleanly.
+        assert!(matches!(
+            inactive_hist.handle(Input::Calibration(vec![0.0, 0.0])),
+            Err(Error::Contract("calibration RPY must have three entries"))
+        ));
+        Ok(())
+    }
+}
