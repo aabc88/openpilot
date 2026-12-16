@@ -64,9 +64,15 @@ UBLOX_DECODER_SHA256 = "5a01f62607b3b86db1805045f9cfbbc82e0301ea3057c06bb77bf909
 # Release pins for the path-normalized Git builds. Do not accept a newly
 # compiled decoder against another version of the vehicle messages.
 C4_TIMING_SCHEMA = "82edae91d916e780c8521719fd6216a1e7a7a5f10cc8dc672d05270fdeeb7c92"
-C4_APPLY_SCHEMA = "6185ef3fb9ef5bafa4c46b04280e15eaaa1ec86b176f76b58d73f8cf887881ff"
+C4_PREV_APPLY_SCHEMA = "6185ef3fb9ef5bafa4c46b04280e15eaaa1ec86b176f76b58d73f8cf887881ff"
+C4_APPLY_SCHEMA = "44aff85e7601543ccb8275a11d37486396b4ce948909ac8953b6f146c4e25352"
 PULL_RELEASES = {
   C4_APPLY_SCHEMA: (
+    "02d181e8bce36b1ed78f4ff36400de2986d07183c4f87a0a7b5393960fe32957",
+    "74d45d536b86f5fe3ee14d96fc2bcda8db951b5a60dbd1ddba372ddfc8933f19",
+    "5615f157652f6062078688f3b7a6d53f9058246fca31ad027aca8d89b7f913bd",
+  ),
+  C4_PREV_APPLY_SCHEMA: (
     "ab75917fdb2857d153f6020bc27053026cfd61f3cf31024b7b862130fe742024",
     "35dc292dca551e413fdbd7319cb6e2129a6d131d285e3862b0265bffbbc3669d",
     "87e5e0c283428a660e6030358ba4c76dddf03d121a7665d8520fa5fe04b0c6a0",
@@ -85,6 +91,17 @@ PULL_RELEASES = {
 # Optional bundles use the same schema as their verified base, with independent receipts.
 PULL_ADDONS = {
   C4_APPLY_SCHEMA: {
+    "obd": "68f914642a5a7aae48245db343f45eeb28bffdc25a8c430e0ea32dc99e32a04f",
+    "ccnc": "e0d10f86b3d7a4cc071da95277e065c1dec3b618f21d0b4c4f84b216ad3e7fe9",
+    "xiaoge": "c63814e2ce5f990d30885c6ec65ae0877360023cf62b3419e69ee7ec3d1b2632",
+    "receiver": "e3c2b67e8eac5b7f8a762410b5c9fb23ca3877958e382a2fa85534cba3ac16c8",
+    "buttons": "8addab96b5efb0506bb8553bad342b53977b8d297ffdb167249ab91f9c6b4b5b",
+    "ipc": "92572766bcd1292d2c8d075cc171975a812eac67414c19c06a3c3d253e03bd63",
+    "recording": "abeca9654370a1119edbe748ef5b8b9bc02d058fe5eef6835665dbbc602bf075",
+    "webrtc": "7c7f995935d575335e6b1ec9d384c7270ed56d48e4c815847319b912cce8f958",
+    "webcam": "90c149342525acbc64383ba3a7acafc44692e5498514d5bc5f1e54fa4db90c12",
+  },
+  C4_PREV_APPLY_SCHEMA: {
     "obd": "b59109ff5d45888ea4c3d1f851c7aad810f076fe723a13fd16346918cb5037bb",
     "ccnc": "91c8be7645c7208c84cb49f83bde8e620e199b6e3c04fa687a368e89678a68f2",
     "xiaoge": "cefb32f14bccc996165493475943a4d85d69452ab219c73128d0c1d84db48177",

@@ -30,6 +30,14 @@
 - 기기 버전 판독을 `20.8-ssikssik-bt2`로 모의한 상태에서 실제 빌드 파일 29개와 자식 실행기 2개를 하나씩 분리·복원했을 때 모든 경우가 아래 표대로 축소(`0`·`8`·`9`·`17`·`27`·`28`개)된 뒤 **매번 29개 선택이 복구됐다**. [회귀 시험](../openpilot/system/manager/test/test_rust_runtime.py)(20건·하위 52건), [독립 패키지 시험](tools/test_ssikssik_runtime.py)(34건), [업데이트 시험](tools/test_ssikssik_update.py)(47건), [모드 시험](tools/tests/test_ssikssik_mixed_modes.py)(1건) 총 102건과 [카탈로그 검사](tools/ssikssik_catalog.py)도 통과했다.
 - **실기 미검증 구분**: 이 결과는 Linux ARM64 오프라인 환경에 한정된다. `a3bc5c4b35` 빌드의 콤마 4 실기 접속·설치, 단독전원 격리 동시 실행 재시험(2차 `RESTART ok`·`DONE` 완주 포함), 운영 경로 일괄 전환은 수행하지 않았으며 위의 `59f236fe36`·`de664cdd83` 기기 시험 결과와 합산하지 않는다.
 
+## 2026년 12월 17일 오프라인 ARM64 스키마 갱신·재빌드 (`77ea85f0b26e`)
+
+`7bc39f3e85`의 `opendbc_repo/opendbc/car/car.capnp` 갱신으로 메시지 스키마 해시가 `6185ef3fb9ef5bafa4c46b04280e15eaaa1ec86b176f76b58d73f8cf887881ff`에서 `44aff85e7601543ccb8275a11d37486396b4ce948909ac8953b6f146c4e25352`로 변경됐다. `77ea85f0b26e` 기준으로 Linux ARM64 오프라인 환경에서 경로 정규화 옵션으로 8개 빌드 구성을 전부 재실행해 31개 실행 파일(서비스 29개·자식 실행기 2개)을 다시 빌드하고, [검증 목록](../openpilot/system/manager/rust_runtime.py)의 `C4_APPLY_SCHEMA`를 새 스키마 해시와 12개 번들 검증값으로 갱신했다. 기존 `6185ef3fb9...`(`C4_PREV_APPLY_SCHEMA`)와 `82edae91d9...`(`C4_TIMING_SCHEMA`) 등 이전 검증값은 그대로 유지했다.
+
+- Linux ARM64 오프라인 환경에서 31개 실행 파일 전체가 `ldd -r` 의존성 검사(미해결 심볼·누락 라이브러리·SDK 경로 누출 없음)와 기동 전 ELF·매니페스트 검사를 통과했다.
+- `20.8-ssikssik-bt2` 모의 환경에서 29개 서비스와 자식 실행기 2개를 하나씩 분리·복원했을 때 모든 경우가 아래 표대로 축소(`0`·`8`·`9`·`17`·`27`·`28`개)된 뒤 **매번 29개 선택이 복구됐다**(핀 `12/12` 일치). [회귀 시험](../openpilot/system/manager/test/test_rust_runtime.py)(20건·하위 52건), [독립 패키지 시험](tools/test_ssikssik_runtime.py)(34건), [업데이트 시험](tools/test_ssikssik_update.py)(47건), [모드 시험](tools/tests/test_ssikssik_mixed_modes.py)(1건), [일회 기동 시험](tools/tests/test_ssikssik_trial_once.py)(2건 스킵 포함)과 [카탈로그 검사](tools/ssikssik_catalog.py)도 통과했다.
+- **실기 미검증 구분**: 이 결과 역시 Linux ARM64 오프라인 환경에 한정된다. `77ea85f0b26e` 빌드의 콤마 4 실기 접속·설치, 단독전원 격리 동시 실행 재시험, 운영 경로 일괄 전환은 수행하지 않았으며 이전 실기 시험 결과와 합산하지 않는다.
+
 ## 기동 조건과 장애 범위
 
 Linux aarch64, 지원하는 C4 20.8 계열에서 기본 묶음부터 차례로 확인한다. 디코더부터는 bt2와 승인된 메시지가 필요하다. 주행은 매니저의 `started` 상태를 뜻한다. [매니저의 제외 목록](../openpilot/system/manager/manager.py)과 `BLOCK`이 추가로 적용된다. 기존 경로는 `loggerd`와 `bridge`가 네이티브이고 나머지는 Python이다.
