@@ -1,5 +1,9 @@
+import hashlib
+import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -439,3 +443,171 @@ def test_interrupted_activation(checkout, fault):
   assert (update.CACHE / "previous" / outputs[0]).read_bytes().endswith(b"old")
   assert not pending.exists()
   assert not update.changes(head, update.installed("1"), update.receipts(update.installed("1")))
+
+
+def test_peripheral_asset_change_refreshes_manifest_and_preserves_lib_guard(tmp_path, monkeypatch):
+  monkeypatch.chdir(tmp_path)
+  monkeypatch.setenv("SSIKSSIK_RUST", "estimators")
+  monkeypatch.setattr(update.rt, "c4_variant", lambda: "20.8-ssikssik-bt2")
+  monkeypatch.setattr(update.rt.platform, "system", lambda: "Linux")
+  monkeypatch.setattr(update.rt.platform, "machine", lambda: "aarch64")
+  original = update.rt.runtime_binaries
+  monkeypatch.setattr(update.rt, "runtime_binaries", lambda root=tmp_path: original(root))
+  monkeypatch.setattr(update.shutil, "disk_usage", lambda _: SimpleNamespace(free=20 * 1024**3))
+  run = subprocess.run
+  monkeypatch.setattr(subprocess, "run", lambda args, **kw: SimpleNamespace(returncode=0, stdout="", stderr="")
+                      if args[0] == "ldd" else run(args, **kw))
+  if update.sys.platform != "linux":
+    def swap(a, b):
+      tmp = tmp_path / "exchange"
+      a.rename(tmp)
+      b.rename(a)
+      tmp.rename(b)
+    monkeypatch.setattr(update, "exchange", swap)
+
+  git("init", "-q", "-b", "local")
+  Path("rust/.gitignore").parent.mkdir(parents=True, exist_ok=True)
+  Path("rust/.gitignore").write_text("/bin/\n/.pull/\n")
+  for name in update.rt.SCHEMAS:
+    p = Path(name)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(f"schema {name}")
+  ccnc_services, _, ccnc_assets = update.rt.PERIPHERALS["ccnc"]
+  for asset in ccnc_assets:
+    p = Path(asset)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(f"v1 {asset}")
+  Path("rust/Cargo.lock").write_text("")
+  git("add", "--", "rust/.gitignore", "rust/Cargo.lock", *update.rt.SCHEMAS, *ccnc_assets)
+
+  elf = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00"
+
+  def write_bundle(folder, bins, extra_files=()):
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for name in bins:
+      crate = Path("rust/crates") / name
+      if not crate.exists():
+        crate.mkdir(parents=True)
+        (crate / "Cargo.toml").write_text(f'[package]\nname="{name}"\n')
+      target = folder / name
+      target.write_bytes(elf + name.encode() + b"v1")
+      target.chmod(0o755)
+      lines.append(f"{update.digest(target)}  {target}\n")
+    for rel in extra_files:
+      lines.append(f"{update.digest(Path(rel))}  {rel}\n")
+    manifest = folder / update.MANIFEST
+    manifest.write_text("".join(lines), encoding="ascii")
+    return update.digest(manifest)
+
+  base = update.BIN / "estimators"
+  base_bins = [*(update.rt.SERVICES | update.rt.PROFILES["estimators"]).values(), update.rt.CHILD]
+  write_bundle(base, base_bins, update.rt.SCHEMAS)
+  ublox = base / "openpilot-ubloxd"
+  Path("rust/crates/openpilot-ubloxd").mkdir(parents=True, exist_ok=True)
+  Path("rust/crates/openpilot-ubloxd/Cargo.toml").write_text('[package]\nname="openpilot-ubloxd"\n')
+  ublox.write_bytes(elf + b"ubloxv1")
+  ublox.chmod(0o755)
+  support_pin = write_bundle(update.BIN / "support", [*update.rt.SUPPORT.values(), update.rt.CHILD], update.rt.SCHEMAS)
+  guidance_pin = write_bundle(update.BIN / "guidance", list(update.rt.GUIDANCE.values()), update.rt.SCHEMAS)
+  ccnc_libs = []
+  for lib_name in update.rt.OPENCV:
+    lib = update.BIN / "ccnc" / "lib" / lib_name
+    lib.parent.mkdir(parents=True, exist_ok=True)
+    lib.write_bytes(elf + lib_name.encode() + b"v1")
+    ccnc_libs.append(str(lib))
+  ccnc_bin_name = next(iter(ccnc_services.values()))
+  ccnc_pin = write_bundle(update.BIN / "ccnc", list(ccnc_services.values()), (*ccnc_assets, *ccnc_libs, *update.rt.SCHEMAS))
+  git("add", "--", "rust/crates")
+
+  schema_key = hashlib.sha256(
+    "\n".join(f"{update.digest(Path(name))}  {name}" for name in update.rt.SCHEMAS).encode("ascii")
+  ).hexdigest()
+  ublox_pin = update.digest(ublox)
+  addons = {schema_key: {"ccnc": ccnc_pin}}
+  monkeypatch.setattr(update.rt, "UBLOX_DECODER_SHA256", ublox_pin)
+  monkeypatch.setattr(update.rt, "UBLOX_SCHEMA_HASHES", {schema_key})
+  monkeypatch.setattr(update.rt, "SUPPORT_MANIFEST_SHA256", support_pin)
+  monkeypatch.setattr(update.rt, "GUIDANCE_MANIFEST_SHA256", guidance_pin)
+  monkeypatch.setattr(update.rt, "PULL_ADDONS", addons)
+
+  base_head = commit()
+  groups = update.installed("estimators")
+  update.CACHE.mkdir(parents=True, exist_ok=True)
+  update.write(update.CACHE / "last.json", {"head": base_head, "receipts": update.receipts(groups)})
+
+  changed_asset = Path(ccnc_assets[0])
+  changed_asset.write_text("v2 asset")
+  git("add", "--", str(changed_asset))
+  new_head = commit()
+
+  def build(targets, stage):
+    assert targets == {update.BIN / "ccnc" / ccnc_bin_name: "ccnc"}
+    for path in targets:
+      out = stage / path
+      out.unlink()
+      out.write_bytes(elf + b"ccncv2")
+      out.chmod(0o755)
+  monkeypatch.setattr(update, "build", build)
+
+  expected_lines = []
+  for line in (update.BIN / "ccnc" / update.MANIFEST).read_text("ascii").splitlines():
+    old, name = line.split("  ", 1)
+    if name == str(update.BIN / "ccnc" / ccnc_bin_name):
+      old = hashlib.sha256(elf + b"ccncv2").hexdigest()
+    elif name == str(changed_asset):
+      old = update.digest(changed_asset)
+    expected_lines.append(f"{old}  {name}\n")
+  addons[schema_key]["ccnc"] = hashlib.sha256("".join(expected_lines).encode("ascii")).hexdigest()
+
+  update.prepare(new_head, "estimators")
+  update.activate("estimators")
+  assert (update.BIN / "ccnc" / ccnc_bin_name).read_bytes() == elf + b"ccncv2"
+
+  # Native library tampering must never be blessed by refresh().
+  Path(ccnc_libs[0]).write_bytes(elf + b"tampered")
+  changed_asset.write_text("v3 asset")
+  git("add", "--", str(changed_asset))
+  tampered_head = commit()
+  with pytest.raises(ValueError, match="ccnc_lane_type"):
+    update.prepare(tampered_head, "estimators")
+
+
+def test_stop_reaps_killed_child_process_group(tmp_path):
+  scheduler = RustUpdate(tmp_path)
+  proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+  scheduler.job = proc
+  scheduler.stop()
+  assert scheduler.job is None
+  assert proc.returncode == -signal.SIGKILL
+  with pytest.raises(ChildProcessError):
+    os.waitpid(proc.pid, os.WNOHANG)
+
+
+def test_repo_lock_contention_schedules_30s_retry(monkeypatch, tmp_path):
+  monkeypatch.setenv("SSIKSSIK_RUST", "1")
+  state = SimpleNamespace(started=False, thermalStatus="green")
+  panda = SimpleNamespace(ignitionLine=False, ignitionCan=False, controlsAllowed=False, pandaType="tres")
+  class Messages(dict):
+    valid = {"deviceState": True, "pandaStates": True}
+    logMonoTime = {}
+  sm = Messages(deviceState=state, pandaStates=[panda])
+  scheduler = RustUpdate(tmp_path)
+
+  def tick(t, head="a"):
+    sm.logMonoTime = dict.fromkeys(sm.valid, t * 10**9)
+    scheduler.update(sm, head, t)
+
+  with patch("subprocess.Popen") as spawn:
+    spawn.return_value.poll.return_value = None
+    tick(0)
+    tick(10)
+    assert spawn.call_count == 1
+    spawn.return_value.poll.return_value = 75
+    tick(11)
+    assert scheduler.retry == 41
+    tick(40.9)
+    assert spawn.call_count == 1
+    spawn.return_value.poll.return_value = None
+    tick(41)
+    assert spawn.call_count == 2

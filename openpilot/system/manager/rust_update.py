@@ -21,6 +21,10 @@ class RustUpdate:
         os.killpg(self.job.pid, signal.SIGKILL)
       except ProcessLookupError:
         pass
+      try:
+        self.job.wait(timeout=2)
+      except subprocess.TimeoutExpired:
+        pass
     self.job = None
 
   def update(self, sm, head: str | None, now: float):

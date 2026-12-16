@@ -226,8 +226,10 @@ def build(targets, stage):
 
 
 def refresh(stage, groups, selected):
-  # Only rewrite digests for outputs built in this transaction. Never bless a
-  # corrupted unchanged binary, changed native library or an unknown file.
+  # Only rewrite digests for outputs built in this transaction and verified
+  # checkout inputs staged alongside them. Never bless a corrupted unchanged
+  # binary, changed native library or an unknown file.
+  checkout_inputs = set(inputs(groups))
   for folder in groups:
     path = stage / folder / MANIFEST
     lines = []
@@ -235,7 +237,7 @@ def refresh(stage, groups, selected):
       old, name = line.split("  ", 1)
       if Path(name) in selected:
         old = digest(stage / name)
-      elif name in rt.SCHEMAS:
+      elif name in checkout_inputs:
         old = digest(Path(name))
       lines.append(f"{old}  {name}\n")
     path.unlink()  # staging initially shares inodes with the running version
