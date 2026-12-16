@@ -170,3 +170,20 @@ def test_link_loss_retries_same_inputs_before_traceback_processing(monkeypatch):
   state._note_link_loss.assert_called_once_with(joining.LOST)
   assert state._retired is None
   assert state._log.error.call_args.kwargs['exc_info'] is failure
+
+
+@pytest.mark.parametrize('held,behind,broken', [(False, False, False), (True, False, False), (False, True, False), (False, False, True)])
+def test_only_first_healthy_peer_output_prepares_standby(held, behind, broken):
+  state = joining.JoiningModelState.__new__(joining.JoiningModelState)
+  state._small, state._log, state._reset_small = Mock(), Mock(), Mock()
+  state._rejoin, state._record = Event(), Event()
+  state._big = Mock(held=held, behind=behind)
+  state._loading = True
+  state._handovers = 1
+  if broken:
+    state._small.prepare_standby_reset.side_effect = BrokenPipeError()
+  for _ in range(2):
+    assert state._run_big(None, None, None, None) is state._big.run.return_value
+  assert state._small.prepare_standby_reset.call_count == int(not held and not behind)
+  state._reset_small.assert_not_called()
+  state._small.run.assert_not_called()

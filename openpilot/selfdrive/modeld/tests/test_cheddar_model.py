@@ -186,3 +186,78 @@ def test_springbock_requires_matching_hardware_model_and_verified_worker(monkeyp
   worker.write_bytes(b'worker')
   monkeypatch.setattr(support, 'c4_variant', lambda: '20.8')
   assert client.springbock_worker(*args) is None
+
+
+def test_native_standby_reset_is_queued_once_and_consumed_before_camera_copy():
+  model = fake_model()
+  model.worker_info = {'backend': 'rust-springbock'}
+  model.prev_desire[:] = 1
+  replies = iter([b'Z\n', b'1\n', b'Z\n', b'1\n'])
+
+  def receive(timeout):
+    reply = next(replies)
+    if reply == b'Z\n':
+      assert timeout == 1
+      assert not model.views['img'].any()
+    return reply
+
+  model._receive = receive
+  model.prepare_standby_reset()
+  model.prepare_standby_reset()
+  assert model.prev_desire.all()
+  assert model.process.stdin.getvalue() == b'z'
+  model.reset()
+  assert not model.prev_desire.any()
+  model.run(*arguments(), False)
+  assert model.views['desire'][1] == 1
+  model.views['img'].fill(0)
+  model.prepare_standby_reset()
+  model.run(*arguments(), False)
+  assert model.views['desire'][1] == 1
+  assert model.process.stdin.getvalue() == b'zrzr'
+  model.close()
+
+
+@pytest.mark.parametrize('reply', [b'1\n', b'', None])
+def test_standby_never_writes_a_frame_before_reset_confirmation(reply):
+  model = fake_model()
+  model.worker_info = {'backend': 'rust-springbock'}
+  model.prev_desire[:] = 1
+  pipe = model.process.stdin
+
+  def receive(timeout):
+    if reply is None:
+      raise TimeoutError
+    return reply
+
+  model._receive = receive
+  model.prepare_standby_reset()
+  with pytest.raises((RuntimeError, TimeoutError)):
+    model.run(*arguments(), False)
+  assert model.closed and model.prev_desire.all()
+  assert not model.views['img'].any() and pipe.getvalue() == b'z'
+
+
+def test_other_workers_still_reset_on_demand():
+  model = fake_model()
+  model.worker_info = {'backend': 'python'}
+  model.prepare_standby_reset()
+  assert model.process.stdin.getvalue() == b''
+  model._receive = lambda timeout: b'Z\n'
+  model.reset()
+  assert model.process.stdin.getvalue() == b'z'
+  model.close()
+
+
+def test_failed_standby_write_does_not_claim_an_outstanding_ack():
+  model = fake_model()
+  model.worker_info = {'backend': 'rust-springbock'}
+  model.process.stdin = SimpleNamespace(write=lambda command: 0)
+  with pytest.raises(OSError, match='incomplete'):
+    model.prepare_standby_reset()
+  assert not model._reset_pending
+  model.process.stdin = io.BytesIO()
+  model._receive = lambda timeout: b'Z\n'
+  model.reset()
+  assert model.process.stdin.getvalue() == b'z'
+  model.close()

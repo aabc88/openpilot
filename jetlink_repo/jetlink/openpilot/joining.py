@@ -381,6 +381,14 @@ class JoiningModelState:
     if self._loading:
       # a connected engine can still fail its first inference; only announce
       # readiness after a frame the caller can publish
+      # Only after a successful handover. The idle internal worker can reset
+      # while the peer drives. Demotion still requires its acknowledgement.
+      prepare_reset = getattr(self._small, 'prepare_standby_reset', None)
+      if self._reset_small is not None and prepare_reset and not big.behind and not getattr(big, 'held', False):
+        try:
+          prepare_reset()
+        except OSError:
+          self._log.exception("jetlink: standby reset request failed, retry on hand-back")
       self._loading = False
       self._announce = True
       self._rejoin.set()
