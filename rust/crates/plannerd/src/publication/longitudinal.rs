@@ -11,7 +11,7 @@ use capnp::{message::Builder, serialize};
 use num_traits::ToPrimitive;
 use openpilot_cereal::log_capnp::{
     event,
-    longitudinal_plan::{FastLeadReason, LongitudinalPlanSource, PlanningTrigger},
+    longitudinal_plan::{self, FastLeadReason, LongitudinalPlanSource, PlanningTrigger},
     onroad_event::EventName,
 };
 
@@ -105,16 +105,27 @@ pub fn longitudinal(
     );
     plan.set_t_follow(float32(owner.mpc.following_time)?);
     plan.set_desired_distance(float32(owner.mpc.desired_distance)?);
+    write_events(plan.reborrow(), &carrot.events)?;
+    plan.set_my_driving_mode(i32::from(carrot.driving_mode));
+    Ok(serialize::write_message_to_words(&message))
+}
+
+fn write_events(
+    mut plan: longitudinal_plan::Builder<'_>,
+    names: &[EventName],
+) -> Result<(), Error> {
     let mut events = plan.reborrow().init_events(
-        u32::try_from(carrot.events.len()).map_err(|_| Error::Contract("planning event count"))?,
+        u32::try_from(names.len()).map_err(|_| Error::Contract("planning event count"))?,
     );
-    for (index, name) in carrot.events.iter().enumerate() {
+    for (index, name) in names.iter().enumerate() {
         if !matches!(
             name,
             EventName::AudioRefuse
                 | EventName::TrafficStopping
                 | EventName::TrafficSignGreen
                 | EventName::TrafficSignChanged
+                | EventName::TeslaTrafficStopTakeover
+                | EventName::TeslaTrafficStopWarning
         ) {
             return Err(Error::Contract("unrecognized Carrot planner event"));
         }
@@ -124,8 +135,7 @@ pub fn longitudinal(
         event.set_name(*name);
         event.set_warning(true);
     }
-    plan.set_my_driving_mode(i32::from(carrot.driving_mode));
-    Ok(serialize::write_message_to_words(&message))
+    Ok(())
 }
 
 fn source(source: MpcSource) -> LongitudinalPlanSource {
@@ -178,4 +188,47 @@ pub fn noo_stop(owner: &LongitudinalPlanner, now_ns: u64) -> Result<Option<Vec<u
     m.set_stop_line_distance(car.stop_line_distance as f32);
     m.set_v_ego(car.v_ego as f32);
     Ok(Some(serialize::write_message_to_words(&message)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::message::ReaderOptions;
+
+    #[test]
+    fn tesla_traffic_stop_events_serialize_and_unknown_events_fail() -> Result<(), Error> {
+        let mut message = Builder::new_default();
+        let root = message.init_root::<event::Builder<'_>>();
+        let plan = root.init_longitudinal_plan();
+        write_events(
+            plan,
+            &[
+                EventName::TeslaTrafficStopTakeover,
+                EventName::TeslaTrafficStopWarning,
+            ],
+        )?;
+        let bytes = serialize::write_message_to_words(&message);
+        let decoded = serialize::read_message(bytes.as_slice(), ReaderOptions::new())?;
+        let event::LongitudinalPlan(plan) = decoded.get_root::<event::Reader<'_>>()?.which()?
+        else {
+            panic!("expected longitudinalPlan");
+        };
+        let events = plan?.get_events()?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events.get(0).get_name()?, EventName::TeslaTrafficStopTakeover);
+        assert!(events.get(0).get_warning());
+        assert_eq!(events.get(1).get_name()?, EventName::TeslaTrafficStopWarning);
+        assert!(events.get(1).get_warning());
+
+        let mut bad_message = Builder::new_default();
+        let bad_plan = bad_message
+            .init_root::<event::Builder<'_>>()
+            .init_longitudinal_plan();
+        let err = write_events(bad_plan, &[EventName::ResumeBlocked]).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Contract("unrecognized Carrot planner event")
+        ));
+        Ok(())
+    }
 }

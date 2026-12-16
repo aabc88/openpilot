@@ -35,6 +35,7 @@ pub fn radar(value: radar_state::Reader<'_>) -> Result<Radar, Error> {
         lead_one: lead(value.get_lead_one()?),
         lead_two: lead(value.get_lead_two()?),
         lead_cut_in_risk: lead(value.get_lead_cut_in_risk()?),
+        closing_merge: value.get_closing_merge(),
     })
 }
 
@@ -102,5 +103,90 @@ mod tests {
         radar.lead_one.radar_track_id = 11;
         let both = selected_points(reader, &radar).unwrap();
         assert!(both.iter().all(|p| p.is_some_and(|p| p.track_id == 11)));
+    }
+
+    #[test]
+    fn radar_decodes_closing_merge_and_overlays_preserve_it() -> Result<(), Error> {
+        use crate::{
+            fast_radar::{FastInput, FastRadarOverlay},
+            stopping_lead::{StopInput, StoppingLeadFilter},
+        };
+
+        for expected in [false, true] {
+            let mut message = capnp::message::Builder::new_default();
+            let mut state = message.init_root::<radar_state::Builder<'_>>();
+            state.set_closing_merge(expected);
+            let reader = message.get_root_as_reader::<radar_state::Reader<'_>>()?;
+            let decoded = radar(reader)?;
+            assert_eq!(decoded.closing_merge, expected);
+        }
+
+        let mut base = Radar::default();
+        base.lead_one.status = true;
+        base.lead_one.radar = true;
+        base.lead_one.radar_track_id = 7;
+        base.lead_one.d_rel = 20.;
+        base.lead_one.v_rel = 0.1;
+        base.lead_one.v_lead = 0.1;
+        base.lead_one.a_lead_tau = 1.5;
+        base.closing_merge = true;
+
+        let mut fast = FastRadarOverlay::new(0.);
+        fast.observe(&base, 950_000_000, true);
+        fast.observe(&base, 1_000_000_000, true);
+        let point = RadarPoint {
+            track_id: 7,
+            measured: true,
+            d_rel: 19.9,
+            v_rel: 0.1,
+            a_lead: -0.5,
+            j_lead: -1.0,
+            ..RadarPoint::default()
+        };
+        let fast_input = FastInput {
+            ego_speed: 0.,
+            radar_mono_ns: 1_000_000_000,
+            live_mono_ns: 1_020_000_000,
+            radar_valid: true,
+            live_valid: true,
+        };
+        let refreshed = fast.build_selected(&base, [Some(&point), None], fast_input)?;
+        assert_eq!(refreshed.lead_mask, 1);
+        assert!(refreshed.radar_state.closing_merge);
+
+        let rejected = fast.build_selected(
+            &base,
+            [Some(&point), None],
+            FastInput {
+                radar_valid: false,
+                ..fast_input
+            },
+        )?;
+        assert!(rejected.radar_state.closing_merge);
+
+        let mut stopping = StoppingLeadFilter::default();
+        let stop_input = |ms: u64, active: bool| StopInput {
+            stopping: active,
+            speed: 0.,
+            mono_time_ns: ms * 1_000_000,
+            valid: true,
+        };
+        let passthrough = stopping.update_with_live(&base, stop_input(1000, false), 0, 0)?;
+        assert!(passthrough.closing_merge);
+        let first = stopping.update_with_live(&base, stop_input(1000, true), 0, 0)?;
+        let second = stopping.update_with_live(&base, stop_input(1100, true), 0, 0)?;
+        let held =
+            stopping.update_with_live(&base, stop_input(1100, true), 1_200_000_000, 1)?;
+        assert!(first.closing_merge);
+        assert!(second.closing_merge);
+        assert_eq!(stopping.held_mask, 1);
+        assert!(held.closing_merge);
+
+        // Verify serde default and camelCase round-trip.
+        let omitted: Radar = serde_json::from_str("{}").unwrap();
+        assert!(!omitted.closing_merge);
+        let parsed: Radar = serde_json::from_str(r#"{"closingMerge": true}"#).unwrap();
+        assert!(parsed.closing_merge);
+        Ok(())
     }
 }

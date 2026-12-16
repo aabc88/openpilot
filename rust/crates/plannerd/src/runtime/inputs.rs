@@ -77,6 +77,7 @@ impl Decoded {
         let angular = pose.get_angular_velocity_device()?;
         let car = views.car()?;
         let tesla = tesla_car(car)?;
+        let long_active = views.control()?.get_long_active();
         Ok(longitudinal_planner::Input {
             carrot: carrot::Input {
                 car: &self.car,
@@ -120,7 +121,7 @@ impl Decoded {
             navigation_seen: views.0.topic("carrotMan")?.seen,
             noo: noo_car(views, &tesla)?,
             tesla,
-            long_active_checks: views.control()?.get_long_active()
+            long_active_checks: long_active
                 && views.0.all_checks(&[
                     "carState",
                     "carControl",
@@ -128,6 +129,9 @@ impl Decoded {
                     "controlsState",
                     "modelV2",
                 ])?,
+            closing_merge_checks: radar_valid
+                && long_active
+                && views.0.all_checks(&["radarState", "carState", "carControl"])?,
             boot_ns: boot_ns(),
         })
     }

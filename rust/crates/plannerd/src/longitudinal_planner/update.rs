@@ -9,6 +9,73 @@ use crate::{
 use num_traits::ToPrimitive;
 use openpilot_control_policy::math::{clip, maximum, minimum};
 
+const CLOSING_MERGE_MIN_ACCEL: f64 = -0.25;
+const CLOSING_MERGE_JERK_LIMIT: f64 = 0.75;
+
+#[derive(Clone, Copy, Debug)]
+struct ClosingMergeContext {
+    is_ev4: bool,
+    longitudinal_control: bool,
+    mode: PlannerMode,
+    closing_merge: bool,
+    reset: bool,
+    closing_merge_checks: bool,
+    gas_pressed: bool,
+    brake_pressed: bool,
+    left_blinker: bool,
+    right_blinker: bool,
+    lane_change_active: bool,
+    v_ego: f64,
+    dt: f64,
+    previous_a_target: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClosingMergeState {
+    target_acceleration: f64,
+    desired_acceleration: f64,
+    target_speed: f64,
+    target_jerk: f64,
+    coasting_target: f64,
+}
+
+fn apply_closing_merge_coast_step(ctx: ClosingMergeContext, state: &mut ClosingMergeState) {
+    if ctx.is_ev4
+        && ctx.longitudinal_control
+        && ctx.mode == PlannerMode::Acc
+        && ctx.closing_merge
+        && !ctx.reset
+        && ctx.closing_merge_checks
+        && !ctx.gas_pressed
+        && !ctx.brake_pressed
+        && !ctx.left_blinker
+        && !ctx.right_blinker
+        && !ctx.lane_change_active
+        && ctx.dt.is_finite()
+        && ctx.dt > 0.0
+        && ctx.previous_a_target.is_finite()
+    {
+        // Ease off propulsion ahead of lead selection; keep any stronger request.
+        let ceiling = maximum(
+            CLOSING_MERGE_MIN_ACCEL,
+            ctx.previous_a_target - CLOSING_MERGE_JERK_LIMIT * ctx.dt,
+        );
+        if state.target_acceleration > ceiling {
+            state.target_acceleration = ceiling;
+            state.desired_acceleration = minimum(state.desired_acceleration, ceiling);
+            state.target_speed = minimum(
+                state.target_speed,
+                maximum(0.0, ctx.v_ego + ceiling * ctx.dt),
+            );
+            state.target_jerk = minimum(
+                state.target_jerk,
+                (ceiling - ctx.previous_a_target) / ctx.dt,
+            );
+            state.coasting_target = 0.0;
+        }
+    }
+}
+
 impl LongitudinalPlanner {
     pub fn update(
         &mut self,
@@ -31,6 +98,7 @@ impl LongitudinalPlanner {
         mono_clock: &mut impl FnMut() -> f64,
         signals: Option<&mut dyn crate::carrot::SignalSource>,
     ) -> Result<Option<i32>, Error> {
+        let previous_a_target = self.target_acceleration;
         let signal_owner = signals.is_some();
         self.coasting_param_time += self.dt;
         if self.coasting_param_time >= 1. {
@@ -264,7 +332,49 @@ impl LongitudinalPlanner {
                 ego_accel: car.a_ego,
             });
         }
+        self.apply_closing_merge_coast(input, carrot, previous_a_target, reset);
         Ok(warning)
+    }
+
+    fn apply_closing_merge_coast(
+        &mut self,
+        input: &Input<'_>,
+        carrot: &CarrotPlanner,
+        previous_a_target: f64,
+        reset: bool,
+    ) {
+        let car = input.carrot.car;
+        let mut state = ClosingMergeState {
+            target_acceleration: self.target_acceleration,
+            desired_acceleration: self.desired_acceleration,
+            target_speed: self.target_speed,
+            target_jerk: self.target_jerk,
+            coasting_target: self.coasting_target,
+        };
+        apply_closing_merge_coast_step(
+            ClosingMergeContext {
+                is_ev4: self.vehicle.is_ev4,
+                longitudinal_control: self.vehicle.longitudinal_control,
+                mode: self.mpc.mode,
+                closing_merge: input.carrot.radar.closing_merge,
+                reset,
+                closing_merge_checks: input.closing_merge_checks,
+                gas_pressed: car.gas_pressed,
+                brake_pressed: car.brake_pressed,
+                left_blinker: car.left_blinker,
+                right_blinker: car.right_blinker,
+                lane_change_active: carrot.lane_change_active,
+                v_ego: car.v_ego,
+                dt: self.dt,
+                previous_a_target,
+            },
+            &mut state,
+        );
+        self.target_acceleration = state.target_acceleration;
+        self.desired_acceleration = state.desired_acceleration;
+        self.target_speed = state.target_speed;
+        self.target_jerk = state.target_jerk;
+        self.coasting_target = state.coasting_target;
     }
 
     fn apply_stop_go_assist(
@@ -344,5 +454,138 @@ impl LongitudinalPlanner {
             }
             self.target_acceleration = a_target;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_context() -> ClosingMergeContext {
+        ClosingMergeContext {
+            is_ev4: true,
+            longitudinal_control: true,
+            mode: PlannerMode::Acc,
+            closing_merge: true,
+            reset: false,
+            closing_merge_checks: true,
+            gas_pressed: false,
+            brake_pressed: false,
+            left_blinker: false,
+            right_blinker: false,
+            lane_change_active: false,
+            v_ego: 28.0,
+            dt: 0.05,
+            previous_a_target: 0.0,
+        }
+    }
+
+    fn initial_state(accel: f64) -> ClosingMergeState {
+        ClosingMergeState {
+            target_acceleration: accel,
+            desired_acceleration: accel,
+            target_speed: 29.0,
+            target_jerk: 0.0,
+            coasting_target: 25.0,
+        }
+    }
+
+    #[test]
+    fn closing_merge_coast_eases_propulsion_and_floors_at_min_accel() {
+        let mut ctx = active_context();
+        let mut state = initial_state(0.1);
+        apply_closing_merge_coast_step(ctx, &mut state);
+        assert!((state.target_acceleration - (-0.0375)).abs() < 1e-12);
+        assert!((state.desired_acceleration - (-0.0375)).abs() < 1e-12);
+        assert!((state.target_speed - (28.0 - 0.0375 * 0.05)).abs() < 1e-12);
+        assert!((state.target_jerk - (-0.75)).abs() < 1e-12);
+        assert_eq!(state.coasting_target, 0.0);
+
+        // Second step hits the -0.25 m/s^2 floor and preserves stricter existing jerk.
+        ctx.previous_a_target = -0.24;
+        apply_closing_merge_coast_step(ctx, &mut state);
+        assert!((state.target_acceleration - (-0.25)).abs() < 1e-12);
+        assert!((state.desired_acceleration - (-0.25)).abs() < 1e-12);
+        assert!((state.target_speed - (28.0 - 0.25 * 0.05)).abs() < 1e-12);
+        assert!((state.target_jerk - (-0.75)).abs() < 1e-12);
+        assert_eq!(state.coasting_target, 0.0);
+
+        // Fresh jerk at the floor reflects (ceiling - previous) / dt = -0.2 m/s^3.
+        let mut floor_state = ClosingMergeState {
+            target_acceleration: 0.1,
+            desired_acceleration: -0.5,
+            target_speed: 27.0,
+            target_jerk: 0.0,
+            coasting_target: 12.0,
+        };
+        apply_closing_merge_coast_step(ctx, &mut floor_state);
+        assert!((floor_state.target_acceleration - (-0.25)).abs() < 1e-12);
+        assert_eq!(floor_state.desired_acceleration, -0.5);
+        assert_eq!(floor_state.target_speed, 27.0);
+        assert!((floor_state.target_jerk - (-0.2)).abs() < 1e-12);
+        assert_eq!(floor_state.coasting_target, 0.0);
+    }
+
+    #[test]
+    fn closing_merge_coast_preserves_stronger_braking_and_equal_ceiling() {
+        let ctx = active_context();
+        let exact_ceiling =
+            (ctx.previous_a_target - CLOSING_MERGE_JERK_LIMIT * ctx.dt).max(CLOSING_MERGE_MIN_ACCEL);
+        for accel in [-1.2, exact_ceiling] {
+            let expected = initial_state(accel);
+            let mut state = expected;
+            apply_closing_merge_coast_step(ctx, &mut state);
+            assert_eq!(state, expected);
+        }
+    }
+
+    #[test]
+    fn closing_merge_coast_noops_when_any_gate_fails() {
+        let cases: &[(&str, fn(&mut ClosingMergeContext))] = &[
+            ("not_ev4", |c| c.is_ev4 = false),
+            ("no_long_control", |c| c.longitudinal_control = false),
+            ("blended_mode", |c| c.mode = PlannerMode::Blended),
+            ("clear", |c| c.closing_merge = false),
+            ("reset", |c| c.reset = true),
+            ("checks_failed", |c| c.closing_merge_checks = false),
+            ("gas_pressed", |c| c.gas_pressed = true),
+            ("brake_pressed", |c| c.brake_pressed = true),
+            ("left_blinker", |c| c.left_blinker = true),
+            ("right_blinker", |c| c.right_blinker = true),
+            ("lane_change_active", |c| c.lane_change_active = true),
+            ("zero_dt", |c| c.dt = 0.0),
+            ("negative_dt", |c| c.dt = -0.05),
+            ("nan_dt", |c| c.dt = f64::NAN),
+            ("inf_dt", |c| c.dt = f64::INFINITY),
+            ("nan_prev", |c| c.previous_a_target = f64::NAN),
+            ("inf_prev", |c| c.previous_a_target = f64::INFINITY),
+            ("neg_inf_prev", |c| c.previous_a_target = f64::NEG_INFINITY),
+        ];
+        for &(name, mutate) in cases {
+            let mut ctx = active_context();
+            mutate(&mut ctx);
+            let expected = initial_state(0.1);
+            let mut state = expected;
+            apply_closing_merge_coast_step(ctx, &mut state);
+            assert_eq!(state, expected, "gate {name} should keep state unchanged");
+        }
+    }
+
+    #[test]
+    fn closing_merge_coast_floors_target_speed_at_zero_for_low_speed() {
+        let mut ctx = active_context();
+        ctx.v_ego = 0.005;
+        ctx.previous_a_target = -0.24;
+        let mut state = ClosingMergeState {
+            target_acceleration: 0.1,
+            desired_acceleration: 0.1,
+            target_speed: 0.5,
+            target_jerk: 0.0,
+            coasting_target: 5.0,
+        };
+        apply_closing_merge_coast_step(ctx, &mut state);
+        assert!((state.target_acceleration - (-0.25)).abs() < 1e-12);
+        assert_eq!(state.target_speed, 0.0);
+        assert_eq!(state.coasting_target, 0.0);
     }
 }

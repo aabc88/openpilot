@@ -22,13 +22,15 @@ impl Config {
             && cp.get_openpilot_longitudinal_control()
             && !cp.get_dashcam_only()
             && cp.get_flags() & crate::tesla_traffic_stop::CAN_TRAFFIC_STOP != 0;
+        let is_ev4 = cp.get_car_fingerprint()?.to_str()? == "KIA_EV4";
         Ok(Self {
             brand,
-            is_ev4: cp.get_car_fingerprint()?.to_str()? == "KIA_EV4",
+            is_ev4,
             longitudinal: longitudinal_planner::Vehicle {
                 longitudinal_control: cp.get_openpilot_longitudinal_control(),
                 volkswagen_meb: meb,
                 tesla_traffic_stop,
+                is_ev4,
             },
             lateral: lateral_planner::Vehicle {
                 wheelbase: f64::from(cp.get_wheelbase()),
@@ -47,5 +49,31 @@ impl Config {
     }
     pub fn live_tracks(&self, configured_mode: i32) -> bool {
         self.brand == "hyundai" && configured_mode >= 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded_car_params(fingerprint: &str) -> Vec<u8> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut cp = message.init_root::<car_params::Builder<'_>>();
+        cp.set_brand("hyundai");
+        cp.set_car_fingerprint(fingerprint);
+        cp.set_openpilot_longitudinal_control(true);
+        serialize::write_message_to_words(&message)
+    }
+
+    #[test]
+    fn decode_populates_is_ev4_for_longitudinal_vehicle() -> Result<(), Error> {
+        let ev4 = Config::decode(&encoded_car_params("KIA_EV4"))?;
+        assert!(ev4.is_ev4);
+        assert!(ev4.longitudinal.is_ev4);
+
+        let other = Config::decode(&encoded_car_params("HYUNDAI_IONIQ_5"))?;
+        assert!(!other.is_ev4);
+        assert!(!other.longitudinal.is_ev4);
+        Ok(())
     }
 }

@@ -23,6 +23,8 @@ pub struct Vehicle {
     /// carrot `create_tesla_traffic_stop`: Tesla, openpilot longitudinal,
     /// not dashcam-only, CAN_TRAFFIC_STOP.
     pub tesla_traffic_stop: bool,
+    #[serde(default)]
+    pub is_ev4: bool,
 }
 
 pub struct Input<'a> {
@@ -43,6 +45,9 @@ pub struct Input<'a> {
     /// `carControl.longActive` and all checks of carState, carControl,
     /// selfdriveState, controlsState and modelV2.
     pub long_active_checks: bool,
+    /// `radarState` valid, `carControl.longActive`, and all checks of
+    /// radarState, carState and carControl.
+    pub closing_merge_checks: bool,
     /// carState `logMonoTime`-domain now (boot time ns).
     pub boot_ns: u64,
 }
