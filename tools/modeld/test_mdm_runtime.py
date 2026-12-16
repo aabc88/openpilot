@@ -134,9 +134,9 @@ def test_compiled_transfers_replay_mutable_inputs_and_current_outputs(monkeypatc
   shared = np.zeros(3244544, np.uint8)
   captured = []
   compile_copy = generic.compile_copy
-  def capture(tensor):
+  def capture(tensor, **kwargs):
     captured.append(tensor)
-    return compile_copy(tensor)
+    return compile_copy(tensor, **kwargs)
   monkeypatch.setattr(generic, 'compile_copy', capture)
   runtime.bind_transfers(shared)
   assert len(captured) == 2
