@@ -13,7 +13,7 @@ HELPER = Path(__file__).resolve().parents[1] / "ssikssik_trial_once.sh"
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux boot script")
 class TestTrial(unittest.TestCase):
-  rejected = ("corrupt", "backup", "block", "original", "same-boot", "bad-boot", "extra-line",
+  rejected = ("move-error", "copy-corrupt", "both-moves-fail", "corrupt", "backup", "block", "original", "same-boot", "bad-boot", "extra-line",
               "marker-link", "manifest-link", "missing-entry", "duplicate-entry", "empty-launch",
               "samples-link", "log-link", "old-log", "old-samples", "lock-error", "worker-link", "worker-fifo")
 
@@ -84,7 +84,16 @@ class TestTrial(unittest.TestCase):
           esac
         }
         sleep() { echo waiting >> events; }
-        if [[ $failure == lock-error ]]; then
+        if [[ $failure == move-error || $failure == copy-corrupt || $failure == both-moves-fail ]]; then
+          cp() {
+            command cp "$@" || return 1
+            if [[ $failure == copy-corrupt ]]; then echo damaged >> "$4"; fi
+          }
+          mv() {
+            if [[ $3 == previous || $failure == both-moves-fail ]]; then return 1; fi
+            command mv "$@"
+          }
+        elif [[ $failure == lock-error ]]; then
           flock() { return 1; }
         elif [[ $failure == concurrent ]]; then
           exec 8<"$2/stage"
@@ -98,7 +107,9 @@ class TestTrial(unittest.TestCase):
           ssikssik_trial_once "$2" "$2/stage" "$5" "$4"
         fi
       """, "_", str(HELPER), tmp, failure, hashlib.sha256(original.encode()).hexdigest(), "b" * 64], check=True, timeout=5)
-      self.assertEqual((root / "continue.sh").read_text(), original)
+      persistent_failure = failure in ("copy-corrupt", "both-moves-fail")
+      self.assertEqual((root / "continue.sh").read_text(), "one-shot" if persistent_failure else original)
+      self.assertFalse(list(root.glob(".ssikssik-restore.*")))
       events = (stage / "events").read_text().splitlines()
       self.assertFalse((root / "outside").exists())
       if failure in self.rejected:

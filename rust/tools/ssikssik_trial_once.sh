@@ -53,17 +53,30 @@ ssikssik_trial_once() {
   if trial_verified "$data/continue.sh" "$expected"; then return 0; fi
   # 'previous' is a hard link made before installing the one-shot script.
   # Restore before inspecting the package, starting a worker or waiting on IPC.
+  local source=previous
   if ! trial_verified previous "$expected"; then
-    # Recover the boot selector even when the staged hard link is damaged.
     trial_verified original "$expected" || return 1
-    local recovery
-    recovery=$(mktemp "$data/.ssikssik-restore.XXXXXXXX")
-    cp -p -- original "$recovery"
-    mv -Tf -- "$recovery" "$data/continue.sh"
-    sync -f "$data"
-    exec "$data/continue.sh"
+    source=original
   fi
-  if ! mv -Tf -- previous "$data/continue.sh"; then exec ./previous; fi
+  if [[ $source != previous ]] || ! mv -Tf -- previous "$data/continue.sh"; then
+    # A failed rename must not leave the one-shot selected for the next boot.
+    # Retry from a verified copy on the destination filesystem. Never start
+    # the trial after recovery, even if the copy succeeds.
+    trial_verified "$source" "$expected" || return 1
+    local recovery
+    if recovery=$(mktemp "$data/.ssikssik-restore.XXXXXXXX"); then
+      if cp -p -- "$source" "$recovery" && trial_verified "$recovery" "$expected" &&
+         mv -Tf -- "$recovery" "$data/continue.sh"; then
+        sync -f "$data"
+        trial_verified "$data/continue.sh" "$expected" || return 1
+        exec "$data/continue.sh"
+      fi
+      rm -f -- "$recovery"
+    fi
+    # Disk still unwritable. Only the current boot can be recovered.
+    trial_verified "$source" "$expected" || return 1
+    exec "./$source"
+  fi
   sync -f "$data"
   trial_verified "$data/continue.sh" "$expected" || return 1
   trial_verified original "$expected" || exec "$data/continue.sh"
