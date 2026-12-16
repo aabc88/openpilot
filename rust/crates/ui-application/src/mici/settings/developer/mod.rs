@@ -44,6 +44,7 @@ impl Developer {
             Key::Longitudinal,
             Key::Alpha,
             Key::Debug,
+            Key::LanePosition,
         ] {
             let callback = Policy::callback(&policy, key);
             let body = if matches!(key, Key::Adb | Key::Ssh) {
@@ -63,11 +64,13 @@ impl Developer {
                 button.changed = Some(callback);
                 controls::Body::Circle(Box::new(button))
             } else {
+                let lane = context.tr("Show lane position");
                 let text = match key {
                     Key::Joystick => "joystick debug mode",
                     Key::Longitudinal => "longitudinal maneuver mode",
                     Key::Alpha => "alpha longitudinal",
                     Key::Debug => "ui debug mode",
+                    Key::LanePosition => lane.as_str(),
                     Key::Adb | Key::Ssh => {
                         return Err(Error::Contract("unexpected developer big button"))
                     }
