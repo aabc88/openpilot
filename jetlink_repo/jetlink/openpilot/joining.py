@@ -171,7 +171,7 @@ class JoiningModelState:
     # what the frame thread let go of and why (LOST, BEHIND, BAD_OUTPUT, or a
     # build that failed), for the join thread to say goodbye to and close or keep.
     # Assigned under the lock
-    self._retired: tuple[object, str] | None = None
+    self._retired: tuple[object, str, Exception | None] | None = None
     self._lock = threading.Lock()
     self._rejoin = threading.Event()
     self._rejoin.set()
@@ -361,8 +361,8 @@ class JoiningModelState:
       result = big.run(bufs, transforms, inputs, after_enqueue)
     except Exception as e:
       failed = time.monotonic()
-      self._log.exception("jetlink: large model failed mid-drive, back to the small model")
-      self._demote(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST)
+      # Let the teardown thread format the traceback (may read source files).
+      self._demote(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST, e)
       demoted = time.monotonic()
       # re-run the frame rather than propagate: modeld's fallback is permanent,
       # this one is retryable. after_enqueue is dropped, the large model may
@@ -435,7 +435,7 @@ class JoiningModelState:
     except Exception:
       self._log.exception("jetlink: could not bring up the large model, staying small")
       with self._lock:
-        self._retired = (client, NOT_UP)
+        self._retired = (client, NOT_UP, None)
       self._back_off()
       return
     self._big = big
@@ -444,7 +444,7 @@ class JoiningModelState:
     self._handovers += 1
     self._active = big
 
-  def _demote(self, why: str) -> None:
+  def _demote(self, why: str, failure: Exception | None = None) -> None:
     """Back to the small model, from a reset history. On the frame thread, so
     nothing here waits: the join thread reads the port, reports and closes
     the link, moments later. Counted as a lost link or a hand-back for lag,
@@ -457,7 +457,7 @@ class JoiningModelState:
     elif why != P.LEAVE_STOPPED:
       self._drops += 1
     with self._lock:
-      self._retired = (big, why)
+      self._retired = (big, why, failure)
     if why != P.LEAVE_STOPPED:
       self._back_off()
     self._active = self._small
@@ -584,8 +584,10 @@ class JoiningModelState:
           continue
       with self._lock:
         retired, self._retired = self._retired, None
+      why = None
       if retired is not None:
-        model, why = retired
+        model, why, failure = retired
+        retired = None  # release the traceback before waiting for another join
         if not self._stop.is_set() and why != P.LEAVE_STOPPED:
           # before the teardown below, which can block: the port is read about
           # when it let go. Not after close(), which has cleared the progress
@@ -593,10 +595,13 @@ class JoiningModelState:
         # unbind and reader joins can block; only this thread does teardown,
         # and it finishes before opening another link
         self._close_retired(model, why)
+        if failure is not None:
+          self._log.error("jetlink: large model failed mid-drive, back to the small model", exc_info=failure)
+          failure = None
       if self._stop.is_set():
         return
       self._rejoin.clear()
-      if self._paused.is_set() or (retired and retired[1] == P.LEAVE_STOPPED):
+      if self._paused.is_set() or why == P.LEAVE_STOPPED:
         with self._lock:
           self._joined = None
           self._available = False

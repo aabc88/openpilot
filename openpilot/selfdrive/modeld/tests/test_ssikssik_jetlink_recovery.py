@@ -143,3 +143,30 @@ def test_camera_burst_waits_on_one_ready_link():
   assert s._active is s._build.return_value and s._handovers == 1
   s._build.assert_called_once()
   assert joining.DROP_LIMIT == 0.0075
+
+
+def test_link_loss_retries_same_inputs_before_traceback_processing(monkeypatch):
+  state = joining.JoiningModelState.__new__(joining.JoiningModelState)
+  state._big, state._small, state._log = Mock(), Mock(), Mock()
+  failure = OSError('link lost')
+  state._big.run.side_effect = failure
+  state._lock, state._stop, state._rejoin = Lock(), Event(), Event()
+  state._announce = False
+  state._drops = state._handovers = 0
+  state._record = Event()
+  state._back_off = state._rejoin.set
+  state._reset_small = Mock()
+  state._note_link_loss = Mock()
+  state._close_retired = Mock(side_effect=lambda *_: state._stop.set())
+  args = (object(), object(), object())
+  state._small.run.side_effect = lambda *_: state._reset_small.assert_called_once_with()
+  state._run_big(*args, Mock())
+  state._small.run.assert_called_once_with(*args, None)
+  state._log.error.assert_not_called()
+  state._log.exception.assert_not_called()
+  assert state._drops == 1 and state._rejoin.is_set()
+  monkeypatch.setattr(joining, 'background_thread', lambda: None)
+  state._join_loop()
+  state._note_link_loss.assert_called_once_with(joining.LOST)
+  assert state._retired is None
+  assert state._log.error.call_args.kwargs['exc_info'] is failure

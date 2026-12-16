@@ -32,3 +32,17 @@ def warm_internal_model(model, bufs):
   finally:
     model.reset()  # synthetic warmup must not become live recurrent history
     model.signal_shadow = shadow
+
+
+def prepare_queue_reset(input_queues):
+  """Share one zero source across history queues. Resolve device buffers at reset."""
+  queues = [(tensor, tensor.numel() * tensor.dtype.itemsize)
+            for name, tensor in input_queues.items() if name.endswith('_q')]
+  zeros = memoryview(bytearray(max((size for _, size in queues), default=0)))
+  sources = [(tensor, zeros[:size]) for tensor, size in queues]
+
+  def reset():
+    for tensor, source in sources:
+      tensor._buffer().copyin(source)
+
+  return reset

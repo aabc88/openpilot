@@ -425,12 +425,13 @@ pub fn run(
                     navigation
                 },
             },
-            || {
+            |warped| {
                 runtime
                     .warp_for_jetlink(
                         &frame.buffer,
                         &extra_frame.buffer,
                         [calibration.main(), calibration.extra()],
+                        warped,
                     )
                     .map_err(|error| openpilot_jetlink::Error::Native(error.to_string()))
             },
