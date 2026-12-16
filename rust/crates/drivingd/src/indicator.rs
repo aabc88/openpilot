@@ -276,7 +276,7 @@ pub fn inputs(
         (false, 0)
     };
     Ok(Indicator {
-        navigation_valid: helper.ev4_enabled && fresh(state, "carrotMan", now, 0.35)?,
+        navigation_valid: fresh(state, "carrotMan", now, 0.35)?,
         now,
         valid,
         curvature: Some(f64::from(control.get_actuators()?.get_curvature())),

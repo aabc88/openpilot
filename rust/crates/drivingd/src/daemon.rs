@@ -536,7 +536,7 @@ pub fn run(
                 (aux, next, out, (aux_now * 1e9) as u64, noo_aux::boot_ns())
             });
             let config = if (publication.desire.frame + 1).is_multiple_of(100)
-                || publication.desire.ev4_enabled && publication.desire.frame == 0
+                || publication.desire.frame == 0
             {
                 Some(parameters::desire_config(
                     &params,

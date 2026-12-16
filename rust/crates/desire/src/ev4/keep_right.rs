@@ -9,7 +9,7 @@ use crate::{
 pub(super) struct KeepRight {
     dwell: f64,
     clear: f64,
-    cooldown: f64,
+    pub(super) cooldown: f64,
     pub active: bool,
     until: f64,
 }
@@ -25,6 +25,9 @@ impl KeepRight {
         self.clear = 0.;
         self.active = false;
     }
+    pub fn clear_gap(&mut self) {
+        self.clear = 0.;
+    }
     pub fn finish(&mut self, setting: i32, cancelled: bool) {
         if self.active {
             self.cooldown = self
@@ -36,6 +39,10 @@ impl KeepRight {
     #[cfg(test)]
     pub(super) fn cooldown(&self) -> f64 {
         self.cooldown
+    }
+    #[cfg(test)]
+    pub(super) fn dwell(&self) -> f64 {
+        self.dwell
     }
     pub fn update(
         &mut self,
@@ -58,7 +65,8 @@ impl KeepRight {
         }
         if self.active {
             if !gap || i.indicator.now >= self.until {
-                self.reset();
+                self.active = false;
+                self.clear = 0.;
             }
             return self.active;
         }
@@ -133,5 +141,69 @@ mod tests {
         kr.cooldown = 75.;
         kr.finish(15, false);
         assert_eq!(kr.cooldown, 75.);
+    }
+
+    #[test]
+    fn pre_lane_change_abort_preserves_dwell_and_reconfirms_clear_only() {
+        let mut kr = KeepRight::default();
+        let mut i = Input::default();
+        i.car.v_ego = 80. / 3.6;
+        let r = Road {
+            cruise: true,
+            controlled: true,
+            lane: 1,
+            count: 3,
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        cfg.ev4.keep_right_time = 20;
+        let mut left = SideState::new("left");
+        let mut right = SideState::new("right");
+        left.lane_available = false;
+        right.lane_available = true;
+        let sides = [&left, &right];
+
+        // Accumulate 20 s dwell + 3 s clear to arm keep_right.
+        let mut armed = false;
+        for _ in 0..480 {
+            i.indicator.now += DT;
+            if kr.update(&i, &r, &cfg, sides, State::Off, true) {
+                armed = true;
+                break;
+            }
+        }
+        assert!(armed);
+        let dwell_at_arm = kr.dwell();
+        assert!(dwell_at_arm >= 20.);
+
+        // Abort during PreLaneChange when gap drops: dwell is preserved, clear resets.
+        i.indicator.now += DT;
+        assert!(!kr.update(&i, &r, &cfg, sides, State::PreLaneChange, false));
+        assert!(!kr.active);
+        assert_eq!(kr.clear, 0.);
+        assert_eq!(kr.dwell(), dwell_at_arm);
+
+        // Once gap returns in State::Off, re-arming needs only 3 s clear (~60 frames), not 20 s dwell.
+        let mut frames = 0;
+        for _ in 0..70 {
+            i.indicator.now += DT;
+            frames += 1;
+            if kr.update(&i, &r, &cfg, sides, State::Off, true) {
+                break;
+            }
+        }
+        assert!(kr.active);
+        assert!(
+            (59..=62).contains(&frames),
+            "expected ~60 frames clear only, got {frames}"
+        );
+
+        // Pulse timeout abort (now >= until) also preserves dwell.
+        let dwell_before_timeout = kr.dwell();
+        i.indicator.now += 1.0;
+        assert!(!kr.update(&i, &r, &cfg, sides, State::PreLaneChange, true));
+        assert!(!kr.active);
+        assert_eq!(kr.clear, 0.);
+        assert_eq!(kr.dwell(), dwell_before_timeout);
     }
 }

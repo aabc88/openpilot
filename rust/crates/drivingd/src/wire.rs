@@ -52,35 +52,9 @@ pub fn desire_input(
     }
     let road_edges = [floats(edges.get(0).get_y()?), floats(edges.get(1).get_y()?)];
     let position = model.get_position()?;
-    let road = ev4
-        .then(|| ev4_wire::road(car, model, navigation, radar))
-        .transpose()?;
-    let radar_extent = if let Some(r) = &road {
-        r.radar_lane_extent
-    } else {
-        let mut extent = [0.; 2];
-        for (side, lists) in [
-            [radar.get_leads_left()?, radar.get_leads_left2()?],
-            [radar.get_leads_right()?, radar.get_leads_right2()?],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for lead in lists
-                .into_iter()
-                .flat_map(|l| l.iter())
-                .filter(|l| l.get_status())
-            {
-                ev4_wire::include_lane_lead(
-                    &mut extent[side],
-                    side,
-                    lead.get_d_rel().into(),
-                    lead.get_y_rel().into(),
-                );
-            }
-        }
-        extent
-    };
+    let road = ev4_wire::road(ev4, car, model, navigation, radar)?;
+    let radar_extent = road.radar_lane_extent;
+    let ev4_controlled = ev4 && road.controlled;
     Ok(Input {
         lane_observation: openpilot_desire::types::LaneObservation {
             lane: if car.get_can_valid() {
@@ -90,10 +64,10 @@ pub fn desire_input(
             },
             count: car.get_vehicle_navi_lane_count(),
             mapped: car.get_vehicle_navi_mapped_lane_count(),
-            ev4_controlled: road.as_ref().is_some_and(|r| r.controlled),
+            ev4_controlled,
             radar_extent,
         },
-        ev4: road,
+        ev4: Some(road),
         car: Car {
             // A cached CAN bit cannot authorize a maneuver on a stale control/model frame.
             can_valid: indicator.valid && car.get_can_valid() && !car.get_can_timeout(),
@@ -433,6 +407,235 @@ mod tests {
         assert!(!meta.get_keep_right_lane_change());
         assert!(!meta.get_lane_change_double());
         assert_eq!(meta.get_city_lane_signal_request_mono_time(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn non_ev4_desire_input_populates_road_tracks_md_mono_time_and_curve_only_speed_cap(
+    ) -> Result<(), Error> {
+        use capnp::message::Builder;
+
+        let mut model = Builder::new_default();
+        let mut data = model.init_root::<model_data_v2::Builder>();
+        let mut lanes = data.reborrow().init_lane_lines(4);
+        for (i, y) in [-5.4, -1.8, 1.8, 5.4].into_iter().enumerate() {
+            lanes.reborrow().get(i as u32).set_y(&[y; 33][..])?;
+        }
+        data.reborrow().set_lane_line_probs(&[1.; 4][..])?;
+        let mut edges = data.reborrow().init_road_edges(2);
+        edges.reborrow().get(0).set_y(&[-8.; 33][..])?;
+        edges.get(1).set_y(&[8.; 33][..])?;
+        data.reborrow().init_orientation_rate().init_z(33);
+        data.init_meta().init_desire_state(8);
+
+        let mut car = Builder::new_default();
+        {
+            let mut c = car.init_root::<car_state::Builder>();
+            c.set_can_valid(true);
+            c.set_left_blindspot_oem(true);
+            c.set_right_blindspot_oem(true);
+            c.set_vehicle_navi_controlled_access_road(true);
+        }
+
+        let mut radar = Builder::new_default();
+        {
+            let mut r = radar.init_root::<radar_state::Builder>();
+            r.set_md_mono_time(9_876_543_210);
+            let mut left = r.reborrow().init_leads_left(1);
+            {
+                let mut l = left.reborrow().get(0);
+                l.set_status(true);
+                l.set_d_rel(35.0);
+                l.set_v_rel(-2.0);
+                l.set_d_path(3.2);
+                l.set_y_rel(3.2);
+                l.set_radar(true);
+                l.set_radar_track_id(12);
+            }
+            let mut cut_in = r.reborrow().init_leads_cut_in(1);
+            {
+                let mut l = cut_in.reborrow().get(0);
+                l.set_status(true);
+                l.set_d_rel(18.0);
+                l.set_v_rel(-3.0);
+                l.set_d_path(2.5);
+                l.set_y_rel(2.5);
+                l.set_radar(true);
+                l.set_radar_track_id(19);
+            }
+        }
+
+        let mut nav = Builder::new_default();
+        {
+            let mut n = nav.init_root::<carrot_man::Builder>();
+            n.set_desired_speed(80);
+            n.set_desired_source("cam");
+        }
+
+        let non_ev4_cam = desire_input(
+            false,
+            car.get_root_as_reader()?,
+            model.get_root_as_reader()?,
+            nav.get_root_as_reader()?,
+            None,
+            radar.get_root_as_reader()?,
+            true,
+            Indicator {
+                valid: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(!non_ev4_cam.lane_observation.ev4_controlled);
+        let road = non_ev4_cam.ev4.as_ref().expect("road populated for non-EV4");
+        assert!(road.controlled);
+        assert_eq!(road.oem_blind, [true, true]);
+        assert_eq!(road.md_mono_time, 9_876_543_210);
+        assert_eq!(road.speed_cap, None);
+        assert_eq!(road.tracks[0].len(), 2);
+        assert!(road.tracks[0][0].radar);
+        assert_eq!(road.tracks[0][0].radar_track_id, 12);
+        assert!(!road.tracks[0][0].cut_in);
+        assert!(road.tracks[0][1].radar);
+        assert_eq!(road.tracks[0][1].radar_track_id, 19);
+        assert!(road.tracks[0][1].cut_in);
+
+        // EV4 includes "cam" in speed_cap and sets ev4_controlled = true.
+        let ev4_cam = desire_input(
+            true,
+            car.get_root_as_reader()?,
+            model.get_root_as_reader()?,
+            nav.get_root_as_reader()?,
+            None,
+            radar.get_root_as_reader()?,
+            true,
+            Indicator {
+                valid: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(ev4_cam.lane_observation.ev4_controlled);
+        assert!((ev4_cam.ev4.as_ref().unwrap().speed_cap.unwrap() - 80. / 3.6).abs() < 1e-6);
+
+        // Curve-only sources ("hda_curve") apply to non-EV4 too.
+        nav.get_root::<carrot_man::Builder>()?
+            .set_desired_source("hda_curve");
+        let non_ev4_curve = desire_input(
+            false,
+            car.get_root_as_reader()?,
+            model.get_root_as_reader()?,
+            nav.get_root_as_reader()?,
+            None,
+            radar.get_root_as_reader()?,
+            true,
+            Indicator {
+                valid: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            (non_ev4_curve.ev4.as_ref().unwrap().speed_cap.unwrap() - 80. / 3.6).abs() < 1e-6
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_ev4_right_oem_blindspot_blocks_automatic_right_atc_end_to_end() -> Result<(), Error> {
+        use capnp::message::Builder;
+        use openpilot_desire::types::Config;
+
+        let mut model = Builder::new_default();
+        let mut data = model.init_root::<model_data_v2::Builder>();
+        let mut lanes = data.reborrow().init_lane_lines(4);
+        for (i, y) in [-5.4, -1.8, 1.8, 5.4].into_iter().enumerate() {
+            lanes.reborrow().get(i as u32).set_y(&[y; 33][..])?;
+        }
+        data.reborrow().set_lane_line_probs(&[1.; 4][..])?;
+        let mut edges = data.reborrow().init_road_edges(2);
+        edges.reborrow().get(0).set_y(&[-8.; 33][..])?;
+        edges.get(1).set_y(&[8.; 33][..])?;
+        data.reborrow().init_orientation_rate().init_z(33);
+        let mut desires = data.init_meta().init_desire_state(8);
+        desires.set(4, 0.5);
+
+        let mut car = Builder::new_default();
+        {
+            let mut c = car.init_root::<car_state::Builder>();
+            c.set_can_valid(true);
+            c.set_v_ego(20.0);
+            c.set_gear_shifter(car_state::GearShifter::Drive);
+            c.set_right_lane_line(10);
+            c.set_tbt_rear_inputs_available(true);
+            c.set_tbt_right_rear_blocked(false);
+            c.set_right_blindspot(false);
+            c.set_right_blindspot_oem(true);
+        }
+        let mut nav = Builder::new_default();
+        nav.init_root::<carrot_man::Builder>();
+        let mut radar = Builder::new_default();
+        radar.init_root::<radar_state::Builder>();
+
+        let mut helper = DesireHelper::new(false, None);
+        let cfg = Config {
+            atc_without_bsd: true,
+            ..Config::default()
+        };
+        helper.config = cfg.clone();
+
+        let mut now = 10.0;
+        let step = |helper: &mut DesireHelper,
+                    car: &mut Builder<capnp::message::HeapAllocator>,
+                    nav: &Builder<capnp::message::HeapAllocator>,
+                    now: &mut f64|
+         -> Result<State, Error> {
+            *now += 0.05;
+            car.get_root::<car_state::Builder>()?
+                .set_lane_line_info_mono_time(((*now - 0.01) * 1e9) as u64);
+            let input = desire_input(
+                false,
+                car.get_root_as_reader()?,
+                model.get_root_as_reader()?,
+                nav.get_root_as_reader()?,
+                None,
+                radar.get_root_as_reader()?,
+                true,
+                Indicator {
+                    now: *now,
+                    valid: true,
+                    assistant_valid: true,
+                    navigation_valid: true,
+                    ..Default::default()
+                },
+            )?;
+            helper.update(&input, || cfg.clone(), |_| None)?;
+            Ok(helper.lane_change_state)
+        };
+
+        // Settle right lane geometry first.
+        for _ in 0..25 {
+            step(&mut helper, &mut car, &nav, &mut now)?;
+        }
+
+        // Request right ATC with rightBlindspotOem = true: must stay blocked in PreLaneChange.
+        nav.get_root::<carrot_man::Builder>()?
+            .set_atc_type("fork right");
+        for _ in 0..15 {
+            let state = step(&mut helper, &mut car, &nav, &mut now)?;
+            assert_ne!(state, State::Starting);
+        }
+        assert_eq!(helper.lane_change_state, State::PreLaneChange);
+
+        // Clearing rightBlindspotOem allows fresh dashes to start the automatic right ATC move.
+        car.get_root::<car_state::Builder>()?
+            .set_right_blindspot_oem(false);
+        let mut started = false;
+        for _ in 0..10 {
+            if step(&mut helper, &mut car, &nav, &mut now)? == State::Starting {
+                started = true;
+                break;
+            }
+        }
+        assert!(started);
+        assert_eq!(helper.lane_change_direction, 2);
         Ok(())
     }
 }

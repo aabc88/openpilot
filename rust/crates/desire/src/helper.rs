@@ -1021,7 +1021,7 @@ impl DesireHelper {
                 (input.car.right_lane_line, input.car.right_blindspot)
             };
             side.update_line(line);
-            if let Some(r) = input.ev4.as_ref().filter(|_| self.ev4_enabled) {
+            if let Some(r) = input.ev4.as_ref() {
                 let front = r.front[index];
                 side.rear.update(
                     input.car.v_ego,
@@ -1070,18 +1070,13 @@ impl DesireHelper {
         self.frame = self.frame.wrapping_add(1);
         self.noo_line_blocked = false;
         self.noo_turn_held = false;
-        if self.frame.is_multiple_of(100) || self.ev4_enabled && self.frame == 1 {
+        if self.frame.is_multiple_of(100) {
             self.config = config();
-            // Navigation is read at startup. Generic lane and kick options load on frame 100.
-            if self.ev4_enabled && self.frame == 1 {
-                self.config.ev4.kick_model = false;
-                self.config.need_torque = 0;
-                self.config.bsd = 0;
-                self.config.line_check = 0;
-                self.config.latched_turn = 0.;
-                self.config.delay_tenths = 0.;
-                self.config.lever_wait = false;
-            }
+        } else if self.frame == 1 {
+            // Overtake, keep-right, and navigation settings load at startup.
+            // Generic lane and kick options load on frame 100.
+            self.config.ev4 = config().ev4;
+            self.config.ev4.kick_model = false;
         }
         self.update_indicators(input);
         self.carrot_lane_change_count = self.carrot_lane_change_count.saturating_sub(1);
@@ -1355,6 +1350,9 @@ impl DesireHelper {
                     .unwrap_or(self.config.ev4.kick_model),
         );
         let mut city_checked = false;
+        let veto_overtake =
+            self.ev4
+                .veto_auto_overtake(input, &self.config.ev4, self.ev4_enabled);
         let risk_veto = self.ev4_enabled
             && self.ev4.guard(
                 input,
@@ -1363,15 +1361,16 @@ impl DesireHelper {
                 self.lane_change_direction,
                 previously_crossed,
                 physical_driver || stalk_press != 0 || remote.is_some(),
+                veto_overtake,
+                self.config.ev4.pass || self.config.ev4.keep_right_time > 0,
             );
+        let cmd_busy = remote.is_some()
+            || self.carrot_lane_change_count > 0
+            || self.desire_disable_count > 0
+            || (input.navigation.command == "LANECHANGE"
+                && input.navigation.command_index != self.carrot_cmd_index_last);
         let ev4 = if self.ev4_enabled {
-            let busy = driver_enabled
-                || stalk_press != 0
-                || remote.is_some()
-                || self.carrot_lane_change_count > 0
-                || self.desire_disable_count > 0
-                || (input.navigation.command == "LANECHANGE"
-                    && input.navigation.command_index != self.carrot_cmd_index_last);
+            let busy = driver_enabled || stalk_press != 0 || cmd_busy;
             self.ev4.update(
                 input,
                 &self.config,
@@ -1381,7 +1380,18 @@ impl DesireHelper {
                 self.turn_desire_state,
             )
         } else {
-            Default::default()
+            self.ev4.update_non_ev4(
+                input,
+                &self.config,
+                [&self.left, &self.right],
+                self.lane_change_state,
+                driver_enabled,
+                driver,
+                stalk_press,
+                cmd_busy,
+                self.turn_desire_state,
+                previously_crossed,
+            )
         };
         let (atc, atc_enabled) =
             self.atc_blinker(&input.navigation, driver, remote.as_deref(), ev4);
@@ -1624,6 +1634,7 @@ impl DesireHelper {
             self.next_lane_change = false;
         }
         let blocked = risk_veto
+            || veto_overtake != 0
             || !input.lateral_active
             || self.lane_change_timer > 10.0
             || trailer
@@ -1639,6 +1650,16 @@ impl DesireHelper {
                 .all(|i| input.model.orientation_rate_z[i].is_finite());
         if risk_veto {
             self.double_tap_side = 0;
+            self.lane_change_ll_prob = 1.0;
+        }
+        if veto_overtake != 0 {
+            self.blinker_ignore = true;
+            self.lane_change_ll_prob = 1.0;
+            if self.ev4_enabled {
+                self.ev4
+                    .fork_cancel
+                    .oppose(input, self.driver_blinker_state);
+            }
         }
         if blocked {
             self.lane_change_state = State::Off;
@@ -1840,7 +1861,7 @@ impl DesireHelper {
                                     && (driver_enabled || self.auto_lane_change_enable)
                                     && !retry_blocked;
                                 let gate = (side.lane_change_available_geom
-                                    && self.lane_change_delay == 0.0)
+                                    && (self.lane_change_delay == 0.0 || self.ev4.fast_triggered()))
                                     || side.lane_line_info_edge_detect
                                     || solid
                                     || block_released
@@ -2124,6 +2145,8 @@ impl DesireHelper {
                             if self.ev4_enabled {
                                 self.ev4
                                     .crossed_lane(self.lane_change_direction, &self.config.ev4);
+                            } else {
+                                self.ev4.completed_lane_non_ev4(self.lane_change_direction);
                             }
                             self.lane_change_direction = 0;
                             if enabled {
@@ -2310,8 +2333,7 @@ impl DesireHelper {
         } else if !matches!(previous_state, State::Starting | State::Finishing) {
             self.auto_overtake_direction = 0;
             self.keep_right_lane_change = false;
-            if self.ev4_enabled
-                && !driver_enabled
+            if !driver_enabled
                 && physical_stalk_press == 0
                 && remote.is_none()
                 && self.tesla.app_direction == 0
@@ -2406,16 +2428,18 @@ impl DesireHelper {
                     .oppose(input, self.driver_blinker_state);
                 self.ev4.driver_cancel(now, freeway_pre);
             }
-            if matches!(previous_state, State::Starting | State::Finishing)
-                && matches!(self.lane_change_state, State::Off | State::PreLaneChange)
-            {
-                self.ev4.finished(
-                    previous_state == State::Finishing && self.lane_change_ll_prob > 0.99,
-                    previously_crossed,
-                    input,
-                    &self.config.ev4,
-                );
-            }
+        } else if cancelled_maneuver {
+            self.ev4.cancel_by_countersteer(&self.config.ev4);
+        }
+        if matches!(previous_state, State::Starting | State::Finishing)
+            && matches!(self.lane_change_state, State::Off | State::PreLaneChange)
+        {
+            self.ev4.finished(
+                previous_state == State::Finishing && self.lane_change_ll_prob > 0.99,
+                previously_crossed,
+                input,
+                &self.config.ev4,
+            );
         }
         self.city_lane_signal_request_ns = self.ev4.city.request_ns();
         Ok(self.desire)
@@ -2566,7 +2590,7 @@ fn target_front_clear(input: &Input, side: usize) -> bool {
     };
     let ev4_tracks_clear = input.ev4.as_ref().is_none_or(|r| {
         r.radar_valid
-            && r.tracks[side].iter().all(|t| {
+            && r.tracks[side].iter().filter(|t| !t.cut_in).all(|t| {
                 t.distance.is_finite()
                     && (t.distance < 0.0
                         || (t.relative.is_finite()
@@ -4654,5 +4678,282 @@ mod atc_lane_line_check_tests {
                 "mode={mode}, closed={closed_line}, open={open_line}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod non_ev4_auto_lane_tests {
+    use super::{target_front_clear, DesireHelper};
+    use crate::ev4::{Road, Settings, Track};
+    use crate::types::{Config, Input, State};
+
+    const N: usize = 33;
+
+    fn highway_input() -> Input {
+        let mut input = Input {
+            lateral_active: true,
+            lane_change_prob: 0.01,
+            ..Input::default()
+        };
+        input.car.can_valid = true;
+        input.car.drive = true;
+        input.car.driving_gear = true;
+        input.car.v_ego = 29.0;
+        input.car.left_lane_line = 0;
+        input.car.right_lane_line = 0;
+        input.model.lane_lines = [-5.4, -1.8, 1.8, 5.4].map(|y| vec![y; N]);
+        input.model.road_edges = [-8.0, 8.0].map(|y| vec![y; N]);
+        input.model.lane_line_probs = [1.0; 4];
+        input.model.orientation_rate_z = vec![0.0; N];
+        input.indicator.valid = true;
+        input.indicator.assistant_valid = true;
+        input.indicator.navigation_valid = true;
+        input.ev4 = Some(Road {
+            controlled: true,
+            cruise: true,
+            set_speed: 31.0,
+            lane: 2,
+            count: 4,
+            radar_valid: true,
+            rear_available: false,
+            ..Road::default()
+        });
+        input
+    }
+
+    fn base_config() -> Config {
+        Config {
+            delay_tenths: 20.0,
+            ev4: Settings {
+                pass: true,
+                return_after_pass: true,
+                min_speed: 60,
+                drop: 10,
+                max_drop: 0,
+                fast_diff: 20,
+                slow_time: 3,
+                cooldown: 15,
+                keep_right_time: 0,
+                ..Settings::default()
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn fast_preemptive_overtake_bypasses_delay_while_slow_overtake_waits() {
+        // Fast pre-emptive overtake bypasses 2.0 s lane_change_delay.
+        let mut helper = DesireHelper::new(false, None);
+        let cfg = base_config();
+        helper.config = cfg.clone();
+        let mut input = highway_input();
+        for _ in 0..25 {
+            input.indicator.now += 0.05;
+            helper.update(&input, || cfg.clone(), |_| None).unwrap();
+        }
+        {
+            let r = input.ev4.as_mut().unwrap();
+            r.lead = true;
+            r.radar = true;
+            r.id = 42;
+            r.distance = 60.0;
+            r.speed = 20.0;
+            r.accel = 0.0;
+        }
+        let mut entered_pre = false;
+        for _ in 0..20 {
+            input.indicator.now += 0.05;
+            helper.update(&input, || cfg.clone(), |_| None).unwrap();
+            if helper.lane_change_state == State::PreLaneChange {
+                entered_pre = true;
+                break;
+            }
+        }
+        assert!(entered_pre);
+        assert!(helper.lane_change_delay > 1.5);
+        assert!(helper.ev4.fast_triggered());
+
+        // Very next frame must enter Starting despite lane_change_delay > 0.
+        input.indicator.now += 0.05;
+        helper.update(&input, || cfg.clone(), |_| None).unwrap();
+        assert_eq!(helper.lane_change_state, State::Starting);
+        assert_eq!(helper.auto_overtake_direction, 1);
+
+        // Slow overtake must wait out the full 2.0 s lane_change_delay.
+        let mut slow_helper = DesireHelper::new(false, None);
+        slow_helper.config = cfg.clone();
+        let mut slow_input = highway_input();
+        slow_input.car.v_ego = 18.0;
+        for _ in 0..25 {
+            slow_input.indicator.now += 0.05;
+            slow_helper
+                .update(&slow_input, || cfg.clone(), |_| None)
+                .unwrap();
+        }
+        {
+            let r = slow_input.ev4.as_mut().unwrap();
+            r.lead = true;
+            r.radar = false;
+            r.speed = 18.0;
+            r.distance = 40.0;
+        }
+        let mut slow_pre = false;
+        for _ in 0..65 {
+            slow_input.indicator.now += 0.05;
+            slow_helper
+                .update(&slow_input, || cfg.clone(), |_| None)
+                .unwrap();
+            if slow_helper.lane_change_state == State::PreLaneChange {
+                slow_pre = true;
+                break;
+            }
+        }
+        assert!(slow_pre);
+        assert!(!slow_helper.ev4.fast_triggered());
+        for _ in 0..39 {
+            slow_input.indicator.now += 0.05;
+            slow_helper
+                .update(&slow_input, || cfg.clone(), |_| None)
+                .unwrap();
+            assert_eq!(slow_helper.lane_change_state, State::PreLaneChange);
+        }
+        slow_input.indicator.now += 0.05;
+        slow_helper
+            .update(&slow_input, || cfg.clone(), |_| None)
+            .unwrap();
+        assert_eq!(slow_helper.lane_change_state, State::Starting);
+        assert_eq!(slow_helper.auto_overtake_direction, 1);
+    }
+
+    #[test]
+    fn non_ev4_overtake_survives_lamp_echo_returns_right_and_keep_right_latches() {
+        let mut helper = DesireHelper::new(false, None);
+        let mut cfg = base_config();
+        cfg.delay_tenths = 0.0;
+        helper.config = cfg.clone();
+        let mut input = highway_input();
+        for _ in 0..25 {
+            input.indicator.now += 0.05;
+            helper.update(&input, || cfg.clone(), |_| None).unwrap();
+        }
+        {
+            let r = input.ev4.as_mut().unwrap();
+            r.lead = true;
+            r.radar = true;
+            r.id = 55;
+            r.distance = 55.0;
+            r.speed = 20.0;
+            r.accel = 0.0;
+        }
+        for _ in 0..20 {
+            input.indicator.now += 0.05;
+            helper.update(&input, || cfg.clone(), |_| None).unwrap();
+            if helper.lane_change_state == State::Starting {
+                break;
+            }
+        }
+        assert_eq!(helper.lane_change_state, State::Starting);
+        assert_eq!(helper.auto_overtake_direction, 1);
+
+        // Echo left blinker lamp during Starting and Finishing (no stalk press):
+        // must NOT cancel overtake and must arm return_pending once moved to lane 1.
+        input.car.left_blinker = true;
+        input.ev4.as_mut().unwrap().lane = 1;
+        let mut finished = false;
+        for _ in 0..40 {
+            input.indicator.now += 0.05;
+            helper.update(&input, || cfg.clone(), |_| None).unwrap();
+            if matches!(helper.lane_change_state, State::Off | State::PreLaneChange) {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished);
+        assert_eq!(helper.auto_overtake_direction, 0);
+
+        // Lamp turns off; wait 5 s + 3 s clear for automatic right return.
+        input.car.left_blinker = false;
+        input.ev4.as_mut().unwrap().lead = false;
+        let mut returning = false;
+        for _ in 0..120 {
+            input.indicator.now += 0.05;
+            helper.update(&input, || cfg.clone(), |_| None).unwrap();
+            if helper.lane_change_state == State::Starting {
+                returning = true;
+                break;
+            }
+        }
+        assert!(returning);
+        assert_eq!(helper.lane_change_direction, 2);
+        assert_eq!(helper.auto_overtake_direction, 2);
+
+        // Countersteer against executing right return cancels back to Off immediately.
+        input.car.steering_pressed = true;
+        input.car.steering_torque = 2.0;
+        input.indicator.now += 0.05;
+        helper.update(&input, || cfg.clone(), |_| None).unwrap();
+        assert_eq!(helper.lane_change_state, State::Off);
+        assert_eq!(helper.auto_overtake_direction, 0);
+
+        // Non-EV4 KeepRight latches keep_right_lane_change at Starting.
+        let mut kr_helper = DesireHelper::new(false, None);
+        let mut kr_cfg = base_config();
+        kr_cfg.delay_tenths = 0.0;
+        kr_cfg.ev4.pass = false;
+        kr_cfg.ev4.keep_right_time = 2;
+        kr_helper.config = kr_cfg.clone();
+        let mut kr_input = highway_input();
+        kr_input.ev4.as_mut().unwrap().lane = 1;
+        let mut kr_started = false;
+        for _ in 0..140 {
+            kr_input.indicator.now += 0.05;
+            kr_helper
+                .update(&kr_input, || kr_cfg.clone(), |_| None)
+                .unwrap();
+            if kr_helper.lane_change_state == State::Starting {
+                kr_started = true;
+                break;
+            }
+        }
+        assert!(kr_started);
+        assert_eq!(kr_helper.lane_change_direction, 2);
+        assert!(kr_helper.keep_right_lane_change);
+        assert_eq!(kr_helper.auto_overtake_direction, 0);
+    }
+
+    #[test]
+    fn non_ev4_target_front_clear_ignores_cut_in_and_rear_far_blocks_side() {
+        let mut input = highway_input();
+        // Cut-in track at 2 m is excluded from ATC target_front_clear; normal track at 2 m blocks.
+        input.ev4.as_mut().unwrap().tracks[1].push(Track {
+            distance: 2.0,
+            relative: -2.0,
+            path: -3.0,
+            y: -3.0,
+            radar: true,
+            radar_track_id: 10,
+            cut_in: true,
+        });
+        assert!(target_front_clear(&input, 1));
+        input.ev4.as_mut().unwrap().tracks[1][0].cut_in = false;
+        assert!(!target_front_clear(&input, 1));
+
+        // Corner radar far-rear detection blocks side availability on non-EV4 too.
+        let mut helper = DesireHelper::new(false, None);
+        let mut side_input = highway_input();
+        for _ in 0..25 {
+            side_input.indicator.now += 0.05;
+            helper
+                .update(&side_input, Config::default, |_| None)
+                .unwrap();
+        }
+        assert!(helper.right.lane_change_available);
+        side_input.ev4.as_mut().unwrap().rear[1] = 25.0;
+        side_input.indicator.now += 0.05;
+        helper
+            .update(&side_input, Config::default, |_| None)
+            .unwrap();
+        assert!(helper.right.rear.far_blocked());
+        assert!(!helper.right.lane_change_available);
     }
 }

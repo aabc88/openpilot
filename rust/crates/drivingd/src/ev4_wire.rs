@@ -1,14 +1,17 @@
 use super::*;
 use openpilot_desire::ev4::{Exit, Road, Track};
-fn track(v: radar_state::lead_data::Reader<'_>) -> Track {
+fn track(v: radar_state::lead_data::Reader<'_>, cut_in: bool) -> Track {
     Track {
         distance: v.get_d_rel().into(),
         relative: v.get_v_rel().into(),
         path: v.get_d_path().into(),
         y: v.get_y_rel().into(),
+        radar: v.get_radar(),
+        radar_track_id: v.get_radar_track_id(),
+        cut_in,
     }
 }
-pub(super) fn include_lane_lead(extent: &mut f64, side: usize, distance: f64, y: f64) {
+fn include_lane_lead(extent: &mut f64, side: usize, distance: f64, y: f64) {
     let lateral = if side == 0 { y } else { -y };
     if (-60.0..=120.0).contains(&distance) && (1.8..=14.0).contains(&lateral) {
         *extent = extent.max(lateral);
@@ -16,6 +19,7 @@ pub(super) fn include_lane_lead(extent: &mut f64, side: usize, distance: f64, y:
 }
 
 pub(super) fn road(
+    ev4: bool,
     c: car_state::Reader<'_>,
     m: model_data_v2::Reader<'_>,
     n: carrot_man::Reader<'_>,
@@ -55,13 +59,17 @@ pub(super) fn road(
         ),
     ] {
         for list in lists {
-            for obj in list.iter().filter(|v| v.get_status()).map(track) {
+            for obj in list
+                .iter()
+                .filter(|v| v.get_status())
+                .map(|v| track(v, false))
+            {
                 include_lane_lead(&mut radar_lane_extent[side], side, obj.distance, obj.y);
                 tracks[side].push(obj);
             }
         }
         if single.get_status() {
-            tracks[side].push(track(single));
+            tracks[side].push(track(single, false));
         }
     }
     for v in r
@@ -70,7 +78,7 @@ pub(super) fn road(
         .chain(std::iter::once(r.get_lead_cut_in_risk()?))
         .filter(|v| v.get_status())
     {
-        let t = track(v);
+        let t = track(v, true);
         if t.path > 1. || t.y > 1. {
             tracks[0].push(t);
         }
@@ -116,21 +124,12 @@ pub(super) fn road(
     let right_of_car = side == 2 && junction_lane == 0
         || matches!(side, 0 | 2) && lane < junction_lane && junction_lane <= count;
     let cap = n.get_desired_speed();
+    let source = n.get_desired_source()?.to_str()?;
+    let capped = matches!(source, "route" | "vturn" | "hda_curve" | "hda_ramp")
+        || (ev4 && matches!(source, "hda" | "cam" | "hda_section" | "section" | "school"));
     Ok(Road {
-        speed_cap: ((1..=250).contains(&cap)
-            && matches!(
-                n.get_desired_source()?.to_str()?,
-                "route"
-                    | "vturn"
-                    | "hda_curve"
-                    | "hda_ramp"
-                    | "hda"
-                    | "cam"
-                    | "hda_section"
-                    | "section"
-                    | "school"
-            ))
-        .then_some(f64::from(cap) / 3.6),
+        md_mono_time: r.get_md_mono_time(),
+        speed_cap: ((1..=250).contains(&cap) && capped).then_some(f64::from(cap) / 3.6),
         pedal: c.get_brake_pressed() || c.get_gas_pressed(),
         relative: lead.get_v_rel().into(),
         lead_path: lead.get_d_path().into(),

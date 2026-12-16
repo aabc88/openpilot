@@ -13,6 +13,7 @@ mod mainline_exit;
 mod merge;
 pub(crate) mod rear;
 pub mod route;
+mod traffic;
 pub(crate) mod turn_signal;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -35,12 +36,42 @@ pub struct Settings {
     pub cooldown: i32,
     pub junction_assist: bool,
 }
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+fn default_track_id() -> i32 {
+    -1
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub distance: f64,
     pub relative: f64,
     pub path: f64,
     pub y: f64,
+    #[serde(default)]
+    pub radar: bool,
+    #[serde(default = "default_track_id")]
+    pub radar_track_id: i32,
+    #[serde(default)]
+    pub cut_in: bool,
+}
+
+impl Default for Track {
+    fn default() -> Self {
+        Self {
+            distance: 0.0,
+            relative: 0.0,
+            path: 0.0,
+            y: 0.0,
+            radar: false,
+            radar_track_id: default_track_id(),
+            cut_in: false,
+        }
+    }
+}
+
+impl Track {
+    pub(crate) fn radar_id(&self) -> Option<i32> {
+        (self.radar && self.radar_track_id >= 0).then_some(self.radar_track_id)
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Exit {
@@ -51,6 +82,8 @@ pub struct Exit {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Road {
+    #[serde(default)]
+    pub md_mono_time: u64,
     #[serde(default)]
     pub guidance: route::Guidance,
     #[serde(default)]
@@ -137,6 +170,15 @@ fn pass_speed_ok(speed: f64, cruise: f64, configured_drop: i32) -> bool {
         && speed > cruise * (1. - f64::from(drop) * 0.01) + 1e-6
 }
 
+fn pass_speed_ok_for(speed: f64, cruise: f64, configured_drop: i32, ev4_strict: bool) -> bool {
+    if ev4_strict {
+        pass_speed_ok(speed, cruise, configured_drop)
+    } else {
+        !(configured_drop > 0
+            && speed <= cruise * (1. - f64::from(configured_drop) * 0.01) + 1e-6)
+    }
+}
+
 impl Road {
     pub(crate) fn known(&self) -> bool {
         self.lane > 0 && self.lane <= self.count && self.count < 15
@@ -198,7 +240,9 @@ fn ordered(value: f64) -> u64 {
 }
 #[derive(Default)]
 pub struct Policy {
+    traffic: traffic::Traffic,
     pass: u8,
+    fast_triggered: bool,
     pub(crate) fork_cancel: turn_signal::ForkCancel,
     pub(crate) city: turn_signal::CitySignal,
     pub(crate) unverified_lamp: u8,
@@ -397,7 +441,8 @@ impl Policy {
                 && r.tracks[s].iter().any(|t| {
                     let d = t.distance;
                     let v = t.relative;
-                    t.path.abs() <= 5.2
+                    !t.cut_in
+                        && t.path.abs() <= 5.2
                         && d.is_finite()
                         && v.is_finite()
                         && if d < 0. {
@@ -408,6 +453,7 @@ impl Policy {
                 })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn guard(
         &mut self,
         i: &Input,
@@ -416,7 +462,14 @@ impl Policy {
         direction: u8,
         crossed: bool,
         driver: bool,
+        veto_overtake: u8,
+        observe: bool,
     ) -> bool {
+        if let Some(r) = &i.ev4 {
+            self.traffic.update(i, r, observe);
+        } else {
+            self.traffic = traffic::Traffic::default();
+        }
         self.auto_hold = (self.auto_hold - DT).max(0.);
         let executing = matches!(state, State::Starting | State::Finishing);
         let queued = self.pass != 0 || self.return_pending || self.keep_right.waiting();
@@ -443,13 +496,55 @@ impl Policy {
                 self.veto_until[s] = i.indicator.now + 2.;
             }
         }
-        if veto
+        let vetoed_side = if veto_overtake != 0 {
+            veto_overtake
+        } else if veto {
+            direction
+        } else {
+            0
+        };
+        if vetoed_side != 0
             || opposed
             || driver && ((self.pass != 0 || self.keep_right.active) || !executing && queued)
         {
+            let side = if vetoed_side != 0 {
+                vetoed_side
+            } else {
+                moving
+            };
+            self.traffic.record(if !driver && (vetoed_side != 0 || opposed) {
+                side
+            } else {
+                0
+            });
             self.auto_hold = 60.;
             self.return_pending = false;
             self.wait = 0.;
+        }
+        if driver || self.auto_hold == 0. {
+            self.traffic.record(0);
+        }
+        // A change of traffic is evidence for a new candidate, never
+        // permission to resume the old request or skip current checks.
+        if !executing
+            && !driver
+            && !i.car.steering_pressed
+            && self.auto_hold > 0.
+            && self.auto_hold <= 50.
+        {
+            if let Some(side) = i
+                .ev4
+                .as_ref()
+                .filter(|r| !r.pedal && r.cruise)
+                .and_then(|r| self.traffic.changed_after_cancel(i, r))
+            {
+                self.cancel();
+                if side == 2 {
+                    self.keep_right.cooldown = 0.;
+                }
+                self.auto_hold = 0.;
+                self.traffic.record(0);
+            }
         }
         veto
     }
@@ -464,6 +559,7 @@ impl Policy {
         self.pass_start = None;
         self.queued_track = None;
         self.pass = 0;
+        self.fast_triggered = false;
         self.return_pending = false;
         self.wait = 0.;
         self.reset_candidate();
@@ -478,8 +574,49 @@ impl Policy {
     pub(crate) fn pass_direction(&self) -> u8 {
         self.pass
     }
+    pub(crate) fn fast_triggered(&self) -> bool {
+        self.pass == 1 && self.fast_triggered
+    }
     pub(crate) fn keep_right_active(&self) -> bool {
         self.keep_right.active
+    }
+    pub(crate) fn veto_auto_overtake(&mut self, i: &Input, cfg: &Settings, ev4: bool) -> u8 {
+        let side = self.pass;
+        let opposed = i.car.steering_pressed
+            && (side == 1 && i.car.steering_torque < 0.
+                || side == 2 && i.car.steering_torque > 0.);
+        if !opposed {
+            return 0;
+        }
+        self.pass = 0;
+        self.fast_triggered = false;
+        self.return_pending = false;
+        self.wait = 0.;
+        self.clear = 0.;
+        self.pass_start = None;
+        self.queued_track = None;
+        if !ev4 {
+            self.cooldown = f64::from(cfg.cooldown);
+        }
+        side
+    }
+    pub(crate) fn cancel_by_countersteer(&mut self, cfg: &Settings) {
+        if self.keep_right.active {
+            self.keep_right.finish(cfg.keep_right_time, true);
+        }
+        if self.pass != 0 {
+            self.pass = 0;
+            self.fast_triggered = false;
+            self.return_pending = false;
+            self.wait = 0.;
+            self.clear = 0.;
+            self.pass_start = None;
+            self.queued_track = None;
+            self.cooldown = f64::from(cfg.cooldown);
+        }
+    }
+    pub(crate) fn completed_lane_non_ev4(&mut self, direction: u8) {
+        self.position.completed(direction);
     }
     pub fn crossed_lane(&mut self, direction: u8, cfg: &Settings) {
         self.position.completed(direction);
@@ -548,6 +685,7 @@ impl Policy {
                 .as_ref()
                 .filter(|r| i.car.can_valid && r.known())
                 .map(|r| (r.lane, r.count));
+            self.queued_track = None;
         }
         if !request.passing {
             self.preparing(i, request.side);
@@ -574,6 +712,8 @@ impl Policy {
                 && (crossed || moved_left);
             self.pass_start = None;
             self.pass = 0;
+            self.fast_triggered = false;
+            self.queued_track = None;
             self.wait = 0.;
             self.reset_candidate();
             self.cooldown = f64::from(cfg.cooldown);
@@ -676,7 +816,7 @@ impl Policy {
                 && fresh_line(i)
                 && line_ok
                 && ![i.car.left_blindspot, i.car.right_blindspot][s]
-                && self.clear_side(i, r, sides[s], s, Move::Dashed)
+                && self.clear_side(i, r, sides[s], s, Move::Dashed, true)
             {
                 if continuous {
                     self.dashed_frames[s].saturating_add(1)
@@ -812,6 +952,7 @@ impl Policy {
         {
             self.keep_right.reset();
             self.pass = 0;
+            self.fast_triggered = false;
             self.reset_candidate();
             return Request::default();
         }
@@ -821,7 +962,7 @@ impl Policy {
                 return Request::default();
             }
             let clear = !(r.known() && r.lane == r.count)
-                && self.clear_side(i, r, sides[1], 1, Move::Overtake);
+                && self.clear_side(i, r, sides[1], 1, Move::Overtake, true);
             if self.pass == 2 {
                 if !clear {
                     self.pass = 0;
@@ -845,8 +986,8 @@ impl Policy {
             };
         }
         if self.pass == 0 && !self.return_pending && config.need_torque == 0 {
-            let gap =
-                cfg.keep_right_time > 0 && self.clear_side(i, r, sides[1], 1, Move::KeepRight);
+            let gap = cfg.keep_right_time > 0
+                && self.clear_side(i, r, sides[1], 1, Move::KeepRight, true);
             if self.keep_right.update(i, r, config, sides, state, gap) {
                 return Request {
                     side: 2,
@@ -868,7 +1009,7 @@ impl Policy {
         let allowed = !exit_reserved
             && !bus
             && (!r.known() || r.lane > 1)
-            && self.clear_side(i, r, sides[0], 0, Move::Overtake);
+            && self.clear_side(i, r, sides[0], 0, Move::Overtake, true);
         if self.pass == 1 {
             if !allowed
                 || !pass_speed_ok(i.car.v_ego, r.set_speed, cfg.max_drop)
@@ -876,6 +1017,7 @@ impl Policy {
                 || self.queued_track.is_some_and(|id| !r.radar || id != r.id)
             {
                 self.pass = 0;
+                self.fast_triggered = false;
                 self.cooldown = 0.;
                 self.reset_candidate();
             }
@@ -933,7 +1075,9 @@ impl Policy {
             0.
         };
         let slow_ready = self.slow + 1e-6 >= f64::from(cfg.slow_time);
-        if self.clear + 1e-6 >= 0.3 && (self.fast + 1e-6 >= 0.8 || slow_ready) {
+        let fast_ready = self.fast + 1e-6 >= 0.8;
+        if self.clear + 1e-6 >= 0.3 && (fast_ready || slow_ready) {
+            self.fast_triggered = fast_ready && !slow_ready;
             self.queued_track = (!slow_ready).then_some(self.track);
             self.cooldown = f64::from(cfg.cooldown);
             self.pass = 1;
@@ -943,6 +1087,275 @@ impl Policy {
             side: self.pass,
             passing: self.pass != 0,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_non_ev4(
+        &mut self,
+        i: &Input,
+        config: &Config,
+        sides: [&SideState; 2],
+        state: State,
+        driver_enabled: bool,
+        driver: u8,
+        stalk_press: u8,
+        cmd_busy: bool,
+        turning: bool,
+        crossed: bool,
+    ) -> Request {
+        let cfg = &config.ev4;
+        self.cooldown = (self.cooldown - DT).max(0.);
+        self.keep_right.tick();
+        if !cfg.pass && cfg.keep_right_time <= 0 {
+            self.cancel();
+            self.approach = Default::default();
+            self.blue_until = 0.;
+            return Request::default();
+        }
+        let Some(r) = &i.ev4 else {
+            self.cancel();
+            self.approach = Default::default();
+            self.blue_until = 0.;
+            return Request::default();
+        };
+        let now = i.indicator.now;
+        let executing = matches!(state, State::Starting | State::Finishing);
+        let below_speed = i.car.v_ego < MIN_SPEED;
+        let trailer = i.car.trailer_connected;
+        let lines = [i.car.left_lane_line, i.car.right_lane_line];
+        let kind = i.navigation.atc_type.as_str();
+        let d = i.navigation.x_dist_to_turn;
+        let route_blocks = !(matches!(
+            kind,
+            "" | "none" | "straight" | "none prepare" | "straight prepare"
+        ) || kind.ends_with(" prepare") && d > 2000.);
+        self.position.update_for(i, r, sides, false);
+        if cfg.pass {
+            self.approach[0].update(now, r.rear[0]);
+            self.approach[1].update(now, r.rear[1]);
+        } else {
+            self.approach = Default::default();
+        }
+
+        let mut request = Request::default();
+
+        if !cfg.pass {
+            self.pass = 0;
+            self.fast_triggered = false;
+            self.pass_start = None;
+            self.queued_track = None;
+            self.return_pending = false;
+            self.wait = 0.;
+            self.blue_until = 0.;
+            self.reset_candidate();
+        } else {
+            let restricted = r.controlled.then(|| bus_lane::status(r)).flatten();
+            let left_blue = lines[0] / 10 == 3;
+            if crossed && !left_blue {
+                self.blue_until = 0.;
+            } else if left_blue && restricted != Some(false) {
+                self.blue_until = now + 10.;
+            }
+            let entering = !r.known() || r.lane <= 2;
+            let bus_blocked = (entering && restricted == Some(true))
+                || (restricted != Some(false)
+                    && (left_blue || now < self.blue_until || (entering && r.bus_zone)));
+            let same_side_pass_echo =
+                executing && self.pass != 0 && stalk_press == 0 && driver == self.pass;
+            let pass_driver_cancel = (driver_enabled && !same_side_pass_echo) || stalk_press != 0;
+            let pass_hard_abort = pass_driver_cancel || !i.lateral_active || trailer || !r.cruise;
+            if pass_hard_abort {
+                self.pass = 0;
+                self.fast_triggered = false;
+                self.pass_start = None;
+                self.queued_track = None;
+                self.return_pending = false;
+                self.wait = 0.;
+                self.reset_candidate();
+            } else if !executing {
+                let junction_blocks = cfg.junction_assist && r.junction;
+                let pass_soft_block =
+                    below_speed || cmd_busy || turning || junction_blocks || route_blocks;
+                let base_atc = kind.trim_end_matches(" prepare");
+                let right_exit = matches!(base_atc, "fork right" | "atc right" | "fork");
+                let known = i.car.can_valid && r.known();
+                let (lane, count) = if known {
+                    (r.lane, r.count)
+                } else if self.position.confidence >= 65
+                    && self.position.count >= 2
+                    && (1..=self.position.count).contains(&self.position.lane)
+                {
+                    (self.position.lane, self.position.count)
+                } else {
+                    (0, 0)
+                };
+                let remaining = count.saturating_sub(lane);
+                let exit_reserved = i.indicator.navigation_valid
+                    && r.controlled
+                    && right_exit
+                    && d > 0.
+                    && d <= window(remaining.saturating_add(1)) + i.car.v_ego.max(0.) * 10.;
+
+                if self.return_pending || self.pass == 2 {
+                    if !cfg.return_after_pass {
+                        self.pass = 0;
+                        self.return_pending = false;
+                        self.wait = 0.;
+                        self.clear = 0.;
+                    } else if pass_soft_block {
+                        if self.pass == 2 {
+                            self.pass = 0;
+                            self.return_pending = true;
+                            self.wait = 0.;
+                        }
+                        self.reset_candidate();
+                    } else {
+                        let clear = self.clear_side(i, r, sides[1], 1, Move::Overtake, false);
+                        if self.pass == 2 {
+                            if !clear {
+                                self.pass = 0;
+                                self.return_pending = true;
+                                self.wait = 0.;
+                                self.clear = 0.;
+                            }
+                        } else if state == State::Off {
+                            self.wait += DT;
+                            self.clear = if clear { self.clear + DT } else { 0. };
+                            if self.wait >= 5. && self.clear >= 3. {
+                                self.pass = 2;
+                                self.return_pending = false;
+                                self.wait = 0.;
+                                self.clear = 0.;
+                            }
+                        }
+                        if clear && self.pass == 2 {
+                            request = Request {
+                                side: 2,
+                                passing: true,
+                            };
+                        }
+                    }
+                } else if self.pass == 1 {
+                    let allowed = !pass_soft_block
+                        && !exit_reserved
+                        && !bus_blocked
+                        && self.clear_side(i, r, sides[0], 0, Move::Overtake, false);
+                    if !allowed {
+                        self.pass = 0;
+                        self.fast_triggered = false;
+                        self.cooldown = 0.;
+                        self.reset_candidate();
+                    } else {
+                        request = Request {
+                            side: 1,
+                            passing: true,
+                        };
+                    }
+                } else if pass_soft_block || exit_reserved || bus_blocked {
+                    self.reset_candidate();
+                } else if state == State::Off && self.cooldown <= 0. {
+                    let target = r.speed_cap.map_or(r.set_speed, |cap| cap.min(r.set_speed));
+                    let candidate = r.lead
+                        && r.set_speed >= f64::from(cfg.min_speed) / 3.6
+                        && pass_speed_ok_for(i.car.v_ego, r.set_speed, cfg.max_drop, false);
+                    let slow = candidate
+                        && (target >= r.set_speed || r.speed < target)
+                        && i.car.v_ego
+                            <= target * (1. - f64::from(cfg.drop) / 100.).clamp(0.5, 0.98) + 1e-6;
+                    let fast = candidate
+                        && r.controlled
+                        && r.distance.is_finite()
+                        && r.speed.is_finite()
+                        && r.accel.is_finite()
+                        && cfg.fast_diff > 0
+                        && r.radar
+                        && r.id >= 0
+                        && (25. ..=130.).contains(&r.distance)
+                        && r.speed >= 30. / 3.6
+                        && r.accel >= -1.5
+                        && target - r.speed >= f64::from(cfg.fast_diff) / 3.6 - 1e-6
+                        && i.car.v_ego >= r.speed - 5. / 3.6;
+                    self.slow = if slow { self.slow + DT } else { 0. };
+                    self.fast = if fast {
+                        if r.id == self.track {
+                            self.fast + DT
+                        } else {
+                            DT
+                        }
+                    } else {
+                        0.
+                    };
+                    self.track = if fast { r.id } else { -1 };
+                    let left_safe = self.clear_side(i, r, sides[0], 0, Move::Overtake, false);
+                    self.clear = if left_safe && (slow || fast) {
+                        self.clear + DT
+                    } else {
+                        0.
+                    };
+                    let slow_ready = self.slow + 1e-6 >= f64::from(cfg.slow_time);
+                    let fast_ready = self.fast + 1e-6 >= 0.8;
+                    if self.clear + 1e-6 >= 0.3 && (fast_ready || slow_ready) {
+                        self.fast_triggered = fast_ready && !slow_ready;
+                        self.queued_track = None;
+                        self.cooldown = f64::from(cfg.cooldown);
+                        self.pass = 1;
+                        self.reset_candidate();
+                        request = Request {
+                            side: 1,
+                            passing: true,
+                        };
+                    }
+                }
+            }
+        }
+
+        if cfg.keep_right_time <= 0 {
+            self.keep_right.reset();
+        } else {
+            let same_side_kr_echo =
+                executing && self.keep_right.active && stalk_press == 0 && driver == 2;
+            let kr_driver_cancel = (driver_enabled && !same_side_kr_echo) || stalk_press != 0;
+            let kr_countersteer =
+                self.keep_right.active && i.car.steering_pressed && i.car.steering_torque > 0.;
+            if kr_driver_cancel || kr_countersteer {
+                self.keep_right.finish(cfg.keep_right_time, true);
+            } else if !i.lateral_active
+                || trailer
+                || !r.cruise
+                || !r.controlled
+                || config.need_torque != 0
+            {
+                self.keep_right.reset();
+            } else if below_speed
+                || i.car.v_ego < 60. / 3.6
+                || cmd_busy
+                || turning
+                || r.junction
+                || route_blocks
+            {
+                if executing && self.keep_right.active {
+                    self.keep_right.clear_gap();
+                } else {
+                    self.keep_right.reset();
+                }
+            } else if executing {
+                if !self.keep_right.active {
+                    self.keep_right.clear_gap();
+                }
+            } else if self.pass != 0 || self.return_pending || request.side != 0 {
+                self.keep_right.clear_gap();
+            } else {
+                let gap = self.clear_side(i, r, sides[1], 1, Move::KeepRight, false);
+                if self.keep_right.update(i, r, config, sides, state, gap) {
+                    request = Request {
+                        side: 2,
+                        passing: true,
+                    };
+                }
+            }
+        }
+
+        request
     }
     pub fn city_line_ready(&self, now: f64, direction: u8) -> bool {
         self.city_dashed_since[usize::from(direction - 1)].is_some_and(|t| now - t >= 0.3)
@@ -982,57 +1395,74 @@ impl Policy {
                 } else {
                     Move::Navigation
                 },
+                true,
             )
     }
-    fn clear_side(&self, i: &Input, r: &Road, side: &SideState, s: usize, purpose: Move) -> bool {
+    fn clear_side(
+        &self,
+        i: &Input,
+        r: &Road,
+        side: &SideState,
+        s: usize,
+        purpose: Move,
+        ev4_strict: bool,
+    ) -> bool {
         let passing = matches!(purpose, Move::Overtake | Move::KeepRight);
         let now = i.indicator.now;
+        let check_approach = ev4_strict || purpose == Move::Overtake;
         if !side.lane_change_available
             || (purpose == Move::Opening && !side.lane_change_available_geom)
-            || passing && (!side.lane_available || s == 1 && r.known() && r.lane == r.count)
+            || passing && !side.lane_available
+            || passing && r.prohibited
+            || ev4_strict && passing && s == 1 && (self.traffic.changed || r.known() && r.lane == r.count)
             || side.side_object_detected
             || side.bsd_hold_counter > 0
             || i.car.steering_pressed
-            || !r.rear_available
-            || r.rear_block[s]
+            || (ev4_strict && !r.rear_available)
+            || (r.rear_available && r.rear_block[s])
             || r.legacy_blind[s]
             || r.vision_blind[s]
             || (passing || !side.rear.receding) && [i.car.left_blindspot, i.car.right_blindspot][s]
-            || r.oem_blind[s]
+            || (ev4_strict && r.oem_blind[s])
             || !r.radar_valid
             || !passing && now < self.oem_until[s]
             || side.rear.far_blocked()
             || side.rear.ttc_blocked()
             || passing
                 && ((r.rear[s] > 0. && r.rear[s] < 20.)
-                    || now < self.approach[s].until
+                    || (check_approach && now < self.approach[s].until)
                     || (r.rear[s] >= 24.85 && !side.rear.receded_out))
             || r.front[s] > 0. && r.front[s] < if passing { 15. } else { 7. }
         {
             return false;
         }
         let line = side.lane_line_info_raw;
-        if (!matches!(line, 10 | 15 | 20 | 25 | 30 | 35) && purpose != Move::Opening)
-            || (!passing
-                && ((purpose != Move::Dashed
-                    && now < self.solid_until[s]
-                    && !(purpose == Move::Navigation && self.exit_ready(i, s)))
-                    || s == 0 && line / 10 == 3))
-        {
+        if ev4_strict {
+            if (!matches!(line, 10 | 15 | 20 | 25 | 30 | 35) && purpose != Move::Opening)
+                || (!passing
+                    && ((purpose != Move::Dashed
+                        && now < self.solid_until[s]
+                        && !(purpose == Move::Navigation && self.exit_ready(i, s)))
+                        || s == 0 && line / 10 == 3))
+            {
+                return false;
+            }
+        } else if !matches!(side.lane_line_info_mod, 0 | 5) {
             return false;
         }
         // ATC uses target_front_clearance and the executing lane veto.
         // The longer passing/return headways belong to voluntary overtakes.
         if !passing {
-            return r.tracks[s].iter().all(|t| {
+            return r.tracks[s].iter().filter(|t| !t.cut_in).all(|t| {
                 t.distance.is_finite()
                     && t.relative.is_finite()
                     && t.path.is_finite()
                     && (t.distance < 0. || t.distance + t.relative.min(0.) * 3. >= 5.)
             });
         }
-        let return_gap = |d: f64, v: f64| d + v.min(0.) * 10. >= (i.car.v_ego * 2.75).max(25.);
-        let min_gap = 25_f64.max(i.car.v_ego * 1.2);
+        let ego = i.car.v_ego.max(0.);
+        let return_gap = |d: f64, v: f64| d + v.min(0.) * 10. >= (ego * 2.75).max(25.);
+        let min_gap = 25_f64.max(ego * 1.2);
         let front = |d: f64, v: f64| {
             d >= min_gap && d + 3. * v >= min_gap && !(v < -0.5 && d < 65. && d / (-v) < 5.)
         };
@@ -1043,11 +1473,16 @@ impl Policy {
                 || (t.path.abs() <= 5.2
                     && ((-15. ..=5.).contains(&t.distance)
                         || (-25. ..-15.).contains(&t.distance) && t.relative > -1.
-                        || t.distance < -25. && t.distance + t.relative * 3. >= -15.
-                        || s == 0
+                        || ev4_strict && t.distance < -25. && t.distance + t.relative * 3. >= -15.
+                        || ev4_strict
+                            && s == 0
                             && t.distance > 5.
-                            && t.distance + (t.relative * 3.).min(0.) < i.car.v_ego * 1.7
-                        || s == 1 && t.distance > 5. && !return_gap(t.distance, t.relative)
+                            && t.distance + (t.relative * 3.).min(self.traffic.left_margin(t))
+                                < ego * 1.7
+                        || ev4_strict
+                            && s == 1
+                            && t.distance > 5.
+                            && !self.traffic.right_gap(t, ego)
                         || t.distance > 5. && !front(t.distance, t.relative)))
         }) {
             return false;
@@ -1056,19 +1491,30 @@ impl Policy {
         if !(i.model.lane_line_probs[a] >= 0.5 && i.model.lane_line_probs[b] >= 0.5) {
             return false;
         }
-        let (Some(&a), Some(&b)) = (i.model.lane_lines[a].first(), i.model.lane_lines[b].first())
-        else {
+        let (lo, hi) = if let (Some(&a), Some(&b)) =
+            (i.model.lane_lines[a].first(), i.model.lane_lines[b].first())
+        {
+            if a.is_finite() && b.is_finite() && a < b {
+                if s == 0 {
+                    let hi = (b + 0.5).min(-1.);
+                    ((a - 0.8).min(hi - 2.5), hi)
+                } else {
+                    let lo = (a - 0.5).max(1.);
+                    (lo, (b + 0.8).max(lo + 2.5))
+                }
+            } else if ev4_strict {
+                return false;
+            } else if s == 0 {
+                (-5.5, -1.2)
+            } else {
+                (1.2, 5.5)
+            }
+        } else if ev4_strict {
             return false;
-        };
-        if !(a.is_finite() && b.is_finite() && a < b) {
-            return false;
-        }
-        let (lo, hi) = if s == 0 {
-            let hi = (b + 0.5).min(-1.);
-            ((a - 0.8).min(hi - 2.5), hi)
+        } else if s == 0 {
+            (-5.5, -1.2)
         } else {
-            let lo = (a - 0.5).max(1.);
-            (lo, (b + 0.8).max(lo + 2.5))
+            (1.2, 5.5)
         };
         r.vision.iter().all(|&[d, y, v]| {
             d.is_finite()
@@ -1076,9 +1522,10 @@ impl Policy {
                 && v.is_finite()
                 && (!(lo..=hi).contains(&y)
                     || d > min_gap
-                        && front(d, v - i.car.v_ego)
-                        && (s == 0
-                            || return_gap(d, v - i.car.v_ego)
+                        && front(d, v - ego)
+                        && (!ev4_strict
+                            || s == 0
+                            || return_gap(d, v - ego)
                             || r.vision_matches_lead(i, d, y)))
         })
     }
@@ -1405,9 +1852,17 @@ mod tests {
             relative: 2.,
             path: -3.,
             y: -3.,
+            ..Track::default()
         });
         assert!(p.atc_clear(&i, &sides[1], 2, false));
-        assert!(!p.clear_side(&i, i.ev4.as_ref().unwrap(), &sides[1], 1, Move::Overtake));
+        assert!(!p.clear_side(
+            &i,
+            i.ev4.as_ref().unwrap(),
+            &sides[1],
+            1,
+            Move::Overtake,
+            true
+        ));
         i.ev4.as_mut().unwrap().tracks[1][0].relative = -4.;
         assert!(!p.atc_clear(&i, &sides[1], 2, false));
         assert!(p.lane_risk(&i, &sides[1], 2));
@@ -1416,9 +1871,17 @@ mod tests {
             relative: 6.,
             path: -3.,
             y: -3.,
+            ..Track::default()
         };
         assert!(p.lane_risk(&i, &sides[1], 2));
-        assert!(!p.clear_side(&i, i.ev4.as_ref().unwrap(), &sides[1], 1, Move::Overtake));
+        assert!(!p.clear_side(
+            &i,
+            i.ev4.as_ref().unwrap(),
+            &sides[1],
+            1,
+            Move::Overtake,
+            true
+        ));
     }
 
     #[test]
@@ -1639,6 +2102,7 @@ mod tests {
             relative: -2.2,
             path: -3.5,
             y: -3.5,
+            ..Track::default()
         });
         assert_eq!(step(&mut policy, &mut i, State::PreLaneChange), 0);
         assert_eq!(policy.pass, 0);
@@ -1652,6 +2116,7 @@ mod tests {
             relative: 1.5,
             path: -3.5,
             y: -3.5,
+            ..Track::default()
         }];
         for _ in 0..99 {
             assert_eq!(step(&mut policy, &mut i, State::Off), 0);
@@ -1685,7 +2150,7 @@ mod tests {
             let mut policy = Policy::default();
             let step = |policy: &mut Policy, i: &mut Input, state| {
                 i.indicator.now += DT;
-                policy.guard(i, [&sides[0], &sides[1]], state, 2, false, false);
+                policy.guard(i, [&sides[0], &sides[1]], state, 2, false, false, 0, true);
                 policy.update(i, &cfg, [&sides[0], &sides[1]], state, false, false)
             };
             // Dwell 90 s + 3 s clear to arm keep_right.
@@ -1726,5 +2191,463 @@ mod tests {
             assert!(policy.keep_right.cooldown() > 29.0);
             assert!(!policy.keep_right.waiting());
         }
+    }
+
+    #[test]
+    fn ev4_queued_countersteer_records_cancel_and_rearms_early_on_traffic_change() {
+        // Left queued pass countersteer -> 60 s hold + traffic cancel record ->
+        // after 10 s minimum hold, a new closing lead > range + 8 m re-arms early.
+        let (mut i, cfg, sides) = scene();
+        let mut policy = Policy::default();
+        let mut frame = 0u64;
+        let tick_ev4 = |policy: &mut Policy, i: &mut Input, frame: &mut u64, state, veto| {
+            *frame += 1;
+            let ns = 1_000_000_000 + *frame * 50_000_000;
+            i.indicator.now = ns as f64 * 1e-9;
+            i.ev4.as_mut().unwrap().md_mono_time = ns;
+            policy.guard(i, [&sides[0], &sides[1]], state, 1, false, false, veto, true);
+        };
+        let r = i.ev4.as_mut().unwrap();
+        r.id = 10;
+        r.distance = 30.;
+        r.relative = -1.;
+        tick_ev4(&mut policy, &mut i, &mut frame, State::Off, 0);
+        policy.pass = 1;
+        policy.fast_triggered = true;
+        i.car.steering_pressed = true;
+        i.car.steering_torque = -2.0;
+        let veto = policy.veto_auto_overtake(&i, &cfg.ev4, true);
+        assert_eq!(veto, 1);
+        assert_eq!(policy.pass, 0);
+        assert!(!policy.fast_triggered());
+        tick_ev4(&mut policy, &mut i, &mut frame, State::PreLaneChange, veto);
+        assert_eq!(policy.auto_hold, 60.);
+
+        // Release steering; hold for 10 s (200 frames) with a new distant closing lead.
+        i.car.steering_pressed = false;
+        i.car.steering_torque = 0.;
+        {
+            let r = i.ev4.as_mut().unwrap();
+            r.id = 11;
+            r.distance = 55.;
+            r.relative = -1.;
+        }
+        // Before 10 s (199 frames -> auto_hold > 50.), early re-arm must stay blocked.
+        for step in 0..199 {
+            i.ev4.as_mut().unwrap().distance = 55. - step as f64 * 0.05;
+            tick_ev4(&mut policy, &mut i, &mut frame, State::Off, 0);
+            assert!(policy.auto_hold > 0., "step={step}");
+        }
+        // Once auto_hold reaches <= 50. (201 decays from 60.0), traffic change clears auto_hold early.
+        for step in 199..201 {
+            i.ev4.as_mut().unwrap().distance = 55. - step as f64 * 0.05;
+            tick_ev4(&mut policy, &mut i, &mut frame, State::Off, 0);
+        }
+        assert_eq!(policy.auto_hold, 0.);
+
+        // Right cancel early re-arm also clears keep_right.cooldown.
+        let mut p_r = Policy::default();
+        let (mut ir, mut cfgr, sides_r) = scene();
+        cfgr.ev4.keep_right_time = 60;
+        let mut fr = 0u64;
+        let tick_r = |p: &mut Policy, i: &mut Input, fr: &mut u64, state, veto| {
+            *fr += 1;
+            let ns = 1_000_000_000 + *fr * 50_000_000;
+            i.indicator.now = ns as f64 * 1e-9;
+            i.ev4.as_mut().unwrap().md_mono_time = ns;
+            p.guard(
+                i,
+                [&sides_r[0], &sides_r[1]],
+                state,
+                2,
+                false,
+                false,
+                veto,
+                true,
+            );
+        };
+        ir.ev4.as_mut().unwrap().tracks[1].push(Track {
+            distance: 8.0,
+            relative: -2.0,
+            path: -3.0,
+            y: -3.0,
+            radar: true,
+            radar_track_id: 20,
+            cut_in: false,
+        });
+        tick_r(&mut p_r, &mut ir, &mut fr, State::Off, 0);
+        p_r.keep_right.active = true;
+        p_r.keep_right.finish(cfgr.ev4.keep_right_time, true);
+        assert_eq!(p_r.keep_right.cooldown(), 60.);
+        tick_r(&mut p_r, &mut ir, &mut fr, State::PreLaneChange, 2);
+        assert_eq!(p_r.auto_hold, 60.);
+        // Pass right car (trend < -1 at d <= 5), observe OEM BSD, then clear.
+        for k in 1..=25 {
+            let tr = &mut ir.ev4.as_mut().unwrap().tracks[1][0];
+            tr.distance = 8.0 - k as f64 * 0.15;
+            tr.relative = -3.0;
+            tick_r(&mut p_r, &mut ir, &mut fr, State::Off, 0);
+        }
+        ir.ev4.as_mut().unwrap().tracks[1].clear();
+        ir.ev4.as_mut().unwrap().oem_blind[1] = true;
+        tick_r(&mut p_r, &mut ir, &mut fr, State::Off, 0);
+        ir.ev4.as_mut().unwrap().oem_blind[1] = false;
+        // Finish the 10 s minimum cancel hold (201 decays since cancel).
+        for _ in 0..176 {
+            tick_r(&mut p_r, &mut ir, &mut fr, State::Off, 0);
+        }
+        assert_eq!(p_r.auto_hold, 0.);
+        assert_eq!(p_r.keep_right.cooldown(), 0.);
+    }
+
+    #[test]
+    fn ev4_traffic_left_margin_right_gap_and_cut_in_lane_risk_wire_through_policy() {
+        let (mut i, _, sides) = scene();
+        let mut p = Policy::default();
+        // Cut-in track does not trigger executing lane_risk (which checks adjacent tracks only).
+        i.ev4.as_mut().unwrap().tracks[0].push(Track {
+            distance: 2.0,
+            relative: -2.0,
+            path: 3.0,
+            y: 3.0,
+            radar: true,
+            radar_track_id: 50,
+            cut_in: true,
+        });
+        assert!(!p.lane_risk(&i, &sides[0], 1));
+        i.ev4.as_mut().unwrap().tracks[0].clear();
+
+        // Newly seen right track (< 100 m) sets traffic.changed -> blocks EV4 return/keep_right.
+        i.ev4.as_mut().unwrap().tracks[1].push(Track {
+            distance: 90.,
+            relative: 0.,
+            path: -3.0,
+            y: -3.0,
+            radar: true,
+            radar_track_id: 60,
+            cut_in: false,
+        });
+        i.indicator.now = 1.0;
+        i.ev4.as_mut().unwrap().md_mono_time = 1_000_000_000;
+        p.guard(&i, [&sides[0], &sides[1]], State::Off, 0, false, false, 0, true);
+        assert!(p.traffic.changed);
+        assert!(!p.clear_side(
+            &i,
+            i.ev4.as_ref().unwrap(),
+            &sides[1],
+            1,
+            Move::Overtake,
+            true
+        ));
+        // Second consistent sample clears traffic.changed -> clear_side now accepts 90 m >= 79.75 m.
+        i.indicator.now = 1.05;
+        i.ev4.as_mut().unwrap().md_mono_time = 1_050_000_000;
+        p.guard(&i, [&sides[0], &sides[1]], State::Off, 0, false, false, 0, true);
+        assert!(!p.traffic.changed);
+        assert!(p.clear_side(
+            &i,
+            i.ev4.as_ref().unwrap(),
+            &sides[1],
+            1,
+            Move::Overtake,
+            true
+        ));
+    }
+
+    #[test]
+    fn non_ev4_auto_overtake_slow_fast_return_echo_and_countersteer_cooldown() {
+        let (mut i, mut cfg, mut sides) = scene();
+        // Non-EV4 car without OEM lane-type metadata (raw 0) or TBT rear inputs (rear_available = false)
+        // and with max_drop = 0 (cutoff disabled).
+        cfg.ev4.max_drop = 0;
+        cfg.ev4.return_after_pass = true;
+        cfg.ev4.slow_time = 3;
+        cfg.ev4.cooldown = 15;
+        i.car.left_lane_line = 0;
+        i.car.right_lane_line = 0;
+        sides[0].update_line(0);
+        sides[1].update_line(0);
+        let r = i.ev4.as_mut().unwrap();
+        r.rear_available = false;
+        r.oem_blind = [true, true]; // non-EV4 clear_side ignores oem_blind
+        r.set_speed = 30.;
+        i.car.v_ego = 15.; // 50% drop -> would fail EV4 40% cutoff, allowed when non-EV4 max_drop == 0!
+        r.speed = 15.;
+        r.distance = 40.;
+        r.radar = false; // non-EV4 slow overtake works on vision-only lead
+
+        let mut p = Policy::default();
+        let mut req = Request::default();
+        for _ in 0..65 {
+            i.indicator.now += DT;
+            req = p.update_non_ev4(
+                &i,
+                &cfg,
+                [&sides[0], &sides[1]],
+                State::Off,
+                false,
+                0,
+                0,
+                false,
+                false,
+                false,
+            );
+            if req.side != 0 {
+                break;
+            }
+        }
+        assert_eq!(req.side, 1);
+        assert!(req.passing);
+        assert!(!p.fast_triggered());
+
+        // Admit and simulate same-side left lamp echo while executing Starting/Finishing.
+        p.admitted(req, &i);
+        i.indicator.now += DT;
+        p.update_non_ev4(
+            &i,
+            &cfg,
+            [&sides[0], &sides[1]],
+            State::Starting,
+            true,
+            1,
+            0,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(p.pass_direction(), 1);
+        // Completing left pass arms return_pending.
+        p.completed_lane_non_ev4(1);
+        p.finished(true, true, &i, &cfg.ev4);
+        assert!(p.return_pending);
+        assert_eq!(p.pass_direction(), 0);
+
+        // Wait 5 s + 3 s clear for right return even with far-rear track at -30 m (non-EV4 skips d < -25 check).
+        i.ev4.as_mut().unwrap().tracks[1].push(Track {
+            distance: -30.,
+            relative: 6.,
+            path: -3.0,
+            y: -3.0,
+            ..Track::default()
+        });
+        let mut returned = false;
+        for _ in 0..105 {
+            i.indicator.now += DT;
+            let r_req = p.update_non_ev4(
+                &i,
+                &cfg,
+                [&sides[0], &sides[1]],
+                State::Off,
+                false,
+                0,
+                0,
+                false,
+                false,
+                false,
+            );
+            if r_req.side == 2 {
+                returned = true;
+                break;
+            }
+        }
+        assert!(returned);
+        assert_eq!(p.pass_direction(), 2);
+
+        // Countersteer veto on queued right return clears pass and sets cooldown = cfg.cooldown.
+        i.car.steering_pressed = true;
+        i.car.steering_torque = 2.0;
+        let veto = p.veto_auto_overtake(&i, &cfg.ev4, false);
+        assert_eq!(veto, 2);
+        assert_eq!(p.pass_direction(), 0);
+        assert!(!p.return_pending);
+        assert_eq!(p.cooldown, 15.);
+
+        // Fast pre-emptive non-EV4 overtake sets fast_triggered() == true.
+        let mut p_fast = Policy::default();
+        i.car.steering_pressed = false;
+        i.car.steering_torque = 0.;
+        i.car.v_ego = 29.;
+        {
+            let r = i.ev4.as_mut().unwrap();
+            r.controlled = true;
+            r.set_speed = 31.;
+            r.lead = true;
+            r.radar = true;
+            r.id = 77;
+            r.distance = 60.;
+            r.speed = 20.; // 11 m/s diff >= 7 kph
+            r.accel = 0.;
+            r.tracks[1].clear();
+        }
+        let mut fast_req = Request::default();
+        for _ in 0..20 {
+            i.indicator.now += DT;
+            fast_req = p_fast.update_non_ev4(
+                &i,
+                &cfg,
+                [&sides[0], &sides[1]],
+                State::Off,
+                false,
+                0,
+                0,
+                false,
+                false,
+                false,
+            );
+            if fast_req.side != 0 {
+                break;
+            }
+        }
+        assert_eq!(fast_req.side, 1);
+        assert!(p_fast.fast_triggered());
+    }
+
+    #[test]
+    fn non_ev4_keep_right_lifecycle_skips_approach_preserves_dwell_and_cancel_cooldown() {
+        let (mut i, mut cfg, mut sides) = scene();
+        // Keep pass=true (with lead=false) so approach[1] is NOT cleared by update_non_ev4.
+        cfg.ev4.pass = true;
+        cfg.ev4.keep_right_time = 2;
+        i.car.left_lane_line = 0;
+        i.car.right_lane_line = 0;
+        sides[0].update_line(0);
+        sides[1].update_line(0);
+        {
+            let r = i.ev4.as_mut().unwrap();
+            r.controlled = true;
+            r.lead = false;
+            r.lane = 1;
+            r.count = 3;
+            r.rear_available = false;
+        }
+        let mut p = Policy::default();
+        // Inject an active approach hold on right: Overtake return & EV4 KeepRight block,
+        // while non-EV4 KeepRight skips approach[1].
+        p.approach[1].until = 9999.0;
+        assert!(!p.clear_side(
+            &i,
+            i.ev4.as_ref().unwrap(),
+            &sides[1],
+            1,
+            Move::Overtake,
+            false
+        ));
+        assert!(p.clear_side(
+            &i,
+            i.ev4.as_ref().unwrap(),
+            &sides[1],
+            1,
+            Move::KeepRight,
+            false
+        ));
+        assert!(!p.clear_side(
+            &i,
+            i.ev4.as_ref().unwrap(),
+            &sides[1],
+            1,
+            Move::KeepRight,
+            true
+        ));
+
+        let mut armed = false;
+        for _ in 0..115 {
+            i.indicator.now += DT;
+            let req = p.update_non_ev4(
+                &i,
+                &cfg,
+                [&sides[0], &sides[1]],
+                State::Off,
+                false,
+                0,
+                0,
+                false,
+                false,
+                false,
+            );
+            if req.side == 2 {
+                armed = true;
+                break;
+            }
+        }
+        assert!(armed);
+        assert!(p.keep_right_active());
+
+        // Abort during PreLaneChange (right lane blocked): preserves dwell, drops active.
+        i.car.right_blindspot = true;
+        i.indicator.now += DT;
+        let req = p.update_non_ev4(
+            &i,
+            &cfg,
+            [&sides[0], &sides[1]],
+            State::PreLaneChange,
+            false,
+            0,
+            0,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(req.side, 0);
+        assert!(!p.keep_right_active());
+        assert!(p.keep_right.dwell() >= 2.0);
+
+        // Clear right lane: re-arms in ~3 s clear without re-waiting dwell.
+        i.car.right_blindspot = false;
+        let mut rearmed = false;
+        for _ in 0..65 {
+            i.indicator.now += DT;
+            let req = p.update_non_ev4(
+                &i,
+                &cfg,
+                [&sides[0], &sides[1]],
+                State::Off,
+                false,
+                0,
+                0,
+                false,
+                false,
+                false,
+            );
+            if req.side == 2 {
+                rearmed = true;
+                break;
+            }
+        }
+        assert!(rearmed);
+
+        // Same-side right lamp echo during Starting does not cancel keep_right.
+        i.indicator.now += DT;
+        p.update_non_ev4(
+            &i,
+            &cfg,
+            [&sides[0], &sides[1]],
+            State::Starting,
+            true,
+            2,
+            0,
+            false,
+            false,
+            false,
+        );
+        assert!(p.keep_right_active());
+
+        // Countersteer cancels keep_right with >= 60 s cooldown.
+        i.car.steering_pressed = true;
+        i.car.steering_torque = 2.0;
+        i.indicator.now += DT;
+        p.update_non_ev4(
+            &i,
+            &cfg,
+            [&sides[0], &sides[1]],
+            State::Starting,
+            false,
+            0,
+            0,
+            false,
+            false,
+            false,
+        );
+        assert!(!p.keep_right_active());
+        assert_eq!(p.keep_right.cooldown(), 60.);
     }
 }

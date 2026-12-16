@@ -12,6 +12,10 @@ pub(crate) struct Position {
 
 impl Position {
     pub fn update(&mut self, input: &Input, road: &Road, sides: [&SideState; 2]) {
+        self.update_for(input, road, sides, true);
+    }
+
+    pub fn update_for(&mut self, input: &Input, road: &Road, sides: [&SideState; 2], ev4: bool) {
         self.estimate(
             input,
             sides,
@@ -23,7 +27,7 @@ impl Position {
                 },
                 count: road.count,
                 mapped: road.guidance.mapped,
-                ev4_controlled: road.controlled,
+                ev4_controlled: ev4 && road.controlled,
                 radar_extent: road.radar_lane_extent,
             },
         );

@@ -79,33 +79,34 @@ pub fn settings(params: &Params) -> Result<Settings, Error> {
 
 pub fn desire_config(params: &Params, ev4: bool) -> Result<Config, Error> {
     Ok(Config {
-        ev4: if ev4 {
-            openpilot_desire::ev4::Settings {
-                kick_model: params.get_bool("CanfdBlinkerKick")?
-                    && integer(params, "CanfdBlinkerKickModelMode")? != 1,
-                city_signal: Some(
+        ev4: openpilot_desire::ev4::Settings {
+            kick_model: ev4
+                && params.get_bool("CanfdBlinkerKick")?
+                && integer(params, "CanfdBlinkerKickModelMode")? != 1,
+            city_signal: if ev4 {
+                Some(
                     params.get_bool("CanfdBlinkerKick")?
                         && integer(params, "CanfdBlinkerKickModelMode")? != 1
                         && integer(params, "AutoBlinkerControl")? == 2
                         && !params.get_bool("CanfdBlinkerControl")?,
-                ),
-                pre_lane: params.get_bool("AtcPreLaneChange")?,
-                // Python shares AtcPreLaneChange across navigation sources.
-                separate: false,
-                keep_right_time: integer(params, "KeepRightLaneTime")?.clamp(0, 120),
-                stock_pre_lane: false,
-                return_after_pass: params.get_bool("AutoOvertakeReturnEnabled")?,
-                pass: params.get_bool("AutoOvertakeEnabled")?,
-                min_speed: integer(params, "AutoOvertakeMinSpeed")?.clamp(40, 110),
-                drop: integer(params, "AutoOvertakeSpeedDropPct")?.clamp(5, 30),
-                max_drop: integer(params, "AutoOvertakeMaxDropPct")?.clamp(0, 70),
-                fast_diff: integer(params, "AutoOvertakeFastSpeedDiff")?.clamp(0, 50),
-                slow_time: integer(params, "AutoOvertakeSlowTime")?.clamp(3, 30),
-                cooldown: integer(params, "AutoOvertakeCooldown")?.clamp(5, 120),
-                junction_assist: params.get_bool("VehicleNaviJunctionAssist")?,
-            }
-        } else {
-            Default::default()
+                )
+            } else {
+                None
+            },
+            pre_lane: ev4 && params.get_bool("AtcPreLaneChange")?,
+            // Python shares AtcPreLaneChange across navigation sources.
+            separate: false,
+            keep_right_time: integer(params, "KeepRightLaneTime")?.clamp(0, 120),
+            stock_pre_lane: false,
+            return_after_pass: params.get_bool("AutoOvertakeReturnEnabled")?,
+            pass: params.get_bool("AutoOvertakeEnabled")?,
+            min_speed: integer(params, "AutoOvertakeMinSpeed")?.clamp(40, 110),
+            drop: integer(params, "AutoOvertakeSpeedDropPct")?.clamp(5, 30),
+            max_drop: integer(params, "AutoOvertakeMaxDropPct")?.clamp(0, 70),
+            fast_diff: integer(params, "AutoOvertakeFastSpeedDiff")?.clamp(0, 50),
+            slow_time: integer(params, "AutoOvertakeSlowTime")?.clamp(3, 30),
+            cooldown: integer(params, "AutoOvertakeCooldown")?.clamp(5, 120),
+            junction_assist: params.get_bool("VehicleNaviJunctionAssist")?,
         },
         need_torque: integer(params, "LaneChangeNeedTorque")?,
         bsd: integer(params, "LaneChangeBsd")?,
@@ -153,5 +154,46 @@ mod tests {
             assert_eq!(cfg.ev4.pre_lane, enabled);
             assert!(!cfg.ev4.separate);
         }
+    }
+
+    #[test]
+    fn non_ev4_desire_config_loads_shared_overtake_and_keep_right_while_keeping_ev4_only_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let params = Params::open(tmp.path(), "non-ev4").unwrap();
+        params.put("CanfdBlinkerKick", b"1").unwrap();
+        params.put("CanfdBlinkerKickModelMode", b"0").unwrap();
+        params.put("AutoBlinkerControl", b"2").unwrap();
+        params.put("CanfdBlinkerControl", b"0").unwrap();
+        params.put("AtcPreLaneChange", b"1").unwrap();
+        params.put("AutoOvertakeEnabled", b"1").unwrap();
+        params.put("AutoOvertakeReturnEnabled", b"1").unwrap();
+        params.put("AutoOvertakeMinSpeed", b"75").unwrap();
+        params.put("AutoOvertakeSpeedDropPct", b"12").unwrap();
+        params.put("AutoOvertakeMaxDropPct", b"0").unwrap();
+        params.put("AutoOvertakeFastSpeedDiff", b"25").unwrap();
+        params.put("AutoOvertakeSlowTime", b"8").unwrap();
+        params.put("AutoOvertakeCooldown", b"45").unwrap();
+        params.put("KeepRightLaneTime", b"40").unwrap();
+        params.put("VehicleNaviJunctionAssist", b"1").unwrap();
+
+        let non_ev4 = desire_config(&params, false).unwrap();
+        assert!(!non_ev4.ev4.kick_model);
+        assert_eq!(non_ev4.ev4.city_signal, None);
+        assert!(!non_ev4.ev4.pre_lane);
+        assert!(non_ev4.ev4.pass);
+        assert!(non_ev4.ev4.return_after_pass);
+        assert_eq!(non_ev4.ev4.min_speed, 75);
+        assert_eq!(non_ev4.ev4.drop, 12);
+        assert_eq!(non_ev4.ev4.max_drop, 0);
+        assert_eq!(non_ev4.ev4.fast_diff, 25);
+        assert_eq!(non_ev4.ev4.slow_time, 8);
+        assert_eq!(non_ev4.ev4.cooldown, 45);
+        assert_eq!(non_ev4.ev4.keep_right_time, 40);
+        assert!(non_ev4.ev4.junction_assist);
+
+        let ev4 = desire_config(&params, true).unwrap();
+        assert!(ev4.ev4.kick_model);
+        assert_eq!(ev4.ev4.city_signal, Some(true));
+        assert!(ev4.ev4.pre_lane);
     }
 }
