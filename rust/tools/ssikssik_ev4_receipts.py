@@ -12,6 +12,9 @@ from collections import Counter
 from pathlib import Path
 
 MAX_BYTES = 256 << 20
+CONTROL_INPUTS = ("carState", "liveParameters", "carrotMan", "radarState", "lateralPlan", "selfdriveState", "onroadEvents")
+PLAN_INPUTS = ("modelV2", "longitudinalPlan")
+RECEIPT_TOPICS = frozenset((*CONTROL_INPUTS, *PLAN_INPUTS, "carControl", "controlsState", "carOutput", "sendcan"))
 
 
 def read_segment(stream):
@@ -65,13 +68,19 @@ def extract(data):
       if kind == "carParams":
         if event.carParams.carFingerprint != "KIA_EV4":
           raise ValueError("expected EV4")
-      elif kind not in ("carControl", "carOutput", "modelV2", "radarState", "carState", "sendcan"):
+      elif kind not in RECEIPT_TOPICS:
         continue
       elif ns <= last.get(kind, 0):
         raise ValueError(f"non-increasing {kind} clock")
       last[kind] = ns
       value = None
-      if kind == "carControl":
+      if kind == "controlsState":
+        cs = event.controlsState
+        if cs._has("ev4Inputs"):
+          t = cs.ev4Inputs
+          stamps = tuple(getattr(t, name) for name in CONTROL_INPUTS) + (cs.lateralPlanMonoTime, cs.longitudinalPlanMonoTime)
+          value = (t.evaluation, t.clamp, stamps)
+      elif kind == "carControl":
         cmd = event.carControl
         value = (cmd.longActive, cmd.actuators.accel)
       elif kind == "carOutput":
@@ -87,13 +96,61 @@ def extract(data):
   return rows, len(data) - start
 
 
+def control_receipts(rows, counts):
+  """Index unambiguous controlsd publications by the exact following carControl timestamp.
+
+  References can repeat across commands. Publication and evaluation clocks must advance.
+  An absent reference at a segment boundary is never replaced by the newest input.
+  """
+  topics = CONTROL_INPUTS + PLAN_INPUTS
+  seen = set()
+  previous = {}
+  pending = []
+  paired = set()
+  for ns, kind, valid, value in rows:
+    if kind in topics:
+      if valid:
+        seen.add((kind, ns))
+    elif kind == "controlsState":
+      pending.append((ns, valid, value))
+      counts["control_states"] += 1
+      if value is not None:
+        counts["ev4_inputs"] += 1
+    elif kind == "carControl":
+      if len(pending) != 1:
+        counts["ambiguous_controls"] += 1
+        pending.clear()
+        continue
+      stamp, ok, timing = pending.pop()
+      if timing is None:
+        continue
+      evaluation, clamp, refs = timing
+      clocks = dict(zip(topics, refs, strict=True))
+      if not (ok and valid and 0 < evaluation <= stamp <= ns and ns - stamp <= 100_000_000 and
+              0 <= clamp <= stamp and evaluation > previous.get("evaluation", 0) and
+              all(0 < t <= evaluation and t >= previous.get(name, 0) for name, t in clocks.items())):
+        counts["invalid_control_clock"] += 1
+        continue
+      previous = dict(clocks, evaluation=evaluation)
+      if not seen.issuperset(clocks.items()):
+        counts["missing_control_input"] += 1
+        continue
+      paired.add(ns)
+  counts["unpaired_controls_tail"] = len(pending)
+  counts["paired_commands"] = len(paired)
+  return paired
+
+
 def coverage(rows):
-  counts = Counter(outputs=0, matched=0, valid=0, active=0, positive=0, negative=0, active_scc=0,
+  counts = Counter(control_states=0, ev4_inputs=0, outputs=0, matched=0, valid=0, active=0, positive=0, negative=0, active_scc=0,
                    scc=0, nonzero_scc=0, car_params=0, active_commands=0, stamped=0)
+  rows = sorted(rows, key=lambda row: row[0])
+  paired = control_receipts(rows, counts)
+  counts.update(paired_applies=0, paired_active=0, paired_positive=0, paired_negative=0, paired_active_scc=0)
   inputs = {}
   prior = None
   states, sends = [], []
-  for ns, kind, valid, value in sorted(rows, key=lambda row: row[0]):
+  for ns, kind, valid, value in rows:
     if kind in ("modelV2", "radarState", "carControl"):
       inputs[kind, ns] = (valid, value)
       if kind == "carControl":
@@ -125,6 +182,13 @@ def coverage(rows):
           active, accel = inputs["carControl", cmd][1]
           if ok and valid and states[0][1] and sends[0][1] and all(inputs[key][0] for key in keys) and math.isfinite(accel):
             counts["valid"] += 1
+            if cmd in paired:
+              counts["paired_applies"] += 1
+              if active:
+                counts["paired_active"] += 1
+                counts["paired_positive"] += int(accel > 0)
+                counts["paired_negative"] += int(accel < 0)
+                counts["paired_active_scc"] += int(sends[0][2] is not None)
             if active:
               counts["active"] += 1
               counts["positive"] += int(accel > 0)

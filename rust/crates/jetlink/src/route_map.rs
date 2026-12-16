@@ -16,11 +16,15 @@ pub fn flags(previous: Option<&[u8]>, current: Option<&[u8]>, reset: bool) -> u3
     }
 }
 
-fn current(map: Map, route: u64, age: f64, now: u64) -> Option<Vec<u8>> {
+fn current(map: Map, route: u64, age: f64, published: u64, now: u64) -> Option<Vec<u8>> {
     (map.valid
         && route != 0
         && map.route_id == route
         && (0.0..2.0).contains(&age)
+        && published > 0
+        && now
+            .checked_sub(published)
+            .is_some_and(|dt| dt < 2_000_000_000)
         && now
             .checked_sub(map.rendered_ns)
             .is_some_and(|dt| dt < 500_000_000))
@@ -60,6 +64,7 @@ pub(crate) fn image() -> Option<Vec<u8>> {
             output::read(Path::new(output::PATH))?,
             route.get_carrot_route_id(),
             now as f64 * 1e-9 - instruction.receive_time,
+            instruction.log_mono_time,
             now,
         )
     })
@@ -76,7 +81,7 @@ mod tests {
             rendered_ns: 100,
             image: vec![0; output::MAP_BYTES],
         };
-        assert!(current(map(), 7, 1.99, 500000099).is_some());
+        assert!(current(map(), 7, 1.99, 100, 500000099).is_some());
         for (route, age, now) in [
             (0, 0., 100),
             (8, 0., 100),
@@ -85,11 +90,21 @@ mod tests {
             (7, 0., 99),
             (7, 0., 500000100),
         ] {
-            assert!(current(map(), route, age, now).is_none());
+            assert!(current(map(), route, age, 1, now).is_none());
         }
+        // A newly rendered map cannot revive a queued navigation instruction.
+        let now = 3_000_000_000;
+        let current_map = || Map {
+            rendered_ns: now,
+            ..map()
+        };
+        for published in [0, now + 1, now - 2_000_000_000] {
+            assert!(current(current_map(), 7, 0., published, now).is_none());
+        }
+        assert!(current(current_map(), 7, 0., now - 1, now).is_some());
         let mut invalid = map();
         invalid.valid = false;
-        assert!(current(invalid, 7, 0., 100).is_none());
+        assert!(current(invalid, 7, 0., 1, 100).is_none());
     }
     #[test]
     fn reset_resends_repeated_pixels_and_missing_map_is_not_a_blank_map() {

@@ -27,7 +27,11 @@ pub fn odometry(message: camera_odometry::Reader<'_>) -> Result<Odometry, Error>
 pub fn saved(bytes: &[u8]) -> (Seed, Option<Error>) {
     let mut seed = Seed::default();
     let result = (|| -> Result<(), Error> {
-        let reader = serialize::read_message(Cursor::new(bytes), ReaderOptions::new())?;
+        let mut remaining = bytes;
+        let reader = serialize::read_message(&mut remaining, ReaderOptions::new())?;
+        if !remaining.is_empty() {
+            return Err(Error::Contract("trailing data in cached calibration"));
+        }
         let event = reader.get_root::<event::Reader<'_>>()?;
         let event::LiveCalibration(message) = event.which()? else {
             return Err(Error::Contract("saved Event is not liveCalibration"));
@@ -130,6 +134,10 @@ mod tests {
             cal.set_valid_blocks(blocks);
             cal.init_rpy_calib(length);
             let (seed, error) = saved(&serialize::write_message_to_words(&msg));
+            let joined = serialize::write_message_to_words(&msg).repeat(2);
+            let (rejected, err) = saved(&joined);
+            assert!(err.is_some());
+            assert_eq!(rejected.valid_blocks, 0);
             assert_eq!(error.is_none(), ok);
             assert_eq!(seed.rpy.len(), 3);
             assert_eq!(seed.valid_blocks, if ok { blocks } else { 0 });

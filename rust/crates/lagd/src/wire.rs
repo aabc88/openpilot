@@ -25,7 +25,11 @@ pub fn car(bytes: &[u8]) -> Result<Car, Error> {
     })
 }
 pub fn saved(bytes: &[u8], previous: &[u8], current: &Car) -> Result<(f64, i32), Error> {
-    let message = capnp::serialize::read_message(Cursor::new(bytes), ReaderOptions::new())?;
+    let mut remaining = bytes;
+    let message = capnp::serialize::read_message(&mut remaining, ReaderOptions::new())?;
+    if !remaining.is_empty() {
+        return Err(Error::Contract("trailing data in cached live delay"));
+    }
     let event = message.get_root::<event::Reader>()?;
     let event::LiveDelay(value) = event.which()? else {
         return Err(Error::Contract("cached Event is not liveDelay"));
@@ -211,6 +215,10 @@ mod tests {
         };
         let read = |p: &Packet, valid| saved(&encode(p, 42, valid)?, &previous, &current);
         assert_eq!(read(&packet, true)?, (0.25, 5));
+        let good = encode(&packet, 42, true)?;
+        for trailing in [&[0u8][..], good.as_slice()] {
+            assert!(saved(&[good.as_slice(), trailing].concat(), &previous, &current).is_err());
+        }
         assert!(read(&packet, false).is_err());
         for count in [-1, 51] {
             packet.valid_blocks = count;

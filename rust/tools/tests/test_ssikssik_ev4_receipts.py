@@ -149,3 +149,56 @@ def test_serialized_active_command_and_scc():
   assert not result["positive"] and not result["truncated_zstd"]
   with pytest.raises(ValueError, match="SCC_CONTROL"):
     audit(io.BytesIO(compress(message(events[-2], 24))))
+
+
+def stamped_batch(accel=0.2):
+  rows = batch(accel)
+  sources = [(2, "carState"), (3, "liveParameters"), (4, "carrotMan"), (5, "lateralPlan"),
+             (6, "selfdriveState"), (7, "onroadEvents"), (8, "longitudinalPlan")]
+  rows.extend((ns, kind, True, None) for ns, kind in sources)
+  rows.append((29, "controlsState", True, (25, 0, (2, 3, 4, 20, 5, 6, 7, 10, 8))))
+  return rows
+
+
+@pytest.mark.parametrize("accel", [0.2, -0.1, 0.])
+def test_stamped_commands_require_a_matching_apply(accel):
+  rows = stamped_batch(accel)
+  stats = coverage(rows)
+  assert stats["paired_commands"] == stats["paired_applies"] == stats["paired_active"] == stats["paired_active_scc"] == 1
+  assert stats["paired_positive"] == int(accel > 0)
+  assert stats["paired_negative"] == int(accel < 0)
+  assert coverage([r for r in rows if r[0] != 90])["paired_applies"] == 0
+  assert coverage(batch(accel))["paired_applies"] == 0
+
+
+@pytest.mark.parametrize("reason", ["missing", "duplicate", "invalid", "future", "clamp", "stale", "zero", "before_command"])
+def test_control_coverage_does_not_repair_bad_clocks(reason):
+  rows = stamped_batch()
+  stamp, kind, _, (evaluation, clamp, refs) = rows.pop()
+  if reason == "missing":
+    rows = [r for r in rows if r[1] != "liveParameters"]
+  if reason == "duplicate":
+    rows.append((28, kind, True, (25, 0, refs)))
+  if reason == "invalid":
+    rows = [(t, k, k != "carrotMan", v) for t, k, _, v in rows]
+  if reason == "future":
+    evaluation = 19
+  if reason == "clamp":
+    clamp = 30
+  if reason == "stale":
+    refs = (*refs[:-1], 9)
+  if reason == "zero":
+    refs = (0, *refs[1:])
+  if reason == "before_command":
+    stamp = 31
+  rows.append((stamp, kind, True, (evaluation, clamp, refs)))
+  result = coverage(rows)
+  assert result["active"] == 1 and result["paired_active"] == 0
+
+
+def test_repeated_inputs_are_allowed_but_evaluation_must_advance():
+  rows = stamped_batch()
+  _, kind, _, (evaluation, clamp, refs) = rows[-1]
+  for time, count in [(evaluation - 1, 1), (evaluation, 1), (evaluation + 1, 2)]:
+    result = coverage([*rows, (91, kind, True, (time, clamp, refs)), (92, "carControl", True, (True, 0.2))])
+    assert result["paired_commands"] == count

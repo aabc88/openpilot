@@ -82,12 +82,12 @@ fn validate(id: &str, bundle: &Bundle) -> Result<(), Error> {
         || ["state_img_q", "state_desire_q", "state_feat_q"]
             .iter()
             .any(|name| {
-                descriptor
-                    .inputs
-                    .iter()
-                    .find(|t| t.name == *name)
-                    .map(|t| &t.shape)
-                    != meta.input_shapes.get(*name)
+                let input = descriptor.inputs.iter().find(|t| t.name == *name);
+                input.map(|t| &t.shape) != meta.input_shapes.get(*name)
+                    || input.is_some_and(|t| match *name {
+                        "state_img_q" => !matches!(t.dtype, Dtype::Uint8),
+                        _ => !matches!(t.dtype, Dtype::Float32),
+                    })
             })
     {
         return Err(Error::Contract(
@@ -244,6 +244,22 @@ mod tests {
             p.put("VEgoStopping", raw.as_bytes()).unwrap();
             assert_eq!(parameters::stopping_speed(&p).unwrap(), expected);
             assert_eq!(p.get("VEgoStopping").unwrap().unwrap(), raw.as_bytes());
+        }
+    }
+
+    #[test]
+    fn recurrent_state_types_are_part_of_the_model_contract() {
+        for name in ["state_img_q", "state_desire_q", "state_feat_q"] {
+            let mut bundle = fixture("cheddar");
+            assert!(validate("cheddar", &bundle).is_ok());
+            bundle
+                .descriptor
+                .inputs
+                .iter_mut()
+                .find(|input| input.name == name)
+                .unwrap()
+                .dtype = Dtype::Float16;
+            assert!(validate("cheddar", &bundle).is_err(), "{name}");
         }
     }
 

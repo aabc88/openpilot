@@ -283,7 +283,9 @@ pub fn without_recognizer(mut v: [f32; NAVIGATION_LEN]) -> [f32; NAVIGATION_LEN]
 /// The carrotNavi half, `None` without a fresh message.
 pub fn read_navi(state: &State, now: f64) -> Result<Option<Navi>, Error> {
     let topic = state.topic("carrotNavi")?;
-    let age = now - topic.receive_time;
+    let Some(age) = bus::publication_age(topic, now) else {
+        return Ok(None);
+    };
     if !topic.seen || !topic.valid || !(0. ..NAVI_MAX_AGE_S).contains(&age) {
         return Ok(None);
     }
@@ -460,7 +462,9 @@ pub fn read_recog(
     if !topic.fresh(now, RECOG_MAX_AGE_S) {
         return Ok(None);
     }
-    let since_receive = now - topic.receive_time;
+    let Some(since_publish) = bus::publication_age(topic, now) else {
+        return Ok(None);
+    };
     let event::CustomReservedRawData0(bytes) = topic.event()?.which()? else {
         return Ok(None);
     };
@@ -475,9 +479,9 @@ pub fn read_recog(
             if received == 0 {
                 return None;
             }
-            bus::item_age(received, topic.log_mono_time, since_receive)
+            bus::item_age(received, topic.log_mono_time, since_publish)
         }
-        None => Some(since_receive),
+        None => Some(since_publish),
     };
     Ok(parse_items(&json, age("lane"), age("recog"), rpy, v_ego))
 }
@@ -764,6 +768,10 @@ mod tests {
     }
 
     fn recognizer_state(lane: u64, stop: u64, valid: bool) -> State {
+        delivered_at(lane, stop, valid, 10.)
+    }
+
+    fn delivered_at(lane: u64, stop: u64, valid: bool, delivery: f64) -> State {
         let json = serde_json::json!({
             "lane": {
                 "valid": true, "leftLine": 1, "leftColor": 2, "receivedMonoTimeNanos": lane
@@ -781,8 +789,23 @@ mod tests {
         let topics = ["modelV2", "customReservedRawData0"];
         let mut state = State::new(&topics, Default::default()).unwrap();
         let bytes = capnp::serialize::write_message_to_words(&message);
-        state.update(10., &[bytes]).unwrap();
+        state.update(delivery, &[bytes]).unwrap();
         state
+    }
+
+    #[test]
+    fn delivery_does_not_restart_the_age_of_a_queued_observation() {
+        let rpy = Some([0.; 3]);
+        let stamp = 10_000_000_000;
+        for delivery in [9.9, 12.] {
+            let state = delivered_at(stamp, stamp, true, delivery);
+            assert!(read_recog(&state, rpy, 10., delivery).unwrap().is_none());
+            assert!(bus::stop_line(&state, rpy, 10., delivery).is_none());
+        }
+        let state = delivered_at(stamp, stamp, true, 10.3);
+        assert!(bus::stop_line(&state, rpy, 10., 10.41).is_none());
+        let obs = read_recog(&state, rpy, 10., 10.41).unwrap().unwrap();
+        assert!((obs.stop_m.unwrap() - 15.9).abs() < 0.05);
     }
 
     #[test]

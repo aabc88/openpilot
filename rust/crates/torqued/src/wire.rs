@@ -50,7 +50,11 @@ pub fn restore(
     let mut values = estimator.filters.each_ref().map(|filter| filter.value());
     let result = (|| -> Result<(), Error> {
         if let (Some(previous), Some(saved)) = (previous, saved) {
-            let reader = serialize::read_message(Cursor::new(saved), ReaderOptions::new())?;
+            let mut remaining = saved;
+            let reader = serialize::read_message(&mut remaining, ReaderOptions::new())?;
+            if !remaining.is_empty() {
+                return Err(Error::Contract("trailing data in cached torque"));
+            }
             let event::LiveTorqueParameters(message) =
                 reader.get_root::<event::Reader<'_>>()?.which()?
             else {
@@ -206,6 +210,10 @@ mod tests {
         assert_eq!(estimator.filters[0].value(), 0.);
         packet.points = Some(vec![[0.2, 1., 0.3]]);
         let good = encode(&packet, 2, true)?;
+        let joined = [good.as_slice(), bad.as_slice()].concat();
+        assert!(restore(&mut estimator, Some(&previous), Some(&joined))?.is_some());
+        assert!(estimator.buckets.is_empty());
+        assert_eq!(estimator.decay, 50.);
         assert!(restore(&mut estimator, Some(&previous), Some(&good))?.is_none());
         assert_eq!(estimator.buckets.len(), 1);
         assert_eq!(estimator.decay, 80.);

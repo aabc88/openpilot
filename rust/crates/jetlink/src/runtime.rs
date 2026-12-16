@@ -326,6 +326,10 @@ impl Runtime {
         self.detail = error.to_string().chars().take(240).collect();
         self.probe_passed = false;
         self.shadow_streak = 0;
+        // Keep the pinned selection and last-frame diagnostics for retries.
+        // Readiness and navigation inputs belong only to a connected graph.
+        self.status.validated = false;
+        self.navigation_model = false;
         self.status.decision = self.transition.update(false, self.controls, Outcome::Lost);
         self.cancel();
         self.model = None;
@@ -690,6 +694,40 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expired_peer_drops_session_health_but_keeps_the_pinned_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(&root.path().join("mock")).unwrap();
+        let selected = crate::jetson_pick::T6W5_SHA;
+        runtime.peer = Peer::Selected(selected);
+        runtime.selected_sha = selected.to_owned();
+        runtime.navigation_model = true;
+        runtime.status.validated = true;
+        runtime.probe_passed = true;
+        runtime.shadow_streak = WARM_JOIN_FRAMES;
+        runtime.controls.join_allowed = true;
+        runtime.status.decision = runtime
+            .transition
+            .update(true, runtime.controls, Outcome::Valid);
+        assert_eq!(runtime.status.decision.source, Source::Jetlink);
+        let before = Instant::now();
+        runtime.deadline = Deadline(0);
+        assert!(!runtime.valid_at_publish());
+        assert_eq!(runtime.status.decision.source, Source::Native);
+        assert_eq!(runtime.status.decision.phase, Phase::Lost);
+        assert!(!runtime.status.validated);
+        assert!(!runtime.navigation_model());
+        assert!(!runtime.probe_passed);
+        assert_eq!(runtime.shadow_streak, 0);
+        assert!(runtime.retry_at >= before + Duration::from_secs(5));
+        assert!(runtime.peer.accepts(selected));
+        assert!(!runtime.peer.accepts("wrong model"));
+        assert_eq!(runtime.selected_sha(), selected);
+        assert!(runtime.collect(Err(Error::Closed)).is_none());
+        assert!(!runtime.abandoned);
+        assert!(!runtime.status.validated);
+    }
+
     #[test]
     fn active_usb_selection_is_pinned_and_never_reads_next() {
         use openpilot_ssikssik::{ACTIVE, MODELS, NEXT, USB};

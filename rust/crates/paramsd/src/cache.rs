@@ -167,7 +167,11 @@ fn cached(
     debug: bool,
     expected_ratio: f64,
 ) -> Result<Initial, Error> {
-    let message = serialize::read_message(bytes, ReaderOptions::new())?;
+    let mut remaining = bytes;
+    let message = serialize::read_message(&mut remaining, ReaderOptions::new())?;
+    if !remaining.is_empty() {
+        return Err(Error::Contract("trailing data in cached parameters"));
+    }
     let root = message.get_root::<event::Reader<'_>>()?;
     let event::LiveParameters(value) = root.which()? else {
         return Err(Error::Contract("cached service"));
@@ -325,6 +329,7 @@ mod tests {
         for front in [0., 0.5, 0.5000004] {
             let mut store = MemoryStore::default();
             let bytes = learned_bytes(front);
+            assert!(cached(&bytes.repeat(2), &previous, &car, false, 0.5).is_err());
             store.put("CarParamsPrevRoute", previous.clone());
             store.put("LiveParametersV2", bytes.clone());
             for replay in [false, true] {

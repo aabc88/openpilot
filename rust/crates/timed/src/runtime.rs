@@ -15,8 +15,19 @@ use std::{
 #[derive(Default)]
 pub struct State {
     pub last_timezone_attempt: u64,
+    last_gps_stamp: u64,
 }
 impl State {
+    fn accept_update(&mut self, gps: wire::Gps, now: u64) -> bool {
+        if !gps.updated || gps.log_mono_time <= self.last_gps_stamp || gps.log_mono_time > now {
+            return false;
+        }
+        // A loss notification also supersedes an older fix. A future packet
+        // must not prevent the next correctly timestamped fix from being used.
+        self.last_gps_stamp = gps.log_mono_time;
+        gps.usable(now)
+    }
+
     /// Called after clocks publication, preserving the original side-effect order.
     pub fn step(
         &mut self,
@@ -24,7 +35,7 @@ impl State {
         host: &mut Host<'_>,
         stop: &AtomicBool,
     ) -> Result<bool, Error> {
-        let usable = gps.usable(host.clock.monotonic()?);
+        let usable = self.accept_update(gps, host.clock.monotonic()?);
         let priority = timezone::priority(&timezone::current(&mut host.services)?);
         if priority < timezone::priority("wifi") {
             let interval = if priority == 0 {
@@ -43,7 +54,7 @@ impl State {
                 }
                 if let Some(zone) = zone {
                     timezone::apply(&zone, "wifi", &mut host.services)?;
-                } else if usable {
+                } else if usable && gps.usable(host.clock.monotonic()?) {
                     timezone::apply(
                         &timezone::from_gps(gps.longitude)?,
                         "gps",
@@ -52,7 +63,8 @@ impl State {
                 }
             }
         }
-        if !usable {
+        // Timezone lookup may have outlasted the GPS freshness window.
+        if !usable || !gps.usable(host.clock.monotonic()?) {
             return Ok(false);
         }
         let epoch = gps.epoch();
@@ -99,4 +111,26 @@ pub fn run(host: &mut Host<'_>, cycles: Option<u64>, stop: &AtomicBool) -> Resul
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loss_rejects_delayed_fixes_and_a_future_stamp_cannot_block_recovery() {
+        let mut clock = State::default();
+        let fix = |stamp, has_fix| wire::Gps {
+            updated: true,
+            log_mono_time: stamp,
+            has_fix,
+            longitude: 0.,
+            unix_timestamp_millis: 1_800_000_000_000,
+        };
+        assert!(clock.accept_update(fix(10, true), 10));
+        assert!(!clock.accept_update(fix(20, false), 20));
+        for stamp in [10, 15, 20, 9999] {
+            assert!(!clock.accept_update(fix(stamp, true), 21));
+        }
+        assert!(clock.accept_update(fix(22, true), 22));
+    }
 }

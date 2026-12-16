@@ -215,7 +215,7 @@ pub fn stop_line(state: &State, rpy: Option<[f64; 3]>, v_ego: f64, now: f64) -> 
     let age = item_age(
         recog.received_mono_time_nanos,
         topic.log_mono_time,
-        now - topic.receive_time,
+        publication_age(topic, now)?,
     )?;
     if age > STOP_LINE_MAX_AGE_S {
         return None;
@@ -237,6 +237,21 @@ pub(crate) fn navi_on_route(navi: carrot_navi_state::Reader<'_>) -> Result<bool,
             .to_str()
             .is_ok_and(|id| !id.is_empty())
         && !navi.get_navigation_status()?.get_off_route())
+}
+
+/// Include time spent waiting for the subscriber. Both timestamps use
+/// CLOCK_MONOTONIC. A future timestamp must never make an old item fresh.
+pub(crate) fn publication_age(topic: &openpilot_messaging::state::Topic, now: f64) -> Option<f64> {
+    let published = topic.log_mono_time as f64 / 1e9;
+    if topic.log_mono_time == 0
+        || !now.is_finite()
+        || !topic.receive_time.is_finite()
+        || now < published
+        || now < topic.receive_time
+    {
+        return None;
+    }
+    Some(now - published.min(topic.receive_time))
 }
 
 /// An enclosing message can be new while individual items are old.
