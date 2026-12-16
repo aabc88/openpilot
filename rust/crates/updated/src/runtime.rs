@@ -35,7 +35,8 @@ impl Default for LoopState {
 }
 impl LoopState {
     pub fn cycle(&mut self, updater: &mut Updater<'_>, wake: &Wake) -> Result<Cycle, Error> {
-        wake.clear_ready()?;
+        let request_snapshot = wake.take_cycle_request()?;
+        let request = request_snapshot.request();
         let attempt = (|| -> Result<bool, Error> {
             updater.init_overlay()?;
             updater.set_params(false, self.failed_count, None)?;
@@ -64,13 +65,8 @@ impl LoopState {
                     ))
                 }
             };
-            let user_fetch = wake.request()? == UserRequest::Fetch;
-            if updater
-                .context
-                .paths
-                .finalized()
-                .join(".runtime-update-ready.json")
-                .try_exists()?
+            let user_fetch = request == UserRequest::Fetch;
+            if common::read_standalone_ready(&updater.context.paths.finalized()).is_some()
                 && !user_fetch
             {
                 report::info(
@@ -88,7 +84,7 @@ impl LoopState {
                 )?;
             } else if updater.params.boolean("NetworkMetered")? && !timed_out && !user_fetch {
                 report::info(updater.context.logger, "skipping fetch, connection metered")?;
-            } else if wake.request()? == UserRequest::Check {
+            } else if request == UserRequest::Check {
                 report::info(updater.context.logger, "skipping fetch, only checking")?;
             } else {
                 updater.fetch_update()?;
@@ -160,7 +156,7 @@ impl LoopState {
                 &error,
             )?;
         }
-        wake.clear_request()?;
+        wake.clear_request_if_unchanged(request_snapshot)?;
         Ok(Cycle {
             wait_seconds: if self.failed_count > 0 && !storage_short {
                 300
@@ -243,11 +239,13 @@ pub fn run(updater: &mut Updater<'_>, wake: &Wake, cycles: Option<u64>) -> Resul
             .params
             .put_date("InstallDate", updater.context.now()?)?;
     }
-    common::set_consistent_flag(
-        updater.context.paths,
-        &updater.context.paths.finalized(),
-        false,
-    )?;
+    if common::read_standalone_ready(&updater.context.paths.finalized()).is_none() {
+        common::set_consistent_flag(
+            updater.context.paths,
+            &updater.context.paths.finalized(),
+            false,
+        )?;
+    }
     updater.params.put("UpdaterState", b"idle")?;
     let mut state = LoopState::default();
     let mut count = 0;
@@ -264,4 +262,212 @@ pub fn run(updater: &mut Updater<'_>, wake: &Wake, cycles: Option<u64>) -> Resul
         wake.sleep(Duration::from_secs(cycle.wait_seconds))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        common::test_support::{
+            test_env, write_ready_marker, FakeAgnos, FakeClock, FakeCommands, FakeHardware,
+        },
+        updater::Context,
+    };
+    use std::{
+        fs,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Instant,
+    };
+
+    #[test]
+    fn startup_preserves_overlay_consistent_when_standalone_ready_is_valid() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, params, mut logger) = test_env(temp.path());
+        let old = "1".repeat(40);
+        let new = "2".repeat(40);
+        let finalized = paths.finalized();
+        write_ready_marker(&finalized, &old, &new, "nonce42");
+        common::set_consistent_flag(&paths, &finalized, true).unwrap();
+
+        let finalized_path = finalized.clone();
+        let old_clone = old.clone();
+        let new_clone = new.clone();
+        let mut commands = FakeCommands::new(move |argv, cwd| {
+            let is_finalized = cwd == Some(finalized_path.as_path());
+            match argv {
+                [g, r, h] if g == "git" && r == "rev-parse" && h == "HEAD" => Ok(format!(
+                    "{}\n",
+                    if is_finalized { &new_clone } else { &old_clone }
+                )),
+                [g, r, a, h]
+                    if g == "git" && r == "rev-parse" && a == "--abbrev-ref" && h == "HEAD" =>
+                {
+                    Ok("main\n".into())
+                }
+                [g, s, ..] if g == "git" && s == "show" => Ok("1770000000\n".into()),
+                _ => Ok(String::new()),
+            }
+        });
+        let hardware = FakeHardware::new("mici", Some("20.8"));
+        let clock = FakeClock::default();
+        let mut agnos = FakeAgnos::default();
+        let wake = Wake::default();
+        let mut updater = Updater::new(
+            params,
+            Context {
+                paths: &paths,
+                commands: &mut commands,
+                hardware: &hardware,
+                agnos: &mut agnos,
+                clock: &clock,
+                logger: &mut logger,
+                is_agnos: false,
+            },
+        );
+        run(&mut updater, &wake, Some(1)).unwrap();
+        assert!(common::get_consistent_flag(&finalized));
+        assert!(finalized.join(".runtime-update-ready.json").is_file());
+        assert!(updater.params.boolean("UpdateAvailable").unwrap());
+    }
+
+    #[test]
+    fn startup_clears_overlay_consistent_when_standalone_ready_missing_or_corrupt() {
+        for corrupt_marker in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (paths, params, mut logger) = test_env(temp.path());
+            let finalized = paths.finalized();
+            fs::create_dir_all(&finalized).unwrap();
+            common::set_consistent_flag(&paths, &finalized, true).unwrap();
+            if corrupt_marker {
+                fs::write(finalized.join(".runtime-update-ready.json"), b"{corrupt").unwrap();
+            }
+
+            let hash = "1".repeat(40);
+            let mut commands = FakeCommands::new(move |argv, _| match argv {
+                [g, r, h] if g == "git" && r == "rev-parse" && h == "HEAD" => {
+                    Ok(format!("{hash}\n"))
+                }
+                [g, r, a, h]
+                    if g == "git" && r == "rev-parse" && a == "--abbrev-ref" && h == "HEAD" =>
+                {
+                    Ok("main\n".into())
+                }
+                [g, s, ..] if g == "git" && s == "show" => Ok("1770000000\n".into()),
+                _ => Ok(String::new()),
+            });
+            let hardware = FakeHardware::new("mici", Some("20.8"));
+            let clock = FakeClock::default();
+            let mut agnos = FakeAgnos::default();
+            let wake = Wake::default();
+            let mut updater = Updater::new(
+                params,
+                Context {
+                    paths: &paths,
+                    commands: &mut commands,
+                    hardware: &hardware,
+                    agnos: &mut agnos,
+                    clock: &clock,
+                    logger: &mut logger,
+                    is_agnos: false,
+                },
+            );
+            run(&mut updater, &wake, Some(1)).unwrap();
+            assert!(!common::get_consistent_flag(&finalized));
+            assert!(!updater.params.boolean("UpdateAvailable").unwrap());
+        }
+    }
+
+    #[test]
+    fn cycle_preserves_mid_cycle_sighup_and_fetches_on_next_cycle() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, params, mut logger) = test_env(temp.path());
+        fs::create_dir_all(paths.base.join("rust")).unwrap();
+        fs::write(paths.base.join("rust/runtime-manifest.json"), b"{}").unwrap();
+        // Onroad skips automatic periodic fetches but honors explicit SIGHUP (Fetch).
+        params.put_bool("IsOnroad", true).unwrap();
+
+        let old = "1".repeat(40);
+        let new = "2".repeat(40);
+        let wake = Arc::new(Wake::default());
+        let wake_for_cmd = Arc::clone(&wake);
+        let sent_mid_cycle = Arc::new(AtomicBool::new(false));
+        let sent_flag = Arc::clone(&sent_mid_cycle);
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let fetch_counter = Arc::clone(&fetch_count);
+        let old_clone = old.clone();
+        let new_clone = new.clone();
+        let mut commands = FakeCommands::new(move |argv, _| match argv {
+            [g, l, h] if g == "git" && l == "ls-remote" && h == "--heads" => {
+                if !sent_flag.swap(true, Ordering::SeqCst) {
+                    wake_for_cmd.send(UserRequest::Fetch).unwrap();
+                }
+                Ok(format!("{new_clone}\trefs/heads/main\n"))
+            }
+            [g, f, ..] if g == "git" && f == "fetch" => {
+                fetch_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(String::new())
+            }
+            [g, r, h] if g == "git" && r == "rev-parse" && h == "HEAD" => {
+                Ok(format!("{old_clone}\n"))
+            }
+            [g, r, v, h]
+                if g == "git" && r == "rev-parse" && v == "--verify" && h == "HEAD^{commit}" =>
+            {
+                Ok(format!("{new_clone}\n"))
+            }
+            [g, r, a, h]
+                if g == "git" && r == "rev-parse" && a == "--abbrev-ref" && h == "HEAD" =>
+            {
+                Ok("main\n".into())
+            }
+            [g, s, ..] if g == "git" && s == "show" => Ok("1770000000\n".into()),
+            _ => Ok(String::new()),
+        });
+        let hardware = FakeHardware::new("mici", Some("20.8"));
+        let clock = FakeClock::default();
+        let mut agnos = FakeAgnos::default();
+        let mut updater = Updater::new(
+            params,
+            Context {
+                paths: &paths,
+                commands: &mut commands,
+                hardware: &hardware,
+                agnos: &mut agnos,
+                clock: &clock,
+                logger: &mut logger,
+                is_agnos: false,
+            },
+        );
+        let mut state = LoopState {
+            first_run: false,
+            failed_count: 0,
+        };
+
+        // First cycle snapshots UserRequest::None, skips fetch while onroad,
+        // and must NOT wipe the mid-cycle UserRequest::Fetch.
+        let first = state.cycle(&mut updater, &wake).unwrap();
+        assert!(!first.warmup);
+        assert_eq!(first.failed_count, 0);
+        assert!(sent_mid_cycle.load(Ordering::SeqCst));
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 0);
+        assert_eq!(wake.request().unwrap(), UserRequest::Fetch);
+        let started = Instant::now();
+        wake.sleep(Duration::from_secs(30)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Second cycle observes the preserved Fetch request and runs git fetch + stage-update.
+        let second = state.cycle(&mut updater, &wake).unwrap();
+        assert!(!second.warmup);
+        assert_eq!(second.failed_count, 0);
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(wake.request().unwrap(), UserRequest::None);
+        drop(updater);
+        assert!(commands
+            .calls
+            .iter()
+            .any(|(argv, _)| argv.iter().any(|arg| arg == "--stage-update")));
+    }
 }

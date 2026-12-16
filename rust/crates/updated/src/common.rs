@@ -9,6 +9,45 @@ pub fn get_consistent_flag(path: &Path) -> bool {
     path.join(".overlay_consistent").is_file()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StandaloneReady {
+    pub schema: u32,
+    pub previous_commit: String,
+    pub target_commit: String,
+    pub nonce: String,
+}
+
+fn is_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl StandaloneReady {
+    fn is_valid(&self) -> bool {
+        self.schema == 1
+            && is_lower_hex(&self.previous_commit, 40)
+            && is_lower_hex(&self.target_commit, 40)
+            && !self.nonce.is_empty()
+            && self.nonce.len() <= 32
+            && self.nonce.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+}
+
+pub(crate) fn read_standalone_ready(finalized: &Path) -> Option<StandaloneReady> {
+    const MAX_READY_BYTES: u64 = 4 * 1024 * 1024;
+    let path = finalized.join(".runtime-update-ready.json");
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_READY_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let ready: StandaloneReady = serde_json::from_slice(&bytes).ok()?;
+    ready.is_valid().then_some(ready)
+}
+
 /// The next start compiles what changed, so finalizing only marks the overlay consistent.
 pub fn finalize_runtime_package(
     paths: &Paths,
@@ -266,5 +305,156 @@ mod tests {
         symlink("/usr", root.path().join("link")).unwrap();
         // root + a (2 blocks) + d + b + link
         assert_eq!(tree_bytes(root.path()).unwrap(), 6 * 4096);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::{agnos::Agnos, paths::Paths, process::Commands, Error, Params};
+    use openpilot_logging::producer::{Factory, Logger};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::AtomicBool,
+        time::Duration,
+    };
+
+    pub struct FakeHardware {
+        pub device_type: String,
+        pub os_version: Option<String>,
+    }
+    impl FakeHardware {
+        pub fn new(device_type: &str, os_version: Option<&str>) -> Self {
+            Self {
+                device_type: device_type.to_owned(),
+                os_version: os_version.map(str::to_owned),
+            }
+        }
+    }
+    impl openpilot_hardware_info::HardwareInfo for FakeHardware {
+        fn get_device_type(&self) -> Result<String, openpilot_hardware_info::Error> {
+            Ok(self.device_type.clone())
+        }
+        fn get_os_version(&self) -> Result<Option<String>, openpilot_hardware_info::Error> {
+            Ok(self.os_version.clone())
+        }
+    }
+
+    pub struct FakeClock {
+        pub wall_nanos: u64,
+        pub monotonic_nanos: u64,
+    }
+    impl Default for FakeClock {
+        fn default() -> Self {
+            Self {
+                wall_nanos: 1_770_000_000_000_000_000,
+                monotonic_nanos: 1_000_000_000,
+            }
+        }
+    }
+    impl openpilot_timed::clock::Clock for FakeClock {
+        fn wall_nanos(&self) -> Result<u64, openpilot_timed::Error> {
+            Ok(self.wall_nanos)
+        }
+        fn monotonic(&self) -> Result<u64, openpilot_timed::Error> {
+            Ok(self.monotonic_nanos)
+        }
+        fn local(&self, epoch: f64) -> Result<chrono::NaiveDateTime, openpilot_timed::Error> {
+            Ok(openpilot_timed::clock::datetime(epoch)?.naive_utc())
+        }
+        fn sleep(&self, _duration: Duration, _stop: &AtomicBool) {}
+    }
+
+    pub struct FakeAgnos {
+        pub slot: u32,
+        pub calls: Vec<(PathBuf, u32)>,
+        pub on_flash: Option<Box<dyn FnMut(&Path, u32) -> Result<(), Error>>>,
+        pub on_slot: Option<Box<dyn FnMut() -> Result<u32, Error>>>,
+    }
+    impl Default for FakeAgnos {
+        fn default() -> Self {
+            Self {
+                slot: 1,
+                calls: Vec::new(),
+                on_flash: None,
+                on_slot: None,
+            }
+        }
+    }
+    impl Agnos for FakeAgnos {
+        fn get_target_slot_number(&mut self) -> Result<u32, Error> {
+            if let Some(handler) = &mut self.on_slot {
+                return handler();
+            }
+            Ok(self.slot)
+        }
+        fn flash_agnos_update(&mut self, manifest: &Path, target_slot: u32) -> Result<(), Error> {
+            self.calls.push((manifest.to_path_buf(), target_slot));
+            if let Some(handler) = &mut self.on_flash {
+                return handler(manifest, target_slot);
+            }
+            Ok(())
+        }
+    }
+
+    pub struct FakeCommands {
+        pub calls: Vec<(Vec<String>, Option<PathBuf>)>,
+        handler: Box<dyn FnMut(&[String], Option<&Path>) -> Result<String, Error>>,
+    }
+    impl FakeCommands {
+        pub fn new(
+            handler: impl FnMut(&[String], Option<&Path>) -> Result<String, Error> + 'static,
+        ) -> Self {
+            Self {
+                calls: Vec::new(),
+                handler: Box::new(handler),
+            }
+        }
+    }
+    impl Commands for FakeCommands {
+        fn run(&mut self, argv: &[String], cwd: Option<&Path>) -> Result<String, Error> {
+            self.calls.push((argv.to_vec(), cwd.map(Path::to_path_buf)));
+            (self.handler)(argv, cwd)
+        }
+    }
+
+    pub fn test_env(root: &Path) -> (Paths, Params, Logger) {
+        let base = root.join("base");
+        let staging = root.join("data/safe_staging");
+        let tmp = root.join("tmp");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            base.join("build.json"),
+            r#"{"channel":"nightly","openpilot":{}}"#,
+        )
+        .unwrap();
+        let paths = Paths {
+            base,
+            staging,
+            lock: tmp.join("safe_staging_overlay.lock"),
+            system_root: root.to_path_buf(),
+        };
+        let params = Params::open(root).unwrap();
+        let logger = Factory::new(format!("ipc://{}/log.ipc", root.display()))
+            .unwrap()
+            .logger();
+        (paths, params, logger)
+    }
+
+    pub fn write_ready_marker(finalized: &Path, previous: &str, target: &str, nonce: &str) {
+        fs::create_dir_all(finalized).unwrap();
+        let json = serde_json::json!({
+            "schema": 1,
+            "previous_commit": previous,
+            "target_commit": target,
+            "nonce": nonce,
+        });
+        fs::write(
+            finalized.join(".runtime-update-ready.json"),
+            serde_json::to_vec(&json).unwrap(),
+        )
+        .unwrap();
     }
 }

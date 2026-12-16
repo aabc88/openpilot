@@ -2,11 +2,20 @@ use crate::{common, process::args, report, updater::Updater, Error};
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 fn text(path: &Path) -> Result<&str, Error> {
     path.to_str()
         .ok_or(Error::Contract("non UTF8 updater path"))
+}
+fn agnos_manifest_for_device(device_type: &str) -> &'static str {
+    let normalized = device_type.trim().to_ascii_lowercase();
+    let board = normalized.strip_prefix("comma ").unwrap_or(&normalized);
+    match board {
+        "mici" => "agnos.json",
+        "tici" | "c3" => "agnos-tici.json",
+        _ => "agnos-carrot.json",
+    }
 }
 impl Updater<'_> {
     pub fn dismount_overlay(&mut self) -> Result<(), Error> {
@@ -60,10 +69,7 @@ impl Updater<'_> {
             )?;
         }
         report::info(self.context.logger, "preparing new safe staging area")?;
-        let ready = paths
-            .finalized()
-            .join(".runtime-update-ready.json")
-            .try_exists()?;
+        let ready = common::read_standalone_ready(&paths.finalized()).is_some();
         if !ready {
             self.params.put_bool("UpdateAvailable", false)?;
             common::set_consistent_flag(&paths, &paths.finalized(), false)?;
@@ -162,12 +168,20 @@ impl Updater<'_> {
             self.context.logger,
             "creating finalized version of the overlay",
         )?;
-        let paths = self.context.paths;
-        if paths.base.join("rust/runtime-manifest.json").is_file() {
+        if self
+            .context
+            .paths
+            .base
+            .join("rust/runtime-manifest.json")
+            .is_file()
+        {
+            let merged = self.context.paths.merged();
             let target = self.context.commands.run(
                 &args(&["git", "rev-parse", "--verify", "HEAD^{commit}"]),
-                Some(&paths.merged()),
+                Some(&merged),
             )?;
+            let branch = self.target_branch()?;
+            let paths = self.context.paths;
             self.context.commands.run(
                 &args(&[
                     text(&paths.base.join("rust/bin/openpilot-runtime-install"))?,
@@ -175,9 +189,11 @@ impl Updater<'_> {
                     "--root",
                     text(&paths.base)?,
                     "--source",
-                    text(&paths.merged())?,
+                    text(&merged)?,
                     "--target",
                     target.trim(),
+                    "--branch",
+                    &branch,
                     "--staging",
                     text(&paths.staging)?,
                     "--params-root",
@@ -191,6 +207,7 @@ impl Updater<'_> {
             )?;
             return Ok(());
         }
+        let paths = self.context.paths;
         self.ensure_copy_space()?;
         common::set_consistent_flag(paths, &paths.finalized(), false)?;
         if paths.finalized().exists() {
@@ -241,10 +258,51 @@ impl Updater<'_> {
         report::info(self.context.logger, "done finalizing overlay")?;
         Ok(())
     }
+    fn resolve_agnos_manifest(&mut self) -> Result<PathBuf, Error> {
+        let merged = self.context.paths.merged();
+        let manifest = self
+            .context
+            .commands
+            .run(
+                &args(&[
+                    "bash",
+                    "-c",
+                    r#"unset AGNOS_MANIFEST && source launch_env.sh && printf "%s" "${AGNOS_MANIFEST:-}""#,
+                ]),
+                Some(&merged),
+            )?
+            .trim()
+            .to_owned();
+        let manifest = if manifest.is_empty() {
+            let device = self.context.hardware.get_device_type()?;
+            agnos_manifest_for_device(&device).to_owned()
+        } else {
+            manifest
+        };
+        if !matches!(
+            manifest.as_str(),
+            "agnos.json" | "agnos-carrot.json" | "agnos-tici.json"
+        ) {
+            return Err(Error::Contract("unknown AGNOS manifest"));
+        }
+        Ok(merged.join("openpilot/system/hardware/tici").join(manifest))
+    }
     pub fn handle_agnos_update(&mut self) -> Result<(), Error> {
-        let paths = self.context.paths;
+        let merged = self.context.paths.merged();
         let current = self.context.hardware.get_os_version()?;
-        let updated = self.context.commands.run(&args(&["bash", "-c", "unset AGNOS_VERSION && source launch_env.sh && \\\n                          echo -n $AGNOS_VERSION"]), Some(&paths.merged()))?.trim().to_owned();
+        let updated = self
+            .context
+            .commands
+            .run(
+                &args(&[
+                    "bash",
+                    "-c",
+                    "unset AGNOS_VERSION && source launch_env.sh && \\\n                          echo -n $AGNOS_VERSION",
+                ]),
+                Some(&merged),
+            )?
+            .trim()
+            .to_owned();
         report::info(
             self.context.logger,
             &format!(
@@ -255,35 +313,295 @@ impl Updater<'_> {
         if current.as_deref() == Some(&updated) {
             return Ok(());
         }
-        common::set_consistent_flag(paths, &paths.finalized(), false)?;
+        common::set_consistent_flag(self.context.paths, &self.context.paths.finalized(), false)?;
         report::info(
             self.context.logger,
             &format!("Beginning background installation for AGNOS {updated}"),
         )?;
         self.params.alert("Offroad_NeosUpdate", true, None)?;
-        let mut manifest = paths
-            .merged()
-            .join("openpilot/system/hardware/tici/agnos.json");
-        match fs::read_to_string(paths.system("/sys/firmware/devicetree/base/model")) {
-            Ok(model) => {
-                let model = model.replace('\0', "").trim().to_lowercase();
-                let model = model.strip_prefix("comma ").unwrap_or(&model);
-                println!("[agnos] device model: {model}");
-                if matches!(model, "c3" | "tici") {
-                    manifest = paths
-                        .merged()
-                        .join("openpilot/system/hardware/tici/agnos-tici.json");
-                    println!("[agnos] manifest_path: {}", manifest.display());
+        let result = (|| -> Result<(), Error> {
+            let manifest = self.resolve_agnos_manifest()?;
+            let slot = self.context.agnos.get_target_slot_number()?;
+            self.context.agnos.flash_agnos_update(&manifest, slot)
+        })();
+        let clear = self.params.alert("Offroad_NeosUpdate", false, None);
+        result?;
+        clear
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        common::test_support::{test_env, FakeAgnos, FakeClock, FakeCommands, FakeHardware},
+        updater::Context,
+        Params,
+    };
+
+    #[test]
+    fn agnos_manifest_fallback_selects_board_manifest_for_mici_tici_c3_and_tizi() {
+        for (device, expected_file) in [
+            ("mici", "agnos.json"),
+            ("comma mici", "agnos.json"),
+            ("tici", "agnos-tici.json"),
+            ("c3", "agnos-tici.json"),
+            ("tizi", "agnos-carrot.json"),
+            ("pc", "agnos-carrot.json"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (paths, params, mut logger) = test_env(temp.path());
+            fs::create_dir_all(paths.merged()).unwrap();
+            let hardware = FakeHardware::new(device, Some("19.0"));
+            let clock = FakeClock::default();
+            let mut agnos = FakeAgnos::default();
+            let mut commands = FakeCommands::new(|argv, _| {
+                if argv.iter().any(|arg| arg.contains("AGNOS_VERSION")) {
+                    Ok("20.8".into())
+                } else if argv.iter().any(|arg| arg.contains("AGNOS_MANIFEST")) {
+                    Ok(String::new())
+                } else {
+                    panic!("unexpected command: {argv:?}")
                 }
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::InvalidData => {
-                println!("[agnos] model read failed: {error}")
-            }
-            Err(error) => return Err(error.into()),
+            });
+            let mut updater = Updater::new(
+                params,
+                Context {
+                    paths: &paths,
+                    commands: &mut commands,
+                    hardware: &hardware,
+                    agnos: &mut agnos,
+                    clock: &clock,
+                    logger: &mut logger,
+                    is_agnos: true,
+                },
+            );
+            updater.handle_agnos_update().unwrap();
+            assert!(updater.params.get("Offroad_NeosUpdate").unwrap().is_none());
+            drop(updater);
+            let expected = paths
+                .merged()
+                .join("openpilot/system/hardware/tici")
+                .join(expected_file);
+            assert_eq!(agnos.calls, vec![(expected, 1)], "device={device}");
         }
-        let slot = self.context.agnos.get_target_slot_number()?;
-        self.context.agnos.flash_agnos_update(&manifest, slot)?;
-        self.params.alert("Offroad_NeosUpdate", false, None)?;
-        Ok(())
+    }
+
+    #[test]
+    fn agnos_manifest_from_launch_env_is_used_and_validated() {
+        // Explicit valid AGNOS_MANIFEST from launch_env.sh wins over fallback.
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, params, mut logger) = test_env(temp.path());
+        fs::create_dir_all(paths.merged()).unwrap();
+        let hardware = FakeHardware::new("tizi", Some("19.0"));
+        let clock = FakeClock::default();
+        let mut agnos = FakeAgnos::default();
+        let mut commands = FakeCommands::new(|argv, _| {
+            if argv.iter().any(|arg| arg.contains("AGNOS_VERSION")) {
+                Ok("19.8-carrot-bt1".into())
+            } else if argv.iter().any(|arg| arg.contains("AGNOS_MANIFEST")) {
+                Ok("agnos-carrot.json\n".into())
+            } else {
+                panic!("unexpected command: {argv:?}")
+            }
+        });
+        let mut updater = Updater::new(
+            params,
+            Context {
+                paths: &paths,
+                commands: &mut commands,
+                hardware: &hardware,
+                agnos: &mut agnos,
+                clock: &clock,
+                logger: &mut logger,
+                is_agnos: true,
+            },
+        );
+        updater.handle_agnos_update().unwrap();
+        drop(updater);
+        assert_eq!(
+            agnos.calls,
+            vec![(
+                paths
+                    .merged()
+                    .join("openpilot/system/hardware/tici/agnos-carrot.json"),
+                1
+            )]
+        );
+
+        // Unknown / traversal AGNOS_MANIFEST is rejected and clears Offroad_NeosUpdate.
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, params, mut logger) = test_env(temp.path());
+        fs::create_dir_all(paths.merged()).unwrap();
+        let hardware = FakeHardware::new("tizi", Some("19.0"));
+        let mut agnos = FakeAgnos::default();
+        let mut commands = FakeCommands::new(|argv, _| {
+            if argv.iter().any(|arg| arg.contains("AGNOS_VERSION")) {
+                Ok("20.8".into())
+            } else if argv.iter().any(|arg| arg.contains("AGNOS_MANIFEST")) {
+                Ok("../evil.json".into())
+            } else {
+                panic!("unexpected command: {argv:?}")
+            }
+        });
+        let mut updater = Updater::new(
+            params,
+            Context {
+                paths: &paths,
+                commands: &mut commands,
+                hardware: &hardware,
+                agnos: &mut agnos,
+                clock: &clock,
+                logger: &mut logger,
+                is_agnos: true,
+            },
+        );
+        let error = updater.handle_agnos_update().unwrap_err();
+        assert!(matches!(error, Error::Contract("unknown AGNOS manifest")));
+        assert!(updater.params.get("Offroad_NeosUpdate").unwrap().is_none());
+        drop(updater);
+        assert!(agnos.calls.is_empty());
+    }
+
+    #[test]
+    fn handle_agnos_update_clears_offroad_alert_on_flash_error_and_interrupt() {
+        for mode in ["flash-error", "interrupted", "slot-error"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (paths, params, mut logger) = test_env(temp.path());
+            fs::create_dir_all(paths.merged()).unwrap();
+            let hardware = FakeHardware::new("mici", Some("20.0"));
+            let clock = FakeClock::default();
+            let root_for_check = temp.path().to_path_buf();
+            let mut agnos = if mode == "slot-error" {
+                FakeAgnos {
+                    on_slot: Some(Box::new(move || {
+                        let active = Params::open(&root_for_check)
+                            .unwrap()
+                            .get("Offroad_NeosUpdate")
+                            .unwrap();
+                        assert!(active.is_some());
+                        Err(Error::Agnos(openpilot_agnos::Error::Contract(
+                            "abctl --boot_slot failed".into(),
+                        )))
+                    })),
+                    ..Default::default()
+                }
+            } else {
+                FakeAgnos {
+                    on_flash: Some(Box::new(move |_, _| {
+                        // Alert must be visible while flashing is in progress.
+                        let active = Params::open(&root_for_check)
+                            .unwrap()
+                            .get("Offroad_NeosUpdate")
+                            .unwrap();
+                        assert!(active.is_some());
+                        if mode == "interrupted" {
+                            Err(Error::Interrupted)
+                        } else {
+                            Err(Error::Agnos(openpilot_agnos::Error::Contract(
+                                "simulated flash failure".into(),
+                            )))
+                        }
+                    })),
+                    ..Default::default()
+                }
+            };
+            let mut commands = FakeCommands::new(|argv, _| {
+                if argv.iter().any(|arg| arg.contains("AGNOS_VERSION")) {
+                    Ok("20.8".into())
+                } else {
+                    Ok("agnos.json".into())
+                }
+            });
+            let mut updater = Updater::new(
+                params,
+                Context {
+                    paths: &paths,
+                    commands: &mut commands,
+                    hardware: &hardware,
+                    agnos: &mut agnos,
+                    clock: &clock,
+                    logger: &mut logger,
+                    is_agnos: true,
+                },
+            );
+            let error = updater.handle_agnos_update().unwrap_err();
+            if mode == "interrupted" {
+                assert!(matches!(error, Error::Interrupted));
+            } else {
+                assert!(matches!(error, Error::Agnos(_)));
+            }
+            assert!(
+                updater.params.get("Offroad_NeosUpdate").unwrap().is_none(),
+                "Offroad_NeosUpdate leaked after error (mode={mode})"
+            );
+        }
+    }
+
+    #[test]
+    fn finalize_update_passes_target_branch_for_standalone_stage_update() {
+        for (device, target_param, expected_branch) in [
+            ("mici", "ssikssik-rust-next", "ssikssik-rust-next"),
+            ("tizi", "release3", "release-tizi"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (paths, params, mut logger) = test_env(temp.path());
+            fs::create_dir_all(paths.base.join("rust")).unwrap();
+            fs::write(paths.base.join("rust/runtime-manifest.json"), b"{}").unwrap();
+            fs::create_dir_all(paths.merged()).unwrap();
+            params
+                .put("UpdaterTargetBranch", target_param.as_bytes())
+                .unwrap();
+            let hardware = FakeHardware::new(device, Some("20.8"));
+            let clock = FakeClock::default();
+            let mut agnos = FakeAgnos::default();
+            let target_sha = "a".repeat(40);
+            let target_sha_clone = target_sha.clone();
+            let mut commands = FakeCommands::new(move |argv, _| {
+                if argv.first().map(String::as_str) == Some("git")
+                    && argv.get(1).map(String::as_str) == Some("rev-parse")
+                {
+                    Ok(format!("{target_sha_clone}\n"))
+                } else {
+                    Ok(String::new())
+                }
+            });
+            let mut updater = Updater::new(
+                params,
+                Context {
+                    paths: &paths,
+                    commands: &mut commands,
+                    hardware: &hardware,
+                    agnos: &mut agnos,
+                    clock: &clock,
+                    logger: &mut logger,
+                    is_agnos: false,
+                },
+            );
+            updater.finalize_update().unwrap();
+            drop(updater);
+            let (stage_argv, stage_cwd) = commands
+                .calls
+                .iter()
+                .find(|(argv, _)| argv.iter().any(|arg| arg == "--stage-update"))
+                .expect("expected --stage-update invocation");
+            assert_eq!(stage_cwd.as_deref(), Some(paths.base.as_path()));
+            let branch_pos = stage_argv
+                .iter()
+                .position(|arg| arg == "--branch")
+                .expect("--branch must be passed to openpilot-runtime-install");
+            assert_eq!(
+                stage_argv.get(branch_pos + 1).map(String::as_str),
+                Some(expected_branch)
+            );
+            let target_pos = stage_argv
+                .iter()
+                .position(|arg| arg == "--target")
+                .expect("--target must be passed");
+            assert_eq!(
+                stage_argv.get(target_pos + 1).map(String::as_str),
+                Some(target_sha.as_str())
+            );
+        }
     }
 }

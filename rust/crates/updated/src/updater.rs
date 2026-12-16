@@ -101,8 +101,35 @@ impl<'a> Updater<'a> {
         if !crate::common::get_consistent_flag(&finalized) {
             return Ok(false);
         }
-        if finalized.join(".runtime-update-ready.json").try_exists()? {
-            return Ok(true);
+        let ready_path = finalized.join(".runtime-update-ready.json");
+        match std::fs::symlink_metadata(&ready_path) {
+            Ok(_) => {
+                let Some(ready) = crate::common::read_standalone_ready(&finalized) else {
+                    return Ok(false);
+                };
+                let base = self.context.paths.base.clone();
+                let current_hash = self.get_commit_hash(&base)?;
+                if ready.previous_commit != current_hash {
+                    return Ok(false);
+                }
+                let staged_hash = match self.get_commit_hash(&finalized) {
+                    Ok(hash) => hash,
+                    Err(Error::Command { .. }) => return Ok(false),
+                    Err(error) => return Err(error),
+                };
+                if staged_hash != ready.target_commit {
+                    return Ok(false);
+                }
+                let current_branch = self.get_branch(&base)?;
+                let staged_branch = match self.get_branch(&finalized) {
+                    Ok(branch) => branch,
+                    Err(Error::Command { .. }) => return Ok(false),
+                    Err(error) => return Err(error),
+                };
+                return Ok(ready.target_commit != current_hash || staged_branch != current_branch);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         let base = self.context.paths.base.clone();
         let current_hash = self.get_commit_hash(&base)?;
@@ -191,13 +218,7 @@ impl<'a> Updater<'a> {
             "attempting git fetch inside staging overlay",
         )?;
         self.params.put("UpdaterState", b"downloading...")?;
-        if !self
-            .context
-            .paths
-            .finalized()
-            .join(".runtime-update-ready.json")
-            .try_exists()?
-        {
+        if crate::common::read_standalone_ready(&self.context.paths.finalized()).is_none() {
             crate::common::set_consistent_flag(
                 self.context.paths,
                 &self.context.paths.finalized(),
@@ -292,4 +313,153 @@ pub fn remote_head(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((hash, branch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{
+        self,
+        test_support::{
+            test_env, write_ready_marker, FakeAgnos, FakeClock, FakeCommands, FakeHardware,
+        },
+    };
+    use std::{fs, os::unix::fs::symlink};
+
+    fn check_standalone_ready(
+        base_hash: &str,
+        base_branch: &str,
+        staged_hash: &str,
+        staged_branch: &str,
+        setup_finalized: impl FnOnce(&Path),
+    ) -> bool {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, params, mut logger) = test_env(temp.path());
+        let finalized = paths.finalized();
+        fs::create_dir_all(&finalized).unwrap();
+        common::set_consistent_flag(&paths, &finalized, true).unwrap();
+        setup_finalized(&finalized);
+
+        let base_path = paths.base.clone();
+        let finalized_path = finalized.clone();
+        let base_hash = base_hash.to_owned();
+        let base_branch = base_branch.to_owned();
+        let staged_hash = staged_hash.to_owned();
+        let staged_branch = staged_branch.to_owned();
+        let mut commands = FakeCommands::new(move |argv, cwd| {
+            let is_finalized = cwd == Some(finalized_path.as_path());
+            let is_base = cwd == Some(base_path.as_path());
+            assert!(is_base || is_finalized, "unexpected cwd: {cwd:?}");
+            match argv {
+                [g, r, h] if g == "git" && r == "rev-parse" && h == "HEAD" => Ok(format!(
+                    "{}\n",
+                    if is_finalized {
+                        &staged_hash
+                    } else {
+                        &base_hash
+                    }
+                )),
+                [g, r, a, h]
+                    if g == "git" && r == "rev-parse" && a == "--abbrev-ref" && h == "HEAD" =>
+                {
+                    Ok(format!(
+                        "{}\n",
+                        if is_finalized {
+                            &staged_branch
+                        } else {
+                            &base_branch
+                        }
+                    ))
+                }
+                _ => panic!("unexpected command: {argv:?}"),
+            }
+        });
+        let hardware = FakeHardware::new("mici", Some("20.8"));
+        let clock = FakeClock::default();
+        let mut agnos = FakeAgnos::default();
+        let mut updater = Updater::new(
+            params,
+            Context {
+                paths: &paths,
+                commands: &mut commands,
+                hardware: &hardware,
+                agnos: &mut agnos,
+                clock: &clock,
+                logger: &mut logger,
+                is_agnos: false,
+            },
+        );
+        updater.update_ready().unwrap()
+    }
+
+    #[test]
+    fn update_ready_validates_standalone_ready_markers() {
+        let old = "1".repeat(40);
+        let new = "2".repeat(40);
+        let other = "3".repeat(40);
+
+        // Valid commit update on same branch -> ready.
+        assert!(check_standalone_ready(&old, "main", &new, "main", |dir| {
+            write_ready_marker(dir, &old, &new, "abc123");
+        }));
+
+        // Valid same-commit branch switch -> ready.
+        assert!(check_standalone_ready(&old, "main", &old, "next", |dir| {
+            write_ready_marker(dir, &old, &old, "abc123");
+        }));
+
+        // Up-to-date marker (same commit AND same branch) -> rejected.
+        assert!(!check_standalone_ready(&old, "main", &old, "main", |dir| {
+            write_ready_marker(dir, &old, &old, "abc123");
+        }));
+
+        // Stale marker (previous_commit != current BASEDIR HEAD) -> rejected.
+        assert!(!check_standalone_ready(&other, "main", &new, "main", |dir| {
+            write_ready_marker(dir, &old, &new, "abc123");
+        }));
+
+        // Corrupt / truncated JSON -> rejected.
+        assert!(!check_standalone_ready(&old, "main", &new, "main", |dir| {
+            fs::write(dir.join(".runtime-update-ready.json"), b"{\"schema\":1").unwrap();
+        }));
+
+        // Invalid schema version -> rejected.
+        assert!(!check_standalone_ready(&old, "main", &new, "main", |dir| {
+            let bad = serde_json::json!({
+                "schema": 2,
+                "previous_commit": old,
+                "target_commit": new,
+                "nonce": "abc123",
+            });
+            fs::write(
+                dir.join(".runtime-update-ready.json"),
+                serde_json::to_vec(&bad).unwrap(),
+            )
+            .unwrap();
+        }));
+
+        // Finalized HEAD mismatch with marker target_commit -> rejected.
+        assert!(!check_standalone_ready(&old, "main", &other, "main", |dir| {
+            write_ready_marker(dir, &old, &new, "abc123");
+        }));
+
+        // Symlinked ready marker -> rejected.
+        assert!(!check_standalone_ready(&old, "main", &new, "main", |dir| {
+            let real = dir.join("real.json");
+            let json = serde_json::json!({
+                "schema": 1,
+                "previous_commit": old,
+                "target_commit": new,
+                "nonce": "abc123",
+            });
+            fs::write(&real, serde_json::to_vec(&json).unwrap()).unwrap();
+            symlink(&real, dir.join(".runtime-update-ready.json")).unwrap();
+        }));
+
+        // Missing .overlay_consistent flag -> rejected even with valid marker.
+        assert!(!check_standalone_ready(&old, "main", &new, "main", |dir| {
+            write_ready_marker(dir, &old, &new, "abc123");
+            fs::remove_file(dir.join(".overlay_consistent")).unwrap();
+        }));
+    }
 }

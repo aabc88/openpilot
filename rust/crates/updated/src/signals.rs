@@ -15,11 +15,22 @@ pub enum UserRequest {
     Check,
     Fetch,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestSnapshot {
+    request: UserRequest,
+    generation: u64,
+}
+impl RequestSnapshot {
+    pub fn request(self) -> UserRequest {
+        self.request
+    }
+}
 #[derive(Default)]
 struct State {
     ready: bool,
     stopped: bool,
     request: UserRequest,
+    generation: u64,
 }
 #[derive(Default)]
 pub struct Wake {
@@ -51,12 +62,38 @@ impl Wake {
             .request = UserRequest::None;
         Ok(())
     }
+    pub fn take_cycle_request(&self) -> Result<RequestSnapshot, Error> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Contract("signal state poisoned"))?;
+        state.ready = false;
+        Ok(RequestSnapshot {
+            request: state.request,
+            generation: state.generation,
+        })
+    }
+    pub fn clear_request_if_unchanged(&self, snapshot: RequestSnapshot) -> Result<bool, Error> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Contract("signal state poisoned"))?;
+        if state.generation == snapshot.generation {
+            state.request = UserRequest::None;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
     pub fn send(&self, request: UserRequest) -> Result<(), Error> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| Error::Contract("signal state poisoned"))?;
         state.request = request;
+        if request != UserRequest::None {
+            state.generation = state.generation.wrapping_add(1);
+        }
         state.ready = true;
         self.changed.notify_all();
         Ok(())
@@ -131,5 +168,51 @@ impl Drop for Signals {
                 eprintln!("updated signal worker panicked");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn clear_request_if_unchanged_preserves_mid_cycle_fetch_and_check() {
+        let wake = Wake::default();
+
+        // Check arrives, cycle snapshots it, then SIGHUP (Fetch) arrives mid-cycle.
+        wake.send(UserRequest::Check).unwrap();
+        let snap = wake.take_cycle_request().unwrap();
+        assert_eq!(snap.request(), UserRequest::Check);
+
+        wake.send(UserRequest::Fetch).unwrap();
+        assert!(!wake.clear_request_if_unchanged(snap).unwrap());
+        assert_eq!(wake.request().unwrap(), UserRequest::Fetch);
+
+        // Sleep must wake immediately because the mid-cycle signal set ready=true.
+        let started = Instant::now();
+        wake.sleep(Duration::from_secs(30)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Next cycle consumes Fetch and clears it when no newer signal arrives.
+        let snap2 = wake.take_cycle_request().unwrap();
+        assert_eq!(snap2.request(), UserRequest::Fetch);
+        assert!(wake.clear_request_if_unchanged(snap2).unwrap());
+        assert_eq!(wake.request().unwrap(), UserRequest::None);
+
+        // Mid-cycle Check arriving during a periodic (None) cycle is preserved too.
+        let snap3 = wake.take_cycle_request().unwrap();
+        assert_eq!(snap3.request(), UserRequest::None);
+        wake.send(UserRequest::Check).unwrap();
+        assert!(!wake.clear_request_if_unchanged(snap3).unwrap());
+        assert_eq!(wake.request().unwrap(), UserRequest::Check);
+
+        // Repeated mid-cycle Fetch while already handling Fetch is also preserved.
+        wake.send(UserRequest::Fetch).unwrap();
+        let snap4 = wake.take_cycle_request().unwrap();
+        assert_eq!(snap4.request(), UserRequest::Fetch);
+        wake.send(UserRequest::Fetch).unwrap();
+        assert!(!wake.clear_request_if_unchanged(snap4).unwrap());
+        assert_eq!(wake.request().unwrap(), UserRequest::Fetch);
     }
 }
