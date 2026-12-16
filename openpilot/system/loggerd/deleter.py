@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import errno
+import hashlib
 import os
 import shutil
+import stat
 import threading
 import time
 from openpilot.system.hardware.hw import Paths
@@ -16,12 +18,51 @@ MIN_PERCENT = 30
 EMERGENCY_PERCENT = 8  # Leave margin above selfdrived's 7% no-entry threshold.
 RECENT_SEGMENTS = 60
 RETRY_PROTECTED = 5
+ARCHIVE_OWNER = "/data/ssikssik-private-archive/owner.sha256"
+BOOT_CMDLINE = "/proc/cmdline"
 
 DELETE_LAST = ['boot', 'crash']
 
 PRESERVE_ATTR_NAME = 'user.preserve'
 PRESERVE_ATTR_VALUE = b'1'
 PRESERVE_COUNT = 5
+
+
+def _identity_bytes(path: str, limit: int) -> bytes:
+  parent, name = os.path.split(path)
+  directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+  try:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+  finally:
+    os.close(directory)
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+      return b""
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+      data = stream.read(limit + 1)
+      return data if len(data) <= limit else b""
+  finally:
+    os.close(fd)
+
+
+def private_archive_owner() -> bool | None:
+  """Return None on an uncertain identity so a transient error cannot authorize deletion."""
+  # The local marker cannot opt another device into private retention when copied.
+  try:
+    owner = _identity_bytes(ARCHIVE_OWNER, 65).removesuffix(b"\n")
+  except OSError as e:
+    return False if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) else None
+  if len(owner) != 64 or not all(c in b"0123456789abcdef" for c in owner):
+    return False
+  try:
+    boot = _identity_bytes(BOOT_CMDLINE, 65536)
+  except OSError:
+    return None
+  serials = [word.partition(b"=")[2] for word in boot.split() if word.startswith(b"androidboot.serialno=")]
+  if len(serials) != 1 or serials[0].lower() in (b"", b"unknown", b"none") or b"=" in serials[0]:
+    return None
+  return hashlib.sha256(serials[0]).hexdigest().encode() == owner
 
 
 def has_preserve_xattr(d: str) -> bool:
@@ -100,7 +141,14 @@ def deleter_thread(exit_event: threading.Event, trace: FullGCTrace | None = None
     if trace is not None and trace.due(now):
       trace.report(now, xattr_entries=cached_attribute_count(), under_threshold=out_of_percent or out_of_bytes)
     if out_of_percent or out_of_bytes:
+      private = private_archive_owner()
+      if private is None:
+        exit_event.wait(RETRY_PROTECTED)
+        continue
       dirs = listdir_by_creation(Paths.log_root())
+      if private:
+        # Only the verified archive job may remove this device's drives, even under pressure.
+        dirs = [name for name in dirs if name in DELETE_LAST]
 
       # remove the earliest directory we can
       wait = .1
@@ -119,7 +167,7 @@ def deleter_thread(exit_event: threading.Event, trace: FullGCTrace | None = None
         except OSError:
           cloudlog.exception(f"issue deleting {delete_path}")
       else:
-        if not emergency:
+        if not emergency or private:
           wait = RETRY_PROTECTED
       exit_event.wait(wait)
     else:

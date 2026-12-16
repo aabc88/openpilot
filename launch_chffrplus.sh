@@ -841,6 +841,16 @@ function launch {
   if [[ -n "${SSIKSSIK_RUST:-}" && -f "$DIR/rust/.pull/pending/ready.json" ]]; then
     (cd "$DIR" && python3 -B -m rust.tools.ssikssik_update activate) || echo "Rust update deferred"
   fi
+  # One locally enrolled device only. The worker verifies its hardware and
+  # stable offroad state, and owns no manager or repository lock.
+  if [ -f /data/ssikssik-private-archive/owner.sha256 ] && [ -f "$DIR/tools/ssikssik_private_archive/worker.py" ]; then
+    (
+      exec 9>&-
+      unset CARROT_BOOT_LOCK_FD
+      cd "$DIR" || exit 1
+      exec nice -n 15 python3 -B -m tools.ssikssik_private_archive.worker
+    ) >> /tmp/ssikssik-private-archive.log 2>&1 &
+  fi
   start_big_model_update
   if ! run_startup_command start_manager; then
     show_startup_failure "Manager failed to start"

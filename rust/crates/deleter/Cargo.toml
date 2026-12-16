@@ -13,6 +13,7 @@ workspace = true
 openpilot-managed-entry = { path = "../managed-entry" }
 home = "0.5.12"
 rustix = { version = "1", features = ["fs"] }
+sha2 = "0.10"
 signal-hook = "0.3"
 thiserror = "2"
 

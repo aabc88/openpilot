@@ -182,6 +182,7 @@ services:
         from __future__ import annotations
 
         import asyncio
+        import errno
         import hashlib
         import ipaddress
         import json
@@ -194,6 +195,7 @@ services:
         import stat
         import time
         from collections import defaultdict, deque
+        from contextlib import ExitStack, contextmanager
         from dataclasses import dataclass
         from datetime import UTC, datetime, timedelta, timezone
         from pathlib import Path
@@ -208,6 +210,9 @@ services:
 
 
         SHARE_TTL = 7 * 24 * 60 * 60
+        ARCHIVE_OWNER = "ssikssik-archive-owner.sha256"
+        ARCHIVE_FILES = frozenset({"rlog.zst", "qlog.zst", "qcamera.ts", "fcamera.hevc", "ecamera.hevc", "dcamera.hevc"})
+        ARCHIVE_SEGMENT = re.compile(r"[0-9a-f]{8}--[0-9a-f]{10}--(?:0|[1-9][0-9]{0,9})")
         SHARE_FILES = ("rlog.zst", "rlog.bz2", "rlog", "qcamera.ts", "qcamera.mp4")
         PRIVATE_HEADERS = {
           "Cache-Control": "no-store",
@@ -363,6 +368,25 @@ services:
           def _storage_directory(session: sqlite3.Row) -> str:
             return f"{session['car_name']} {session['device_id']}"
 
+          def _archive_owner(self, folder: str) -> bool:
+            # This marker is provisioned locally on the NAS, never through the upload API.
+            # Re-read it for each request so revocation also applies to existing sessions.
+            path = self.config.storage_root / ARCHIVE_OWNER
+            try:
+              info = path.lstat()
+              if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size not in (64, 65, 66):
+                return False
+              with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as marker:
+                if self._identity(info) != self._identity(os.fstat(marker.fileno())):
+                  return False
+                value = marker.read(67)
+                if self._identity(info) != self._identity(path.lstat()):
+                  return False
+            except OSError:
+              return False
+            expected = hashlib.sha256(folder.encode("utf-8")).hexdigest().encode("ascii")
+            return value[64:] in (b"", b"\n", b"\r\n") and secrets.compare_digest(value[:64], expected)
+
           def source_ip(self, request: web.Request) -> str:
             remote = str(request.remote or "unknown")
             try:
@@ -408,8 +432,9 @@ services:
 
           def _path(self, *parts: str) -> Path:
             root = self.config.storage_root.resolve()
-            path = root.joinpath(*parts).resolve()
-            if path != root and root not in path.parents:
+            path = root.joinpath(*parts)
+            # Ordinary uploads cannot address either reserved location, even via a link.
+            if parts[0].casefold() in ("archive", ARCHIVE_OWNER) or root not in path.parents or path.resolve() != path:
               raise web.HTTPBadRequest(text="invalid upload path")
             return path
 
@@ -469,14 +494,17 @@ services:
                      ) VALUES(?,?,?,?,?,?,?,?,?)""",
                   (self._token_hash(token), device, source_ip, purpose, car_name, git_branch, tmux_reason, now, expires),
                 )
-            return web.json_response({
+            response = {
               "ok": True,
               "token": token,
               "expiresAt": expires,
               "expiresIn": self.config.session_ttl_seconds,
               "dailyQuotaBytes": self.config.daily_device_quota,
               "maxFileBytes": self.config.max_file_bytes,
-            })
+            }
+            if purpose == "dashcam" and await asyncio.to_thread(self._archive_owner, f"{car_name} {device}"):
+              response["archiveVersion"] = 1
+            return web.json_response(response)
 
           async def authenticate(
             self,
@@ -525,7 +553,8 @@ services:
                     (day, scope, scope_id),
                   ).fetchone()
                   if int(row["committed_bytes"]) + int(row["reserved_bytes"]) + amount > quota:
-                    raise web.HTTPRequestEntityTooLarge(max_size=quota, actual_size=int(row["committed_bytes"]) + amount)
+                    raise web.HTTPRequestEntityTooLarge(max_size=quota, actual_size=int(row["committed_bytes"]) + amount,
+                                                        headers={"X-Archive-Quota": "daily"})
                 for scope, scope_id, _quota in (("device", device, 0), ("ip", source_ip, 0)):
                   connection.execute(
                     "UPDATE daily_usage SET reserved_bytes=reserved_bytes+? WHERE usage_day=? AND scope=? AND scope_id=?",
@@ -585,6 +614,8 @@ services:
               raise web.HTTPLengthRequired(text="X-File-Size is required") from exc
             if expected < 0 or expected > self.config.max_file_bytes:
               raise web.HTTPRequestEntityTooLarge(max_size=self.config.max_file_bytes, actual_size=expected)
+            if "X-Archive-SHA256" in request.headers or "X-Archive-Check" in request.headers:
+              return await self._archive(request, session, segment, filename, expected)
             if not self._has_disk_space(expected):
               raise web.HTTPInsufficientStorage(text="not enough free storage")
 
@@ -629,6 +660,122 @@ services:
                 await self._finish_reservation(device, session["source_ip"], reservation_day, reserved, 0)
               await self._leave_upload(device)
 
+          @contextmanager
+          def _segment_directory(self, tree: str, folder: str, segment: str, *, create: bool):
+            # Open every component relative to the last pinned directory. The tree is
+            # selected by the endpoint, never by a request parameter or share token.
+            flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+            with ExitStack() as stack:
+              directory = os.open(self.config.storage_root, flags)
+              stack.callback(os.close, directory)
+              chain = [directory]
+              for part in (tree, folder, segment):
+                if part in {"", ".", ".."} or Path(part).name != part:
+                  raise OSError(errno.EINVAL, "invalid path component")
+                if create:
+                  try:
+                    os.mkdir(part, 0o700, dir_fd=directory)
+                  except FileExistsError:
+                    pass
+                directory = os.open(part, flags, dir_fd=directory)
+                stack.callback(os.close, directory)
+                chain.append(directory)
+              yield chain
+
+          def _verify_archive(self, folder: str, segment: str, filename: str, size: int, digest: str) -> None:
+            # The caller must supply the expected digest. No endpoint exposes stored
+            # contents, the computed hash or a public share receipt for this namespace.
+            with self._segment_directory("archive", folder, segment, create=False) as chain:
+              directory = chain[-1]
+              info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+              if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+                raise web.HTTPConflict(text="archive verification failed")
+              fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+              with os.fdopen(fd, "rb") as source:
+                if self._identity(info) != self._identity(os.fstat(fd)):
+                  raise web.HTTPConflict(text="archive verification failed")
+                for parent in reversed(chain):
+                  os.fsync(parent)
+                actual = hashlib.file_digest(source, "sha256").hexdigest()
+                with self._segment_directory("archive", folder, segment, create=False) as current:
+                  latest = os.stat(filename, dir_fd=current[-1], follow_symlinks=False)
+                if self._identity(info) != self._identity(latest) or not secrets.compare_digest(actual, digest):
+                  raise web.HTTPConflict(text="archive verification failed")
+
+          async def _store_archive(self, request: web.Request, folder: str, segment: str, filename: str, size: int, digest: str) -> None:
+            with self._segment_directory("archive", folder, segment, create=True) as chain:
+              directory = chain[-1]
+              temp = f".{secrets.token_hex(16)}.part"
+              fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+              try:
+                with os.fdopen(fd, "wb") as output:
+                  received = hashlib.sha256()
+                  written = 0
+                  async for chunk in request.content.iter_chunked(MIB):
+                    written += len(chunk)
+                    if written > size:
+                      raise web.HTTPRequestEntityTooLarge(max_size=size, actual_size=written)
+                    received.update(chunk)
+                    await asyncio.to_thread(output.write, chunk)
+                  if written != size:
+                    raise web.HTTPBadRequest(text="file size mismatch")
+                  if not secrets.compare_digest(received.hexdigest(), digest):
+                    raise web.HTTPConflict(text="archive verification failed")
+                  await asyncio.to_thread(output.flush)
+                  await asyncio.to_thread(os.fsync, fd)
+                  # Atomic create-if-absent, including parallel sessions. Never replace
+                  # the winner. A retry still has to pass the same fresh disk read.
+                  try:
+                    os.link(temp, filename, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                  except FileExistsError:
+                    pass
+              finally:
+                os.unlink(temp, dir_fd=directory)
+
+          async def _archive(self, request: web.Request, session: sqlite3.Row, segment: str, filename: str, size: int) -> web.Response:
+            digests = request.headers.getall("X-Archive-SHA256", [])
+            checks = request.headers.getall("X-Archive-Check", [])
+            if (len(digests) != 1 or not re.fullmatch(r"[0-9a-f]{64}", digests[0]) or checks not in ([], ["1"])
+                or not ARCHIVE_SEGMENT.fullmatch(segment) or filename not in ARCHIVE_FILES
+                or request.match_info["segment"] != segment or request.match_info["filename"] != filename
+                or size <= 0 or request.headers.getall("X-File-Size") != [str(size)] or "Content-Encoding" in request.headers):
+              raise web.HTTPBadRequest(text="invalid archive request")
+            device, ip = session["device_id"], session["source_ip"]
+            folder = self._storage_directory(session)
+            if not await asyncio.to_thread(self._archive_owner, folder):
+              raise web.HTTPForbidden(text="archive not enabled")
+            await self._enter_upload(device)
+            day = None
+            committed = 0
+            try:
+              if checks:
+                if request.content_length or await request.content.read(1):
+                  raise web.HTTPBadRequest(text="archive check requires an empty body")
+              else:
+                if not await asyncio.to_thread(self._has_disk_space, size):
+                  raise web.HTTPInsufficientStorage(text="not enough free storage")
+                day = await self._reserve(device, ip, size)
+                await self._store_archive(request, folder, segment, filename, size, digests[0])
+                committed = size
+              await asyncio.to_thread(self._verify_archive, folder, segment, filename, size, digests[0])
+              if not await asyncio.to_thread(self._archive_owner, folder):
+                raise web.HTTPForbidden(text="archive not enabled")
+              return web.json_response({"ok": True, "size": size, "sha256": digests[0], "segment": segment, "filename": filename})
+            except FileNotFoundError as exc:
+              raise web.HTTPNotFound(text="archive file unavailable") from exc
+            except OSError as exc:
+              if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+                raise web.HTTPConflict(text="invalid archive path") from exc
+              if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise web.HTTPInsufficientStorage(text="not enough free storage") from exc
+              raise
+            finally:
+              try:
+                if day is not None:
+                  await self._finish_reservation(device, ip, day, size, committed)
+              finally:
+                await self._leave_upload(device)
+
           @staticmethod
           def _identity(info: os.stat_result) -> str:
             return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
@@ -653,6 +800,10 @@ services:
                 tokens[segment] = token
               connection.execute("DELETE FROM receipts WHERE session_hash = ?", (session["token_hash"],))
             return {"ok": True, "shares": tokens, "expiresAt": expires}
+
+          def _open_shared_file(self, folder: str, segment: str, name: str):
+            with self._segment_directory("routes", folder, segment, create=False) as chain:
+              return os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=chain[-1]), "rb")
 
           async def shared_segment(self, request: web.Request) -> web.StreamResponse:
             token = request.match_info["token"]
@@ -686,14 +837,13 @@ services:
 
             if name not in SHARE_FILES or name not in files:
               raise web.HTTPNotFound()
-            path = self.config.storage_root / "routes" / row["folder"] / segment / name
             try:
-              source = await asyncio.to_thread(open, path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK))
+              source = await asyncio.to_thread(self._open_shared_file, row["folder"], segment, name)
             except OSError as exc:
               raise web.HTTPNotFound() from exc
             with source:
               info = os.fstat(source.fileno())
-              if not stat.S_ISREG(info.st_mode) or self._identity(info) != files[name]:
+              if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or self._identity(info) != files[name]:
                 raise web.HTTPNotFound(text="공유한 원본 파일이 변경되었습니다.")
               response = web.StreamResponse(headers={
                 **PRIVATE_HEADERS, "Content-Type": "application/octet-stream",
@@ -778,10 +928,11 @@ services:
             device = session["device_id"]
             if not self._has_disk_space(self.config.max_tmux_bytes):
               raise web.HTTPInsufficientStorage(text="not enough free storage")
+            # Keep the legacy branch layout unless it collides with a service directory.
+            branch = session["git_branch"]
+            parts = ("tmux", "branches", branch) if branch.casefold() in {"archive", "routes", "clips", "reports"} else (branch,)
+            destination = self._path(*parts, self._storage_directory(session))
             await self._enter_upload(device)
-            # Keep the original FTP-era remote layout so existing DSM workflows and
-            # operators continue to find diagnostics at openpilot/<GitBranch>/....
-            destination = self._path(session["git_branch"], self._storage_directory(session))
             destination.mkdir(parents=True, exist_ok=True)
             temp_dir = destination / f".carrot-incoming-{secrets.token_hex(12)}"
             temp_dir.mkdir(parents=True, exist_ok=False)
@@ -822,7 +973,6 @@ services:
               reserved = total
               reservation_created = True
               stamp = datetime.now(KST).strftime("%Y%m%d-%H%M%S")
-              branch = session["git_branch"]
               reason = session["tmux_reason"]
               for filename, path, _size in files:
                 target_name = (
@@ -887,6 +1037,8 @@ services:
             response = await handler(request)
           except web.HTTPException as exc:
             response = web.json_response({"ok": False, "error": exc.text or exc.reason}, status=exc.status)
+            if exc.status == 413 and exc.headers.get("X-Archive-Quota") == "daily":
+              response.headers["X-Archive-Quota"] = "daily"
           except Exception:
             logging.exception("unhandled upload request error")
             response = web.json_response({"ok": False, "error": "internal server error"}, status=500)

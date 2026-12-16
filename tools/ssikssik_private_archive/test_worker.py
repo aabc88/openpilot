@@ -1,0 +1,198 @@
+import asyncio
+import json
+import sqlite3
+import unittest  # noqa: TID251
+from unittest.mock import Mock, patch  # noqa: TID251
+
+import requests
+from aiohttp.test_utils import TestServer
+
+from tools.ssikssik_upload_server.server import create_app  # noqa: TID251
+from tools.ssikssik_upload_server.tests.test_server import config  # noqa: TID251
+from . import client
+from .test_device import Fixture, ROUTE, SEGMENT
+from .worker import OwnerDevice, drain, enable, main, registration_code
+
+
+def reply(payload, status=200):
+  response = requests.Response()
+  response.status_code = status
+  response._content = json.dumps(payload).encode()
+  return response
+
+
+class WorkerTest(Fixture, unittest.TestCase):
+  def setUp(self):
+    super().setUp()
+    self.device = OwnerDevice(self.data, self.proc)
+    (self.flags / "DongleId").write_text("0123456789abcdef")
+    self.http = Mock()
+    self.http.post.return_value = reply({"ok": True, "token": "test", "archiveVersion": 1})
+
+  def test_unenrolled_and_cloned_marker_do_not_contact_server(self):
+    with self.assertRaises(FileNotFoundError):
+      drain(self.device, self.http)
+    self.device.config.mkdir()
+    for owner in (b"f" * 64, b"", b"unknown"):
+      (self.device.config / "owner.sha256").write_bytes(owner)
+      with self.assertRaises(ValueError):
+        drain(self.device, self.http)
+    self.assertFalse(self.http.mock_calls)
+    self.assertTrue(self.segment.exists())
+
+  def test_registration_requires_offroad_and_receipt_support(self):
+    self.flag("IsOnroad", "1")
+    with self.assertRaises(ValueError):
+      enable(self.device, self.http)
+    self.http.post.assert_not_called()
+    self.flag("IsOnroad", "0")
+    self.http.post.return_value = reply({"ok": True, "token": "test"})
+    with self.assertRaises(client.ArchiveError):
+      enable(self.device, self.http)
+    self.assertFalse(self.device.config.exists())
+
+  def test_registration_does_not_send_metadata_or_accept_a_placeholder(self):
+    self.assertRegex(registration_code(self.device), r"^[0-9a-f]{64}$")
+    (self.flags / "DongleId").write_text("UnregisteredDevice")
+    for fn in (lambda: registration_code(self.device), lambda: enable(self.device, self.http)):
+      with self.assertRaises(ValueError):
+        fn()
+    self.assertFalse(self.http.mock_calls)
+    self.assertFalse(self.device.config.exists())
+
+  def test_failed_optional_enrollment_never_publishes_a_partial_marker(self):
+    with patch("os.fsync", side_effect=OSError()):
+      with self.assertRaises(OSError):
+        enable(self.device, self.http)
+    self.assertFalse(list(self.device.config.iterdir()))
+    enable(self.device, self.http)
+    enable(self.device, self.http)
+    self.assertEqual(self.device.enrolled(), self.owner)
+
+  def test_daily_quota_stops_batch_and_waits_until_next_utc_day(self):
+    enable(self.device, self.http)
+    second = self.make_segment(ROUTE + "--3")
+    response = reply({}, 413)
+    response.headers["X-Archive-Quota"] = "daily"
+    self.http.put.return_value = response
+    with self.assertRaises(client.ArchiveQuota):
+      drain(self.device, self.http)
+    self.http.put.assert_called_once()
+    self.assertTrue(self.segment.exists() and second.exists())
+    with (patch("sys.argv", ["worker"]), patch.object(OwnerDevice, "enrolled", return_value=self.owner),
+          patch.object(OwnerDevice, "config", self.device.config), patch(__package__ + ".worker.drain", side_effect=client.ArchiveQuota()),
+          patch("time.time_ns", return_value=86390 * 1_000_000_000), patch("time.sleep", side_effect=KeyboardInterrupt()) as sleep):
+      with self.assertRaises(KeyboardInterrupt):
+        main()
+      sleep.assert_called_once_with(40)
+
+  def test_no_network_for_driving_active_or_empty(self):
+    enable(self.device, self.http)
+    self.http.reset_mock()
+    self.flag("IsOnroad", "1")
+    with self.assertRaises(ValueError):
+      drain(self.device, self.http)
+    self.flag("IsOnroad", "0")
+    (self.segment / "qcamera.ts.lock").touch()
+    self.assertEqual(drain(self.device, self.http), 0)
+    self.assertFalse(self.http.mock_calls)
+
+  def test_reject_receipt_errors_and_redirects(self):
+    enable(self.device, self.http)
+    receipt = {"ok": True, "filename": "qcamera.ts", "size": 3, "sha256": self.digests["qcamera.ts"], "segment": SEGMENT}
+    for change in ({"sha256": None}, {"sha256": "b" * 64}, {"filename": "other"}, {"segment": "other"}, {"size": 4}, {"ok": 1}):
+      self.http.put.return_value = reply(receipt | change)
+      with self.assertRaises(client.ArchiveError):
+        drain(self.device, self.http)
+    for status in (302, 403, 429, 500, 507):
+      self.http.put.return_value = reply(receipt, status)
+      with self.assertRaises(client.ArchiveError):
+        drain(self.device, self.http)
+    for call in self.http.put.call_args_list:
+      self.assertFalse(call.kwargs["allow_redirects"])
+    self.assertTrue(self.segment.exists())
+
+  def test_recheck_after_completion(self):
+    enable(self.device, self.http)
+    for mutation in ("lost", "restart", "disable", "missing", "reject"):
+      state = {"completed": False}
+
+      def post(url, state=state, mutation=mutation, **kwargs):
+        if url.endswith("/complete"):
+          self.assertFalse(kwargs["json"]["share"])
+          state["completed"] = True
+          if mutation == "restart":
+            self.flag("IsOnroad", "1")
+          elif mutation == "disable":
+            (self.device.config / "owner.sha256").unlink()
+          elif mutation == "lost":
+            raise requests.Timeout()
+          elif mutation == "reject":
+            return reply({"ok": False})
+        return reply({"ok": True, "token": "test", "archiveVersion": 1})
+
+      def put(url, state=state, mutation=mutation, **kwargs):
+        name = url.split("/")[-1]
+        if state["completed"] and mutation == "missing":
+          return reply({}, 404)
+        return reply({"ok": True, "size": self.snapshot[name][0], "filename": name, "sha256": self.digests[name], "segment": SEGMENT})
+
+      self.http.post.side_effect = post
+      self.http.put.side_effect = put
+      with self.assertRaises((ValueError, OSError, client.ArchiveError)):
+        drain(self.device, self.http)
+      self.assertTrue(state["completed"])
+      self.assertEqual(set(self.snapshot), {f.name for f in self.segment.iterdir()})
+      self.flag("IsOnroad", "0")
+      (self.device.config / "owner.sha256").write_text(self.owner)
+
+  def test_real_server_retry_corruption_and_full_file_set(self):
+    asyncio.run(self.exercise_server())
+
+  async def exercise_server(self):
+    settings = config(self.base / "server", quota=4 * 1024**2)
+    async with TestServer(create_app(settings)) as server:
+      with patch.object(client, "DEFAULT_WEB_UPLOAD_URL", str(server.make_url("/")).rstrip("/")):
+        await asyncio.to_thread(self.transfer, settings)
+
+  def transfer(self, settings):
+    with requests.Session() as http:
+      http.trust_env = False
+      with self.assertRaises(client.ArchiveError):
+        enable(self.device, http)
+      self.assertFalse(self.device.config.exists())
+      (settings.storage_root / "ssikssik-archive-owner.sha256").write_text(registration_code(self.device))
+      enable(self.device, http)
+      for name in ("fcamera.hevc", "dcamera.hevc", "ecamera.hevc"):
+        (self.segment / name).write_bytes(b"recorded-" + name.encode())
+        self.age(self.segment / name)
+      expected = {f.name: f.read_bytes() for f in self.segment.iterdir()}
+      real_put = http.put
+      sent = []
+
+      def fail_after_first_upload(url, **kwargs):
+        response = real_put(url, **kwargs)
+        if kwargs["data"] is not None:
+          sent.append(url.split("/")[-1])
+          if len(sent) == 1:
+            raise requests.ConnectionError()
+        return response
+
+      with patch.object(http, "put", side_effect=fail_after_first_upload):
+        with self.assertRaises(requests.ConnectionError):
+          drain(self.device, http)
+        self.assertTrue(self.segment.exists())
+        self.assertEqual(drain(self.device, http), 1)
+      self.assertEqual(sorted(sent), sorted(expected))
+      self.assertFalse(self.segment.exists())
+      destination, = (settings.storage_root / "archive").glob("*/" + SEGMENT)
+      self.assertEqual({f.name: f.read_bytes() for f in destination.iterdir()}, expected)
+      with sqlite3.connect(settings.db_path) as db:
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM shares").fetchone()[0], 0)
+      self.make_segment(SEGMENT)
+      (destination / "qlog.zst").write_bytes(b"wrong")
+      good = self.make_segment(ROUTE + "--3")
+      self.assertEqual(drain(self.device, http), 1)
+      self.assertFalse(good.exists())
+      self.assertTrue(self.segment.exists())
+      self.assertEqual((destination / "qlog.zst").read_bytes(), b"wrong")

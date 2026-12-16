@@ -65,6 +65,13 @@ File Station의 `docker/ssikssik-upload/logs/clips/<ID>/`에 `video.mp4`와 `dat
 같은 이름으로 다시 업로드하면 이전 링크로 교체된 파일을 받을 수 없습니다.
 기존 파일이나 자동 진단 전송에는 링크를 발급하지 않습니다.
 
+### 본인 기기만 주행 후 자동 보관하기
+
+[NAS와 콤마의 일회 등록 안내](../tools/ssikssik_private_archive/README.md)에 따라 등록한 기기만
+주행을 마치면 기존 업로드 주소로 직접 전송합니다. 모든 파일의 SHA-256을 NAS에서 다시 검증하고
+기기 원본이 그대로인지 확인한 구간만 지웁니다. 보관 경로는 `logs/archive`이며 공개 링크를 만들지 않습니다.
+등록하지 않은 기기의 수동 전송과 저장 정책은 유지됩니다.
+
 ## API and protection policy
 
 - `GET /api/v1/health` is public and reports readiness and limits.

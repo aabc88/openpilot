@@ -3,10 +3,13 @@ mod names;
 pub mod platform;
 pub use names::sort_key as directory_sort_key;
 
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -17,6 +20,71 @@ pub const MIN_PERCENT: f64 = 30.0;
 const EMERGENCY_PERCENT: f64 = 8.0;
 const RECENT_SEGMENTS: usize = 60;
 const RETRY_PROTECTED: Duration = Duration::from_secs(5);
+const ARCHIVE_OWNER: &str = "/data/ssikssik-private-archive/owner.sha256";
+const BOOT_CMDLINE: &str = "/proc/cmdline";
+
+fn identity_bytes(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = open(
+        path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+        flags | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?;
+    let fd = openat(
+        &directory,
+        path.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+        flags | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let file = fs::File::from(fd);
+    let info = file.metadata()?;
+    if !info.is_file() || info.nlink() != 1 {
+        return Ok(Vec::new());
+    }
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > limit {
+        data.clear();
+    }
+    Ok(data)
+}
+
+/// An uncertain identity must defer cleanup, even under emergency pressure.
+fn private_archive_owner(marker: &Path, cmdline: &Path) -> Option<bool> {
+    use rustix::io::Errno;
+    let owner = match identity_bytes(marker, 65) {
+        Ok(owner) => owner,
+        Err(error) => {
+            return match Errno::from_io_error(&error) {
+                Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Some(false),
+                _ => None,
+            };
+        }
+    };
+    let owner = owner.strip_suffix(b"\n").unwrap_or(&owner);
+    if owner.len() != 64
+        || !owner
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    {
+        return Some(false);
+    }
+    let boot = identity_bytes(cmdline, 65536).ok()?;
+    let mut serials = boot
+        .split(u8::is_ascii_whitespace)
+        .filter_map(|word| word.strip_prefix(b"androidboot.serialno="));
+    let serial = serials.next()?;
+    if serials.next().is_some()
+        || serial.is_empty()
+        || serial.eq_ignore_ascii_case(b"unknown")
+        || serial.eq_ignore_ascii_case(b"none")
+        || serial.contains(&b'=')
+    {
+        return None;
+    }
+    Some(format!("{:x}", Sha256::digest(serial)).as_bytes() == owner)
+}
 
 /// Full-resolution camera files. A minute with RecordRoadCam 2 is about 150 MB
 /// of these against about 15 MB of rlog, qlog and qcamera, so dropping them
@@ -179,13 +247,38 @@ impl Deleter {
     }
 
     pub fn cycle(&mut self, available_bytes: u128, available_percent: f64) -> Result<Cycle, Error> {
+        self.cycle_with_identity(
+            available_bytes,
+            available_percent,
+            Path::new(ARCHIVE_OWNER),
+            Path::new(BOOT_CMDLINE),
+        )
+    }
+
+    fn cycle_with_identity(
+        &mut self,
+        available_bytes: u128,
+        available_percent: f64,
+        marker: &Path,
+        cmdline: &Path,
+    ) -> Result<Cycle, Error> {
         if !(available_bytes < MIN_BYTES || available_percent < MIN_PERCENT) {
             return Ok(Cycle {
                 deleted: None,
                 wait: Duration::from_secs(30),
             });
         }
+        let Some(private) = private_archive_owner(marker, cmdline) else {
+            return Ok(Cycle {
+                deleted: None,
+                wait: RETRY_PROTECTED,
+            });
+        };
         let mut directories = self.directories();
+        if private {
+            // Only the verified archive job may remove drives, including their videos.
+            directories.retain(|name| name == "boot" || name == "crash");
+        }
         let emergency = available_bytes < MIN_BYTES || available_percent < EMERGENCY_PERCENT;
         let limit = if emergency {
             directories.len()
@@ -242,7 +335,7 @@ impl Deleter {
                 Err(error) => eprintln!("deleter: issue deleting {}: {error}", path.display()),
             }
         }
-        let wait = if !emergency && deleted.is_none() {
+        let wait = if (!emergency || private) && deleted.is_none() {
             RETRY_PROTECTED
         } else {
             Duration::from_millis(100)
@@ -334,6 +427,151 @@ mod tests {
     }
 
     const PRESSURE: (u128, f64) = (MIN_BYTES - 1, 50.0);
+
+    #[test]
+    fn private_archive_marker_requires_unique_boot_serial_and_regular_files() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("archive");
+        fs::create_dir(&directory).unwrap();
+        let marker = directory.join("owner.sha256");
+        let cmdline = root.path().join("cmdline");
+        let line = "foo=1 androidboot.serialno=test-only debug\n";
+        let digest = format!("{:x}", Sha256::digest(b"test-only"));
+        fs::write(&cmdline, line).unwrap();
+        assert_eq!(private_archive_owner(&marker, &cmdline), Some(false));
+        for invalid in [
+            String::new(),
+            digest.to_uppercase(),
+            format!("{digest}\n\n"),
+            format!("{digest} "),
+            "0".repeat(64),
+        ] {
+            fs::write(&marker, invalid).unwrap();
+            assert_eq!(private_archive_owner(&marker, &cmdline), Some(false));
+        }
+        for suffix in ["", "\n"] {
+            fs::write(&marker, format!("{digest}{suffix}")).unwrap();
+            assert_eq!(private_archive_owner(&marker, &cmdline), Some(true));
+        }
+        fs::write(&cmdline, "androidboot.serialno=other").unwrap();
+        assert_eq!(private_archive_owner(&marker, &cmdline), Some(false));
+        for invalid in ["foo=1", &line.repeat(2)] {
+            fs::write(&cmdline, invalid).unwrap();
+            assert_eq!(private_archive_owner(&marker, &cmdline), None);
+        }
+        for serial in ["", "unknown", "NONE", "ambiguous=value"] {
+            fs::write(&cmdline, format!("androidboot.serialno={serial}")).unwrap();
+            fs::write(&marker, format!("{:x}", Sha256::digest(serial))).unwrap();
+            assert_eq!(private_archive_owner(&marker, &cmdline), None);
+        }
+        fs::write(&cmdline, line).unwrap();
+        fs::write(&marker, digest).unwrap();
+        for path in [&marker, &cmdline, &directory] {
+            let backup = path.with_extension("backup");
+            fs::rename(path, &backup).unwrap();
+            symlink(&backup, path).unwrap();
+            let expected = if path == &cmdline { None } else { Some(false) };
+            assert_eq!(private_archive_owner(&marker, &cmdline), expected);
+            fs::remove_file(path).unwrap();
+            fs::rename(backup, path).unwrap();
+        }
+    }
+
+    #[test]
+    fn uncertain_archive_identity_defers_the_entire_cycle() {
+        let config = tempfile::tempdir().unwrap();
+        let marker = config.path().join("owner.sha256");
+        let cmdline = config.path().join("cmdline");
+        // An overlong path reliably makes openat fail, including when running as root.
+        let unreadable = config.path().join("x".repeat(512));
+        fs::write(&marker, format!("{:x}", Sha256::digest(b"test-only"))).unwrap();
+        for whole in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let name = "00000001--a--0";
+            segment(root.path(), name, &[("fcamera.hevc", 10), ("rlog.zst", 1)]);
+            segment(root.path(), "boot", &[("log", 1)]);
+            let mut deleter = Deleter::new(root.path());
+            deleter.whole_segments = whole;
+            let mut cycle = |owner: &Path, boot: &Path| {
+                deleter.cycle_with_identity(0, 0., owner, boot).unwrap()
+            };
+            assert_eq!(cycle(&marker, &cmdline).wait, RETRY_PROTECTED);
+            for line in [
+                "",
+                "foo=1",
+                "androidboot.serialno=",
+                "androidboot.serialno=NoNe",
+                "androidboot.serialno=unknown",
+                "androidboot.serialno=x=y",
+                "androidboot.serialno=test-only androidboot.serialno=other",
+            ] {
+                fs::write(&cmdline, line).unwrap();
+                assert_eq!(cycle(&marker, &cmdline).wait, RETRY_PROTECTED);
+                assert_eq!(names(root.path(), name).len(), 2);
+                assert!(root.path().join("boot").is_dir());
+            }
+            fs::write(&cmdline, "androidboot.serialno=test-only").unwrap();
+            assert_eq!(cycle(&unreadable, &cmdline).wait, RETRY_PROTECTED);
+            assert_eq!(cycle(&marker, &unreadable).wait, RETRY_PROTECTED);
+            assert_eq!(names(root.path(), name).len(), 2);
+            assert!(root.path().join("boot").is_dir());
+            assert_eq!(
+                cycle(&marker, &cmdline).deleted.as_deref(),
+                Some("boot".as_ref())
+            );
+            assert_eq!(names(root.path(), name).len(), 2);
+            fs::remove_file(&cmdline).unwrap();
+            assert!(cycle(&config.path().join("absent"), &cmdline)
+                .deleted
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn only_private_owner_retains_drives_and_video_even_in_emergency() {
+        let config = tempfile::tempdir().unwrap();
+        let marker = config.path().join("owner.sha256");
+        let cmdline = config.path().join("cmdline");
+        fs::write(&marker, format!("{:x}\n", Sha256::digest(b"test-only"))).unwrap();
+        for whole in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let files = [("fcamera.hevc", 10), ("rlog.zst", 1)];
+            for index in 0..61 {
+                segment(root.path(), &format!("00000001--a--{index}"), &files);
+            }
+            for name in ["boot", "crash"] {
+                segment(root.path(), name, &[("log", 1)]);
+            }
+            let mut deleter = Deleter::new(root.path());
+            deleter.whole_segments = whole;
+            let mut cycle = |bytes, percent| {
+                deleter
+                    .cycle_with_identity(bytes, percent, &marker, &cmdline)
+                    .unwrap()
+            };
+            fs::write(&cmdline, "androidboot.serialno=test-only").unwrap();
+            assert_eq!(cycle(MIN_BYTES, 24.5).wait, RETRY_PROTECTED);
+            assert!(root.path().join("boot").is_dir() && root.path().join("crash").is_dir());
+            assert!(cycle(MIN_BYTES, 7.8).deleted.is_some());
+            assert!(cycle(MIN_BYTES - 1, 50.).deleted.is_some());
+            assert!(!root.path().join("boot").exists() && !root.path().join("crash").exists());
+            assert_eq!(cycle(0, 0.).wait, RETRY_PROTECTED);
+            for index in 0..61 {
+                assert_eq!(
+                    names(root.path(), &format!("00000001--a--{index}")).len(),
+                    2
+                );
+            }
+            fs::write(&cmdline, "androidboot.serialno=other").unwrap();
+            assert!(cycle(MIN_BYTES, 24.5).deleted.is_some());
+            assert_eq!(
+                names(root.path(), "00000001--a--0").len(),
+                usize::from(!whole)
+            );
+            assert!(cycle(0, 0.).deleted.is_some());
+        }
+    }
 
     #[test]
     fn python_policy_keeps_locked_segments_and_removes_one_complete_segment() {
