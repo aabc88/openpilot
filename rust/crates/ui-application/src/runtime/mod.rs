@@ -191,15 +191,24 @@ impl Runtime {
                 for transition in transitions {
                     context.transition(transition);
                 }
-                let values = context.device.borrow_mut().update(
-                    &context.ui.borrow(),
-                    device::Input {
-                        now: (context.now_monotonic)(),
-                        left_down: frame.events.iter().any(|event| event.down),
-                        brightness_worker_busy: hardware.brightness_busy(),
-                        exposure_percent: input.exposure_percent,
-                    },
-                );
+                let values = {
+                    let messages = context.messages.borrow();
+                    let (selfdrive_receive_time, alert_size, alert_type) =
+                        device::selfdrive_alert(&messages.state)?;
+                    context.device.borrow_mut().update(
+                        &context.ui.borrow(),
+                        device::Input {
+                            now: (context.now_monotonic)(),
+                            left_down: frame.events.iter().any(|event| event.down),
+                            left_pressed: frame.events.iter().any(|event| event.pressed),
+                            brightness_worker_busy: hardware.brightness_busy(),
+                            exposure_percent: input.exposure_percent,
+                            selfdrive_receive_time,
+                            alert_size,
+                            alert_type,
+                        },
+                    )
+                };
                 for effect in values {
                     match effect {
                         device::Effect::Brightness(value) => hardware.brightness(value)?,

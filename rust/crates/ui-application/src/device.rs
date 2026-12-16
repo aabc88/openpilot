@@ -1,20 +1,50 @@
 //! ui_state.Device brightness and wakefulness; emits ordered hardware effects.
-use crate::state::UiState;
+use crate::{
+    state::{messages, UiState},
+    Error,
+};
 use num_traits::ToPrimitive;
+use openpilot_messaging::state::State;
 use serde::Serialize;
-#[derive(Clone, Copy, Debug, Serialize)]
+
+const BRIGHTNESS_HOLD_S: f64 = 1.0;
+const SCREEN_OFF_TOUCH_WAKE_S: f64 = 5.0;
+const SELFDRIVE_STALE_S: f64 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "value")]
 pub enum Effect {
     Brightness(i32),
     DisplayPower(bool),
     InteractiveTimeout,
 }
-#[derive(Clone, Copy)]
-pub struct Input {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Input<'a> {
     pub now: f64,
     pub left_down: bool,
+    pub left_pressed: bool,
     pub brightness_worker_busy: bool,
     pub exposure_percent: f64,
+    pub selfdrive_receive_time: f64,
+    pub alert_size: u16,
+    pub alert_type: &'a str,
+}
+pub fn selfdrive_alert(sm: &State) -> Result<(f64, u16, &str), Error> {
+    let topic = sm.topic("selfdriveState")?;
+    let ss = messages::selfdrive_state(sm)?;
+    let alert_size = ss
+        .get_alert_size()
+        .map(u16::from)
+        .unwrap_or_else(|error| error.0);
+    let alert_type = ss.get_alert_type()?.to_str().unwrap_or_default();
+    Ok((topic.receive_time, alert_size, alert_type))
+}
+fn alert_visible(state: &UiState, input: Input<'_>) -> bool {
+    if !state.started {
+        return false;
+    }
+    let stale = input.now - input.selfdrive_receive_time > SELFDRIVE_STALE_S;
+    stale || (input.alert_size != 0 && !input.alert_type.starts_with("dashcamMode/"))
 }
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -31,11 +61,13 @@ pub struct Device {
     pub offroad_brightness: i32,
     pub last_brightness: i32,
     pub brightness_filter: f64,
-    pub brightness_timer: i32,
+    pub brightness_hold_until: f64,
+    pub screen_off_wake_until: f64,
     ignition: bool,
     previous_timed_out: bool,
     big: bool,
     pc: bool,
+    mici: bool,
     default_brightness: i32,
     alpha: f64,
 }
@@ -56,11 +88,13 @@ impl Device {
             offroad_brightness: brightness,
             last_brightness: 0,
             brightness_filter: f64::from(brightness),
-            brightness_timer: 20,
+            brightness_hold_until: -1.0,
+            screen_off_wake_until: 0.0,
             ignition: false,
             previous_timed_out: false,
             big,
             pc,
+            mici,
             default_brightness: brightness,
             alpha: dt / (2.0 + dt),
         }
@@ -86,9 +120,12 @@ impl Device {
     pub fn set_offroad_brightness(&mut self, brightness: Option<i32>) {
         self.offroad_brightness = brightness.unwrap_or(self.default_brightness).clamp(0, 100);
     }
-    pub fn update(&mut self, state: &UiState, input: Input) -> Vec<Effect> {
+    pub fn update(&mut self, state: &UiState, input: Input<'_>) -> Vec<Effect> {
         if self.interaction_time <= 0.0 {
             self.reset_timeout(input.now, state.ignition);
+        }
+        if self.brightness_hold_until < 0.0 {
+            self.brightness_hold_until = input.now + BRIGHTNESS_HOLD_S;
         }
         let mut effects = Vec::new();
         // Source computes brightness using the previous awake state before the wake transition.
@@ -105,13 +142,11 @@ impl Device {
             if ratio <= 0.0 {
                 clipped *= (0.8 + (input.exposure_percent.clamp(0.0, 15.0) / 15.0) * (0.3 - 0.8))
                     .clamp(0.3, 0.8);
-            } else if self.brightness_timer <= 0 {
+            } else if input.now >= self.brightness_hold_until {
                 clipped *= ratio;
-            } else {
-                self.brightness_timer -= 1;
             }
         } else {
-            self.brightness_timer = 20;
+            self.brightness_hold_until = input.now + BRIGHTNESS_HOLD_S;
         }
         self.brightness_filter = (1.0 - self.alpha) * self.brightness_filter + self.alpha * clipped;
         // Python round is ties-to-even. Values are bounded by UI brightness parameters.
@@ -129,20 +164,238 @@ impl Device {
         }
         let ignition_off = !state.ignition && self.ignition;
         self.ignition = state.ignition;
-        if ignition_off || input.left_down {
+        let touched = input.left_down || input.left_pressed;
+        if ignition_off || touched {
             self.reset_timeout(input.now, state.ignition);
-            self.brightness_timer = 20;
+            self.brightness_hold_until = input.now + BRIGHTNESS_HOLD_S;
         }
         let timed_out = input.now > self.interaction_time;
         if timed_out && !self.previous_timed_out {
             effects.push(Effect::InteractiveTimeout);
         }
         self.previous_timed_out = timed_out;
-        let awake = state.ignition || !timed_out || self.pc;
+        if touched {
+            self.screen_off_wake_until = input.now + SCREEN_OFF_TOUCH_WAKE_S;
+        }
+        let screen_off = self.mici
+            && !state.slow.screen_on
+            && input.now > self.screen_off_wake_until
+            && !alert_visible(state, input);
+        let awake = (state.ignition || !timed_out || self.pc) && !screen_off;
         if awake != self.awake {
             self.awake = awake;
             effects.push(Effect::DisplayPower(awake));
         }
         effects
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ModelStatus;
+    use openpilot_cereal::log_capnp::{event, selfdrive_state::AlertSize};
+    use openpilot_params::Params;
+    use tempfile::tempdir;
+
+    fn ui_state(screen_on: Option<bool>, started: bool, ignition: bool) -> UiState {
+        let tmp = tempdir().unwrap();
+        let params = Params::open(tmp.path(), "ui").unwrap();
+        if let Some(value) = screen_on {
+            params.put_bool("ScreenOn", value).unwrap();
+        }
+        let mut ui = UiState::new(&params, 0.0, ModelStatus::default()).unwrap();
+        ui.started = started;
+        ui.ignition = ignition;
+        ui
+    }
+
+    fn onroad_input<'a>(
+        now: f64,
+        selfdrive_receive_time: f64,
+        alert_size: u16,
+        alert_type: &'a str,
+    ) -> Input<'a> {
+        Input {
+            now,
+            selfdrive_receive_time,
+            alert_size,
+            alert_type,
+            ..Input::default()
+        }
+    }
+
+    #[test]
+    fn mici_screen_off_policy_onroad_touch_alert_and_staleness() {
+        let mut device = Device::new(Config {
+            big: false,
+            pc: false,
+            mici: true,
+            target_fps: 20,
+        });
+        let mut state = ui_state(Some(false), true, true);
+        assert!(!state.slow.screen_on);
+
+        // Fresh selfdriveState, no alert, no touch -> turns display off onroad.
+        let effects = device.update(&state, onroad_input(100.0, 100.0, 0, ""));
+        assert!(!device.awake);
+        assert!(effects.contains(&Effect::DisplayPower(false)));
+
+        // Touch via left_down wakes display for 5.0s.
+        let mut touch_down = onroad_input(101.0, 101.0, 0, "");
+        touch_down.left_down = true;
+        let effects = device.update(&state, touch_down);
+        assert!(device.awake);
+        assert!(effects.contains(&Effect::DisplayPower(true)));
+        device.update(&state, onroad_input(106.0, 106.0, 0, ""));
+        assert!(device.awake);
+        device.update(&state, onroad_input(106.01, 106.01, 0, ""));
+        assert!(!device.awake);
+
+        // Touch via left_pressed also wakes display for 5.0s.
+        let mut touch_pressed = onroad_input(110.0, 110.0, 0, "");
+        touch_pressed.left_pressed = true;
+        device.update(&state, touch_pressed);
+        assert!(device.awake);
+        device.update(&state, onroad_input(115.0, 115.0, 0, ""));
+        assert!(device.awake);
+        device.update(&state, onroad_input(115.01, 115.01, 0, ""));
+        assert!(!device.awake);
+
+        // Non-dashcam alert wakes display.
+        device.update(
+            &state,
+            onroad_input(120.0, 120.0, 2, "canError/immediateDisable"),
+        );
+        assert!(device.awake);
+
+        // dashcamMode/* alert does not keep display awake.
+        device.update(
+            &state,
+            onroad_input(121.0, 121.0, 1, "dashcamMode/permanent"),
+        );
+        assert!(!device.awake);
+
+        // Exact 1.0s age is not stale; > 1.0s stale selfdriveState wakes display.
+        device.update(&state, onroad_input(122.0, 121.0, 0, ""));
+        assert!(!device.awake);
+        device.update(&state, onroad_input(122.01, 121.0, 0, ""));
+        assert!(device.awake);
+
+        // Offroad does not consider onroad alerts/staleness visible.
+        state.started = false;
+        state.ignition = false;
+        device.update(
+            &state,
+            onroad_input(123.0, 0.0, 2, "canError/immediateDisable"),
+        );
+        assert!(!device.awake);
+    }
+
+    #[test]
+    fn non_mici_and_default_screen_on_stay_awake_onroad() {
+        let state_off = ui_state(Some(false), true, true);
+        let mut big_device = Device::new(Config {
+            big: true,
+            pc: false,
+            mici: false,
+            target_fps: 20,
+        });
+        big_device.update(&state_off, onroad_input(100.0, 100.0, 0, ""));
+        assert!(big_device.awake);
+
+        let state_default = ui_state(None, true, true);
+        assert!(state_default.slow.screen_on);
+        let mut mici_device = Device::new(Config {
+            big: false,
+            pc: false,
+            mici: true,
+            target_fps: 20,
+        });
+        mici_device.update(&state_default, onroad_input(100.0, 100.0, 0, ""));
+        assert!(mici_device.awake);
+    }
+
+    #[test]
+    fn selfdrive_alert_reads_capnp_state() {
+        let mut sm = State::new(&["selfdriveState"], Default::default()).unwrap();
+        let make = |size, kind: &str| {
+            let mut message = capnp::message::Builder::new_default();
+            let mut ev = message.init_root::<event::Builder<'_>>();
+            ev.set_valid(true);
+            let mut ss = ev.init_selfdrive_state();
+            ss.set_alert_size(size);
+            ss.set_alert_type(kind);
+            capnp::serialize::write_message_to_words(&message)
+        };
+
+        sm.update(50.0, &[make(AlertSize::Mid, "canError/immediateDisable")])
+            .unwrap();
+        let (recv_time, size, kind) = selfdrive_alert(&sm).unwrap();
+        assert_eq!((recv_time, size, kind), (50.0, 2, "canError/immediateDisable"));
+
+        let state = ui_state(Some(false), true, true);
+        let mut device = Device::new(Config {
+            big: false,
+            pc: false,
+            mici: true,
+            target_fps: 20,
+        });
+        device.update(&state, onroad_input(50.0, recv_time, size, kind));
+        assert!(device.awake);
+
+        sm.update(51.0, &[make(AlertSize::Small, "dashcamMode/permanent")])
+            .unwrap();
+        let (recv_time, size, kind) = selfdrive_alert(&sm).unwrap();
+        assert_eq!((recv_time, size, kind), (51.0, 1, "dashcamMode/permanent"));
+        device.update(&state, onroad_input(51.0, recv_time, size, kind));
+        assert!(!device.awake);
+    }
+
+    #[test]
+    fn brightness_hold_uses_monotonic_one_second_not_frame_count() {
+        let mut device = Device::new(Config {
+            big: false,
+            pc: false,
+            mici: true,
+            target_fps: 20,
+        });
+        let mut state = ui_state(Some(true), true, true);
+        state.light_sensor = 100.0;
+        state.slow.show_brightness_ratio = 0.5;
+        device.brightness_filter = 100.0;
+
+        // 30 frames within < 1.0s must not expire the hold (unlike the old 20-frame counter).
+        for step in 0..30 {
+            let now = 10.0 + f64::from(step) * 0.03;
+            device.update(&state, onroad_input(now, now, 0, ""));
+            assert!((device.brightness_filter - 100.0).abs() < 1e-9);
+        }
+
+        // At now == 11.0 (>= hold_until), custom ratio applies immediately.
+        device.update(&state, onroad_input(11.0, 11.0, 0, ""));
+        assert!(device.brightness_filter < 99.5);
+
+        // Touch re-arms the 1.0s hold (now + 1.0).
+        let mut touch = onroad_input(11.5, 11.5, 0, "");
+        touch.left_pressed = true;
+        device.update(&state, touch);
+        assert_eq!(device.brightness_hold_until, 12.5);
+        device.brightness_filter = 100.0;
+        device.update(&state, onroad_input(12.49, 12.49, 0, ""));
+        assert!((device.brightness_filter - 100.0).abs() < 1e-9);
+        device.update(&state, onroad_input(12.5, 12.5, 0, ""));
+        assert!(device.brightness_filter < 99.5);
+
+        // Offroad arms the hold to now + 1.0.
+        state.started = false;
+        device.update(&state, onroad_input(20.0, 20.0, 0, ""));
+        assert_eq!(device.brightness_hold_until, 21.0);
+        state.started = true;
+        device.brightness_filter = 100.0;
+        device.update(&state, onroad_input(20.5, 20.5, 0, ""));
+        assert!((device.brightness_filter - 100.0).abs() < 1e-9);
+        device.update(&state, onroad_input(21.0, 21.0, 0, ""));
+        assert!(device.brightness_filter < 99.5);
     }
 }

@@ -4,7 +4,7 @@ use http_body_util::Full;
 use hyper::{body::Incoming, service::service_fn, Request, Response};
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
-use std::{convert::Infallible, error::Error, path::Path, time::Duration};
+use std::{convert::Infallible, error::Error, path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -103,8 +103,19 @@ async fn control(
     assert!(tokio::time::timeout(Duration::from_secs(1), server)
         .await??
         .is_ok());
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../.omo/evidence/carrot-server-225-resume/request-decoding/hyper-tcp");
+    let (_temp, directory) = match std::env::var_os("CARROT_TEST_EVIDENCE_DIR")
+        .filter(|value| !value.is_empty())
+    {
+        Some(root) => (
+            None,
+            PathBuf::from(root).join("carrot-server-225-resume/request-decoding/hyper-tcp"),
+        ),
+        None => {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().to_path_buf();
+            (Some(temp), path)
+        }
+    };
     std::fs::create_dir_all(&directory)?;
     let headers =
         |rows: Vec<String>| Value::Array(rows.iter().map(|row| Value::text(row)).collect());

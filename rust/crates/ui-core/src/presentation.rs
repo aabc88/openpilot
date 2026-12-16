@@ -59,7 +59,10 @@ pub fn reason(source: &str, provider: &str, vehicle_navi_active: bool) -> (Strin
             | "ramp:v"
             | "school:v"
     ) {
-        (label(&source), ColorMode::Vehicle)
+        (
+            label(source.strip_suffix(":v").unwrap_or(&source)),
+            ColorMode::Vehicle,
+        )
     } else if matches!(
         source.as_str(),
         "cam" | "section" | "bump" | "police" | "waze" | "road" | "atc" | "atc2" | "route"
@@ -205,6 +208,69 @@ impl SetSpeed<'_> {
             label: self.max_label.into(),
             speed_color_mode: ColorMode::Default.code(),
             force_persist: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vehicle_navi_v_suffix_sources_strip_suffix_and_use_vehicle_color() {
+        for (source, expected) in [
+            ("cam:v", "cam"),
+            ("section:v", "section"),
+            ("bump:v", "bump"),
+            ("curve:v", "curve"),
+            ("ramp:v", "ramp"),
+            ("school:v", "school"),
+            (" CURVE:V ", "curve"),
+            ("\x1cRAMP:V\x1f", "ramp"),
+        ] {
+            assert_eq!(
+                reason(source, "", false),
+                (expected.to_owned(), ColorMode::Vehicle),
+                "source={source:?}"
+            );
+            assert_eq!(
+                reason(source, "hda", false),
+                (format!("HDA {expected}"), ColorMode::Vehicle),
+                "source={source:?}"
+            );
+        }
+
+        // Non-vehicle :v sources still strip :v and fall back to Apply mode.
+        assert_eq!(reason("model:v", "", false), ("model".into(), ColorMode::Apply));
+        assert_eq!(
+            reason("longsource:v", "", false),
+            ("longsour".into(), ColorMode::Apply)
+        );
+    }
+
+    #[test]
+    fn set_speed_override_presents_vehicle_v_suffix_sources_cleanly() {
+        for (source, expected) in [
+            ("cam:v", "cam"),
+            ("section:v", "section"),
+            ("bump:v", "bump"),
+            ("curve:v", "curve"),
+            ("ramp:v", "ramp"),
+            ("school:v", "school"),
+        ] {
+            let result = SetSpeed {
+                cruise_target: None,
+                desired_speed: Some(55.0),
+                source,
+                provider: "",
+                set_speed_kph: 100.0,
+                max_label: "MAX",
+                vehicle_navi_active: true,
+            }
+            .compute();
+            assert!(result.active);
+            assert_eq!(result.label, expected);
+            assert_eq!(result.speed_color_mode, ColorMode::Vehicle.code());
         }
     }
 }

@@ -3,7 +3,7 @@ use std::{
     error::Error,
     io::{Read, Write},
     net::TcpListener,
-    path::Path,
+    path::PathBuf,
     time::Duration,
 };
 
@@ -72,8 +72,19 @@ fn observe(wire: Vec<u8>, tracked: bool, decoded: bool) -> Result<Observation, B
 }
 
 fn record(name: &str, rows: &[Observation]) -> Result<(), Box<dyn Error>> {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../.omo/evidence/225-heartbeat/provider-controls");
+    let (_temp, directory) = match std::env::var_os("CARROT_TEST_EVIDENCE_DIR")
+        .filter(|value| !value.is_empty())
+    {
+        Some(root) => (
+            None,
+            PathBuf::from(root).join("225-heartbeat/provider-controls"),
+        ),
+        None => {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().to_path_buf();
+            (Some(temp), path)
+        }
+    };
     std::fs::create_dir_all(&directory)?;
     std::fs::write(
         directory.join(format!("{name}.json")),

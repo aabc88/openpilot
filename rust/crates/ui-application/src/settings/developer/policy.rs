@@ -100,9 +100,27 @@ impl Policy {
         );
         Ok(policy)
     }
+    fn can_toggle_joystick(&self) -> bool {
+        if !self.context.ui.borrow().started {
+            return true;
+        }
+        if !self.context.big {
+            return false;
+        }
+        let messages = self.context.messages.borrow();
+        let Ok(topic) = messages.state.topic("carState") else {
+            return true;
+        };
+        if topic.receive_frame == 0 {
+            return true;
+        }
+        crate::state::messages::car_state(&messages.state)
+            .is_ok_and(|cs| cs.get_standstill() || f64::from(cs.get_v_ego()).abs() < 0.3)
+    }
     pub fn enabled(&self, key: Key) -> bool {
         match key {
-            Key::Adb | Key::Joystick => !self.context.ui.borrow().started,
+            Key::Adb => !self.context.ui.borrow().started,
+            Key::Joystick => self.can_toggle_joystick(),
             Key::Longitudinal => self.long_enabled.get(),
             Key::Alpha => !self.context.ui.borrow().engaged,
             Key::Ssh | Key::Debug | Key::LanePosition => true,
@@ -119,7 +137,7 @@ impl Policy {
         if let Some(car) = ui.slow.car {
             let alpha = car.alpha_longitudinal_available && !self.is_release;
             self.visible[Key::Alpha.index()].set(alpha);
-            if !alpha {
+            if !alpha && (self.context.big || self.is_release) {
                 self.context.params.remove(Key::Alpha.param())?;
             }
             let enabled = ui.slow.has_longitudinal_control && !ui.started;
@@ -243,5 +261,220 @@ mod tests {
         params.dedup();
         assert_eq!(params.len(), KEYS.len());
         assert_eq!(Key::LanePosition.param(), "ShowLanePosition");
+    }
+
+    fn test_context(tmp: &tempfile::TempDir, big: bool, is_release: bool) -> Context {
+        use crate::{
+            context::{Actions, PrimeStatus, Translations},
+            device::{Config as DeviceConfig, Device},
+            params::store::Store,
+            state::{messages, ModelStatus, UiState},
+        };
+        use openpilot_messaging::runtime::SubMaster;
+        use openpilot_ui_framework::multilang::Multilang;
+        use std::{cell::RefCell, path::PathBuf, sync::Arc};
+
+        let params = Rc::new(Store::new(
+            openpilot_params::Params::open(tmp.path(), "params").unwrap(),
+        ));
+        params.put_bool("IsReleaseBranch", is_release).unwrap();
+        let memory = Rc::new(Store::new(
+            openpilot_params::Params::open(tmp.path(), "memory").unwrap(),
+        ));
+        let translations_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../openpilot/selfdrive/ui/translations");
+        Context {
+            ui: Rc::new(RefCell::new(
+                UiState::new(params.as_ref(), 0.0, ModelStatus::default()).unwrap(),
+            )),
+            messages: Rc::new(RefCell::new(
+                SubMaster::detached(&messages::services(big), Default::default()).unwrap(),
+            )),
+            device: Rc::new(RefCell::new(Device::new(DeviceConfig {
+                big,
+                pc: false,
+                mici: !big,
+                target_fps: 20,
+            }))),
+            params,
+            memory,
+            translations: Translations::new(
+                Multilang::new(&translations_root, Some("en")).unwrap(),
+            ),
+            prime: Arc::new(PrimeStatus::default()),
+            api: crate::services::Api::new(
+                "http://127.0.0.1:1".into(),
+                tmp.path().into(),
+                tmp.path().into(),
+            ),
+            poll_gate: Arc::default(),
+            actions: Actions::default(),
+            big,
+            pc: false,
+            device_type: if big { "tici".into() } else { "mici".into() },
+            now_monotonic: Rc::new(|| 10.0),
+            model_status: Rc::new(|| Ok(ModelStatus::default())),
+            now_wall: Rc::new(chrono::Local::now),
+            source_root: tmp.path().into(),
+            persist_root: tmp.path().into(),
+            callbacks: Rc::default(),
+        }
+    }
+
+    fn car_params_bytes(alpha_available: bool, openpilot_long: bool) -> Vec<u8> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut cp = message.init_root::<openpilot_cereal::car_capnp::car_params::Builder<'_>>();
+        cp.set_alpha_longitudinal_available(alpha_available);
+        cp.set_openpilot_longitudinal_control(openpilot_long);
+        capnp::serialize::write_message_to_words(&message)
+    }
+
+    fn push_car_state(context: &Context, now: f64, standstill: bool, v_ego: f32) {
+        let mut message = capnp::message::Builder::new_default();
+        let mut ev = message.init_root::<openpilot_cereal::log_capnp::event::Builder<'_>>();
+        ev.set_valid(true);
+        let mut cs = ev.init_car_state();
+        cs.set_standstill(standstill);
+        cs.set_v_ego(v_ego);
+        let bytes = capnp::serialize::write_message_to_words(&message);
+        context
+            .messages
+            .borrow_mut()
+            .state
+            .update(now, &[bytes])
+            .unwrap();
+    }
+
+    #[test]
+    fn c4_alpha_longitudinal_preserved_on_non_release_and_removed_on_release() {
+        // C4 non-release: cached CarParams with alpha unavailable hides toggle but preserves param.
+        let tmp = tempfile::tempdir().unwrap();
+        let context = test_context(&tmp, false, false);
+        context
+            .params
+            .put("CarParamsPersistent", &car_params_bytes(false, false))
+            .unwrap();
+        context
+            .params
+            .put_bool("AlphaLongitudinalEnabled", true)
+            .unwrap();
+        let policy = Policy::new(context.clone()).unwrap();
+        policy.refresh().unwrap();
+        assert!(!policy.visible[Key::Alpha.index()].get());
+        assert_eq!(
+            context
+                .params
+                .bytes("AlphaLongitudinalEnabled")
+                .unwrap()
+                .as_deref(),
+            Some(b"1".as_slice())
+        );
+        assert!(policy.checked[Key::Alpha.index()].get());
+
+        // C4 release: removes AlphaLongitudinalEnabled (both unavailable and available CP).
+        for alpha_available in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let context = test_context(&tmp, false, true);
+            context
+                .params
+                .put(
+                    "CarParamsPersistent",
+                    &car_params_bytes(alpha_available, false),
+                )
+                .unwrap();
+            context
+                .params
+                .put_bool("AlphaLongitudinalEnabled", true)
+                .unwrap();
+            let policy = Policy::new(context.clone()).unwrap();
+            policy.refresh().unwrap();
+            assert!(!policy.visible[Key::Alpha.index()].get());
+            assert_eq!(
+                context.params.bytes("AlphaLongitudinalEnabled").unwrap(),
+                None
+            );
+            assert!(!policy.checked[Key::Alpha.index()].get());
+        }
+
+        // C3 non-release: still removes AlphaLongitudinalEnabled when unavailable.
+        let tmp = tempfile::tempdir().unwrap();
+        let context = test_context(&tmp, true, false);
+        context
+            .params
+            .put("CarParamsPersistent", &car_params_bytes(false, false))
+            .unwrap();
+        context
+            .params
+            .put_bool("AlphaLongitudinalEnabled", true)
+            .unwrap();
+        let policy = Policy::new(context.clone()).unwrap();
+        policy.refresh().unwrap();
+        assert!(!policy.visible[Key::Alpha.index()].get());
+        assert_eq!(
+            context.params.bytes("AlphaLongitudinalEnabled").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn c3_joystick_enabled_onroad_matches_car_state_and_c4_remains_offroad_only() {
+        // C3 (big): allowed offroad, allowed onroad before first carState frame, or when stopped / |vEgo| < 0.3.
+        let tmp = tempfile::tempdir().unwrap();
+        let context = test_context(&tmp, true, false);
+        let policy = Policy::new(context.clone()).unwrap();
+
+        assert!(policy.enabled(Key::Joystick));
+
+        context.ui.borrow_mut().started = true;
+        assert!(!policy.enabled(Key::Adb));
+        assert!(policy.enabled(Key::Joystick));
+
+        // Advance past frame 0 without receiving carState -> receive_frame is still 0.
+        context
+            .messages
+            .borrow_mut()
+            .state
+            .update(9.95, &[])
+            .unwrap();
+        assert!(policy.enabled(Key::Joystick));
+
+        // Moving with standstill=false -> blocked.
+        push_car_state(&context, 10.0, false, 5.0);
+        assert!(!policy.enabled(Key::Joystick));
+
+        // Standstill=true -> allowed even if vEgo >= 0.3.
+        push_car_state(&context, 10.1, true, 5.0);
+        assert!(policy.enabled(Key::Joystick));
+        assert!(!policy.enabled(Key::Adb));
+
+        // |vEgo| < 0.3 -> allowed; |vEgo| >= 0.3 with standstill=false -> blocked.
+        push_car_state(&context, 10.2, false, 0.29);
+        assert!(policy.enabled(Key::Joystick));
+        push_car_state(&context, 10.3, false, -0.29);
+        assert!(policy.enabled(Key::Joystick));
+        push_car_state(&context, 10.4, false, 0.3);
+        assert!(!policy.enabled(Key::Joystick));
+        push_car_state(&context, 10.5, false, -0.3);
+        assert!(!policy.enabled(Key::Joystick));
+
+        // Returning offroad re-enables Joystick regardless of last moving carState.
+        context.ui.borrow_mut().started = false;
+        assert!(policy.enabled(Key::Joystick));
+
+        // C4 (!big): always offroad-only, even with no carState or at standstill.
+        let tmp = tempfile::tempdir().unwrap();
+        let context = test_context(&tmp, false, false);
+        let policy = Policy::new(context.clone()).unwrap();
+        assert!(policy.enabled(Key::Joystick));
+        context.ui.borrow_mut().started = true;
+        assert!(!policy.enabled(Key::Joystick));
+        context
+            .messages
+            .borrow_mut()
+            .state
+            .update(9.95, &[])
+            .unwrap();
+        push_car_state(&context, 10.0, true, 0.0);
+        assert!(!policy.enabled(Key::Joystick));
     }
 }

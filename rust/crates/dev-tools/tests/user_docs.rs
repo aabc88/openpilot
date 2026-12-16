@@ -18,7 +18,7 @@ fn check_paths(paths: &[&str], body: &str) -> bool {
 }
 #[test]
 fn settings_require_both_languages_and_concrete_exceptions() {
-    let code = "openpilot/selfdrive/carrot_settings.json";
+    let code = "openpilot/selfdrive/ssikssik_settings.json";
     assert!(!check_paths(&[code], ""));
     assert!(!check_paths(&[code, "docs/user/ko/settings.md"], ""));
     assert!(check_paths(
@@ -69,7 +69,7 @@ fn mapping_rule_sets_and_independence_are_preserved() {
         let mut changed = changed;
         changed.push(en.into());
         assert!(find_missing_docs(&changed, &mapping).is_empty());
-        changed.push("openpilot/selfdrive/carrot_settings.json".into());
+        changed.push("openpilot/selfdrive/ssikssik_settings.json".into());
         assert_eq!(
             find_missing_docs(&changed, &mapping)
                 .iter()
@@ -83,8 +83,8 @@ fn mapping_rule_sets_and_independence_are_preserved() {
 fn advisory_does_not_hide_settings_and_writes_review_message() {
     let mut out = Vec::new();
     let opts = options(&[
-        "openpilot/selfdrive/carrot/radar_motion/primary.py",
-        "openpilot/selfdrive/carrot/web/src/features/tools/egpu_model.js",
+        "openpilot/selfdrive/ssikssik/radar_motion/primary.py",
+        "openpilot/selfdrive/ssikssik/web/src/features/tools/egpu_model.js",
     ]);
     assert!(check(&opts, "", &mut out, &mut Vec::new()).unwrap());
     let out = String::from_utf8(out).unwrap();
@@ -92,8 +92,8 @@ fn advisory_does_not_hide_settings_and_writes_review_message() {
     assert!(out.contains("Docs review suggested [carrot-web-pages]"));
     assert!(!check_paths(
         &[
-            "openpilot/selfdrive/carrot/radar_motion/primary.py",
-            "openpilot/selfdrive/carrot_settings.json"
+            "openpilot/selfdrive/ssikssik/radar_motion/primary.py",
+            "openpilot/selfdrive/ssikssik_settings.json"
         ],
         ""
     ));
@@ -200,7 +200,7 @@ fn repo() -> (tempfile::TempDir, Options) {
 fn passes(opts: &Options) -> bool {
     check(opts, "", &mut Vec::new(), &mut Vec::new()).unwrap()
 }
-const SETTINGS: &str = "openpilot/selfdrive/carrot_settings.json";
+const SETTINGS: &str = "openpilot/selfdrive/ssikssik_settings.json";
 const REASON: &str = "Refactor\n\nDocs-Not-Needed: Settings behavior is unchanged.";
 #[test]
 fn push_exemption_is_opt_in_and_only_covers_its_commit() {
@@ -304,7 +304,7 @@ fn python_whitespace_cannot_disguise_a_placeholder_docs_waiver() {
         let body = format!("Docs-Not-Needed: {separator}<reason>{separator}");
         assert_eq!(extract_override_reason(&body), "", "{separator:?}");
         assert!(!check_paths(&[SETTINGS], &body));
-        let path = format!("{separator} ./openpilot/selfdrive/carrot_settings.json {separator}");
+        let path = format!("{separator} ./openpilot/selfdrive/ssikssik_settings.json {separator}");
         assert_eq!(normalize_path(&path), SETTINGS);
         assert!(!check_paths(&[&path], ""));
     }

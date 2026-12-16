@@ -320,3 +320,79 @@ fn retry_rechecks_external_flag_changes_even_inside_params_cache_lifetime() {
         true
     );
 }
+
+#[test]
+fn status_looks_up_display_name_from_catalog_by_displayed_sha() {
+    let f = Fixture::new();
+    // Without catalog.json, display_name falls back to null.
+    assert_eq!(
+        f.files.status(&f.params).unwrap().get("display_name"),
+        &Value::Null
+    );
+
+    let other_sha = "b".repeat(64);
+    let unknown_sha = "c".repeat(64);
+    let catalog_dir = f.files.paths.models.parent().unwrap().join("model_catalog");
+    fs::create_dir_all(&catalog_dir).unwrap();
+    fs::write(
+        catalog_dir.join("catalog.json"),
+        serde_json::to_vec_pretty(&json!({
+            "fixture": {
+                "name": "Fixture Model",
+                "egpu": { "sha256": f.sha }
+            },
+            "retired-other": {
+                "name": "Retired Model",
+                "retired": true,
+                "egpu": { "sha256": other_sha }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Active manifest SHA matches catalog entry.
+    let status = f.files.status(&f.params).unwrap();
+    assert!(status.get("display_name").text_eq("Fixture Model"));
+
+    // status.json SHA takes precedence over active manifest (including retired catalog rows).
+    let delivery = f.files.paths.cache.join("status.json");
+    fs::write(
+        &delivery,
+        json!({"schema_version": 1, "state": "downloading", "sha256": other_sha}).to_string(),
+    )
+    .unwrap();
+    let status = f.files.status(&f.params).unwrap();
+    assert!(status.get("display_name").text_eq("Retired Model"));
+
+    // Unknown displayed_sha resolves to null.
+    fs::write(
+        &delivery,
+        json!({"schema_version": 1, "state": "downloading", "sha256": unknown_sha}).to_string(),
+    )
+    .unwrap();
+    let status = f.files.status(&f.params).unwrap();
+    assert_eq!(status.get("display_name"), &Value::Null);
+
+    // Real repository catalog.json lookup via ModelFiles::original.
+    let repo = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
+    let mut real = ModelFiles::original(repo);
+    real.paths.cache = f.files.paths.cache.clone();
+    real.telemetry = diagnostics::Telemetry {
+        root: f.files.telemetry.root.clone(),
+        boot_id: f.files.telemetry.boot_id.clone(),
+        now: Some(42.0),
+    };
+    fs::write(
+        &delivery,
+        json!({
+            "schema_version": 1,
+            "state": "downloading",
+            "sha256": "52205044e136efb64a6a841c9b016cf35b1db81186dd0f941b62eee5ebdcde24"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let status = real.status(&f.params).unwrap();
+    assert!(status.get("display_name").text_eq("N16 Nav"));
+}

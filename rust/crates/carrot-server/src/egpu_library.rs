@@ -8,6 +8,34 @@ use openpilot_usbgpu::library::Library;
 use std::path::Path;
 
 pub const ROUTE: &str = "/api/egpu/model/library";
+const PARK_REQUEST_PATH: &str = "/dev/shm/ssikssik-jetlink-request";
+
+fn publish_park_request(path: &Path, now_ns: u64) -> bool {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let tmp = std::path::PathBuf::from(tmp);
+    if std::fs::write(&tmp, now_ns.to_string()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn request_park_service(parked: bool, request_path: &Path) -> bool {
+    if !parked {
+        return false;
+    }
+    publish_park_request(request_path, openpilot_jetlink::now_ns())
+}
 
 pub fn monotonic() -> f64 {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
@@ -153,9 +181,13 @@ fn add_server_version(value: &mut serde_json::Value, path: Option<&Path>) {
     }
 }
 
-fn orin_status(value: &mut serde_json::Value, params: Option<&openpilot_params::Params>) {
+fn orin_status_with(
+    value: &mut serde_json::Value,
+    params: Option<&openpilot_params::Params>,
+    parked: bool,
+) {
     if let Some(p) = params {
-        if openpilot_ssikssik::library(p, value, openpilot_jetlink::park::in_park()).is_ok() {
+        if openpilot_ssikssik::library(p, value, parked).is_ok() {
             add_server_version(value, server_version_path().as_deref());
             return;
         }
@@ -165,16 +197,17 @@ fn orin_status(value: &mut serde_json::Value, params: Option<&openpilot_params::
     value["orin_enabled"] = false.into();
 }
 
-fn status_with(
+fn status_with_parked(
     library: &Library,
     repository: &Path,
     params: Option<&openpilot_params::Params>,
+    parked: bool,
 ) -> serde_json::Value {
     let mut value = library
         .status(monotonic())
         .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
     value["internal_model"] = internal_status(repository, params);
-    orin_status(&mut value, params);
+    orin_status_with(&mut value, params, parked);
     let cache = jetlink_cache();
     if let Some(pick) = openpilot_jetlink::app_pick::read(&cache) {
         let failed = openpilot_jetlink::app_pick::current(&cache).is_none();
@@ -188,7 +221,12 @@ fn status_with(
 pub fn status(repository: &Path) -> serde_json::Value {
     let library = Library::for_runtime(repository);
     let params = openpilot_params::Params::for_runtime().ok();
-    status_with(&library, repository, params.as_ref())
+    status_with_parked(
+        &library,
+        repository,
+        params.as_ref(),
+        openpilot_jetlink::park::in_park(),
+    )
 }
 
 fn reply(code: StatusCode, value: serde_json::Value) -> Response<Body> {
@@ -207,6 +245,24 @@ fn handle_action(
     params: Result<&openpilot_params::Params, &str>,
     bytes: &[u8],
 ) -> Result<serde_json::Value, String> {
+    handle_action_with(
+        library,
+        repository,
+        params,
+        bytes,
+        openpilot_jetlink::park::in_park(),
+        Path::new(PARK_REQUEST_PATH),
+    )
+}
+
+fn handle_action_with(
+    library: &Library,
+    repository: &Path,
+    params: Result<&openpilot_params::Params, &str>,
+    bytes: &[u8],
+    parked: bool,
+    park_request_path: &Path,
+) -> Result<serde_json::Value, String> {
     let body: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| "invalid model action")?;
     let fields = body.as_object().ok_or("invalid model action")?;
@@ -221,21 +277,37 @@ fn handle_action(
             let enabled = body["model"].as_bool().ok_or("invalid Jetlink setting")?;
             let offroad = p.get_bool("IsOffroad").map_err(|e| e.to_string())?
                 && !p.get_bool("IsOnroad").map_err(|e| e.to_string())?;
-            if !offroad && !openpilot_jetlink::park::in_park() {
+            if !offroad && !parked {
                 return Err("park before changing Jetlink USB".into());
             }
             p.put_bool(openpilot_ssikssik::USB, enabled)
                 .map_err(|e| e.to_string())?;
-        } else if !openpilot_ssikssik::schedule(p, key).map_err(|e| e.to_string())? {
-            return Err("enable Jetlink USB and select a listed model".into());
+            if enabled {
+                request_park_service(parked, park_request_path);
+            }
+        } else {
+            let current = openpilot_ssikssik::selected(p).map_err(|e| e.to_string())?;
+            let target = openpilot_ssikssik::model(key);
+            if !openpilot_ssikssik::schedule(p, key).map_err(|e| e.to_string())? {
+                return Err("enable Jetlink USB and select a listed model".into());
+            }
+            if let (Some(current), Some(target)) = (current, target) {
+                if current.0 == target.0 {
+                    // Re-selecting the active model must wake the parked worker even without a slot change.
+                    request_park_service(parked, park_request_path);
+                }
+            }
         }
-        return Ok(serde_json::json!({"ok": true, "library": status_with(library, repository, Some(p))}));
+        return Ok(serde_json::json!({
+            "ok": true,
+            "library": status_with_parked(library, repository, Some(p), parked),
+        }));
     }
     if body["action"] == "select_internal" {
         library.select_internal(key).map_err(|e| e.to_string())?;
         let mut status = library.status(monotonic()).map_err(|e| e.to_string())?;
         status["internal_model"] = internal_status(repository, params_opt);
-        orin_status(&mut status, params_opt);
+        orin_status_with(&mut status, params_opt, parked);
         return Ok(serde_json::json!({"ok": true, "library": status}));
     }
     if body["action"] == "internal" {
@@ -246,7 +318,7 @@ fn handle_action(
         select_internal(p, key)?;
         let mut status = library.status(monotonic()).map_err(|e| e.to_string())?;
         status["internal_model"] = internal_status(repository, Some(p));
-        orin_status(&mut status, Some(p));
+        orin_status_with(&mut status, Some(p), parked);
         return Ok(serde_json::json!({"ok": true, "library": status}));
     }
     let available = library.available().map_err(|e| e.to_string())?;
@@ -260,7 +332,7 @@ fn handle_action(
     }
     let mut status = library.status(monotonic()).map_err(|e| e.to_string())?;
     status["internal_model"] = internal_status(repository, params_opt);
-    orin_status(&mut status, params_opt);
+    orin_status_with(&mut status, params_opt, parked);
     if app_pick.is_ok() {
         status["app_pick"] = serde_json::json!({"model": key});
     }
@@ -431,5 +503,198 @@ mod tests {
         ] {
             assert!(handle_action(&library, &repo, Ok(&params), bad.to_string().as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn orin_usb_enable_in_park_requests_service_window() {
+        let (dir, library, repo) = test_library();
+        let params = openpilot_params::Params::open(&dir.path().join("params"), "d").unwrap();
+        let request_path = dir.path().join("ssikssik-jetlink-request");
+        params.put_bool("IsOnroad", true).unwrap();
+
+        let enable = serde_json::json!({"action": "orin_usb", "model": true}).to_string();
+        let disable = serde_json::json!({"action": "orin_usb", "model": false}).to_string();
+
+        // Onroad and not parked: rejected without modifying USB or writing a request.
+        assert!(handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            enable.as_bytes(),
+            false,
+            &request_path,
+        )
+        .is_err());
+        assert!(!params.get_bool(openpilot_ssikssik::USB).unwrap());
+        assert!(!request_path.exists());
+
+        // Onroad while parked: enables USB and publishes monotonic ns park request.
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            enable.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["library"]["orin_enabled"], true);
+        assert_eq!(reply["library"]["orin_editable"], true);
+        assert!(params.get_bool(openpilot_ssikssik::USB).unwrap());
+        let token: u64 = std::fs::read_to_string(&request_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(token > 0);
+
+        // Disabling USB while parked must not publish a park service request.
+        std::fs::remove_file(&request_path).unwrap();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            disable.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert!(!params.get_bool(openpilot_ssikssik::USB).unwrap());
+        assert!(!request_path.exists());
+
+        // Offroad without park window: enables USB without publishing a park request.
+        params.put_bool("IsOnroad", false).unwrap();
+        params.put_bool("IsOffroad", true).unwrap();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            enable.as_bytes(),
+            false,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert!(params.get_bool(openpilot_ssikssik::USB).unwrap());
+        assert!(!request_path.exists());
+    }
+
+    #[test]
+    fn orin_reselecting_active_model_in_park_requests_service_window() {
+        let (dir, library, repo) = test_library();
+        let params = openpilot_params::Params::open(&dir.path().join("params"), "d").unwrap();
+        let request_path = dir.path().join("ssikssik-jetlink-request");
+        params.put_bool("IsOnroad", true).unwrap();
+        params.put_bool(openpilot_ssikssik::USB, true).unwrap();
+
+        let default_model = openpilot_ssikssik::model("default").unwrap();
+        let other_model = openpilot_ssikssik::model("n16-kr-v8").unwrap();
+        assert_ne!(default_model.0, other_model.0);
+
+        // Selecting a different model schedules NEXT without requesting a park retry.
+        let pick_other = serde_json::json!({"action": "orin", "model": "n16-kr-v8"}).to_string();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_other.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["library"]["orin_next_model"], other_model.0);
+        assert!(!request_path.exists());
+
+        // Re-selecting the active model when not parked must not write a park request.
+        let pick_default_alias =
+            serde_json::json!({"action": "orin", "model": "default"}).to_string();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_default_alias.as_bytes(),
+            false,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert!(!request_path.exists());
+
+        // Re-selecting the active model by alias while parked publishes a park request.
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_default_alias.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        let token: u64 = std::fs::read_to_string(&request_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(token > 0);
+
+        // Re-selecting the active model by full SHA while parked also publishes a park request.
+        std::fs::remove_file(&request_path).unwrap();
+        let pick_default_sha =
+            serde_json::json!({"action": "orin", "model": default_model.0}).to_string();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_default_sha.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        let token: u64 = std::fs::read_to_string(&request_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(token > 0);
+
+        // Active non-default model re-selection also triggers a park request; disabled USB rejects.
+        std::fs::remove_file(&request_path).unwrap();
+        params
+            .put(
+                openpilot_ssikssik::ACTIVE,
+                serde_json::json!({"sha256": other_model.0, "displayName": other_model.1})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_other.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert!(request_path.exists());
+
+        std::fs::remove_file(&request_path).unwrap();
+        params.put_bool(openpilot_ssikssik::USB, false).unwrap();
+        assert!(handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_other.as_bytes(),
+            true,
+            &request_path,
+        )
+        .is_err());
+        assert!(!request_path.exists());
     }
 }

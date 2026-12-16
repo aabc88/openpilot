@@ -57,7 +57,7 @@ pub struct ModelStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jetlink_badge: Option<Badge>,
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SlowParams {
     pub car: Option<CarConfig>,
     pub has_longitudinal_control: bool,
@@ -65,6 +65,7 @@ pub struct SlowParams {
     pub show_date_time: i32,
     pub show_radar_info: i32,
     pub show_brightness_ratio: f64,
+    pub screen_on: bool,
     pub show_model_view: i32,
     pub share_data: bool,
     pub show_camera_with_cluster: bool,
@@ -86,6 +87,43 @@ pub struct SlowParams {
     /// (red); none for CD210.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_model_badge: Option<Badge>,
+}
+
+impl Default for SlowParams {
+    fn default() -> Self {
+        Self {
+            car: None,
+            has_longitudinal_control: false,
+            show_debug_ui: 0,
+            show_date_time: 0,
+            show_radar_info: 0,
+            show_brightness_ratio: 0.0,
+            screen_on: true,
+            show_model_view: 0,
+            share_data: false,
+            show_camera_with_cluster: false,
+            usbgpu_present: false,
+            usbgpu_compiled: false,
+            usbgpu_compile_pending: false,
+            usbgpu_loading: false,
+            usbgpu_active: false,
+            usbgpu_startup_failed: false,
+            obd_ble_dongle: false,
+            delivery_badge: None,
+            recovery_badge: None,
+            jetlink_badge: None,
+            internal_model_badge: None,
+        }
+    }
+}
+
+fn read_bool_with_default(params: &impl Read, key: &str, default: bool) -> Result<bool, Error> {
+    Ok(match params.bytes(key)?.as_deref() {
+        None | Some([]) => openpilot_params::metadata(key)
+            .and_then(|item| item.default)
+            .map_or(default, |value| value == "1"),
+        Some(bytes) => bytes == b"1".as_slice(),
+    })
 }
 
 /// The badge for drivingd's InternalDrivingModelStatus (ids such as cheddar
@@ -122,6 +160,7 @@ impl SlowParams {
         self.show_date_time = params.integer("ShowDateTime")?;
         self.show_radar_info = params.integer("ShowRadarInfo")?;
         self.show_brightness_ratio = f64::from(params.integer("ShowCustomBrightness")?) / 100.0;
+        self.screen_on = read_bool_with_default(params, "ScreenOn", true)?;
         self.show_model_view = params.integer("ShowModelView")?;
         self.share_data = params.boolean("ShareData")?;
         self.show_camera_with_cluster = params.integer("ShowCameraWithCluster")? == 1;
@@ -179,5 +218,34 @@ mod internal_model_badge_tests {
             Some(("POPV2 ERROR".into(), "error".into()))
         );
         assert_eq!(internal_model_badge(None).map(|badge| badge.text), None);
+    }
+
+    #[test]
+    fn screen_on_defaults_to_true_and_tracks_param_value() {
+        use super::{ModelStatus, SlowParams};
+        let tmp = tempfile::tempdir().unwrap();
+        let params = openpilot_params::Params::open(tmp.path(), "ui").unwrap();
+
+        let mut slow = SlowParams::default();
+        assert!(slow.screen_on);
+
+        slow.refresh(&params, ModelStatus::default()).unwrap();
+        assert!(slow.screen_on);
+
+        params.put("ScreenOn", b"").unwrap();
+        slow.refresh(&params, ModelStatus::default()).unwrap();
+        assert!(slow.screen_on);
+
+        params.put_bool("ScreenOn", false).unwrap();
+        slow.refresh(&params, ModelStatus::default()).unwrap();
+        assert!(!slow.screen_on);
+
+        params.put_bool("ScreenOn", true).unwrap();
+        slow.refresh(&params, ModelStatus::default()).unwrap();
+        assert!(slow.screen_on);
+
+        params.remove("ScreenOn").unwrap();
+        slow.refresh(&params, ModelStatus::default()).unwrap();
+        assert!(slow.screen_on);
     }
 }

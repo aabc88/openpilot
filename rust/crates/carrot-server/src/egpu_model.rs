@@ -246,6 +246,41 @@ impl ModelFiles {
         })
     }
 
+    fn display_name(&self, displayed_sha: &Value) -> Value {
+        let Value::Text(_) = displayed_sha else {
+            return Value::Null;
+        };
+        let Ok(sha) = displayed_sha.string() else {
+            return Value::Null;
+        };
+        let Some(catalog_path) = self
+            .paths
+            .models
+            .parent()
+            .map(|dir| dir.join("model_catalog/catalog.json"))
+        else {
+            return Value::Null;
+        };
+        let Ok(bytes) = fs::read(catalog_path) else {
+            return Value::Null;
+        };
+        let Ok(serde_json::Value::Object(entries)) = serde_json::from_slice(&bytes) else {
+            return Value::Null;
+        };
+        entries
+            .values()
+            .find(|row| {
+                row.get("egpu")
+                    .and_then(|egpu| egpu.get("sha256"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(sha.as_str())
+            })
+            .and_then(|row| row.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(Value::text)
+            .unwrap_or(Value::Null)
+    }
+
     pub fn status(&self, params: &Backend) -> Result<Value, Error> {
         self.status_with(|key| {
             Ok(params
@@ -429,12 +464,15 @@ impl ModelFiles {
             && !compiled
             && !engaged
             && !BUSY.iter().any(|phase| state.text_eq(phase));
+        let displayed_sha = identity("sha256");
+        let display_name = self.display_name(&displayed_sha);
         Ok(Value::object([
             ("ok", Value::Bool(true)),
             ("available", Value::Bool(true)),
+            ("display_name", display_name),
             ("state", state),
             ("model_id", identity("model_id")),
-            ("sha256", identity("sha256")),
+            ("sha256", displayed_sha),
             ("downloaded_bytes", Value::Integer(downloaded)),
             ("total_bytes", Value::Integer(total)),
             ("progress", progress),
