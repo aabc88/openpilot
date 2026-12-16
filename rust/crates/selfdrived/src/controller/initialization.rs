@@ -127,6 +127,8 @@ impl Controller {
             state_machine: StateMachine::default(),
             atc_type_previous: String::new(),
             atc_lane_state_previous: None,
+            lane_notice: None,
+            lane_notice_chime: false,
             atc_turn_start: 0,
             atc_turn_direction: openpilot_cereal::log_capnp::LaneChangeDirection::None,
             vehicle_faults: Default::default(),

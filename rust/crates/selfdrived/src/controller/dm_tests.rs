@@ -17,6 +17,8 @@ use openpilot_msgq::VisionStream;
 struct Params {
     disengage_on_accelerator: bool,
     now: f64,
+    timestamp_ns: Option<u64>,
+    usb_gpu_reads: usize,
     writes: Vec<(String, bool)>,
     removed: Vec<String>,
     offroad: Vec<String>,
@@ -31,6 +33,9 @@ impl AlertParams for Params {
         Ok(2)
     }
     fn boolean(&mut self, name: &str) -> Result<bool, callbacks::Error> {
+        if matches!(name, "UsbGpuLoading" | "UsbGpuActive") {
+            self.usb_gpu_reads += 1;
+        }
         Ok(name == "DisengageOnAccelerator" && self.disengage_on_accelerator)
     }
 }
@@ -89,7 +94,7 @@ impl Effects for Params {
         self.now
     }
     fn timestamp(&mut self) -> Result<u64, Error> {
-        Ok((self.now * 1e9) as u64)
+        Ok(self.timestamp_ns.unwrap_or((self.now * 1e9) as u64))
     }
     fn available_streams(&mut self) -> Result<Vec<VisionStream>, Error> {
         Ok(vec![])
@@ -622,4 +627,710 @@ fn sleep_warning_emits_only_when_updated_without_active_alert() {
         .unwrap();
     c.driver_monitoring(&state, &mut effects).unwrap();
     assert!(!c.events.names().contains(&E::SleepWarning));
+}
+
+#[test]
+fn big_model_settling_skips_param_reads_after_model_startup_complete() {
+    let build_state = |c: &Controller, healthy: bool| -> State {
+        let (names, _) = c.subscription();
+        let active = ["pandaStates", "radarState", "livePose", "roadCameraState"];
+        let ignore_other: Vec<String> = names
+            .iter()
+            .filter(|name| !active.contains(name))
+            .map(|name| (*name).to_owned())
+            .collect();
+        let mut state = State::new(
+            &names,
+            Options {
+                ignore_alive: ignore_other.clone(),
+                ignore_valid: ignore_other,
+                ignore_frequency: names.iter().map(|name| (*name).to_owned()).collect(),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let mut batch = Vec::new();
+        for name in active {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut root = msg.init_root::<log_capnp::event::Builder>();
+            root.set_log_mono_time(1_000_000_000);
+            root.set_valid(healthy || name != "radarState");
+            match name {
+                "pandaStates" => {
+                    root.init_panda_states(0);
+                }
+                "radarState" => {
+                    root.init_radar_state();
+                }
+                "livePose" => {
+                    let mut pose = root.init_live_pose();
+                    pose.set_inputs_o_k(true);
+                    pose.set_sensors_o_k(true);
+                    pose.set_posenet_o_k(true);
+                }
+                _ => {
+                    root.init_road_camera_state();
+                }
+            }
+            batch.push(capnp::serialize::write_message_to_words(&msg));
+        }
+        state.update(1.0, &batch).unwrap();
+        state
+    };
+
+    let mut car_msg = capnp::message::Builder::new_default();
+    car_msg
+        .init_root::<car_state::Builder>()
+        .set_can_valid(true);
+    let car = CarFrame::read(capnp::serialize::write_message_to_words(&car_msg)).unwrap();
+
+    for healthy in [true, false] {
+        let (mut c, mut effects, _) = fixture();
+        c.model_startup_complete = true;
+        effects.usb_gpu_reads = 0;
+        let state = build_state(&c, healthy);
+        c.health_events(car.state().unwrap(), &state, false, &mut effects)
+            .unwrap();
+        assert_eq!(
+            effects.usb_gpu_reads, 0,
+            "healthy={healthy}: must not read UsbGpu params after model_startup_complete"
+        );
+        assert!(!c.events.names().contains(&E::SelfdriveInitializing));
+        assert_eq!(
+            c.events.names().contains(&E::CommIssue),
+            !healthy,
+            "healthy={healthy}"
+        );
+    }
+
+    // Before model_startup_complete is latched, big_model_settling reads both params.
+    let (mut c, mut effects, _) = fixture();
+    c.model_startup_complete = false;
+    effects.usb_gpu_reads = 0;
+    let state = build_state(&c, false);
+    c.health_events(car.state().unwrap(), &state, false, &mut effects)
+        .unwrap();
+    assert_eq!(effects.usb_gpu_reads, 2);
+}
+
+#[test]
+fn cutin_events_enforces_speed_floor_track_id_crossing_and_memory() {
+    let (mut c, mut effects, _) = fixture();
+    c.enabled = true;
+    let mut state = State::new(
+        &["radarState"],
+        Options {
+            ignore_frequency: vec!["radarState".into()],
+            ..Options::default()
+        },
+    )
+    .unwrap();
+
+    let car_with_speed = |v_ego: f32| -> CarFrame {
+        let mut msg = capnp::message::Builder::new_default();
+        msg.init_root::<car_state::Builder>().set_v_ego(v_ego);
+        CarFrame::read(capnp::serialize::write_message_to_words(&msg)).unwrap()
+    };
+
+    let radar_packet =
+        |now: f64, track: Option<(i32, f32, f32, f32, f32)>| -> Vec<u8> {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut root = msg.init_root::<log_capnp::event::Builder>();
+            root.set_valid(true);
+            root.set_log_mono_time((now * 1e9) as u64);
+            let mut radar = root.init_radar_state();
+            if let Some((track_id, d_rel, y_rel, v_rel, v_lat)) = track {
+                {
+                    let mut list = radar.reborrow().init_leads_cut_in(1);
+                    let mut lead = list.reborrow().get(0);
+                    lead.set_radar_track_id(track_id);
+                    lead.set_d_rel(d_rel);
+                    lead.set_y_rel(y_rel);
+                    lead.set_v_rel(v_rel);
+                    lead.set_v_lat(v_lat);
+                    lead.set_status(true);
+                }
+                let mut lead_two = radar.init_lead_two();
+                lead_two.set_radar_track_id(track_id);
+                lead_two.set_d_rel(d_rel);
+                lead_two.set_y_rel(y_rel);
+                lead_two.set_v_rel(v_rel);
+                lead_two.set_v_lat(v_lat);
+                lead_two.set_status(true);
+            }
+            capnp::serialize::write_message_to_words(&msg)
+        };
+
+    let mut run_cutin =
+        |now: f64, v_ego: f32, track: Option<(i32, f32, f32, f32, f32)>| -> bool {
+            effects.now = now;
+            state.update(now, &[radar_packet(now, track)]).unwrap();
+            c.events.clear();
+            let car = car_with_speed(v_ego);
+            c.cutin_events(car.state().unwrap(), &state, &mut effects)
+                .unwrap();
+            c.events.names().contains(&E::RadarCutin)
+        };
+
+    // 1. Speed floor: v_ego < 15 km/h suppresses cut-in alert.
+    assert!(!run_cutin(1.0, (14.9 / 3.6) as f32, Some((77, 30.0, -1.2, -1.0, 1.5))));
+    // 2. track_id == 0 (forced-SCC fallback) is rejected.
+    assert!(!run_cutin(1.1, 20.0, Some((0, 30.0, -1.2, -1.0, 1.5))));
+    // 3. Crossing traffic |v_lat| > 4.0 m/s is rejected.
+    assert!(!run_cutin(1.2, 20.0, Some((77, 30.0, -1.2, -1.0, -5.5))));
+    // 4. Valid cut-in at speed >= 15 km/h triggers once, then 3.0s memory deduplicates.
+    assert!(run_cutin(10.0, 20.0, Some((77, 30.0, -1.2, -1.0, 1.5))));
+    assert!(!run_cutin(10.5, 20.0, None));
+    assert!(!run_cutin(11.5, 20.0, Some((77, 30.5, 0.9, -1.2, 1.2))));
+    assert!(!run_cutin(12.0, 20.0, None));
+    // After > 3.0s since last seen at t=11.5 (15.0 - 11.5 = 3.5 > 3.0), alerts again.
+    assert!(run_cutin(15.0, 20.0, Some((77, 30.8, 1.1, -1.0, 1.0))));
+}
+
+#[test]
+fn lane_events_latches_overtake_notices_gates_atc_audio_and_uses_timestamp() {
+    use openpilot_cereal::log_capnp::{LaneChangeDirection as LCD, LaneChangeState as LCS};
+
+    let build_lane_state = || -> State {
+        State::new(
+            &["modelV2", "carrotMan"],
+            Options {
+                ignore_frequency: vec!["modelV2".into(), "carrotMan".into()],
+                ..Options::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let send_lane = |state: &mut State,
+                     now: f64,
+                     model_valid: bool,
+                     lc_state: LCS,
+                     dir: LCD,
+                     auto_dir: LCD,
+                     keep_right: bool,
+                     atc_lc: bool,
+                     atc_type: &str| {
+        let mut m = capnp::message::Builder::new_default();
+        let mut root = m.init_root::<log_capnp::event::Builder>();
+        root.set_valid(model_valid);
+        root.set_log_mono_time((now * 1e9) as u64);
+        let mut meta = root.init_model_v2().init_meta();
+        meta.set_lane_change_state(lc_state);
+        meta.set_lane_change_direction(dir);
+        meta.set_auto_overtake_direction(auto_dir);
+        meta.set_keep_right_lane_change(keep_right);
+        meta.set_atc_lane_change(atc_lc);
+
+        let mut cm = capnp::message::Builder::new_default();
+        let mut croot = cm.init_root::<log_capnp::event::Builder>();
+        croot.set_valid(true);
+        croot.set_log_mono_time((now * 1e9) as u64);
+        croot.init_carrot_man().set_atc_type(atc_type);
+
+        state
+            .update(
+                now,
+                &[
+                    capnp::serialize::write_message_to_words(&m),
+                    capnp::serialize::write_message_to_words(&cm),
+                ],
+            )
+            .unwrap();
+    };
+
+    let car = CarFrame::initial().unwrap();
+
+    // 1. All three lane notices latch on start, suppress AudioLaneChange, persist through
+    // finishing, and clear on Off.
+    for (dir, auto_dir, keep_right, atc_type, expected) in [
+        (LCD::Left, LCD::Left, false, "fork left", E::AutoOvertake),
+        (LCD::Right, LCD::Right, false, "fork right", E::AutoOvertakeReturn),
+        (LCD::Right, LCD::None, true, "fork right", E::KeepRightLane),
+    ] {
+        let (mut c, mut effects, _) = fixture();
+        let mut state = build_lane_state();
+
+        send_lane(&mut state, 1.0, true, LCS::Off, dir, auto_dir, keep_right, true, atc_type);
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, None);
+
+        send_lane(
+            &mut state,
+            1.05,
+            true,
+            LCS::PreLaneChange,
+            dir,
+            auto_dir,
+            keep_right,
+            true,
+            atc_type,
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, None);
+        assert!(!c.events.names().contains(&E::AudioLaneChange));
+
+        send_lane(
+            &mut state,
+            1.1,
+            true,
+            LCS::LaneChangeStarting,
+            dir,
+            auto_dir,
+            keep_right,
+            true,
+            atc_type,
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, Some(expected));
+        assert!(c.lane_notice_chime);
+        assert!(c.events.names().contains(&expected));
+        assert!(!c.events.names().contains(&E::LaneChange));
+        assert!(
+            !c.events.names().contains(&E::AudioLaneChange),
+            "lane notice {expected:?} must suppress AudioLaneChange"
+        );
+
+        send_lane(
+            &mut state,
+            1.15,
+            true,
+            LCS::LaneChangeFinishing,
+            dir,
+            auto_dir,
+            keep_right,
+            true,
+            atc_type,
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, Some(expected));
+        assert!(c.events.names().contains(&expected));
+
+        send_lane(&mut state, 1.2, true, LCS::Off, dir, auto_dir, keep_right, true, atc_type);
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, None);
+        assert!(!c.lane_notice_chime);
+    }
+
+    // 2. Late/contradictory origin during an active manual change must not relabel it.
+    {
+        let (mut c, mut effects, _) = fixture();
+        let mut state = build_lane_state();
+        send_lane(&mut state, 1.0, true, LCS::Off, LCD::Right, LCD::None, false, false, "");
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        send_lane(
+            &mut state,
+            1.05,
+            true,
+            LCS::LaneChangeStarting,
+            LCD::Right,
+            LCD::None,
+            false,
+            false,
+            "",
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, None);
+        assert!(c.events.names().contains(&E::LaneChange));
+
+        send_lane(
+            &mut state,
+            1.1,
+            true,
+            LCS::LaneChangeStarting,
+            LCD::Right,
+            LCD::Right,
+            false,
+            false,
+            "",
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, None);
+        assert!(c.events.names().contains(&E::LaneChange));
+    }
+
+    // 3. Recovery after invalid modelV2 and skipping directly to Finishing restore banner silently.
+    {
+        let (mut c, mut effects, _) = fixture();
+        let mut state = build_lane_state();
+        send_lane(
+            &mut state,
+            1.0,
+            false,
+            LCS::LaneChangeStarting,
+            LCD::Right,
+            LCD::None,
+            true,
+            true,
+            "fork right",
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, None);
+        assert!(!c.lane_notice_chime);
+
+        send_lane(
+            &mut state,
+            1.05,
+            true,
+            LCS::LaneChangeStarting,
+            LCD::Right,
+            LCD::None,
+            true,
+            true,
+            "fork right",
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, Some(E::KeepRightLane));
+        assert!(!c.lane_notice_chime);
+        assert!(!c.events.names().contains(&E::AudioLaneChange));
+
+        // Direct PreLaneChange -> LaneChangeFinishing also restores silently.
+        send_lane(&mut state, 1.1, true, LCS::PreLaneChange, LCD::Right, LCD::None, true, true, "");
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        send_lane(
+            &mut state,
+            1.15,
+            true,
+            LCS::LaneChangeFinishing,
+            LCD::Right,
+            LCD::None,
+            true,
+            true,
+            "",
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, Some(E::KeepRightLane));
+        assert!(!c.lane_notice_chime);
+    }
+
+    // 4. keepRightLaneChange on a Left move must not latch KeepRightLane.
+    {
+        let (mut c, mut effects, _) = fixture();
+        let mut state = build_lane_state();
+        send_lane(&mut state, 1.0, true, LCS::Off, LCD::Left, LCD::None, true, false, "");
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        send_lane(
+            &mut state,
+            1.05,
+            true,
+            LCS::LaneChangeStarting,
+            LCD::Left,
+            LCD::None,
+            true,
+            false,
+            "",
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert_eq!(c.lane_notice, None);
+        assert!(c.events.names().contains(&E::LaneChange));
+    }
+
+    // 5. Ordinary ATC lane start without overtake notice emits AudioLaneChange, and
+    // turn left uses effects.timestamp()? rather than (monotonic * 1e9) as u64.
+    {
+        let (mut c, mut effects, _) = fixture();
+        let mut state = build_lane_state();
+        effects.now = 1.0;
+        effects.timestamp_ns = Some(987_654_321_012);
+        send_lane(
+            &mut state,
+            1.0,
+            true,
+            LCS::PreLaneChange,
+            LCD::Right,
+            LCD::None,
+            false,
+            true,
+            "fork right",
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+
+        send_lane(
+            &mut state,
+            1.05,
+            true,
+            LCS::LaneChangeStarting,
+            LCD::Right,
+            LCD::None,
+            false,
+            true,
+            "fork right",
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert!(c.events.names().contains(&E::AudioLaneChange));
+        assert!(c.events.names().contains(&E::LaneChange));
+
+        send_lane(
+            &mut state,
+            1.1,
+            true,
+            LCS::Off,
+            LCD::None,
+            LCD::None,
+            false,
+            false,
+            "turn left",
+        );
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects).unwrap();
+        assert!(c.events.names().contains(&E::AudioTurn));
+        assert_eq!(c.atc_turn_start, 987_654_321_012);
+        assert_eq!(c.atc_turn_direction, LCD::Left);
+    }
+}
+
+#[test]
+fn controller_step_disables_to_zero_authority_on_fault_and_never_auto_reengages_on_recovery() {
+    use crate::controller::effects::Publications;
+    use openpilot_cereal::car_capnp::car_state::GearShifter;
+    use openpilot_cereal::log_capnp::selfdrive_state::OpenpilotState;
+
+    #[derive(Default)]
+    struct Capture {
+        selfdrive_state: Option<Vec<u8>>,
+        onroad_events: Option<Vec<u8>>,
+    }
+    impl Publications for Capture {
+        fn send(&mut self, topic: &str, bytes: &[u8]) -> Result<(), Error> {
+            match topic {
+                "selfdriveState" => self.selfdrive_state = Some(bytes.to_vec()),
+                "onroadEvents" => self.onroad_events = Some(bytes.to_vec()),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let decode_state = |capture: &Capture| -> (bool, bool, OpenpilotState, bool) {
+        let bytes = capture.selfdrive_state.as_ref().expect("selfdriveState published");
+        let reader = capnp::serialize::read_message(
+            std::io::Cursor::new(bytes),
+            capnp::message::ReaderOptions::new(),
+        )
+        .unwrap();
+        let event = reader.get_root::<log_capnp::event::Reader<'_>>().unwrap();
+        match event.which().unwrap() {
+            log_capnp::event::Which::SelfdriveState(s) => {
+                let s = s.unwrap();
+                (
+                    s.get_enabled(),
+                    s.get_active(),
+                    s.get_state().unwrap(),
+                    s.get_engageable(),
+                )
+            }
+            _ => panic!("expected selfdriveState event"),
+        }
+    };
+
+    let decode_events = |capture: &Capture| -> Vec<E> {
+        let bytes = capture.onroad_events.as_ref().expect("onroadEvents published");
+        let reader = capnp::serialize::read_message(
+            std::io::Cursor::new(bytes),
+            capnp::message::ReaderOptions::new(),
+        )
+        .unwrap();
+        let event = reader.get_root::<log_capnp::event::Reader<'_>>().unwrap();
+        match event.which().unwrap() {
+            log_capnp::event::Which::OnroadEvents(list) => list
+                .unwrap()
+                .iter()
+                .map(|item| item.get_name().unwrap())
+                .collect(),
+            _ => panic!("expected onroadEvents event"),
+        }
+    };
+
+    let mut cp = capnp::message::Builder::new_default();
+    {
+        let mut params = cp.init_root::<car_params::Builder>();
+        params.set_brand("hyundai");
+        params.set_pcm_cruise(false);
+    }
+    let config = Config::read(cp.get_root_as_reader().unwrap()).unwrap();
+    let mode = Mode {
+        replay: false,
+        simulation: false,
+        testing_closet: false,
+        device_type: "mici".into(),
+        nvme_present: false,
+        branch: "dev-md".into(),
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../openpilot/selfdrive/ui/translations");
+    let language = openpilot_ui_framework::multilang::Multilang::new(&root, Some("en")).unwrap();
+    let mut effects = Params {
+        now: 1.0,
+        ..Params::default()
+    };
+    let mut c = Controller::new(config, (mode, language), &mut effects).unwrap();
+    c.initialized = true;
+    c.startup_event = None;
+    c.events.clear();
+
+    let live = [
+        "pandaStates",
+        "radarState",
+        "deviceState",
+        "liveCalibration",
+        "livePose",
+        "modelV2",
+        "roadCameraState",
+        "driverMonitoringState",
+        "accelerometer",
+        "gyroscope",
+    ];
+    let mut state = {
+        let (names, _) = c.subscription();
+        let ignore_other: Vec<String> = names
+            .iter()
+            .filter(|name| !live.contains(name))
+            .map(|name| (*name).to_owned())
+            .collect();
+        State::new(
+            &names,
+            Options {
+                ignore_alive: ignore_other.clone(),
+                ignore_valid: ignore_other,
+                ignore_frequency: names.iter().map(|name| (*name).to_owned()).collect(),
+                ..Options::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let mut pubs = Capture::default();
+    let mut frame_idx = 0u64;
+    let mut step_drive = |can_valid: bool, button_enable: bool, radar_fault: bool| {
+        frame_idx += 1;
+        let now = 1.0 + frame_idx as f64 * 0.01;
+        effects.now = now;
+        let stamp = (now * 1e9) as u64;
+
+        let mut batch = Vec::with_capacity(live.len());
+        for name in live {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut root = msg.init_root::<log_capnp::event::Builder>();
+            root.set_log_mono_time(stamp);
+            root.set_valid(!(radar_fault && name == "radarState"));
+            match name {
+                "pandaStates" => {
+                    root.init_panda_states(0);
+                }
+                "radarState" => {
+                    root.init_radar_state()
+                        .init_radar_errors()
+                        .set_radar_fault(radar_fault);
+                }
+                "deviceState" => {
+                    let mut dev = root.init_device_state();
+                    dev.set_started(true);
+                    dev.set_free_space_percent(50.0);
+                }
+                "liveCalibration" => {
+                    let mut cal = root.init_live_calibration();
+                    cal.set_cal_status(log_capnp::live_calibration_data::Status::Calibrated);
+                    cal.init_rpy_calib(3);
+                }
+                "livePose" => {
+                    let mut pose = root.init_live_pose();
+                    pose.set_inputs_o_k(true);
+                    pose.set_sensors_o_k(true);
+                    pose.set_posenet_o_k(true);
+                }
+                "modelV2" => {
+                    root.init_model_v2();
+                }
+                "roadCameraState" => {
+                    root.init_road_camera_state();
+                }
+                "driverMonitoringState" => {
+                    root.init_driver_monitoring_state();
+                }
+                "accelerometer" => {
+                    root.init_accelerometer();
+                }
+                _ => {
+                    root.init_gyroscope();
+                }
+            }
+            batch.push(capnp::serialize::write_message_to_words(&msg));
+        }
+        state.update(now, &batch).unwrap();
+
+        let mut car_msg = capnp::message::Builder::new_default();
+        {
+            let mut cs = car_msg.init_root::<car_state::Builder>();
+            cs.set_can_valid(can_valid);
+            cs.set_v_ego(20.0);
+            cs.set_gear_shifter(GearShifter::Drive);
+            cs.set_button_enable(button_enable);
+            cs.reborrow().init_cruise_state().set_available(true);
+        }
+        let mut car = CarFrame::read(capnp::serialize::write_message_to_words(&car_msg)).unwrap();
+        car.timestamp = Some(stamp);
+
+        c.step((&car, &mut state, false), &mut effects, &mut pubs)
+            .unwrap();
+        (decode_state(&pubs), decode_events(&pubs))
+    };
+
+    // 1. Engage cleanly via ButtonEnable.
+    assert_eq!(
+        step_drive(true, true, false).0,
+        (true, true, OpenpilotState::Enabled, true)
+    );
+    assert_eq!(
+        step_drive(true, false, false).0,
+        (true, true, OpenpilotState::Enabled, true)
+    );
+
+    // 2. Immediate-disable fault (CAN invalid) drops to zero authority immediately.
+    let (fault_state, fault_events) = step_drive(false, false, false);
+    assert_eq!(fault_state, (false, false, OpenpilotState::Disabled, false));
+    assert!(fault_events.contains(&E::CanError));
+
+    // 3. Clearing the fault MUST NOT auto-reengage even over multiple healthy frames.
+    for _ in 0..5 {
+        assert_eq!(
+            step_drive(true, false, false).0,
+            (false, false, OpenpilotState::Disabled, true)
+        );
+    }
+
+    // 4. Explicit fresh ButtonEnable re-engages cleanly.
+    assert_eq!(
+        step_drive(true, true, false).0,
+        (true, true, OpenpilotState::Enabled, true)
+    );
+
+    // 5. Soft-disable fault (RadarFault) enters SoftDisabling, times out to Disabled with
+    // zero authority after 300 ticks, and fault recovery still requires an explicit enable.
+    for _ in 0..300 {
+        let (st, events) = step_drive(true, false, true);
+        assert_eq!(st, (true, true, OpenpilotState::SoftDisabling, false));
+        assert!(events.contains(&E::RadarFault));
+    }
+    assert_eq!(
+        step_drive(true, false, true).0,
+        (false, false, OpenpilotState::Disabled, false)
+    );
+    assert_eq!(
+        step_drive(true, false, false).0,
+        (false, false, OpenpilotState::Disabled, true)
+    );
 }

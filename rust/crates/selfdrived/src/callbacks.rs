@@ -311,7 +311,7 @@ impl Context<'_> {
             }
             Callback::TorqueNnLoadAlert => {
                 let name = self.params.text("NNFFModelName")?;
-                let empty = name.as_deref() == Some("");
+                let empty = name.as_deref().is_none_or(str::is_empty);
                 Alert {
                     alert_text_1: if empty {
                         "NNFF Torque Controller not available"
@@ -540,5 +540,84 @@ impl Context<'_> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestParams {
+        model_name: Option<String>,
+    }
+
+    impl AlertParams for TestParams {
+        fn text(&mut self, key: &str) -> Result<Option<String>, Error> {
+            assert_eq!(key, "NNFFModelName");
+            Ok(self.model_name.clone())
+        }
+
+        fn integer(&mut self, _: &str) -> Result<i32, Error> {
+            Ok(0)
+        }
+
+        fn boolean(&mut self, _: &str) -> Result<bool, Error> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn torque_nn_load_alert_handles_missing_empty_and_present_model_name() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../openpilot/selfdrive/ui/translations");
+        let language = Multilang::new(&root, Some("en")).unwrap();
+        let snapshot = Snapshot::default();
+
+        for (model_name, expected_t1, expected_t2, expected_duration) in [
+            (
+                None,
+                "NNFF Torque Controller not available",
+                "Donate logs to Twilsonco to get it added!",
+                600,
+            ),
+            (
+                Some(String::new()),
+                "NNFF Torque Controller not available",
+                "Donate logs to Twilsonco to get it added!",
+                600,
+            ),
+            (
+                Some("HYUNDAI IONIQ 5".into()),
+                "NNFF Torque Controller loaded",
+                "HYUNDAI IONIQ 5",
+                500,
+            ),
+        ] {
+            let mut params = TestParams {
+                model_name: model_name.clone(),
+            };
+            let mut ctx = Context {
+                snapshot: &snapshot,
+                language: &language,
+                params: &mut params,
+                metric: true,
+                soft_disable_time: 0,
+                personality: LongitudinalPersonality::Standard,
+                branch: "dev-md",
+                replay: false,
+                mici: false,
+            };
+            let alert = ctx.resolve(&Callback::TorqueNnLoadAlert).unwrap();
+            assert_eq!(alert.alert_text_1, expected_t1, "model={model_name:?}");
+            assert_eq!(
+                alert.wire_text_2().unwrap(),
+                expected_t2,
+                "model={model_name:?}"
+            );
+            assert_eq!(alert.duration, expected_duration, "model={model_name:?}");
+            assert_eq!(alert.alert_size, AlertSize::Mid);
+            assert_eq!(alert.alert_status, AlertStatus::UserPrompt);
+            assert_eq!(alert.audible_alert, AudibleAlert::Prompt);
+        }
     }
 }

@@ -132,6 +132,7 @@ impl Controller {
         state: &State,
         effects: &mut impl Effects,
     ) -> Result<(), Error> {
+        use log_capnp::{LaneChangeDirection as LCD, LaneChangeState as LCS};
         let views = Views { state };
         // Announce an actual ATC lane start once, including preparation-distance
         // requests and later lanes; a navigation phase change is not a start
@@ -140,32 +141,65 @@ impl Controller {
         let model = state.topic("modelV2")?;
         if !model.alive || !model.valid {
             self.atc_lane_state_previous = None;
+            self.lane_notice = None;
+            self.lane_notice_chime = false;
         } else if model.updated {
             let meta = views.model()?.get_meta()?;
             let lane_state = meta.get_lane_change_state()?;
-            let carrot = state.topic("carrotMan")?;
-            if lane_state == log_capnp::LaneChangeState::LaneChangeStarting
-                && meta.get_atc_lane_change()
+            let direction = meta.get_lane_change_direction()?;
+            let starting = lane_state == LCS::LaneChangeStarting
                 && matches!(
                     self.atc_lane_state_previous,
-                    Some(
-                        log_capnp::LaneChangeState::Off | log_capnp::LaneChangeState::PreLaneChange
-                    )
-                )
+                    Some(LCS::Off | LCS::PreLaneChange)
+                );
+            // The model latches the actual initiator. Recover the banner from that
+            // snapshot after a lost start frame, but never replay the start sound.
+            let notice = if matches!(lane_state, LCS::LaneChangeStarting | LCS::LaneChangeFinishing)
+            {
+                let auto_overtake = meta.get_auto_overtake_direction()?;
+                if meta.get_keep_right_lane_change() && direction == LCD::Right {
+                    Some(E::KeepRightLane)
+                } else if auto_overtake != LCD::None && auto_overtake == direction {
+                    Some(if direction == LCD::Left {
+                        E::AutoOvertake
+                    } else {
+                        E::AutoOvertakeReturn
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if matches!(
+                self.atc_lane_state_previous,
+                None | Some(LCS::Off | LCS::PreLaneChange)
+            ) {
+                self.lane_notice = notice;
+                self.lane_notice_chime = starting && notice.is_some();
+            } else if notice != self.lane_notice {
+                // A late or contradictory origin must not relabel a manual change.
+                self.lane_notice = None;
+                self.lane_notice_chime = false;
+            }
+            let carrot = state.topic("carrotMan")?;
+            if starting
+                && self.lane_notice.is_none()
+                && meta.get_atc_lane_change()
                 && carrot.alive
                 && carrot.valid
             {
-                let direction = match meta.get_lane_change_direction()? {
-                    log_capnp::LaneChangeDirection::Left => "left",
-                    log_capnp::LaneChangeDirection::Right => "right",
-                    _ => "",
+                let dir_str = match direction {
+                    LCD::Left => "left",
+                    LCD::Right => "right",
+                    LCD::None => "",
                 };
                 let kind = views.carrot()?.get_atc_type()?.to_str()?;
                 let kind = kind.strip_suffix(" prepare").unwrap_or(kind);
-                if !direction.is_empty()
+                if !dir_str.is_empty()
                     && ["fork", "atc", "turn"]
                         .iter()
-                        .any(|prefix| kind == format!("{prefix} {direction}"))
+                        .any(|prefix| kind == format!("{prefix} {dir_str}"))
                 {
                     self.events.add(E::AudioLaneChange, false);
                 }
@@ -180,30 +214,29 @@ impl Controller {
                 } else if kind.contains("turn") && !self.atc_type_previous.contains("turn") {
                     self.events.add(E::AudioTurn, false);
                     let direction = match kind {
-                        "turn left" => Some(log_capnp::LaneChangeDirection::Left),
-                        "turn right" => Some(log_capnp::LaneChangeDirection::Right),
+                        "turn left" => Some(LCD::Left),
+                        "turn right" => Some(LCD::Right),
                         _ => None,
                     };
                     if let Some(direction) = direction {
-                        self.atc_turn_start = (effects.monotonic() * 1e9) as u64;
+                        self.atc_turn_start = effects.timestamp()?;
                         self.atc_turn_direction = direction;
                     }
                 }
+                self.atc_type_previous = kind.to_owned();
             }
-            self.atc_type_previous = kind.to_owned();
         }
         let meta = views.model()?.get_meta()?;
         match meta.get_lane_change_state()? {
-            log_capnp::LaneChangeState::PreLaneChange => {
+            LCS::PreLaneChange => {
                 let direction = meta.get_lane_change_direction()?;
-                if (cs.get_left_blindspot() && direction == log_capnp::LaneChangeDirection::Left)
-                    || (cs.get_right_blindspot()
-                        && direction == log_capnp::LaneChangeDirection::Right)
+                if (cs.get_left_blindspot() && direction == LCD::Left)
+                    || (cs.get_right_blindspot() && direction == LCD::Right)
                 {
                     self.events.add(E::LaneChangeBlocked, false);
                 } else {
                     self.events.add(
-                        if direction == log_capnp::LaneChangeDirection::Left {
+                        if direction == LCD::Left {
                             E::PreLaneChangeLeft
                         } else {
                             E::PreLaneChangeRight
@@ -212,11 +245,11 @@ impl Controller {
                     );
                 }
             }
-            log_capnp::LaneChangeState::LaneChangeStarting
-            | log_capnp::LaneChangeState::LaneChangeFinishing => {
-                self.events.add(E::LaneChange, false)
+            LCS::LaneChangeStarting | LCS::LaneChangeFinishing => {
+                self.events
+                    .add_lane_change(self.lane_notice, self.lane_notice_chime);
             }
-            log_capnp::LaneChangeState::Off => (),
+            LCS::Off => (),
         }
         Ok(())
     }

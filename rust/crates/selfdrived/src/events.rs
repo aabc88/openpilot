@@ -93,10 +93,17 @@ pub enum CreateAlertError<E> {
     Callback(E),
 }
 
+const LANE_NOTICES: [EventName; 3] = [
+    EventName::AutoOvertake,
+    EventName::AutoOvertakeReturn,
+    EventName::KeepRightLane,
+];
+
 pub struct Events {
     catalog: Catalog,
     events: Vec<EventName>,
     static_events: Vec<EventName>,
+    silent_lane_notice: bool,
     counters: BTreeMap<u16, u64>,
     steer_warning_fault_frames: u32,
     steer_warning_clear_frames: u32,
@@ -109,6 +116,7 @@ impl Events {
             catalog,
             events: Vec::new(),
             static_events: Vec::new(),
+            silent_lane_notice: false,
             steer_warning_fault_frames: 0,
             steer_warning_clear_frames: 0,
         }
@@ -140,7 +148,13 @@ impl Events {
         insert(&mut self.events);
     }
 
+    pub fn add_lane_change(&mut self, notice: Option<EventName>, chime: bool) {
+        self.silent_lane_notice = !chime;
+        self.add(notice.unwrap_or(EventName::LaneChange), false);
+    }
+
     pub fn clear(&mut self) {
+        self.silent_lane_notice = false;
         if self.events.iter().any(|e| {
             matches!(
                 e,
@@ -214,6 +228,15 @@ impl Events {
                     && self.steer_warning_fault_frames < 12
                 {
                     continue;
+                }
+                // Keep the notice visible throughout the maneuver, but only request
+                // the one-shot chime at the start, never after a later interruption.
+                if LANE_NOTICES.contains(event)
+                    && (self.silent_lane_notice
+                        || self.counters[&u16::from(*event)] as f64 * 0.01 >= 0.2)
+                {
+                    alert.audible_alert =
+                        openpilot_cereal::car_capnp::car_control::h_u_d_control::AudibleAlert::None;
                 }
                 alert.alert_text_1 = translate(&alert.alert_text_1);
                 alert.alert_text_2 = alert.alert_text_2.as_deref().map(&mut translate);
@@ -340,5 +363,195 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alerts_catalog_passes_sanity_rules_and_matches_device_fixes() {
+        use openpilot_cereal::log_capnp::selfdrive_state::AlertSize;
+
+        for mici in [false, true] {
+            let catalog = Catalog::load(mici).unwrap();
+            let mut static_count = 0usize;
+            for entry in catalog.definitions() {
+                for cat in &entry.definitions {
+                    let Definition::Static { alert } = &cat.definition else {
+                        continue;
+                    };
+                    static_count += 1;
+                    let text2 = alert.wire_text_2().unwrap_or_else(|_| {
+                        panic!("mici={mici} {}/{:?}: null alert_text_2", entry.name, cat.category)
+                    });
+                    match alert.alert_size {
+                        AlertSize::None => {
+                            assert!(
+                                alert.alert_text_1.is_empty(),
+                                "mici={mici} {}/{:?}: AlertSize::None has alert_text_1={:?}",
+                                entry.name,
+                                cat.category,
+                                alert.alert_text_1
+                            );
+                            assert!(
+                                text2.is_empty(),
+                                "mici={mici} {}/{:?}: AlertSize::None has alert_text_2={:?}",
+                                entry.name,
+                                cat.category,
+                                text2
+                            );
+                        }
+                        AlertSize::Small => {
+                            assert!(
+                                !alert.alert_text_1.is_empty(),
+                                "mici={mici} {}/{:?}: AlertSize::Small missing alert_text_1",
+                                entry.name,
+                                cat.category
+                            );
+                            assert!(
+                                text2.is_empty(),
+                                "mici={mici} {}/{:?}: AlertSize::Small has alert_text_2={:?}",
+                                entry.name,
+                                cat.category,
+                                text2
+                            );
+                        }
+                        AlertSize::Mid => {
+                            assert!(
+                                !alert.alert_text_1.is_empty() && !text2.is_empty(),
+                                "mici={mici} {}/{:?}: AlertSize::Mid requires non-empty text1 and text2",
+                                entry.name,
+                                cat.category
+                            );
+                        }
+                        AlertSize::Full => {
+                            assert!(
+                                !alert.alert_text_1.is_empty(),
+                                "mici={mici} {}/{:?}: AlertSize::Full missing alert_text_1",
+                                entry.name,
+                                cat.category
+                            );
+                        }
+                    }
+                    assert!(
+                        alert.duration >= 0,
+                        "mici={mici} {}/{:?}: negative duration {}",
+                        entry.name,
+                        cat.category,
+                        alert.duration
+                    );
+                    if !matches!(
+                        cat.category,
+                        EventType::Warning | EventType::Permanent | EventType::PreEnable
+                    ) {
+                        assert_eq!(
+                            alert.creation_delay, 0.0,
+                            "mici={mici} {}/{:?}: non-zero creation_delay",
+                            entry.name, cat.category
+                        );
+                    }
+                }
+            }
+            assert!(static_count > 100);
+        }
+
+        let static_alert = |mici: bool, event: EventName, category: EventType| -> Alert {
+            let catalog = Catalog::load(mici).unwrap();
+            let entry = catalog.get(event).unwrap();
+            let def = entry
+                .definitions
+                .iter()
+                .find(|c| c.category == category)
+                .unwrap();
+            match &def.definition {
+                Definition::Static { alert } => alert.clone(),
+                other => panic!("expected static alert, got {other:?}"),
+            }
+        };
+
+        let mici_can = static_alert(true, EventName::PandaCanFault, EventType::NoEntry);
+        assert_eq!(mici_can.alert_text_1, "CAN Controller Fault: Check Connections");
+        assert_eq!(mici_can.wire_text_2().unwrap(), "openpilot Unavailable");
+
+        let mici_scc = static_alert(true, EventName::StockSccFault, EventType::NoEntry);
+        assert_eq!(mici_scc.alert_text_1, "Front Safety System Fault: Check Vehicle");
+        assert_eq!(mici_scc.wire_text_2().unwrap(), "openpilot Unavailable");
+
+        let tici_steer = static_alert(false, EventName::SteerSaturated, EventType::Warning);
+        assert_eq!(tici_steer.alert_size, AlertSize::Mid);
+
+        for (mici, event, category) in [
+            (false, EventName::PreLaneChangeLeft, EventType::Warning),
+            (false, EventName::PreLaneChangeRight, EventType::Warning),
+            (false, EventName::LaneChangeBlocked, EventType::Warning),
+            (false, EventName::LaneChange, EventType::Warning),
+            (false, EventName::ReverseGear, EventType::Permanent),
+            (true, EventName::LaneChange, EventType::Warning),
+        ] {
+            let alert = static_alert(mici, event, category);
+            assert_eq!(alert.alert_size, AlertSize::None);
+            assert_eq!(alert.alert_text_1, "");
+            assert_eq!(alert.wire_text_2().unwrap(), "");
+        }
+    }
+
+    #[test]
+    fn lane_notice_chime_suppresses_after_200ms_or_when_silent() {
+        use openpilot_cereal::car_capnp::car_control::h_u_d_control::AudibleAlert;
+
+        for notice in LANE_NOTICES {
+            let mut events = Events::new(Catalog::load(false).unwrap());
+            // Counters 0..=19 (< 0.2s) retain the start chime; counter 20 (>= 0.2s) suppresses it.
+            for frame in 0..=21 {
+                events.clear();
+                events.add_lane_change(Some(notice), true);
+                let alerts = events
+                    .create_alerts(
+                        &[EventType::Warning],
+                        |_| -> Result<Alert, ()> { unreachable!() },
+                        str::to_owned,
+                    )
+                    .unwrap();
+                assert_eq!(alerts.len(), 1);
+                let expected = if frame < 20 {
+                    AudibleAlert::Prompt
+                } else {
+                    AudibleAlert::None
+                };
+                assert_eq!(
+                    alerts[0].audible_alert, expected,
+                    "notice={notice:?} frame={frame}"
+                );
+                assert!(!alerts[0].alert_text_1.is_empty());
+            }
+
+            // Silent notice suppresses the chime immediately even at counter 0.
+            events.clear();
+            events.clear(); // reset counter to 0
+            events.add_lane_change(Some(notice), false);
+            let alerts = events
+                .create_alerts(
+                    &[EventType::Warning],
+                    |_| -> Result<Alert, ()> { unreachable!() },
+                    str::to_owned,
+                )
+                .unwrap();
+            assert_eq!(alerts[0].audible_alert, AudibleAlert::None);
+
+            // Clearing resets silent_lane_notice for a fresh audible start.
+            events.clear();
+            events.clear();
+            events.add_lane_change(Some(notice), true);
+            let alerts = events
+                .create_alerts(
+                    &[EventType::Warning],
+                    |_| -> Result<Alert, ()> { unreachable!() },
+                    str::to_owned,
+                )
+                .unwrap();
+            assert_eq!(alerts[0].audible_alert, AudibleAlert::Prompt);
+        }
+
+        // Passing None falls back to EventName::LaneChange.
+        let mut events = Events::new(Catalog::load(false).unwrap());
+        events.add_lane_change(None, false);
+        assert_eq!(events.names(), &[EventName::LaneChange]);
     }
 }

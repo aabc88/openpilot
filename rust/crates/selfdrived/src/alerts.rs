@@ -110,6 +110,24 @@ impl AlertManager {
 
     pub fn add_many(&mut self, frame: i64, alerts: impl IntoIterator<Item = Alert>) {
         for alert in alerts {
+            if matches!(
+                alert.alert_type.as_str(),
+                "autoOvertake/warning" | "autoOvertakeReturn/warning" | "keepRightLane/warning"
+            ) {
+                // A previous confirmation prompt can outlive the start of steering.
+                // Supersede only that old phase, never a blind-spot or driver warning.
+                for entry in &mut self.entries {
+                    if matches!(
+                        entry.alert.alert_type.as_str(),
+                        "preLaneChangeLeft/warning"
+                            | "preLaneChangeRight/warning"
+                            | "laneChange/warning"
+                    ) && entry.added_frame < frame
+                    {
+                        entry.end_frame = -1;
+                    }
+                }
+            }
             if let Some(entry) = self
                 .entries
                 .iter_mut()
@@ -153,5 +171,74 @@ impl AlertManager {
         }
         self.current = selected.map_or_else(Alert::default, |entry| entry.alert.clone());
         &self.current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn warning(alert_type: &str, priority: Priority, duration: i64) -> Alert {
+        Alert {
+            alert_type: alert_type.into(),
+            event_type: Some(EventType::Warning),
+            priority,
+            duration,
+            ..Alert::default()
+        }
+    }
+
+    #[test]
+    fn lane_notices_supersede_prior_frame_lane_change_prompts_only() {
+        for notice in [
+            "autoOvertake/warning",
+            "autoOvertakeReturn/warning",
+            "keepRightLane/warning",
+        ] {
+            for superseded in [
+                "preLaneChangeLeft/warning",
+                "preLaneChangeRight/warning",
+                "laneChange/warning",
+            ] {
+                let mut manager = AlertManager::default();
+                manager.add_many(0, [warning(superseded, Priority::Low, 10)]);
+                assert_eq!(manager.process_alerts(0, &[]).alert_type, superseded);
+
+                // Adding the lower-priority lane notice on a later frame supersedes the
+                // lingering confirmation prompt so the notice displays immediately.
+                manager.add_many(1, [warning(notice, Priority::Lower, 10)]);
+                assert_eq!(
+                    manager.process_alerts(1, &[]).alert_type,
+                    notice,
+                    "notice={notice} should supersede prior-frame {superseded}"
+                );
+            }
+
+            // A same-frame preLaneChangeLeft/warning (added_frame == frame) is NOT superseded.
+            let mut same_frame = AlertManager::default();
+            same_frame.add_many(
+                5,
+                [
+                    warning("preLaneChangeLeft/warning", Priority::Low, 10),
+                    warning(notice, Priority::Lower, 10),
+                ],
+            );
+            assert_eq!(
+                same_frame.process_alerts(5, &[]).alert_type,
+                "preLaneChangeLeft/warning"
+            );
+
+            // Blind-spot and unrelated driver warnings from prior frames are never superseded.
+            for preserved in ["laneChangeBlocked/warning", "steerSaturated/warning"] {
+                let mut manager = AlertManager::default();
+                manager.add_many(0, [warning(preserved, Priority::Low, 10)]);
+                manager.add_many(1, [warning(notice, Priority::Lower, 10)]);
+                assert_eq!(
+                    manager.process_alerts(1, &[]).alert_type,
+                    preserved,
+                    "notice={notice} must never supersede {preserved}"
+                );
+            }
+        }
     }
 }

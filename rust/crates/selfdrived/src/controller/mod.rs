@@ -121,6 +121,9 @@ pub struct Controller {
     /// modelV2 is dead or invalid.
     #[serde(skip)]
     pub(crate) atc_lane_state_previous: Option<openpilot_cereal::log_capnp::LaneChangeState>,
+    #[serde(skip)]
+    pub(crate) lane_notice: Option<EventName>,
+    pub(crate) lane_notice_chime: bool,
     pub(crate) atc_turn_start: u64,
     #[serde(skip)]
     pub(crate) atc_turn_direction: openpilot_cereal::log_capnp::LaneChangeDirection,

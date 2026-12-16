@@ -154,7 +154,13 @@ impl Controller {
         if !self.mode.replay && lagging {
             self.events.add(E::SelfdrivedLagging, false);
         }
-        let settling = self.big_model_settling(effects)?;
+        // Only model_starting_current reads this, and it is false once model startup
+        // has completed (a one-way latch), so skip the two per-frame Params reads then.
+        let settling = if self.model_startup_complete {
+            false
+        } else {
+            self.big_model_settling(effects)?
+        };
         let pose = views.pose()?;
         let errors = views.radar()?.get_radar_errors()?;
         let inputs_ready = state.all_checks(&[
