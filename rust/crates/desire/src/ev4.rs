@@ -8,7 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 mod bus_lane;
 mod keep_right;
-mod lane;
+pub(crate) mod lane;
 mod mainline_exit;
 mod merge;
 pub(crate) mod rear;

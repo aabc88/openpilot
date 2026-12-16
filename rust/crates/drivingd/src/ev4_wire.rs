@@ -8,6 +8,13 @@ fn track(v: radar_state::lead_data::Reader<'_>) -> Track {
         y: v.get_y_rel().into(),
     }
 }
+pub(super) fn include_lane_lead(extent: &mut f64, side: usize, distance: f64, y: f64) {
+    let lateral = if side == 0 { y } else { -y };
+    if (-60.0..=120.0).contains(&distance) && (1.8..=14.0).contains(&lateral) {
+        *extent = extent.max(lateral);
+    }
+}
+
 pub(super) fn road(
     c: car_state::Reader<'_>,
     m: model_data_v2::Reader<'_>,
@@ -49,10 +56,7 @@ pub(super) fn road(
     ] {
         for list in lists {
             for obj in list.iter().filter(|v| v.get_status()).map(track) {
-                let lateral = if side == 0 { obj.y } else { -obj.y };
-                if (-60.0..=120.0).contains(&obj.distance) && (1.8..=14.0).contains(&lateral) {
-                    radar_lane_extent[side] = radar_lane_extent[side].max(lateral);
-                }
+                include_lane_lead(&mut radar_lane_extent[side], side, obj.distance, obj.y);
                 tracks[side].push(obj);
             }
         }

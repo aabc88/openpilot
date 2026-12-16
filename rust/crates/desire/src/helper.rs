@@ -26,6 +26,9 @@ pub struct DesireHelper {
     ev4_lamp: crate::ev4::turn_signal::TurnSignal,
     #[serde(skip)]
     ev4: crate::ev4::Policy,
+    // The camera/map display may withhold the count. Never feed it into ATC.
+    #[serde(skip)]
+    display_position: crate::ev4::lane::Position,
     #[serde(skip)]
     pub ev4_enabled: bool,
     pub frame: u64,
@@ -227,6 +230,7 @@ impl Default for DesireHelper {
             yellow_seen: [None; 2],
             ev4_lamp: Default::default(),
             ev4: Default::default(),
+            display_position: Default::default(),
             ev4_enabled: false,
             auto_lane_change_enable: false,
             next_lane_change: false,
@@ -348,6 +352,11 @@ impl DesireHelper {
     pub fn ev4_prepare_direction(&self) -> u8 {
         self.ev4.prepare_direction
     }
+    pub fn display_lane_position(&self) -> (u8, u8, bool, u8) {
+        let p = &self.display_position;
+        (p.lane, p.count, p.sensor, p.confidence)
+    }
+
     pub fn ev4_lane_position(&self) -> (u8, u8, u8) {
         self.ev4.lane_position()
     }
@@ -1048,6 +1057,8 @@ impl DesireHelper {
         let trailer = car.trailer_connected;
         let yellow = self.recognised_yellow(input);
         self.sides(input, yellow);
+        self.display_position
+            .estimate(input, [&self.left, &self.right], input.lane_observation);
         if trailer {
             self.left.lane_change_available = false;
             self.right.lane_change_available = false;
@@ -1991,6 +2002,7 @@ impl DesireHelper {
                         }
                         self.lane_change_ll_prob = minimum(self.lane_change_ll_prob + DT, 1.0);
                         if self.lane_change_ll_prob > 0.99 {
+                            self.display_position.completed(self.lane_change_direction);
                             if self.ev4_enabled {
                                 self.ev4
                                     .crossed_lane(self.lane_change_direction, &self.config.ev4);

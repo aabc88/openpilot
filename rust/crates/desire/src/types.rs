@@ -272,6 +272,9 @@ impl Navigation {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Input {
+    /// Unclipped stock lane data for modelV2 diagnostics only.
+    #[serde(skip)]
+    pub lane_observation: LaneObservation,
     pub ev4: Option<crate::ev4::Road>,
     pub car: Car,
     pub model: Model,
@@ -281,6 +284,15 @@ pub struct Input {
     pub lateral_active: bool,
     pub lane_change_prob: f64,
     pub indicator: Indicator,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LaneObservation {
+    pub lane: u8,
+    pub count: u8,
+    pub mapped: u8,
+    pub ev4_controlled: bool,
+    pub radar_extent: [f64; 2],
 }
 
 /// Inputs of the physical-indicator observers (carrot's `indicator_*`
@@ -326,6 +338,7 @@ pub struct Indicator {
 impl Default for Input {
     fn default() -> Self {
         Self {
+            lane_observation: LaneObservation::default(),
             ev4: None,
             car: Car::default(),
             model: Model::default(),

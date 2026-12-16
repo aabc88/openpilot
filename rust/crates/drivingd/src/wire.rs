@@ -52,10 +52,48 @@ pub fn desire_input(
     }
     let road_edges = [floats(edges.get(0).get_y()?), floats(edges.get(1).get_y()?)];
     let position = model.get_position()?;
+    let road = ev4
+        .then(|| ev4_wire::road(car, model, navigation, radar))
+        .transpose()?;
+    let radar_extent = if let Some(r) = &road {
+        r.radar_lane_extent
+    } else {
+        let mut extent = [0.; 2];
+        for (side, lists) in [
+            [radar.get_leads_left()?, radar.get_leads_left2()?],
+            [radar.get_leads_right()?, radar.get_leads_right2()?],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for lead in lists
+                .into_iter()
+                .flat_map(|l| l.iter())
+                .filter(|l| l.get_status())
+            {
+                ev4_wire::include_lane_lead(
+                    &mut extent[side],
+                    side,
+                    lead.get_d_rel().into(),
+                    lead.get_y_rel().into(),
+                );
+            }
+        }
+        extent
+    };
     Ok(Input {
-        ev4: ev4
-            .then(|| ev4_wire::road(car, model, navigation, radar))
-            .transpose()?,
+        lane_observation: openpilot_desire::types::LaneObservation {
+            lane: if car.get_can_valid() {
+                car.get_vehicle_navi_current_lane()
+            } else {
+                0
+            },
+            count: car.get_vehicle_navi_lane_count(),
+            mapped: car.get_vehicle_navi_mapped_lane_count(),
+            ev4_controlled: road.as_ref().is_some_and(|r| r.controlled),
+            radar_extent,
+        },
+        ev4: road,
         car: Car {
             // A cached CAN bit cannot authorize a maneuver on a stale control/model frame.
             can_valid: indicator.valid && car.get_can_valid() && !car.get_can_timeout(),
@@ -154,6 +192,12 @@ pub fn apply_desire(
     meta.set_lane_change_direction(log_capnp::LaneChangeDirection::try_from(u16::from(
         helper.lane_change_direction,
     ))?);
+    let (lane, count, sensor, confidence) = helper.display_lane_position();
+    let mut position = meta.reborrow().init_lane_position();
+    position.set_current_lane(lane);
+    position.set_lane_count(count);
+    position.set_sensor_estimate(sensor);
+    position.set_confidence_percent(confidence);
     meta.set_desire_log(&helper.desire_log);
     meta.set_lane_change_blinker_hold(log_capnp::LaneChangeDirection::try_from(u16::from(
         helper.blinker_hold_direction,
@@ -235,6 +279,108 @@ mod tests {
         assert_eq!(input.model.lane_lines.map(|y| y[0]), [-2., -1., 0., 1.]);
         assert_eq!(input.model.road_edges.map(|y| y[0]), [-6., 7.]);
         assert_eq!((input.car.drive, input.car.driving_gear), (false, true));
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_lane_source_and_uncertainty_without_changing_control() -> Result<(), Error> {
+        use capnp::message::Builder;
+        use openpilot_desire::types::Config;
+
+        let mut model = Builder::new_default();
+        let mut data = model.init_root::<model_data_v2::Builder>();
+        let mut lanes = data.reborrow().init_lane_lines(4);
+        for (i, y) in [-5.25, -1.75, 1.75, 5.25].into_iter().enumerate() {
+            lanes.reborrow().get(i as u32).set_y(&[y; 33][..])?;
+        }
+        data.reborrow().set_lane_line_probs(&[1.; 4][..])?;
+        let mut edges = data.reborrow().init_road_edges(2);
+        edges.reborrow().get(0).set_y(&[-5.25; 33][..])?;
+        edges.get(1).set_y(&[8.75; 33][..])?;
+        data.reborrow().init_orientation_rate().init_z(33);
+        data.init_meta().init_desire_state(8);
+
+        let mut car = Builder::new_default();
+        car.init_root::<car_state::Builder>();
+        let mut nav = Builder::new_default();
+        nav.init_root::<carrot_man::Builder>();
+        let mut radar = Builder::new_default();
+        let mut radar_data = radar.init_root::<radar_state::Builder>();
+        let mut leads = radar_data.reborrow().init_leads_right2(3);
+        for (i, (active, d, y)) in [(true, 45., -7.), (false, 50., -12.), (true, 121., -13.)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut lead = leads.reborrow().get(i as u32);
+            lead.set_status(active);
+            lead.set_d_rel(d);
+            lead.set_y_rel(y);
+        }
+        for ev4 in [false, true] {
+            let mut helper = DesireHelper::default().with_ev4(ev4);
+            let mut control = DesireHelper::default().with_ev4(ev4);
+            for (valid, lane, count, mapped, expected) in [
+                (true, 2, 4, 4, (2, 4, false, 100)),
+                (true, 2, 4, 0, (2, 4, false, 100)),
+                (true, 2, 4, 3, (2, 0, false, 0)),
+                (true, 4, 4, 3, (0, 0, false, 0)),
+                (true, 2, 3, 4, (2, 0, false, 0)),
+                (true, 2, 4, 4, (2, 4, false, 100)),
+                (false, 1, 2, 2, (2, 4, true, 65)),
+                (true, 3, 15, 0, (2, 4, true, 65)),
+                (true, 0, 0, 0, (2, 4, true, 65)),
+                (true, 1, 3, 3, (1, 3, false, 100)),
+            ] {
+                let mut c = car.get_root::<car_state::Builder>()?;
+                c.set_can_valid(valid);
+                c.set_vehicle_navi_current_lane(lane);
+                c.set_vehicle_navi_lane_count(count);
+                c.set_vehicle_navi_mapped_lane_count(mapped);
+                let mut input = desire_input(
+                    ev4,
+                    car.get_root_as_reader()?,
+                    model.get_root_as_reader()?,
+                    nav.get_root_as_reader()?,
+                    None,
+                    radar.get_root_as_reader()?,
+                    false,
+                    Indicator {
+                        valid: true,
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(input.lane_observation.radar_extent, [0., 7.]);
+                // Allow the side-availability counters to settle before dropout.
+                for _ in 0..5 {
+                    input.indicator.now += 0.05;
+                    helper.update(&input, Config::default, |_| None).unwrap();
+                    let mut reference = input.clone();
+                    reference.lane_observation = Default::default();
+                    control
+                        .update(&reference, Config::default, |_| None)
+                        .unwrap();
+                    assert_eq!(helper.ev4_lane_position(), control.ev4_lane_position());
+                    assert_eq!(helper.desire, control.desire);
+                }
+                apply_desire(model.get_root()?, &helper)?;
+                let wire = capnp::serialize::write_message_to_words(&model);
+                let read = capnp::serialize::read_message(&wire[..], Default::default())?;
+                let p = read
+                    .get_root::<model_data_v2::Reader>()?
+                    .get_meta()?
+                    .get_lane_position();
+                assert_eq!(
+                    (
+                        p.get_current_lane(),
+                        p.get_lane_count(),
+                        p.get_sensor_estimate(),
+                        p.get_confidence_percent()
+                    ),
+                    expected,
+                    "ev4={ev4} valid={valid} lane={lane}/{count} mapped={mapped}"
+                );
+            }
+        }
         Ok(())
     }
 }
