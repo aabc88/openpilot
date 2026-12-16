@@ -185,7 +185,7 @@ pub fn instruction(
     let mut event = output.init_root::<event::Builder>();
     event.set_log_mono_time(timestamp);
     event.set_valid(false);
-    if state.nav.active_carrot > 1 && state.nav.active_kisa_count <= 0 {
+    if state.speed.external_active && state.nav.active_carrot > 1 && state.nav.active_kisa_count <= 0 {
         event.set_valid(true);
         let mut instruction = event.init_nav_instruction_carrot();
         instruction.set_distance_remaining(float(state.nav.goal_distance)?);
@@ -294,5 +294,75 @@ mod tests {
         state.nav.active_count = 0;
         state.nav.active_kisa_count = 1;
         assert!(external_navigation_connected(&state));
+    }
+
+    #[test]
+    fn stock_bump_curve_or_section_does_not_clobber_mapbox_instruction_fallback() -> Result<(), Error> {
+        let mut fallback_msg = capnp::message::Builder::new_default();
+        {
+            let mut nav = fallback_msg.init_root::<nav_instruction::Builder<'_>>();
+            nav.set_maneuver_primary_text("Mapbox Exit");
+            nav.set_maneuver_type("turn");
+            nav.set_maneuver_modifier("right");
+            nav.set_maneuver_distance(120.);
+            nav.set_speed_limit(22.2);
+        }
+        let fallback_reader = fallback_msg.get_root_as_reader::<nav_instruction::Reader<'_>>()?;
+        let decision = Decision {
+            desired_speed: 60.,
+            source: "hda_bump".into(),
+            atc_type: String::new(),
+            route_speed: 0.,
+            vturn_speed: 0.,
+            published_road_limit: 80.,
+            rear_holding: false,
+            rear_remaining: 0.,
+            vehicle_display: (false, 0, false),
+            vehicle_available: true,
+            vehicle_curve_display: (0., false),
+            vehicle_junction_display: (0, 0, 0),
+            safety_rejection: String::new(),
+            decel_provider: String::new(),
+            debug_text: String::new(),
+            position_speed: 0.,
+        };
+
+        // Stock vNAVI bump/curve/school/section sets active_carrot to 4/5/6 while
+        // external_active is false; Mapbox fallback must remain intact.
+        for active_carrot in [4, 5, 6] {
+            let mut state = serv();
+            state.speed.external_active = false;
+            state.nav.active_carrot = active_carrot;
+            let bytes = instruction(&state, &decision, Some(fallback_reader), 1_000)?;
+            let message =
+                capnp::serialize::read_message(&mut bytes.as_slice(), Default::default())?;
+            let event = message.get_root::<event::Reader<'_>>()?;
+            assert!(event.get_valid());
+            let event::Which::NavInstructionCarrot(Ok(nav)) = event.which()? else {
+                panic!("expected navInstructionCarrot");
+            };
+            assert_eq!(nav.get_maneuver_primary_text()?.to_str().unwrap(), "Mapbox Exit");
+            assert_eq!(nav.get_maneuver_type()?.to_str().unwrap(), "turn");
+            assert!((nav.get_maneuver_distance() - 120.).abs() < 1e-3);
+        }
+
+        // Once external navigation is active, external instruction takes precedence.
+        let mut ext = serv();
+        ext.speed.external_active = true;
+        ext.nav.active_carrot = 2;
+        ext.nav.main_text = "External Turn".into();
+        ext.nav.turn_type = 1;
+        ext.nav.turn_distance = 55.;
+        ext.nav.x_turn_distance = 55.;
+        let bytes = instruction(&ext, &decision, Some(fallback_reader), 2_000)?;
+        let message = capnp::serialize::read_message(&mut bytes.as_slice(), Default::default())?;
+        let event = message.get_root::<event::Reader<'_>>()?;
+        assert!(event.get_valid());
+        let event::Which::NavInstructionCarrot(Ok(nav)) = event.which()? else {
+            panic!("expected navInstructionCarrot");
+        };
+        assert_eq!(nav.get_maneuver_primary_text()?.to_str().unwrap(), "External Turn");
+        assert!((nav.get_maneuver_distance() - 55.).abs() < 1e-3);
+        Ok(())
     }
 }
