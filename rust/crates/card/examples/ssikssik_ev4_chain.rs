@@ -153,6 +153,7 @@ struct Stats {
     can_timeout: Differences,
     last_apply_unstamped: bool,
     missing_apply_receipts: usize,
+    missing_clamp_receipts: usize,
     orphan_apply_receipts: usize,
     missing_control: usize,
     recorded_control: bool,
@@ -251,6 +252,7 @@ impl Stats {
             || self.can_audit.ticks != self.applied
             || self.last_apply_unstamped
             || self.missing_apply_receipts > 0
+            || self.missing_clamp_receipts > 0
             || self.orphan_apply_receipts > 0
             || self.missing_control > 0
             || self.stamped_ticks != self.applied
@@ -426,6 +428,33 @@ impl ApplyReceipt {
             authority: output.get_actuators_output()?.get_torque_output_can(),
         })
     }
+}
+
+// The model and longitudinal plan are stored outside ev4Inputs, but
+// both were selected before the same evaluation.
+fn control_clock(evaluation: u64, clamp: u64, published: u64, plans: [u64; 2]) -> Result<()> {
+    if evaluation == 0
+        || evaluation > published
+        || (clamp != 0 && !(evaluation..=published).contains(&clamp))
+        || plans.iter().any(|&stamp| stamp > evaluation)
+    {
+        return Err("invalid EV4 input clock".into());
+    }
+    Ok(())
+}
+
+// Lateral activation alone does not imply that the EV4 slew limiter ran.
+// A replay using the default evaluation clock cannot certify a missing stamp.
+fn replay_used_clamp(bytes: &[u8]) -> Result<bool> {
+    let msg = serialize::read_message(bytes, ReaderOptions::new())?;
+    let event::ControlsState(cs) = msg.get_root::<event::Reader>()?.which()? else {
+        return Err("expected replayed controlsState".into());
+    };
+    let cs = cs?;
+    if !cs.has_ev4_inputs() {
+        return Err("missing replayed EV4 inputs".into());
+    }
+    Ok(cs.get_ev4_inputs()?.get_clamp() != 0)
 }
 
 fn apply_clock(stamp: Option<u64>, state: u64, send: u64) -> Result<u64> {
@@ -886,12 +915,20 @@ fn replay(
                         let now = t.get_evaluation();
                         if strict || diagnose {
                             clocks.publish("EV4 evaluation", now)?;
+                            if t.get_clamp() != 0 {
+                                clocks.publish("EV4 clamp", t.get_clamp())?;
+                            }
                         }
-                        if now == 0
-                            || now > ns
-                            || t.get_clamp() > ns
-                            || sensor.iter().chain(&other).any(|&s| s > now)
-                        {
+                        control_clock(
+                            now,
+                            t.get_clamp(),
+                            ns,
+                            [
+                                cs.get_lateral_plan_mono_time(),
+                                cs.get_longitudinal_plan_mono_time(),
+                            ],
+                        )?;
+                        if sensor.iter().chain(&other).any(|&s| s > now) {
                             return Err("invalid EV4 input clock".into());
                         }
                         Some((sensor, other, now, t.get_clamp()))
@@ -1052,6 +1089,10 @@ fn replay(
                         stats.unanchored += 1;
                         continue;
                     };
+                    let reference = original?;
+                    if times.is_some_and(|t| t.3 != 0) && !reference.get_lat_active() {
+                        return Err("EV4 clamp timestamp while lateral control inactive".into());
+                    }
                     if ns - stamp > 100_000_000 || mt > stamp || lt > stamp {
                         return Err("invalid controller timestamps".into());
                     }
@@ -1082,10 +1123,7 @@ fn replay(
                     if let Some(b) = plan_queue.take(lt)? {
                         batch.insert("longitudinalPlan", b);
                     }
-                    let resolved = if let Some((sensor, _, now, _)) = times {
-                        if mt > now || lt > now {
-                            return Err("plan after input clock".into());
-                        }
+                    let resolved = if let Some((sensor, _, _, _)) = times {
                         Some(sensor)
                     } else {
                         sensors.resolve(stamp, poll, observed, &controls.config, tuning)?
@@ -1200,12 +1238,14 @@ fn replay(
                     }
                     let published =
                         publication::publish(controls, &input, &command, &mut p, || ns)?;
+                    if times.is_some_and(|t| t.3 == 0) && replay_used_clamp(&published[0])? {
+                        stats.missing_clamp_receipts += 1;
+                    }
                     let packet = serialize::read_message(&published[1][..], ReaderOptions::new())?;
                     let event::CarControl(cc) = packet.get_root::<event::Reader>()?.which()? else {
                         unreachable!()
                     };
                     let cc = cc?;
-                    let reference = original?;
                     if let Some(w) = &mut stats.diagnostic_window {
                         w.command(cc, reference)?;
                     }
@@ -1524,6 +1564,7 @@ fn replay(
             || stats.violations != 0
             || stats.unanchored != 0
             || stats.missing_control != 0
+            || stats.missing_clamp_receipts != 0
             || stats.input_stamps != stats.steps
             || stats.apply_stamps != stats.applied
             || stats.stamped_ticks != stats.applied
@@ -1582,6 +1623,36 @@ mod tests {
     }
 
     #[test]
+    fn selected_plans_precede_evaluation_and_slew_precedes_publication() {
+        for clamp in [0, 20, 23, 25] {
+            assert!(control_clock(20, clamp, 25, [19, 20]).is_ok());
+        }
+        for clamp in [19, 26] {
+            assert!(control_clock(20, clamp, 25, [19, 20]).is_err());
+        }
+        for plans in [[21, 20], [19, 21]] {
+            assert!(control_clock(20, 22, 25, plans).is_err());
+        }
+    }
+
+    #[test]
+    fn replay_distinguishes_skipped_slew_from_a_substituted_clock() {
+        for clamp in [0, 20] {
+            let mut msg = capnp::message::Builder::new_default();
+            msg.init_root::<event::Builder>().init_controls_state();
+            assert!(replay_used_clamp(&serialize::write_message_to_words(&msg)).is_err());
+            let mut cs = msg.init_root::<event::Builder>().init_controls_state();
+            let mut inputs = cs.reborrow().init_ev4_inputs();
+            inputs.set_evaluation(20);
+            inputs.set_clamp(clamp);
+            assert_eq!(
+                replay_used_clamp(&serialize::write_message_to_words(&msg)).unwrap(),
+                clamp != 0
+            );
+        }
+    }
+
+    #[test]
     fn delayed_camera_log_does_not_shift_earliest_observation() {
         let times: Vec<_> = (0..200).map(|i| i * 10_000_000).collect();
         assert_eq!(
@@ -1615,6 +1686,8 @@ mod tests {
             |s| s.last_apply_unstamped = true,
             |s| s.missing_control = 1,
             |s| s.orphan_apply_receipts = 1,
+            |s| s.missing_clamp_receipts = 1,
+            |s| s.missing_apply_receipts = 1,
             |s| s.can_audit.different_ticks = 1,
             |s| s.control_audit.command_accel.record(1, 0.1),
             |s| s.input_stamps = 0,

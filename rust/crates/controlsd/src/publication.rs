@@ -151,7 +151,7 @@ fn write_input_times(
         times.set_selfdrive_state(input.times.selfdrive);
         times.set_onroad_events(input.times.events);
         times.set_evaluation((input.now * 1e9).round() as u64);
-        if let Some(t) = clamp {
+        if let Some(t) = clamp.filter(|&t| t.is_finite() && t >= input.now) {
             times.set_clamp((t * 1e9).round() as u64);
         }
     }
@@ -220,7 +220,13 @@ mod tests {
             now: 1.000_000_021,
             ..Inputs::default()
         };
-        for (ev4, clamp) in [(false, None), (true, None), (true, Some(1.000_000_044))] {
+        for (ev4, clamp, expected) in [
+            (false, None, 0),
+            (true, None, 0),
+            (true, Some(1.0), 0),
+            (true, Some(input.now), 1_000_000_021),
+            (true, Some(1.000_000_044), 1_000_000_044),
+        ] {
             let mut message = Builder::new_default();
             let mut event = message.init_root::<event::Builder>();
             event.set_log_mono_time(1_000_000_099);
@@ -251,10 +257,7 @@ mod tests {
                     [101, 102, 103, 104, 105, 106, 107]
                 );
                 assert_eq!(t.get_evaluation(), 1_000_000_021);
-                assert_eq!(
-                    t.get_clamp(),
-                    if clamp.is_some() { 1_000_000_044 } else { 0 }
-                );
+                assert_eq!(t.get_clamp(), expected);
             }
         }
     }

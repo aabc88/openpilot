@@ -108,8 +108,8 @@ def test_publish_reports_clamp_activity():
   assert sent['controlsState'].controlsState.clampSteerActive
 
 
-@pytest.mark.parametrize('active', [False, True])
-def test_ev4_input_times_preserve_selected_publications(active):
+@pytest.mark.parametrize('active, clamp', [(False, 400), (True, 400), (True, 0)])
+def test_ev4_input_times_preserve_selected_publications(active, clamp):
   control, sent, publish = publish_fixture('hyundai', 0, active)
   control.CP.carFingerprint = 'KIA_EV4'
   names = ('carState', 'liveParameters', 'carrotMan', 'radarState', 'lateralPlan', 'selfdriveState', 'onroadEvents')
@@ -117,14 +117,17 @@ def test_ev4_input_times_preserve_selected_publications(active):
     control.sm.logMonoTime[name] = 100 + index
   control.sm.logMonoTime['modelV2'] = 200
   control.path_evaluation_ns = 300
-  control.clamp_steer_corrector._prev_time = 4e-7
+  control.sm.logMonoTime['longitudinalPlan'] = 250
+  control.path_clamp_ns = clamp
+  control.clamp_steer_corrector._prev_time = 1e-7  # stale mutable history is not a receipt
   publish()
   state = sent['controlsState'].controlsState
   assert state.lateralPlanMonoTime == 200
+  assert state.longitudinalPlanMonoTime == 250
   for index, name in enumerate(names):
     assert getattr(state.ev4Inputs, name) == 100 + index
   assert state.ev4Inputs.evaluation == 300
-  assert state.ev4Inputs.clamp == (400 if active else 0)
+  assert state.ev4Inputs.clamp == (clamp if active else 0)
 
 
 def test_card_publishes_previous_apply_once_and_current_receipts_every_tick():

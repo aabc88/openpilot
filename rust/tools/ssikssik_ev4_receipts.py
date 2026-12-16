@@ -82,7 +82,7 @@ def extract(data):
           value = (t.evaluation, t.clamp, stamps)
       elif kind == "carControl":
         cmd = event.carControl
-        value = (cmd.longActive, cmd.actuators.accel)
+        value = (cmd.longActive, cmd.actuators.accel, cmd.latActive)
       elif kind == "carOutput":
         output = event.carOutput
         value = (output.carControlMonoTime, output.modelMonoTime, output.radarStateMonoTime, output.previousApplyMonoTime)
@@ -105,6 +105,7 @@ def control_receipts(rows, counts):
   topics = CONTROL_INPUTS + PLAN_INPUTS
   seen = set()
   previous = {}
+  last_clamp = 0
   pending = []
   paired = set()
   for ns, kind, valid, value in rows:
@@ -123,19 +124,31 @@ def control_receipts(rows, counts):
         continue
       stamp, ok, timing = pending.pop()
       if timing is None:
+        counts["missing_ev4_inputs"] += 1
         continue
       evaluation, clamp, refs = timing
       clocks = dict(zip(topics, refs, strict=True))
+      lateral = value[2]
+      if clamp:
+        counts["clamp_stamps"] += 1
+      elif lateral:
+        # Only a controller replay can distinguish a skipped EV4 path from
+        # missing slew timing. Do not certify either as a fully timed pair.
+        counts["unconfirmed_clamp"] += 1
       if not (ok and valid and 0 < evaluation <= stamp <= ns and ns - stamp <= 100_000_000 and
-              0 <= clamp <= stamp and evaluation > previous.get("evaluation", 0) and
+              (clamp == 0 or (lateral and evaluation <= clamp <= stamp and clamp > last_clamp)) and
+              evaluation > previous.get("evaluation", 0) and
               all(0 < t <= evaluation and t >= previous.get(name, 0) for name, t in clocks.items())):
         counts["invalid_control_clock"] += 1
         continue
       previous = dict(clocks, evaluation=evaluation)
+      if clamp:
+        last_clamp = clamp
       if not seen.issuperset(clocks.items()):
         counts["missing_control_input"] += 1
         continue
-      paired.add(ns)
+      if not lateral or clamp:
+        paired.add(ns)
   counts["unpaired_controls_tail"] = len(pending)
   counts["paired_commands"] = len(paired)
   return paired
@@ -146,9 +159,11 @@ def coverage(rows, *, on_apply=None):
                    scc=0, nonzero_scc=0, car_params=0, active_commands=0, stamped=0)
   rows = sorted(rows, key=lambda row: row[0])
   paired = control_receipts(rows, counts)
+  counts.update(clamp_stamps=0, unconfirmed_clamp=0, missing_apply_receipts=0, invalid_control_clock=0, invalid_clock=0)
   counts.update(paired_applies=0, paired_active=0, paired_positive=0, paired_negative=0, paired_active_scc=0)
   inputs = {}
   prior = None
+  last_inputs = (0, 0, 0)
   states, sends = [], []
   for ns, kind, valid, value in rows:
     if kind in ("modelV2", "radarState", "carControl"):
@@ -166,20 +181,27 @@ def coverage(rows, *, on_apply=None):
     elif kind == "carOutput":
       counts["outputs"] += 1
       counts["stamped"] += int(all(value[:3]))
+      reversed_inputs = any(t < last for t, last in zip(value[:3], last_inputs, strict=True))
+      if reversed_inputs:
+        counts["reversed_card_inputs"] += 1
+      last_inputs = tuple(max(t, last) for t, last in zip(value[:3], last_inputs, strict=True))
       if prior is not None:
-        stamp, ok, (cmd, model, radar, _) = prior
+        stamp, ok, (cmd, model, radar, _), reversed_prior = prior
         apply = value[3]
         keys = (("carControl", cmd), ("modelV2", model), ("radarState", radar))
+        if sends and not apply:
+          counts["missing_apply_receipts"] += 1
         if len(states) != 1 or len(sends) != 1:
           counts["ambiguous_batch"] += 1
-        elif not (0 < cmd <= stamp <= states[0][0] <= apply <= sends[0][0] < ns and
-                  sends[0][0] - cmd <= 100_000_000 and 0 < model <= stamp and 0 < radar <= stamp):
+        elif reversed_prior or not (0 < cmd <= stamp <= states[0][0] <= apply <= sends[0][0] < ns and
+                                    ns - stamp <= 100_000_000 and sends[0][0] - cmd <= 100_000_000 and
+                                    0 < model <= stamp and 0 < radar <= stamp):
           counts["invalid_clock"] += 1
         elif not all(key in inputs for key in keys):
           counts["missing_input"] += 1
         else:
           counts["matched"] += 1
-          active, accel = inputs["carControl", cmd][1]
+          active, accel, _ = inputs["carControl", cmd][1]
           if ok and valid and states[0][1] and sends[0][1] and all(inputs[key][0] for key in keys) and math.isfinite(accel):
             counts["valid"] += 1
             if on_apply is not None:
@@ -196,10 +218,12 @@ def coverage(rows, *, on_apply=None):
               counts["positive"] += int(accel > 0)
               counts["negative"] += int(accel < 0)
               counts["active_scc"] += int(sends[0][2] is not None)
-      prior = (ns, valid, value)
+      prior = (ns, valid, value, reversed_inputs)
       states.clear()
       sends.clear()
   counts["no_next_receipt"] = int(prior is not None)
+  # A final poll without a send is not evidence of a lost apply.
+  counts["terminal_sends_without_receipt"] = len(sends) if prior is not None else 0
   return dict(counts)
 
 

@@ -30,19 +30,14 @@ pub(super) fn publish(
     event.set_valid(io.subscribers().all_checks(&["carControl"])?);
     event.set_log_mono_time(time(io)?);
     let mut output = event.init_car_output();
-    write_receipts(
-        output.reborrow(),
-        io.subscribers(),
-        &mut card.previous_apply_ns,
-    )?;
+    write_receipts(output.reborrow(), io.subscribers(), card.previous_apply_ns)?;
     output.set_actuators_output(
         card.last_actuators
             .get_root_as_reader::<car_control::actuators::Reader>()?,
     )?;
-    io.publish(
-        "carOutput",
-        &capnp::serialize::write_message_to_words(&message),
-    )?;
+    send_output(&message, &mut card.previous_apply_ns, |bytes| {
+        io.publish("carOutput", bytes)
+    })?;
     let now_ns = io.monotonic_ns();
     let sources = card.vision_sources;
     if card.vision_sources_published != Some(sources)
@@ -91,12 +86,23 @@ pub(super) fn event_time(io: &mut impl StepIo) -> Result<u64, Error> {
 fn write_receipts(
     mut output: car_output::Builder<'_>,
     subscribers: &openpilot_messaging::state::State,
-    previous_apply_ns: &mut u64,
+    previous_apply_ns: u64,
 ) -> Result<(), Error> {
     output.set_car_control_mono_time(subscribers.topic("carControl")?.log_mono_time);
     output.set_model_mono_time(subscribers.topic("modelV2")?.log_mono_time);
     output.set_radar_state_mono_time(subscribers.topic("radarState")?.log_mono_time);
-    output.set_previous_apply_mono_time(std::mem::take(previous_apply_ns));
+    output.set_previous_apply_mono_time(previous_apply_ns);
+    Ok(())
+}
+
+// Building a packet is not a successful publication. Keep the receipt on error.
+fn send_output(
+    message: &super::Message,
+    previous_apply_ns: &mut u64,
+    send: impl FnOnce(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    send(&capnp::serialize::write_message_to_words(message))?;
+    *previous_apply_ns = 0;
     Ok(())
 }
 
@@ -131,8 +137,18 @@ mod tests {
         for expected in [150, 0] {
             let mut message = Builder::new_default();
             let event = message.init_root::<event::Builder>();
-            write_receipts(event.init_car_output(), &state, &mut previous).unwrap();
-            let bytes = capnp::serialize::write_message_to_words(&message);
+            write_receipts(event.init_car_output(), &state, previous).unwrap();
+            assert!(
+                send_output(&message, &mut previous, |_| Err(Error::Event("carOutput"))).is_err()
+            );
+            assert_eq!(previous, expected);
+            let mut bytes = Vec::new();
+            send_output(&message, &mut previous, |packet| {
+                bytes.extend_from_slice(packet);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(previous, 0);
             let reader = capnp::serialize::read_message(&bytes[..], Default::default()).unwrap();
             let event::CarOutput(out) =
                 reader.get_root::<event::Reader>().unwrap().which().unwrap()
