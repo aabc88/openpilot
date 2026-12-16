@@ -27,9 +27,15 @@ impl KeepRight {
     }
     pub fn finish(&mut self, setting: i32, cancelled: bool) {
         if self.active {
-            self.cooldown = f64::from(setting).max(if cancelled { 60. } else { 30. });
+            self.cooldown = self
+                .cooldown
+                .max(f64::from(setting).max(if cancelled { 60. } else { 30. }));
         }
         self.reset();
+    }
+    #[cfg(test)]
+    pub(super) fn cooldown(&self) -> f64 {
+        self.cooldown
     }
     pub fn update(
         &mut self,
@@ -90,5 +96,42 @@ impl KeepRight {
             self.until = i.indicator.now + super::pulse_duration(cfg);
         }
         self.active
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_preserves_existing_larger_cooldown_and_long_setting() {
+        let mut kr = KeepRight {
+            active: true,
+            cooldown: 120.,
+            ..Default::default()
+        };
+        kr.finish(90, true);
+        assert!(!kr.active);
+        assert_eq!(kr.cooldown, 120.);
+
+        kr.active = true;
+        kr.cooldown = 0.;
+        kr.finish(90, true);
+        assert_eq!(kr.cooldown, 90.);
+
+        kr.active = true;
+        kr.cooldown = 0.;
+        kr.finish(15, true);
+        assert_eq!(kr.cooldown, 60.);
+
+        kr.active = true;
+        kr.cooldown = 0.;
+        kr.finish(15, false);
+        assert_eq!(kr.cooldown, 30.);
+
+        kr.active = true;
+        kr.cooldown = 75.;
+        kr.finish(15, false);
+        assert_eq!(kr.cooldown, 75.);
     }
 }

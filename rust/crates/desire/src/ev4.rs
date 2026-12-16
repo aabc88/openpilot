@@ -747,7 +747,9 @@ impl Policy {
         let merge = self
             .merge
             .update(i, r, sides, config, busy, turning, state, route_blocks);
-        if busy && self.keep_right.active {
+        if self.keep_right.active
+            && (busy || i.car.steering_pressed && i.car.steering_torque > 0.)
+        {
             self.keep_right.finish(cfg.keep_right_time, true);
         }
         if busy
@@ -818,17 +820,24 @@ impl Policy {
                 self.cancel();
                 return Request::default();
             }
-            self.wait += DT;
             let clear = !(r.known() && r.lane == r.count)
                 && self.clear_side(i, r, sides[1], 1, Move::Overtake);
-            self.clear = if clear { self.clear + DT } else { 0. };
-            if !clear && self.pass == 2 {
-                self.pass = 0;
-                self.return_pending = true;
-            }
-            if self.wait >= 5. && self.clear >= 3. {
-                self.pass = 2;
-                self.return_pending = false;
+            if self.pass == 2 {
+                if !clear {
+                    self.pass = 0;
+                    self.return_pending = true;
+                    self.wait = 0.;
+                    self.clear = 0.;
+                }
+            } else {
+                self.wait += DT;
+                self.clear = if clear { self.clear + DT } else { 0. };
+                if self.wait >= 5. && self.clear >= 3. {
+                    self.pass = 2;
+                    self.return_pending = false;
+                    self.wait = 0.;
+                    self.clear = 0.;
+                }
             }
             return Request {
                 side: if clear { self.pass } else { 0 },
@@ -1597,5 +1606,125 @@ mod tests {
             exit_observation(&mut p, &mut i, &mut sides[1], t, true);
         }
         assert!(p.atc_clear(&i, &sides[1], 2, true));
+    }
+
+    #[test]
+    fn aborted_return_resets_wait_and_clear_timers() {
+        let (mut i, mut cfg, sides) = scene();
+        cfg.ev4.return_after_pass = true;
+        i.ev4.as_mut().unwrap().lane = 1;
+        let mut policy = Policy {
+            return_pending: true,
+            ..Default::default()
+        };
+        let step = |policy: &mut Policy, i: &mut Input, state| {
+            i.indicator.now += DT;
+            policy
+                .update(i, &cfg, [&sides[0], &sides[1]], state, false, false)
+                .side
+        };
+        // Initial return requires full 5 s minimum wait (>= 100 frames) and 3 s clear.
+        for _ in 0..99 {
+            assert_eq!(step(&mut policy, &mut i, State::Off), 0);
+        }
+        assert!((0..3).any(|_| step(&mut policy, &mut i, State::Off) == 2));
+        assert_eq!(policy.pass, 2);
+        assert!(!policy.return_pending);
+        assert_eq!(policy.wait, 0.);
+        assert_eq!(policy.clear, 0.);
+
+        // Blocking the right lane while queued aborts back to return_pending with zeroed timers.
+        i.ev4.as_mut().unwrap().tracks[1].push(Track {
+            distance: 70.,
+            relative: -2.2,
+            path: -3.5,
+            y: -3.5,
+        });
+        assert_eq!(step(&mut policy, &mut i, State::PreLaneChange), 0);
+        assert_eq!(policy.pass, 0);
+        assert!(policy.return_pending);
+        assert_eq!(policy.wait, 0.);
+        assert_eq!(policy.clear, 0.);
+
+        // Clearing immediately still requires a fresh 5 s wait (not just 3 s clear).
+        i.ev4.as_mut().unwrap().tracks[1] = vec![Track {
+            distance: 85.,
+            relative: 1.5,
+            path: -3.5,
+            y: -3.5,
+        }];
+        for _ in 0..99 {
+            assert_eq!(step(&mut policy, &mut i, State::Off), 0);
+            assert_eq!(policy.pass, 0);
+        }
+        assert!((0..3).any(|_| step(&mut policy, &mut i, State::Off) == 2));
+        assert_eq!(policy.pass, 2);
+        assert_eq!(policy.wait, 0.);
+        assert_eq!(policy.clear, 0.);
+
+        // Abort again, keep blocked for > 5 s so wait saturates, then require fresh 3 s clear.
+        i.ev4.as_mut().unwrap().rear_block[1] = true;
+        assert_eq!(step(&mut policy, &mut i, State::PreLaneChange), 0);
+        for _ in 0..105 {
+            assert_eq!(step(&mut policy, &mut i, State::Off), 0);
+        }
+        i.ev4.as_mut().unwrap().rear_block[1] = false;
+        for _ in 0..59 {
+            assert_eq!(step(&mut policy, &mut i, State::Off), 0);
+        }
+        assert!((0..3).any(|_| step(&mut policy, &mut i, State::Off) == 2));
+    }
+
+    #[test]
+    fn countersteer_cancel_on_keep_right_preserves_long_cooldown_queued_and_executing() {
+        for executing in [false, true] {
+            let (mut i, mut cfg, sides) = scene();
+            cfg.ev4.pass = false;
+            cfg.ev4.keep_right_time = 90;
+            i.ev4.as_mut().unwrap().lane = 1;
+            let mut policy = Policy::default();
+            let step = |policy: &mut Policy, i: &mut Input, state| {
+                i.indicator.now += DT;
+                policy.guard(i, [&sides[0], &sides[1]], state, 2, false, false);
+                policy.update(i, &cfg, [&sides[0], &sides[1]], state, false, false)
+            };
+            // Dwell 90 s + 3 s clear to arm keep_right.
+            let mut armed = false;
+            for _ in 0..1900 {
+                if step(&mut policy, &mut i, State::Off).side == 2 {
+                    armed = true;
+                    break;
+                }
+            }
+            assert!(armed);
+            assert!(policy.keep_right.active);
+
+            let state = if executing {
+                State::Starting
+            } else {
+                State::PreLaneChange
+            };
+            i.car.steering_pressed = true;
+            i.car.steering_torque = 2.0;
+            let req = step(&mut policy, &mut i, state);
+            assert_eq!(req.side, 0);
+            policy.driver_cancel(i.indicator.now, false);
+            if executing {
+                policy.finished(false, false, &i, &cfg.ev4);
+            }
+            assert!(!policy.keep_right.active);
+            assert_eq!(policy.auto_hold, 60.);
+            assert_eq!(policy.keep_right.cooldown(), 90.);
+
+            // After 60 s auto_hold expires, the remaining 30 s of the 90 s cooldown still blocks dwell.
+            i.car.steering_pressed = false;
+            i.car.steering_torque = 0.0;
+            for _ in 0..1201 {
+                assert_eq!(step(&mut policy, &mut i, State::Off).side, 0);
+            }
+            assert_eq!(policy.auto_hold, 0.);
+            assert!(policy.keep_right.cooldown() > 29.0);
+            assert!(!policy.keep_right.waiting());
+        }
     }
 }
