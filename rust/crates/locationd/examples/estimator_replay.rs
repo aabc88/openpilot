@@ -17,6 +17,58 @@ fn now() -> u64 {
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
+// An absolute deadline survives preemption between reading the clock and
+// entering the kernel. A relative sleep would pay that delay a second time.
+#[cfg(target_os = "linux")]
+fn wait_until(target: u64) -> Result<(), Box<dyn Error>> {
+    let deadline = rustix::thread::Timespec {
+        tv_sec: (target / 1_000_000_000).try_into()?,
+        tv_nsec: (target % 1_000_000_000).try_into()?,
+    };
+    while now() < target {
+        match rustix::thread::clock_nanosleep_absolute(ClockId::Monotonic, &deadline) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_until(target: u64) -> Result<(), Box<dyn Error>> {
+    thread::sleep(Duration::from_nanos(target.saturating_sub(now())));
+    Ok(())
+}
+
+// Split lateness into disjoint intervals. Do not charge the next packet
+// for response time or input preparation that finished before its deadline.
+#[derive(Default)]
+struct Timeline {
+    dispatch: u64,
+    sent: u64,
+    completed: u64,
+}
+
+impl Timeline {
+    fn delays(&self, target: u64, prepared: u64, received: u64, dispatch: u64) -> [u64; 6] {
+        let mut cursor = target;
+        [
+            self.dispatch,
+            self.sent,
+            self.completed,
+            prepared,
+            received,
+            dispatch,
+        ]
+        .map(|end| {
+            let elapsed = end.saturating_sub(cursor);
+            cursor = cursor.max(end);
+            elapsed
+        })
+    }
+}
+
 fn shift(time: u64, delta: i128) -> Result<u64, Box<dyn Error>> {
     if time == 0 {
         return Ok(0);
@@ -34,6 +86,7 @@ const PREFETCH: usize = 256;
 struct Packet {
     index: usize,
     target: u64,
+    prepared: u64,
     bytes: Vec<u8>,
 }
 
@@ -79,6 +132,7 @@ fn prepare(mut input: impl io::Read, tx: mpsc::SyncSender<Packet>) -> Result<(),
             .send(Packet {
                 index,
                 target,
+                prepared: now(),
                 bytes,
             })
             .is_err()
@@ -136,19 +190,39 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut sent = [0_u64; 4];
     let mut late = 0;
     let mut max_response = 0;
+    let mut previous = Timeline::default();
+    let mut peak = (0, 0, [0; 6]);
+    let mut over = [0_u64; 3];
+    // Limit timer coalescing on the replay sender only, after spawning
+    // the preparation worker. Leave CPU affinity and priority unchanged.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(1)) {
+        eprintln!("timer slack unchanged: {error}");
+    }
     for Packet {
         index,
         target,
+        prepared,
         bytes,
     } in rx
     {
-        let wait = target.saturating_sub(now());
-        if wait > 0 {
-            thread::sleep(Duration::from_nanos(wait));
-        }
+        let received = now();
+        wait_until(target)?;
         let dispatch = now();
-        late = late.max(dispatch.saturating_sub(target));
         pm.send(names[index], &bytes)?;
+        let sent_at = now();
+        let delay = dispatch.saturating_sub(target);
+        if delay > late {
+            peak = (
+                index,
+                target,
+                previous.delays(target, prepared, received, dispatch),
+            );
+            late = delay;
+        }
+        for (count, threshold) in over.iter_mut().zip([1_000_000, 10_000_000, 50_000_000]) {
+            *count += u64::from(delay > threshold);
+        }
         sent[index] += 1;
         if index == 0 {
             if let Some(sm) = &mut parameters {
@@ -156,11 +230,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                 max_response = max_response.max(now().saturating_sub(dispatch));
             }
         }
+        previous = Timeline {
+            dispatch,
+            sent: sent_at,
+            completed: now(),
+        };
     }
     producer.join().map_err(|_| "input thread panicked")??;
     if parameters.is_some() {
         eprintln!("max_parameter_response_ns={max_response}");
     }
+    let (index, target, [backlog, send, response, input, queue, wake]) = peak;
+    eprintln!("peak_topic={} target_ns={target} backlog_ns={backlog} send_ns={send} response_ns={response} input_ns={input} queue_ns={queue} wake_ns={wake} over_1_10_50ms={over:?}", names[index]);
     eprintln!("sent={sent:?} max_lateness_ns={late}");
     if sent.contains(&0) {
         return Err("incomplete estimator inputs".into());
@@ -185,6 +266,27 @@ fn preserve_sensor_age_and_uninitialized_times() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadlines_exclude_work_that_overlaps_the_previous_response() {
+        let prev = Timeline {
+            dispatch: 90,
+            sent: 110,
+            completed: 130,
+        };
+        assert_eq!(prev.delays(100, 120, 140, 143), [0, 10, 20, 0, 10, 3]);
+        assert_eq!(prev.delays(80, 135, 140, 143), [10, 20, 20, 5, 5, 3]);
+        assert_eq!(prev.delays(145, 135, 140, 152), [0, 0, 0, 0, 0, 7]);
+        assert_eq!(prev.delays(150, 135, 140, 150), [0; 6]);
+    }
+
+    #[test]
+    fn wait_uses_monotonic_deadline() {
+        wait_until(0).unwrap();
+        let target = now() + 1_000_000;
+        wait_until(target).unwrap();
+        assert!(now() >= target);
+    }
 
     fn sample(ts: u64, camera: bool) -> Vec<u8> {
         let mut msg = message::Builder::new_default();
