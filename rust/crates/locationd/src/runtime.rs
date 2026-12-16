@@ -1,7 +1,7 @@
 use crate::{bridge::ffi, loop_state::LoopState, types::Event, wire, Error};
 use openpilot_logging::{
     log_site,
-    producer::Factory,
+    producer::{Factory, Logger},
     record::{Level, Record},
 };
 use openpilot_messaging::{
@@ -49,6 +49,17 @@ fn drain(socket: &mut Subscriber) -> Result<Vec<Event>, Error> {
     }
     Ok(events)
 }
+fn emit_logs(logger: &mut Logger, logs: &mut Vec<(String, String)>) -> Result<(), Error> {
+    for (level, text) in std::mem::take(logs) {
+        let level = match level.as_str() {
+            "warning" => Level::Warning,
+            "error" => Level::Error,
+            _ => return Err(Error::Contract("estimator log level")),
+        };
+        logger.emit(log_site!(), Record::text(level, text))?;
+    }
+    Ok(())
+}
 pub fn run(mut remaining: Option<u64>) -> Result<(), Error> {
     ffi::configure_scheduler(!Path::new("/TICI").is_file())?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -73,22 +84,15 @@ pub fn run(mut remaining: Option<u64>) -> Result<(), Error> {
         Err(error) => return Err(error.into()),
     };
     if let Some(bytes) = initial {
-        let seed = wire::seed(&bytes)?;
-        state.estimator.kf.reset(None, &seed.x, &seed.covariance)?;
+        let _ = state.apply_initial_state(&bytes)?;
+        emit_logs(&mut logger, &mut state.estimator.logs)?;
     }
     while !stop.load(Ordering::Relaxed) {
         subscriber.update(Duration::from_millis(100))?;
         let acceleration = drain(&mut acceleration)?;
         let gyroscope = drain(&mut gyroscope)?;
         let output = state.step(&subscriber.state, &acceleration, &gyroscope, monotonic)?;
-        for (level, text) in std::mem::take(&mut state.estimator.logs) {
-            let level = match level.as_str() {
-                "warning" => Level::Warning,
-                "error" => Level::Error,
-                _ => return Err(Error::Contract("estimator log level")),
-            };
-            logger.emit(log_site!(), Record::text(level, text))?;
-        }
+        emit_logs(&mut logger, &mut state.estimator.logs)?;
         if let Some(output) = output {
             if let Some(diagnostic) = output.diagnostic {
                 println!("{diagnostic}");

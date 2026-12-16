@@ -83,6 +83,21 @@ impl LoopState {
             warmup: Warmup::default(),
         })
     }
+    pub fn apply_initial_state(&mut self, bytes: &[u8]) -> Result<bool, Error> {
+        match wire::seed(bytes) {
+            Ok(seed) => {
+                self.estimator.kf.reset(None, &seed.x, &seed.covariance)?;
+                Ok(true)
+            }
+            Err(error) => {
+                self.estimator.logs.push((
+                    "warning".into(),
+                    format!("Ignoring invalid LocationFilterInitialState: {error}"),
+                ));
+                Ok(false)
+            }
+        }
+    }
     fn sensor_checks(&mut self, sensors: [&[Event]; 2], now: f64) -> bool {
         for (i, events) in sensors.into_iter().enumerate() {
             if let Some(event) = events.last() {
@@ -276,5 +291,65 @@ mod tests {
         w.accepted(camera(1.));
         assert!(w.ready);
         assert!(!w.waiting(camera(0.84)));
+    }
+
+    #[test]
+    fn initial_state_applies_valid_seed_and_falls_back_to_defaults_on_corruption(
+    ) -> Result<(), Error> {
+        let mut state = LoopState::new(true, false)?;
+        let default_pose = state.estimator.pose(true, true, false)?;
+        assert_eq!(default_pose.x, crate::model::INITIAL_X);
+        let expected_default_std = crate::model::INITIAL_P.map(f64::sqrt);
+        assert_eq!(default_pose.std, expected_default_std);
+
+        let build = |values: &[f64], stds: &[f64]| {
+            let mut message = capnp::message::Builder::new_default();
+            let mut debug = message
+                .init_root::<openpilot_cereal::log_capnp::event::Builder<'_>>()
+                .init_live_pose()
+                .init_debug_filter_state();
+            let mut v = debug.reborrow().init_value(values.len() as u32);
+            for (i, value) in values.iter().enumerate() {
+                v.set(i as u32, *value);
+            }
+            let mut s = debug.init_std(stds.len() as u32);
+            for (i, value) in stds.iter().enumerate() {
+                s.set(i as u32, *value);
+            }
+            capnp::serialize::write_message_to_words(&message)
+        };
+
+        let valid_x: [f64; 18] = std::array::from_fn(|i| (i as f64 + 1.0) * 0.01);
+        let valid_p = [0.25; 18];
+        let good = build(&valid_x, &valid_p);
+        let truncated = good[..good.len() / 2].to_vec();
+        let trailing = [good.as_slice(), &[0u8]].concat();
+        let mut nan_x = valid_x;
+        nan_x[3] = f64::NAN;
+        let mut neg_p = valid_p;
+        neg_p[5] = -0.01;
+
+        for bad in [
+            truncated,
+            trailing,
+            build(&nan_x, &valid_p),
+            build(&valid_x, &neg_p),
+        ] {
+            state.estimator.logs.clear();
+            assert!(!state.apply_initial_state(&bad)?);
+            assert_eq!(state.estimator.logs.len(), 1);
+            assert_eq!(state.estimator.logs[0].0, "warning");
+            let pose = state.estimator.pose(true, true, false)?;
+            assert_eq!(pose.x, crate::model::INITIAL_X);
+            assert_eq!(pose.std, expected_default_std);
+        }
+
+        state.estimator.logs.clear();
+        assert!(state.apply_initial_state(&good)?);
+        assert!(state.estimator.logs.is_empty());
+        let seeded = state.estimator.pose(true, true, false)?;
+        assert_eq!(seeded.x, valid_x);
+        assert_eq!(seeded.std, [0.5; 18]);
+        Ok(())
     }
 }

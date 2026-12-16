@@ -108,7 +108,11 @@ pub struct Seed {
     pub covariance: [f64; 324],
 }
 pub fn seed(bytes: &[u8]) -> Result<Seed, Error> {
-    let message = serialize::read_message(bytes, ReaderOptions::new())?;
+    let mut remaining = bytes;
+    let message = serialize::read_message(&mut remaining, ReaderOptions::new())?;
+    if !remaining.is_empty() {
+        return Err(Error::Contract("trailing data in initial state"));
+    }
     let root = message.get_root::<event::Reader<'_>>()?;
     let event::LivePose(pose) = root.which()? else {
         return Err(Error::Contract("initial state must be livePose"));
@@ -123,6 +127,9 @@ pub fn seed(bytes: &[u8]) -> Result<Seed, Error> {
             return Err(Error::Contract("initial state size"));
         }
         for (i, value) in values.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(Error::Contract("non-finite initial state"));
+            }
             x[i] = value;
         }
     }
@@ -131,6 +138,9 @@ pub fn seed(bytes: &[u8]) -> Result<Seed, Error> {
             return Err(Error::Contract("initial covariance size"));
         }
         for (i, value) in std.iter().enumerate() {
+            if !value.is_finite() || value < 0.0 {
+                return Err(Error::Contract("invalid initial covariance"));
+            }
             p[i] = value;
         }
     }
@@ -208,4 +218,112 @@ pub fn encode(pose: &Pose, publication_ns: u64) -> Result<Vec<u8>, Error> {
         }
     }
     Ok(serialize::write_message_to_words(&message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::message::Builder;
+
+    fn seed_bytes(values: Option<&[f64]>, stds: Option<&[f64]>) -> Vec<u8> {
+        let mut message = Builder::new_default();
+        let mut debug = message
+            .init_root::<event::Builder<'_>>()
+            .init_live_pose()
+            .init_debug_filter_state();
+        if let Some(values) = values {
+            let mut list = debug.reborrow().init_value(values.len() as u32);
+            for (i, value) in values.iter().enumerate() {
+                list.set(i as u32, *value);
+            }
+        }
+        if let Some(stds) = stds {
+            let mut list = debug.init_std(stds.len() as u32);
+            for (i, value) in stds.iter().enumerate() {
+                list.set(i as u32, *value);
+            }
+        }
+        serialize::write_message_to_words(&message)
+    }
+
+    #[test]
+    fn valid_seed_round_trips_and_fills_missing_vectors_with_defaults() -> Result<(), Error> {
+        let x: [f64; 18] = std::array::from_fn(|i| (i as f64 - 8.5) * 0.25);
+        let std: [f64; 18] = std::array::from_fn(|i| i as f64 * 0.1);
+        let pose = Pose {
+            x,
+            std,
+            observations: [[0.0; 3]; 4],
+            errors: [[0.0; 3]; 4],
+            debug: true,
+            timestamp: 1_000_000_000,
+            filter_valid: true,
+            sensors_valid: true,
+            inputs_valid: true,
+            posenet_valid: true,
+        };
+        let encoded = encode(&pose, 2_000_000_000)?;
+        let restored = seed(&encoded)?;
+        assert_eq!(restored.x, x);
+        assert_eq!(restored.covariance, diagonal(std));
+
+        let default_seed = seed(&seed_bytes(None, None))?;
+        assert_eq!(default_seed.x, model::INITIAL_X);
+        assert_eq!(default_seed.covariance, diagonal(model::INITIAL_P));
+
+        let state_only = seed(&seed_bytes(Some(&x), None))?;
+        assert_eq!(state_only.x, x);
+        assert_eq!(state_only.covariance, diagonal(model::INITIAL_P));
+
+        let std_only = seed(&seed_bytes(None, Some(&std)))?;
+        assert_eq!(std_only.x, model::INITIAL_X);
+        assert_eq!(std_only.covariance, diagonal(std));
+        Ok(())
+    }
+
+    #[test]
+    fn seed_rejects_truncated_wrong_service_and_trailing_bytes() -> Result<(), Error> {
+        let x = [0.5; 18];
+        let std = [0.25; 18];
+        let good = seed_bytes(Some(&x), Some(&std));
+        assert!(seed(&good).is_ok());
+
+        assert!(seed(&[]).is_err());
+        assert!(seed(&good[..good.len() / 2]).is_err());
+        assert!(seed(&good[..good.len() - 1]).is_err());
+
+        for trailing in [&[0u8][..], &[0xde, 0xad, 0xbe, 0xef][..], good.as_slice()] {
+            let joined = [good.as_slice(), trailing].concat();
+            assert!(seed(&joined).is_err());
+        }
+
+        let mut wrong = Builder::new_default();
+        let _ = wrong.init_root::<event::Builder<'_>>().init_car_state();
+        let wrong_bytes = serialize::write_message_to_words(&wrong);
+        assert!(seed(&wrong_bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn seed_rejects_wrong_length_non_finite_and_negative_std() {
+        let valid_x = [0.1; 18];
+        let valid_std = [0.2; 18];
+
+        assert!(seed(&seed_bytes(Some(&[0.0; 17]), Some(&valid_std))).is_err());
+        assert!(seed(&seed_bytes(Some(&[0.0; 19]), Some(&valid_std))).is_err());
+        assert!(seed(&seed_bytes(Some(&valid_x), Some(&[0.1; 17]))).is_err());
+        assert!(seed(&seed_bytes(Some(&valid_x), Some(&[0.1; 19]))).is_err());
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut x = valid_x;
+            x[17] = bad;
+            assert!(seed(&seed_bytes(Some(&x), Some(&valid_std))).is_err());
+        }
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e-9, -1.0] {
+            let mut std = valid_std;
+            std[17] = bad;
+            assert!(seed(&seed_bytes(Some(&valid_x), Some(&std))).is_err());
+        }
+    }
 }

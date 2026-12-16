@@ -39,3 +39,24 @@ pub fn step(
         valid: state.all_checks(&[])?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Limits, Seed};
+    use openpilot_messaging::state::Options;
+
+    #[test]
+    fn startup_frame_zero_publishes_invalid_until_inputs_arrive() -> Result<(), Error> {
+        let mut calibrator = Calibrator::new(Limits::standard(), Seed::default())?;
+        let mut state = State::new(&["cameraOdometry", "carState"], Options::default())?;
+        // Frame 0 (first poll timeout before inputs arrive) publishes immediately with valid=false,
+        // matching Python calibrationd.py frame -1 -> 0 behavior.
+        state.update(1.0, &[])?;
+        let out = step(&mut calibrator, &state, 0.0)?;
+        assert_eq!(state.frame(), 0);
+        assert!(out.publish);
+        assert!(!out.valid);
+        Ok(())
+    }
+}
