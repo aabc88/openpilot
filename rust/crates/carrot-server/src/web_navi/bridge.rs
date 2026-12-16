@@ -65,7 +65,10 @@ impl Bridge {
         }
         self.next_gate = Instant::now() + Duration::from_millis(100);
         self.allowed = self.params.as_ref().is_some_and(|params| {
-            let bytes = params.get("ClusterHud").ok().flatten().unwrap_or_default();
+            let Ok(bytes) = params.get("ClusterHud") else {
+                return false;
+            };
+            let bytes = bytes.unwrap_or_default();
             match openpilot_beepd::integer(&bytes) {
                 Ok(value) => value != 1,
                 Err(error) => crate::param_native::fatal("ClusterHud", &error),

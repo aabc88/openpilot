@@ -81,8 +81,21 @@ pub(super) async fn run(mut launch: Launch) -> Result<(), Error> {
         launch.bridge.borrow_mut().unregister(launch.id);
         return Ok(());
     }
+    if let Some(notice) = closed.borrow().clone() {
+        launch.bridge.borrow_mut().unregister(launch.id);
+        close(&sink, notice).await;
+        let result = closing(socket::receive(
+            Arc::clone(&sink),
+            stream,
+            launch.stop.clone(),
+        ))
+        .await;
+        return socket::finish(sink, result, launch.stop).await;
+    }
+    let mut hud_active = false;
     if hud {
         launch.bridge.borrow_mut().profile(true);
+        hud_active = true;
     }
     let mut tasks = JoinSet::new();
     let sender_sink = Arc::clone(&sink);
@@ -96,17 +109,30 @@ pub(super) async fn run(mut launch: Launch) -> Result<(), Error> {
     ));
     let result = tokio::select! {
         result=&mut receiver=>result,
-        _=tasks.join_next()=>{close(&sink,Close{code:1000,reason:""}).await;socket::Exit::Drop},
+        _=tasks.join_next()=>{
+            launch.bridge.borrow_mut().unregister(launch.id);
+            if hud_active {
+                launch.bridge.borrow_mut().profile(false);
+                hud_active = false;
+            }
+            close(&sink,Close{code:1000,reason:""}).await;
+            closing(receiver).await
+        },
         _=closed.changed()=>{
             let notice=closed.borrow().clone();
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
+            launch.bridge.borrow_mut().unregister(launch.id);
+            if hud_active {
+                launch.bridge.borrow_mut().profile(false);
+                hud_active = false;
+            }
             if let Some(notice)=notice {close(&sink,notice).await;}
-            socket::Exit::Drop
+            closing(receiver).await
         },
     };
     launch.bridge.borrow_mut().unregister(launch.id);
-    if hud {
+    if hud_active {
         launch.bridge.borrow_mut().profile(false);
     }
     tasks.abort_all();

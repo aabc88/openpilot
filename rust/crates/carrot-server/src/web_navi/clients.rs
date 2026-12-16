@@ -175,6 +175,9 @@ impl Clients {
                 reason: "",
             }));
         }
+        self.states.clear();
+        self.media.clear();
+        self.owner.clear();
     }
     pub fn accepted() -> Result<String, Error> {
         wire::session("accepted", "carrot_navi_accepted")

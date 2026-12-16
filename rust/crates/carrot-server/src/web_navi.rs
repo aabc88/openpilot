@@ -16,5 +16,7 @@ mod pipeline;
 mod runtime;
 mod session;
 mod status;
+#[cfg(test)]
+mod tests;
 mod wire;
 pub use runtime::Service;
