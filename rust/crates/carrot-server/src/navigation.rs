@@ -331,7 +331,9 @@ fn preview(app: &Application, head: bool) -> Response<Body> {
 
 pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Response<Body> {
     let head = request.method() == Method::HEAD;
-    let path = request.uri().path().to_owned();
+    let path = percent_encoding::percent_decode_str(request.uri().path())
+        .decode_utf8_lossy()
+        .into_owned();
     let method = request.method().clone();
     let allowed = match path.as_str() {
         "/api/navigation/destination" => "DELETE,GET,HEAD,POST",
@@ -350,18 +352,17 @@ pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Res
     }
     match path.as_str() {
         "/navigation" => {
-            let page = app
-                .config
-                .repository
-                .join("openpilot/selfdrive/ssikssik/web/navigation.html");
+            let page = app.config.web.join("navigation.html");
             let mut result = match crate::static_web::file_response(&page, &request).await {
                 Ok(result) => result,
                 Err(_) => return text(StatusCode::NOT_FOUND, "404: Not Found", head),
             };
-            result.headers_mut().insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-cache"),
-            );
+            if result.status() != StatusCode::NOT_FOUND {
+                result.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-cache"),
+                );
+            }
             result
         }
         "/api/navigation/search" => search(&request, &app, head).await,

@@ -77,6 +77,8 @@ pub mod terminal_commands;
 pub mod tools;
 pub mod tools_git_status;
 #[cfg(test)]
+mod non_api_routes_tests;
+#[cfg(test)]
 mod transport_test;
 #[cfg(test)]
 mod ureq_raw_test;
