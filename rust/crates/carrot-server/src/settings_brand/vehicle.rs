@@ -54,6 +54,30 @@ fn platform(fingerprint: &str) -> Option<(u32, bool)> {
 }
 
 impl Vehicle {
+    pub(crate) fn brand_from_params(params: Option<&openpilot_params::Params>) -> String {
+        let Some(native) = params else {
+            return String::new();
+        };
+        if let Ok(Some(bytes)) = native.get("CarParamsPersistent") {
+            if let Some(context) = Self::decode(&bytes) {
+                return context.brand;
+            }
+        }
+        let car = native
+            .get("CarName")
+            .ok()
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_uppercase())
+            .unwrap_or_default();
+        if ["HYUNDAI", "KIA", "GENESIS"]
+            .iter()
+            .any(|prefix| car.starts_with(prefix))
+        {
+            return "hyundai".into();
+        }
+        String::new()
+    }
+
     pub(crate) fn read(params: &Backend) -> Self {
         let Some(native) = params.native_params() else {
             return Self::default();

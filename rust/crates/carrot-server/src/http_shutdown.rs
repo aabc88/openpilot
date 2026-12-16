@@ -30,6 +30,9 @@ pub(crate) async fn finish(app: &Application, background: Background) -> Result<
     if let Some(service) = &app.live {
         failures.record("live", service.shutdown().await);
     }
+    if let Some(service) = &app.viz_can {
+        failures.record("viz", service.shutdown().await);
+    }
     if let Some(service) = &app.web_navi {
         failures.record("navigation", service.shutdown().await);
     }

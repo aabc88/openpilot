@@ -58,6 +58,9 @@ pub(crate) async fn dispatch(
             crate::live::http::handle(request, app.live.clone(), app.live_error.as_deref()).await,
         );
     }
+    if crate::viz_can::http::matches(&path) {
+        return Ok(crate::viz_can::http::handle(request, app.viz_can.clone()).await);
+    }
     if crate::web_navi::http::matches(&path) {
         return Ok(crate::web_navi::http::handle(request, app.web_navi.clone()).await);
     }
