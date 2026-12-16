@@ -13,10 +13,26 @@ pub struct Elm<L> {
     pub link: L,
     header: Option<u16>,
 }
+fn is_hex_data_token(token: &str) -> bool {
+    let (head, tail) = match token.split_once(':') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (token, None),
+    };
+    !head.is_empty()
+        && head.bytes().all(|b| b.is_ascii_hexdigit())
+        && tail.is_none_or(|t| t.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 fn acknowledged(reply: &str, command: &str) -> bool {
+    // Allow the current command echo, ELM progress, and a late hex data reply from the previous
+    // query in front of the OK (GV80 12-16: '410098188013 OK'); never a negative or mismatched ack.
     let s = reply.trim().to_ascii_uppercase();
-    let s = s.strip_prefix(command).unwrap_or(&s).trim_start();
-    s.strip_prefix("SEARCHING...").unwrap_or(s).trim_start() == "OK"
+    let cmd = command.to_ascii_uppercase();
+    let rest = s.strip_prefix(&cmd).map(str::trim_start).unwrap_or(&s);
+    let mut tokens = rest.split_whitespace();
+    if tokens.next_back() != Some("OK") {
+        return false;
+    }
+    tokens.all(|token| token == "SEARCHING..." || is_hex_data_token(token))
 }
 impl<L: Link> Elm<L> {
     pub fn init(mut link: L) -> Result<Self> {
@@ -173,6 +189,79 @@ mod tests {
             .unwrap_err()
             .starts_with("거부 78"));
         assert!(parse("NO DATA", "220101").is_err());
+    }
+    #[test]
+    fn header_setup_accepts_late_hex_data_before_ok_and_rejects_refusals() {
+        for reply in [
+            "OK",
+            "ATCRA7A8 OK",
+            "ATCRA7A8 SEARCHING... OK",
+            "410098188013 OK",
+            "41 00 98 18 80 13 OK",
+            "024 0:62C00BFFFFFF OK",
+            "ATCRA7A8 024 0:62C00BFFFFFF SEARCHING... OK",
+            "024\r\n0:62C00BFFFFFF\r\nOK\r\n",
+        ] {
+            assert!(
+                acknowledged(reply, "ATCRA7A8"),
+                "expected ack to accept {reply:?}"
+            );
+        }
+        for cmd in ["ATSH7A0", "ATCRA7A8"] {
+            for reply in [
+                "?",
+                "? OK",
+                "NOT OK",
+                "BROKEN",
+                "OK ERROR",
+                "ATSH7E4 OK",
+                "NO DATA",
+                "CAN ERROR",
+                "NO DATA OK",
+                "0:1:2 OK",
+                ":1234 OK",
+                "SEARCHING...OK",
+                "",
+            ] {
+                assert!(
+                    !acknowledged(reply, cmd),
+                    "expected ack to reject {reply:?} for {cmd}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn elm_request_accepts_late_data_before_atcra_ok() {
+        struct LateDataLink {
+            reply: &'static str,
+            sent: Vec<String>,
+        }
+        impl Link for LateDataLink {
+            fn cmd(&mut self, c: &str, _: Duration) -> Result<String> {
+                self.sent.push(c.to_owned());
+                Ok(if c.starts_with("ATCRA") {
+                    self.reply.to_owned()
+                } else if c.starts_with("AT") {
+                    "OK".to_owned()
+                } else {
+                    "62 C0 0B 01 02".to_owned()
+                })
+            }
+        }
+        for reply in [
+            "410098188013 OK",
+            "41 00 98 18 80 13 OK",
+            "024 0:62C00BFFFFFF OK",
+        ] {
+            let mut elm = Elm::init(LateDataLink {
+                reply,
+                sent: Vec::new(),
+            })
+            .unwrap();
+            let raw = elm.request(0x7a0, "22C00B", 1, || false).unwrap().unwrap();
+            assert_eq!(parse(&raw, "22C00B").unwrap(), [1, 2]);
+            assert_eq!(elm.header, Some(0x7a0));
+        }
     }
 }
 fn nrc(code: u8) -> &'static str {
