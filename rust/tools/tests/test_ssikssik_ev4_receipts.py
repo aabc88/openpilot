@@ -307,3 +307,42 @@ def test_late_output_is_not_eof(delay):
   assert stats["terminal_apply_receipts"] == 0
   assert stats["late_apply_receipts"] == stats["invalid_clock"] == int(delay > 100_000_000)
   assert stats["cross_checked_applies"] == stats["valid"] == int(delay <= 100_000_000)
+
+
+@pytest.mark.parametrize("gap", ["none", "invalid", "unstamped", "late"])
+def test_command_edges_require_consecutive_selected_states(gap):
+  rows = stamped_batch()
+  rows[8] = (2, "carState", True, (True,) * 4)
+  # A newer publication before the first evaluation was not selected.
+  rows.append((22, "carState", True, (False,) * 4))
+  if gap == "unstamped":
+    rows.append((31, "carControl", True, (True, 0.1, False)))
+  if gap == "invalid":
+    rows.extend([(31, "carState", True, None), (33, "controlsState", True, (32, 0, (31, 3, 4, 20, 5, 6, 7, 10, 8))),
+                 (34, "carControl", True, (True, 0.1, False))])
+  end = 100_000_031 if gap == "late" else 38
+  rows.extend([(35, "carState", True, (False,) * 4),
+               (end - 1, "controlsState", True, (end - 2, 0, (35, 3, 4, 20, 5, 6, 7, 10, 8))),
+               (end, "carControl", True, (True, 0.1, False))])
+  stats = coverage(rows)
+  assert stats["context_commands"] == 2
+  assert stats["standstill"] == stats["paddle_held"] == stats["steering_pressed"] == 1
+  for key in ("restart", "acc_release", "paddle_release", "steering_release"):
+    assert stats[key] == int(gap == "none")
+
+
+def test_context_ignores_invalid_can_state():
+  pytest.importorskip("capnp")
+  from openpilot.cereal import log
+  from rust.tools.ssikssik_ev4_receipts import extract
+
+  def state(ns, valid):
+    event = log.Event.new_message(logMonoTime=ns, valid=True)
+    cs = event.init("carState")
+    cs.canValid = valid
+    cs.paddlePause = cs.cruiseState.enabled = True
+    return event.to_bytes()
+
+  rows, _ = extract(state(1, True) + state(2, False))
+  assert rows[0][3] == (False, True, True, False)
+  assert rows[1][3] is None

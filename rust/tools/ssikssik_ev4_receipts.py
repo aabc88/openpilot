@@ -80,6 +80,10 @@ def extract(data):
           t = cs.ev4Inputs
           stamps = tuple(getattr(t, name) for name in CONTROL_INPUTS) + (cs.lateralPlanMonoTime, cs.longitudinalPlanMonoTime)
           value = (t.evaluation, t.clamp, stamps)
+      elif kind == "carState":
+        state = event.carState
+        if state.canValid:
+          value = (state.standstill, state.cruiseState.enabled, state.paddlePause, state.steeringPressed)
       elif kind == "carControl":
         cmd = event.carControl
         value = (cmd.longActive, cmd.actuators.accel, cmd.latActive)
@@ -107,11 +111,14 @@ def control_receipts(rows, counts):
   previous = {}
   last_clamp = 0
   pending = []
-  paired = set()
+  paired = {}
+  states = {}
   for ns, kind, valid, value in rows:
     if kind in topics:
       if valid:
         seen.add((kind, ns))
+        if kind == "carState":
+          states[ns] = value
     elif kind == "controlsState":
       pending.append((ns, valid, value))
       counts["control_states"] += 1
@@ -148,10 +155,35 @@ def control_receipts(rows, counts):
         counts["missing_control_input"] += 1
         continue
       if not lateral or clamp:
-        paired.add(ns)
+        paired[ns] = states[clocks["carState"]]
   counts["unpaired_controls_tail"] = len(pending)
   counts["paired_commands"] = len(paired)
   return paired
+
+
+def command_contexts(rows, paired, counts):
+  """Count selected inputs per timed command, not per (possibly reused) application."""
+  counts.update(context_commands=0, standstill=0, restart=0, acc_release=0, paddle_held=0, paddle_release=0,
+                steering_pressed=0, steering_release=0)
+  prior = None
+  for ns, kind, _, _ in rows:
+    if kind != "carControl":
+      continue
+    selected = paired.get(ns)
+    if selected is None:
+      prior = None
+      continue
+    stopped, _, paddle, pressed = selected
+    counts["context_commands"] += 1
+    counts["standstill"] += int(stopped)
+    counts["paddle_held"] += int(paddle)
+    counts["steering_pressed"] += int(pressed)
+    if prior is not None and ns - prior[0] <= 100_000_000:
+      # Only consecutive observed commands with usable selected states can show an edge.
+      for name, before, after in zip(("restart", "acc_release", "paddle_release", "steering_release"),
+                                     prior[1], selected, strict=True):
+        counts[name] += int(before and not after)
+    prior = ns, selected
 
 
 def coverage(rows, *, on_apply=None):
@@ -159,6 +191,7 @@ def coverage(rows, *, on_apply=None):
                    scc=0, nonzero_scc=0, car_params=0, active_commands=0, stamped=0)
   rows = sorted(rows, key=lambda row: row[0])
   paired = control_receipts(rows, counts)
+  command_contexts(rows, paired, counts)
   counts.update(clamp_stamps=0, unconfirmed_clamp=0, missing_apply_receipts=0, invalid_control_clock=0, invalid_clock=0)
   counts.update(paired_applies=0, paired_active=0, paired_positive=0, paired_negative=0, paired_active_scc=0)
   counts.update(cross_checked_applies=0, following_only_applies=0, terminal_apply_receipts=0, paired_direct_applies=0,
