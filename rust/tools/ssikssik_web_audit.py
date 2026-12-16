@@ -20,26 +20,37 @@ def endpoints(source):
     if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
       continue
     path = node.args[0].value
-    if path.startswith("/api/"):
+    if path.startswith("/"):
       yield method.upper(), path
 
 
+def source_files(root, pattern):
+  for file in root.rglob(pattern):
+    if {"test", "tests"}.intersection(file.relative_to(root).parts):
+      continue
+    # Python uses test_*.py here. vision_test.py is a production feature.
+    if file.stem in {"tests", "conftest"} or file.stem.startswith("test_") or file.stem.endswith("_tests"):
+      continue
+    yield file
+
+
 def audit():
-  routes = sorted({item for file in (FORK / "server").rglob("*.py") if "tests" not in file.parts
-                   for item in endpoints(file.read_text())})
+  routes = sorted({item for file in source_files(FORK / "server", "*.py") for item in endpoints(file.read_text(encoding="utf-8"))})
   literals = set()
   segments = {}
-  for file in SERVER.rglob("*.rs"):
-    if "tests" in file.parts or file.stem == "tests":
-      continue
+  for file in source_files(SERVER, "*.rs"):
     strings = set(re.findall(r'"([^"\\\n]*)"', file.read_text()))
     literals.update(strings)
     if "http" in file.stem and "api" in strings:
       segments[file.relative_to(SERVER).as_posix()] = strings
   result = {"literal": [], "segments_to_check": {}, "no_match": [], "dynamic": []}
+  # Inventory non-API registrations separately. Rust literals are not evidence of route handling.
+  non_api = {"non_api_static": [], "non_api_dynamic": []}
   for method, path in routes:
     key = f"{method} {path}"
-    if "{" in path:
+    if not path.startswith("/api/"):
+      non_api["non_api_dynamic" if "{" in path else "non_api_static"].append(key)
+    elif "{" in path:
       result["dynamic"].append(key)
     elif path in literals:
       result["literal"].append(key)
@@ -58,6 +69,7 @@ def audit():
   supplied = set(re.findall(r'value\["(orin_\w+)"\]\s*=', shared))
   result["model_fields"] = sorted(fields & supplied)
   result["model_fields_to_check"] = sorted(fields - supplied)
+  result.update(non_api)
   if not result["literal"] or not fields:
     raise ValueError("missing route or frontend inputs")
   return result
