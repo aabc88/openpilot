@@ -5,6 +5,14 @@ use super::{
 };
 use serde::Serialize;
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DecelerationCandidate {
+    pub source: String,
+    pub speed_kph: f64,
+    pub target_kph: f64,
+    pub distance_m: f64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Decision {
     pub desired_speed: f64,
@@ -23,6 +31,7 @@ pub struct Decision {
     pub decel_provider: String,
     pub debug_text: String,
     pub position_speed: f64,
+    pub deceleration_candidates: Vec<DecelerationCandidate>,
 }
 
 impl CarrotServ {
@@ -199,13 +208,16 @@ impl CarrotServ {
             }
         }
         let mut vehicle_camera = 250.;
+        let mut vehicle_camera_active = false;
         let mut vehicle_bump = 250.;
+        let mut vehicle_bump_active = false;
         let mut vehicle_curve = 250.;
         let mut vehicle_curve_is_ramp = false;
         let mut school = 250.;
         let mut section = 250.;
         if let Some(car) = car {
             if self.vehicle_camera(car) {
+                vehicle_camera_active = true;
                 vehicle_camera = current_speed(
                     car.speed_limit_distance,
                     (
@@ -219,6 +231,7 @@ impl CarrotServ {
                 );
             }
             if self.bump_active(bump_distance) {
+                vehicle_bump_active = true;
                 vehicle_bump = current_speed(
                     bump_distance,
                     (self.settings.bump_speed, self.settings.bump_time),
@@ -347,6 +360,38 @@ impl CarrotServ {
         } else {
             self.corner_peak = 0.;
         }
+        let deceleration_candidates = collect_deceleration_candidates(
+            &candidates,
+            DecelDisplayContext {
+                limit_speed,
+                vturn_target: input.vision_speed.abs().max(curve_floor),
+                route_speed,
+                vehicle_curve,
+                school,
+                section,
+                atc_mode: self.settings.auto_turn_control,
+                atc_speed: atc.speed,
+                atc_distance: self.nav.x_turn_distance,
+                atc2_speed: next_atc.speed,
+                atc2_distance: self.nav.x_next_turn_distance,
+                sdi_active: legacy || rear_holding,
+                sdi_source,
+                sdi_target: if rear_holding {
+                    rear_speed
+                } else {
+                    self.nav.speed_limit
+                },
+                sdi_distance: if rear_holding {
+                    rear_remaining
+                } else {
+                    self.nav.speed_distance.max(0.)
+                },
+                hda_camera: car
+                    .filter(|_| vehicle_camera_active)
+                    .map(|c| (c.speed_limit * self.settings.safety_factor, c.speed_limit_distance)),
+                hda_bump: vehicle_bump_active.then_some((self.settings.bump_speed, bump_distance)),
+            },
+        );
         let (desired, source) = candidates
             .into_iter()
             .filter(|(speed, _)| speed.is_finite())
@@ -458,8 +503,108 @@ impl CarrotServ {
             decel_provider: provider.into(),
             debug_text,
             position_speed: v_ego * 3.6,
+            deceleration_candidates,
         }
     }
+}
+
+struct DecelDisplayContext<'a> {
+    limit_speed: f64,
+    vturn_target: f64,
+    route_speed: f64,
+    vehicle_curve: f64,
+    school: f64,
+    section: f64,
+    atc_mode: i64,
+    atc_speed: f64,
+    atc_distance: f64,
+    atc2_speed: f64,
+    atc2_distance: f64,
+    sdi_active: bool,
+    sdi_source: &'a str,
+    sdi_target: f64,
+    sdi_distance: f64,
+    hda_camera: Option<(f64, f64)>,
+    hda_bump: Option<(f64, f64)>,
+}
+
+fn is_deceleration_display_source(source: &str) -> bool {
+    matches!(
+        source,
+        "cam"
+            | "section"
+            | "bump"
+            | "police"
+            | "waze"
+            | "road"
+            | "atc"
+            | "atc2"
+            | "route"
+            | "hda"
+            | "hda_section"
+            | "hda_bump"
+            | "hda_curve"
+            | "hda_ramp"
+            | "hda_atc"
+            | "school"
+            | "vturn"
+            | "model"
+            | "turn"
+    )
+}
+
+/// Mirror Python `deceleration_source.deceleration_candidates` + `ssikssik_serv.py:2359-2380`.
+fn collect_deceleration_candidates(
+    speed_n_sources: &[(f64, &str)],
+    ctx: DecelDisplayContext<'_>,
+) -> Vec<DecelerationCandidate> {
+    let target_and_distance = |source: &str| -> Option<(f64, Option<f64>)> {
+        if ctx.sdi_active && source == ctx.sdi_source {
+            return Some((ctx.sdi_target, Some(ctx.sdi_distance)));
+        }
+        match source {
+            "road" => Some((ctx.limit_speed, None)),
+            "vturn" => Some((ctx.vturn_target, None)),
+            "route" => Some((ctx.route_speed, None)),
+            "hda_curve" | "hda_ramp" => Some((ctx.vehicle_curve, None)),
+            "school" => Some((ctx.school, None)),
+            "hda_section" => Some((ctx.section, None)),
+            "atc" | "hda_atc" => (matches!(ctx.atc_mode, 2 | 3) && ctx.atc_distance > 0.)
+                .then_some((ctx.atc_speed, Some(ctx.atc_distance.max(0.)))),
+            "atc2" => (matches!(ctx.atc_mode, 2 | 3) && ctx.atc2_distance > 0.)
+                .then_some((ctx.atc2_speed, Some(ctx.atc2_distance))),
+            "hda" => ctx.hda_camera.map(|(target, dist)| (target, Some(dist))),
+            "hda_bump" => ctx.hda_bump.map(|(target, dist)| (target, Some(dist))),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::new();
+    for &(speed, source) in speed_n_sources {
+        if !is_deceleration_display_source(source) {
+            continue;
+        }
+        let Some((target, distance)) = target_and_distance(source) else {
+            continue;
+        };
+        if !speed.is_finite() || !(speed > 0. && speed <= 250.) || !target.is_finite() {
+            continue;
+        }
+        let known_target = target > 0. && target < 200.;
+        if !known_target && !(speed > 0. && speed < 200.) {
+            continue;
+        }
+        let distance_m = distance
+            .filter(|d| d.is_finite() && *d >= 0.)
+            .unwrap_or(-1.);
+        out.push(DecelerationCandidate {
+            source: source.to_owned(),
+            speed_kph: speed,
+            target_kph: if known_target { target } else { 0. },
+            distance_m,
+        });
+    }
+    out
 }
 
 /// A wheel angle (deg) at and above which a corner counts, the share of its
@@ -568,5 +713,127 @@ mod corner_exit_tests {
                 (50., "road")
             ]
         );
+    }
+
+    #[test]
+    fn tick_publishes_hda_bump_and_filters_sentinels_like_python() {
+        use crate::serv::{CarState, TickInput};
+
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "bump_speed": 25.,
+            "bump_time": 5.,
+            "bump_end_distance": 0.,
+            "control_end": 5.,
+            "rear_hold_distance": 100.,
+            "control_mode": 2,
+            "vehicle_can_control": 1,
+            "school_control": false,
+            "camera_control_mode": 1,
+            "safety_factor": 1.0,
+            "deceleration": 1.5,
+            "countdown_mode": 0,
+            "turn_speed_mode": 0,
+            "map_turn_factor": 1.0,
+            "auto_turn_speed": 20.,
+            "auto_turn_map_change": 0,
+            "auto_turn_control": 2,
+            "auto_turn_end": 6.,
+            "curve_lower_limit": 20.,
+            "is_metric": true,
+            "road_limit_offset": 0.,
+            "curve_factor": 1.0,
+            "language": "en"
+        }))
+        .unwrap();
+        let mut s = CarrotServ::new(settings);
+        let car = CarState {
+            v_ego: 30. / 3.6,
+            speed_limit: 50.,
+            speed_limit_distance: 150.,
+            speed_bump_distance: 20.,
+            vehicle_navi_available: true,
+            can_valid: true,
+            ..CarState::default()
+        };
+        let decision = s.tick(TickInput {
+            now: 200.,
+            car: Some(car),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            route_speed: 250.,
+            vision_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+        });
+        let bumps: Vec<_> = decision
+            .deceleration_candidates
+            .iter()
+            .filter(|c| c.source == "hda_bump")
+            .collect();
+        assert_eq!(bumps.len(), 1);
+        assert_eq!(bumps[0].target_kph, 25.0);
+        assert_eq!(bumps[0].distance_m, 20.0);
+        assert!(bumps[0].speed_kph > 0. && bumps[0].speed_kph <= 250.);
+
+        let cams: Vec<_> = decision
+            .deceleration_candidates
+            .iter()
+            .filter(|c| c.source == "hda")
+            .collect();
+        assert_eq!(cams.len(), 1);
+        assert_eq!(cams[0].target_kph, 50.0);
+        assert_eq!(cams[0].distance_m, 150.0);
+
+        // Inactive sentinel sources (road=200, school=250, gap) must not appear.
+        assert!(decision
+            .deceleration_candidates
+            .iter()
+            .all(|c| !matches!(c.source.as_str(), "road" | "school" | "gap" | "gas")));
+    }
+
+    #[test]
+    fn deceleration_candidates_include_external_atc_and_sdi_with_distances() {
+        use super::{collect_deceleration_candidates, DecelDisplayContext};
+
+        let speed_n_sources = [
+            (250., "atc"),
+            (180., "atc2"),
+            (72., "cam"),
+            (200., "road"),
+            (55., "gap"),
+            (65., "route"),
+        ];
+        let candidates = collect_deceleration_candidates(
+            &speed_n_sources,
+            DecelDisplayContext {
+                limit_speed: 200.,
+                vturn_target: 250.,
+                route_speed: 65.,
+                vehicle_curve: 250.,
+                school: 250.,
+                section: 250.,
+                atc_mode: 2,
+                atc_speed: 35.,
+                atc_distance: 220.,
+                atc2_speed: 45.,
+                atc2_distance: 480.,
+                sdi_active: true,
+                sdi_source: "cam",
+                sdi_target: 60.,
+                sdi_distance: 130.,
+                hda_camera: None,
+                hda_bump: None,
+            },
+        );
+        let sources: Vec<&str> = candidates.iter().map(|c| c.source.as_str()).collect();
+        // Distant atc (250 kph envelope with 35 kph endpoint) is kept; road=200 sentinel and gap are excluded.
+        assert_eq!(sources, ["atc", "atc2", "cam", "route"]);
+        assert_eq!(candidates[0].target_kph, 35.);
+        assert_eq!(candidates[0].distance_m, 220.);
+        assert_eq!(candidates[2].target_kph, 60.);
+        assert_eq!(candidates[2].distance_m, 130.);
+        assert_eq!(candidates[3].target_kph, 65.);
+        assert_eq!(candidates[3].distance_m, -1.);
     }
 }

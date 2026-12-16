@@ -83,6 +83,16 @@ pub fn carrot(
     carrot.set_sz_pos_road_name(format!("{} {}", state.nav.road_name, decision.debug_text).trim());
     carrot.set_sz_t_b_t_main_text(state.nav.main_text.as_str());
     carrot.set_desired_speed(integer(decision.desired_speed)?);
+    let mut decel_candidates = carrot
+        .reborrow()
+        .init_deceleration_candidates(count(decision.deceleration_candidates.len())?);
+    for (index, candidate) in decision.deceleration_candidates.iter().enumerate() {
+        let mut item = decel_candidates.reborrow().get(count(index)?);
+        item.set_source(candidate.source.as_str());
+        item.set_speed_kph(float(candidate.speed_kph)?);
+        item.set_target_kph(float(candidate.target_kph)?);
+        item.set_distance_m(float(candidate.distance_m)?);
+    }
     carrot.set_desired_source(decision.source.as_str());
     carrot.set_carrot_cmd_index(
         i32::try_from(state.command.command_index).map_err(|_| Error::Contract("command Int32"))?,
@@ -325,6 +335,7 @@ mod tests {
             decel_provider: String::new(),
             debug_text: String::new(),
             position_speed: 0.,
+            deceleration_candidates: Vec::new(),
         };
 
         // Stock vNAVI bump/curve/school/section sets active_carrot to 4/5/6 while
@@ -363,6 +374,62 @@ mod tests {
         };
         assert_eq!(nav.get_maneuver_primary_text()?.to_str().unwrap(), "External Turn");
         assert!((nav.get_maneuver_distance() - 55.).abs() < 1e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn carrot_man_serializes_deceleration_candidates_for_hud() -> Result<(), Error> {
+        use crate::serv::DecelerationCandidate;
+
+        let state = serv();
+        let decision = Decision {
+            desired_speed: 55.,
+            source: "hda_bump".into(),
+            atc_type: String::new(),
+            route_speed: 250.,
+            vturn_speed: 250.,
+            published_road_limit: 50.,
+            rear_holding: false,
+            rear_remaining: 0.,
+            vehicle_display: (false, 0, false),
+            vehicle_available: true,
+            vehicle_curve_display: (0., false),
+            vehicle_junction_display: (0, 0, 0),
+            safety_rejection: String::new(),
+            decel_provider: "hda".into(),
+            debug_text: String::new(),
+            position_speed: 30.,
+            deceleration_candidates: vec![
+                DecelerationCandidate {
+                    source: "hda_bump".into(),
+                    speed_kph: 32.5,
+                    target_kph: 25.0,
+                    distance_m: 20.0,
+                },
+                DecelerationCandidate {
+                    source: "route".into(),
+                    speed_kph: 65.0,
+                    target_kph: 65.0,
+                    distance_m: -1.0,
+                },
+            ],
+        };
+        let bytes = carrot(&state, &decision, "", 123_456, "")?;
+        let message = capnp::serialize::read_message(&mut bytes.as_slice(), Default::default())?;
+        let event = message.get_root::<event::Reader<'_>>()?;
+        let event::Which::CarrotMan(Ok(cm)) = event.which()? else {
+            panic!("expected carrotMan");
+        };
+        let candidates = cm.get_deceleration_candidates()?;
+        assert_eq!(candidates.len(), 2);
+        let first = candidates.get(0);
+        assert_eq!(first.get_source()?.to_str().unwrap(), "hda_bump");
+        assert!((first.get_speed_kph() - 32.5).abs() < 1e-4);
+        assert!((first.get_target_kph() - 25.0).abs() < 1e-4);
+        assert!((first.get_distance_m() - 20.0).abs() < 1e-4);
+        let second = candidates.get(1);
+        assert_eq!(second.get_source()?.to_str().unwrap(), "route");
+        assert!((second.get_distance_m() + 1.0).abs() < 1e-4);
         Ok(())
     }
 }

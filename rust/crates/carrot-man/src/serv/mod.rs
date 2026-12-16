@@ -11,7 +11,7 @@ mod tick;
 mod turn;
 pub mod types;
 pub use projection::TrafficAction;
-pub use tick::Decision;
+pub use tick::{DecelerationCandidate, Decision};
 pub use turn::turn_mapping;
 mod description;
 use crate::navigation::Projected;
