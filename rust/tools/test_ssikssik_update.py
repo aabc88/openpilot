@@ -38,6 +38,21 @@ def test_version_header_selects_only_installed_logger(monkeypatch):
   assert not update.affected([header], set(targets) - {logger})
 
 
+@pytest.mark.parametrize(("source", "expected"), [
+  ("openpilot/common/version.h", {"openpilot-camerad", "openpilot-encoderd", "openpilot-pandad", "openpilot-loggerd"}),
+  ("openpilot/selfdrive/modeld/jetlink/cinque-v3.json", {"jetlinkd-rs", "openpilot-driving-modeld"}),
+  ("openpilot/selfdrive/selfdrived/alerts_offroad.json", {"openpilot-selfdrived", "openpilot-updated", "openpilot-hardwared"}),
+  ("openpilot/tools/replay/qcom_decoder.h", {"openpilot-encoderd"}),
+  ("openpilot/system/loggerd/encoder/cluster_h264_encoder.cc", {"openpilot-encoderd"}),
+  ("openpilot/system/hardware/tici/gsma_ci_bundle.pem", {"openpilot-lpa"}),
+])
+def test_compiled_inputs_select_owners_and_dependents(monkeypatch, source, expected):
+  monkeypatch.chdir(Path(__file__).resolve().parents[2])
+  targets = {Path("rust/bin") / name for name in expected | {"openpilot-logmessaged"}}
+  assert {p.name for p in update.affected([source], targets)} == expected
+  assert not update.affected([source + ".bak"], targets)
+
+
 def test_parked_window_and_cancellation(monkeypatch, tmp_path):
   monkeypatch.setenv("SSIKSSIK_RUST", "estimators")
   state = SimpleNamespace(started=False, thermalStatus="green")
@@ -215,15 +230,17 @@ def test_prepare_then_activate(checkout):
   assert not (update.CACHE / "pending").exists()
 
 
-def test_uncommitted_version_header_blocks_update(checkout):
+@pytest.mark.parametrize("source", ["openpilot/common/version.h", "openpilot/selfdrive/modeld/jetlink/cinque-v3.json",
+                                    "openpilot/selfdrive/selfdrived/alerts_offroad.json"])
+def test_uncommitted_build_input_blocks_update(checkout, source):
   _, _, outputs = checkout
-  header = Path("openpilot/common/version.h")
-  header.parent.mkdir(parents=True, exist_ok=True)
-  header.write_text('#define COMMA_VERSION "1.0"\n')
-  git("add", "--", str(header))
+  source = Path(source)
+  source.parent.mkdir(parents=True, exist_ok=True)
+  source.write_text("committed\n")
+  git("add", "--", str(source))
   head = commit()
   update.prepare(head, "1")
-  header.write_text('#define COMMA_VERSION "uncommitted"\n')
+  source.write_text("uncommitted\n")
   with pytest.raises(ValueError, match="dirty build inputs"):
     update.activate("1")
   assert all(p.read_bytes().endswith(b"old") for p in outputs)

@@ -24,9 +24,17 @@ GLOBAL = ("rust/Cargo.", "rust/rust-toolchain.", "rust/vendor/", "rust/native/",
           "rust/tools/ssikssik_build.sh", "rust/tools/ssikssik_toolchain.sh", "rust/ci/runtime/ssikssik-gcc.sha256",
           "rust/ci/runtime/build-args.json")
 # Non-crate inputs shared by build selection and the clean checkout check.
-# A trailing slash marks a directory. loggerd embeds COMMA_VERSION in initData.
+# A trailing slash marks a directory. Include build.rs and include_str!/include_bytes!
+# inputs even for services present only in a standalone package.
+VERSION_HEADER = "openpilot/common/version.h"
+OFFROAD_ALERTS = "openpilot/selfdrive/selfdrived/alerts_offroad.json"
 INPUTS = {"cereal": ("openpilot/cereal/include/", *rt.SCHEMAS), "msgq": ("msgq_repo/", "third_party/linux/"),
-          "loggerd": ("openpilot/common/version.h",),
+          "loggerd": (VERSION_HEADER,), "camerad-runtime": (VERSION_HEADER,), "pandad": (VERSION_HEADER,),
+          "encoderd": (VERSION_HEADER, "third_party/linux/include/", "openpilot/tools/replay/qcom_decoder.h",
+                       "openpilot/system/loggerd/encoder/cluster_h264_encoder.cc"),
+          "jetlink": ("openpilot/selfdrive/modeld/jetlink/cinque-v3.json",),
+          "hardwared": (OFFROAD_ALERTS,), "updated": (OFFROAD_ALERTS,), "selfdrived": (OFFROAD_ALERTS,),
+          "lpa": ("openpilot/system/hardware/tici/gsma_ci_bundle.pem",),
           "locationd": ("rednose_repo/",), "paramsd": ("rednose_repo/",),
           "params": ("openpilot/common/params.h", "openpilot/common/params_keys.h")}
 
@@ -134,7 +142,8 @@ def affected(changed, targets, lock_packages=()):
     if data["package"]["name"] in lock_packages:
       dirty.add(folder)
     for binary in data.get("bin", []) + [{"name": data["package"]["name"]}]:
-      owners[binary["name"]] = folder
+      # An explicit binary can share its name with another library package (camerad).
+      owners.setdefault(binary["name"], set()).add(folder)
     for section in (data, *data.get("target", {}).values()):
       for key in ("dependencies", "build-dependencies"):
         for spec in section.get(key, {}).values():
@@ -153,7 +162,7 @@ def affected(changed, targets, lock_packages=()):
     if any(path.startswith(p) if p.endswith("/") else path == p for p in inputs for path in changed):
       dirty.add(name)
   closure(dirty, deps)
-  return {p for p in targets if p.name in direct or owners[p.name] in dirty}
+  return {p for p in targets if p.name in direct or not owners[p.name].isdisjoint(dirty)}
 
 
 def receipts(groups, root=Path(".")):
