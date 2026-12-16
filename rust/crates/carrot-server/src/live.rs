@@ -37,8 +37,18 @@ pub(super) struct Spec {
     services: Vec<String>,
     hello: String,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct CarStateSample {
+    pub valid: bool,
+    pub alive: bool,
+    pub log_mono_time_ns: u64,
+    pub can_valid: bool,
+    pub v_ego: f64,
+    pub v_cruise: f64,
+}
 pub(super) enum Command {
     RawClients(oneshot::Sender<usize>),
+    CarState(oneshot::Sender<Option<CarStateSample>>),
     Poll {
         force: bool,
         reply: oneshot::Sender<Result<Value, Error>>,
@@ -130,6 +140,11 @@ impl Service {
         result
             .await
             .map_err(|_| Error::Source("realtime broker unavailable".into()))?
+    }
+    pub async fn car_state(&self) -> Option<CarStateSample> {
+        let (reply, result) = oneshot::channel();
+        self.commands.send(Command::CarState(reply)).await.ok()?;
+        result.await.ok().flatten()
     }
     pub async fn raw_clients(&self) -> Result<usize, Error> {
         let (reply, result) = oneshot::channel();

@@ -63,9 +63,13 @@ impl Settings {
 
     pub fn revoke(&mut self, token: &str, origin: &str) -> Result<(), Fault> {
         let owner = self.permissions.revoke(token, origin)?;
+        self.cancel_owner(&owner);
+        Ok(())
+    }
+
+    pub fn cancel_owner(&mut self, owner: &str) {
         self.proposals.retain(|_, v| v["owner"] != json!(owner));
         self.results.retain(|k, _| k.0 != owner);
-        Ok(())
     }
 
     fn snapshot(device: &dyn Device, name: &str) -> Result<Value, Fault> {
@@ -183,7 +187,16 @@ impl Settings {
     }
 }
 
-const ACTIONS: [&str; 5] = ["lane_left", "lane_right", "speed_up", "speed_down", "speed_set"];
+const ACTIONS: [&str; 8] = [
+    "lane_left",
+    "lane_right",
+    "speed_up",
+    "speed_down",
+    "speed_set",
+    "gap_set",
+    "gap_min",
+    "gap_max",
+];
 
 pub struct Drive {
     pub permissions: Permissions,
@@ -197,7 +210,15 @@ fn finished(status: &str) -> bool {
 
 impl Drive {
     pub fn new(path: &Path) -> Result<Self, Fault> {
-        Ok(Self { permissions: Permissions::load(path)?, root: ROOT.into(), requests: HashMap::new() })
+        Self::with_root(path, ROOT.into())
+    }
+
+    pub fn with_root(path: &Path, root: PathBuf) -> Result<Self, Fault> {
+        Ok(Self { permissions: Permissions::load(path)?, root, requests: HashMap::new() })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Runtime ownership survives a web-server restart during preparation.
@@ -238,6 +259,10 @@ impl Drive {
             if !value.as_i64().is_some_and(|v| (1..=199).contains(&v)) || value.is_f64() {
                 return Err(invalid("An explicit integer speed or decrease from 1 to 199 km/h is required"));
             }
+        } else if action == "gap_set" {
+            if !value.as_i64().is_some_and(|v| (1..=4).contains(&v)) || value.is_f64() {
+                return Err(invalid("An explicit integer gap level from 1 to 4 is required"));
+            }
         } else if !value.is_null() {
             return Err(invalid("This action does not accept a speed"));
         }
@@ -274,7 +299,7 @@ impl Drive {
             if let (Some(status), Some(stamp)) = (result.get("status").and_then(Value::as_str), result.get("time").and_then(Value::as_f64)) {
                 if (finished(status) || matches!(status, "waiting" | "running")) && time <= stamp && stamp <= now && (finished(status) || now - stamp < 1.) {
                     let mut out = Map::new();
-                    for key in ["id", "status", "direction", "reason", "previous", "current"] {
+                    for key in ["id", "status", "direction", "reason", "previous", "current", "unit"] {
                         if let Some(v) = result.get(key) {
                             out.insert(key.into(), v.clone());
                         }
@@ -344,6 +369,11 @@ impl Tools {
         let owner = self.permissions.revoke(token, origin)?;
         self.proposals.retain(|_, v| v["owner"] != json!(owner));
         Ok(())
+    }
+
+    pub fn cancel_owner(&mut self, owner: &str) {
+        self.proposals.retain(|_, v| v["owner"] != json!(owner));
+        self.results.retain(|k, _| k.0 != owner);
     }
 
     fn guard(&self, token: &str, origin: &str, action: &str, stationary: bool) -> Result<(), Fault> {
@@ -481,6 +511,15 @@ fn hex64(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
 /// `AssistantConnection.proof`.
 pub fn proof(stores: &BTreeMap<&str, &Permissions>, origin: &str, previous: &Value, nonce: &Value, identifiers: &Value) -> Result<Value, Fault> {
     use hmac::{Hmac, Mac};
@@ -496,7 +535,9 @@ pub fn proof(stores: &BTreeMap<&str, &Permissions>, origin: &str, previous: &Val
             continue;
         };
         for (digest, bound) in &store.grants {
-            if (bound == previous || bound == origin) && proof_id(digest) == id {
+            if (bound == previous || bound == origin)
+                && constant_time_eq(proof_id(digest).as_bytes(), id.as_bytes())
+            {
                 // Only the original phone and this device know SHA256(token).
                 let message = format!("{nonce}\n{previous}\n{origin}");
                 let Ok(mut mac) = Hmac::<sha2::Sha256>::new_from_slice(digest.as_bytes()) else { continue };

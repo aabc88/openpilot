@@ -28,6 +28,7 @@ const PARAMS: [&str; 15] = [
 ];
 pub(super) struct Broker {
     sm: SubMaster,
+    car_state: SubMaster,
     params: Option<Backend>,
     snapshot: Value,
     last_poll: Option<Instant>,
@@ -52,8 +53,11 @@ impl Broker {
     pub fn new(params: Option<Params>, engaged: watch::Sender<bool>) -> Result<Self, Error> {
         let sm = SubMaster::for_runtime(&SERVICES, Options::default())
             .map_err(|error| Error::Source(error.to_string()))?;
+        let car_state = SubMaster::for_runtime(&["carState"], Options::default())
+            .map_err(|error| Error::Source(error.to_string()))?;
         Ok(Self {
             sm,
+            car_state,
             params: params.map(|params| Backend::native(params, PathBuf::new())),
             snapshot: Value::object([
                 ("meta", meta(wall_ms())),
@@ -62,6 +66,23 @@ impl Broker {
             ]),
             last_poll: None,
             engaged,
+        })
+    }
+    pub fn car_state(&mut self) -> Option<super::CarStateSample> {
+        self.car_state.update(Duration::ZERO).ok()?;
+        let topic = self.car_state.state.topic("carState").ok()?;
+        let event = topic.event().ok()?;
+        let openpilot_cereal::log_capnp::event::CarState(car) = event.which().ok()? else {
+            return None;
+        };
+        let car = car.ok()?;
+        Some(super::CarStateSample {
+            valid: topic.valid,
+            alive: topic.alive,
+            log_mono_time_ns: topic.log_mono_time,
+            can_valid: car.get_can_valid(),
+            v_ego: f64::from(car.get_v_ego()),
+            v_cruise: f64::from(car.get_v_cruise()),
         })
     }
     fn age(&self) -> Value {

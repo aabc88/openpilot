@@ -57,6 +57,7 @@ pub struct Application {
     pub stream_proxy: Option<Arc<crate::stream_proxy::Service>>,
     pub vision_test: Option<crate::vision_test::Config>,
     pub vision_diag: Option<crate::vision_diag::Config>,
+    pub assistant: crate::assistant::http::State,
 }
 
 impl Application {
@@ -169,6 +170,7 @@ impl Application {
             }),
             live_snapshot: Mutex::new(None),
             settings: Mutex::new(SettingsCache::new(config.settings.clone())),
+            assistant: crate::assistant::http::State::new(config.state.clone()),
             config,
             params: Mutex::new(params),
         };
