@@ -1,7 +1,11 @@
 use super::{CarrotPlanner, Input, LongControlState, LongitudinalPlanner, Parameters};
 use crate::{
     carrot::{TrafficState, XState},
-    lead_obstacles, longitudinal_mpc, stop_go_assist,
+    lead::Lead,
+    lead2_predecel::{self, Lead2PreDecelInput},
+    lead_obstacles, longitudinal_mpc,
+    longitudinal_stop_profile::stopped_lead_profile,
+    stop_go_assist,
     turn_accel::{self, TurnInput},
     types::{MpcSource, PlannerMode},
     Error,
@@ -11,6 +15,208 @@ use openpilot_control_policy::math::{clip, maximum, minimum};
 
 const CLOSING_MERGE_MIN_ACCEL: f64 = -0.25;
 const CLOSING_MERGE_JERK_LIMIT: f64 = 0.75;
+const EV4_LANE_CHANGE_ACCEL_RISE_MPS3: f64 = 0.90;
+const EV4_IGNORED_LEAD_ACCEL_MAX_MPS2: f64 = 0.80;
+
+#[derive(Clone, Copy, Debug)]
+struct SmoothLeadStopContext<'a> {
+    smooth_lead_stop_car: bool,
+    longitudinal_control: bool,
+    smooth_lead_stop_enabled: bool,
+    mode: PlannerMode,
+    source: MpcSource,
+    solution_status: i32,
+    reset: bool,
+    force_deceleration: bool,
+    fcw: bool,
+    cutin_predecel_active: bool,
+    lane_change_active: bool,
+    prepare_control_active: bool,
+    start_hold: bool,
+    smooth_lead_checks: bool,
+    lead_one: &'a Lead,
+    lead_two: &'a Lead,
+    lead_one_track_frames: u64,
+    pitch_rad: Option<f64>,
+    drive: bool,
+    standstill: bool,
+    brake_pressed: bool,
+    gas_pressed: bool,
+    v_ego: f64,
+    a_ego: f64,
+    target_acceleration: f64,
+    should_stop: bool,
+    stop_distance: f64,
+    action_time: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SmoothLeadStopOutput {
+    track_id: i32,
+    min_range: f64,
+    accel: f64,
+    jerk: f64,
+}
+
+fn evaluate_smooth_lead_stop(ctx: &SmoothLeadStopContext<'_>) -> Option<SmoothLeadStopOutput> {
+    if !(ctx.smooth_lead_stop_car
+        && ctx.longitudinal_control
+        && ctx.smooth_lead_stop_enabled
+        && ctx.mode == PlannerMode::Acc
+        && ctx.source == MpcSource::Lead0
+        && ctx.solution_status == 0
+        && !ctx.reset
+        && !ctx.force_deceleration
+        && !ctx.fcw
+        && !ctx.cutin_predecel_active
+        && !ctx.lane_change_active
+        && !ctx.prepare_control_active
+        && !ctx.start_hold
+        && ctx.smooth_lead_checks)
+    {
+        return None;
+    }
+    let lead_one = ctx.lead_one;
+    let lead_two = ctx.lead_two;
+    if !(lead_one.status
+        && lead_one.radar
+        && lead_one.radar_track_id >= 0
+        && ctx.lead_one_track_frames >= 10
+        && lead_one.v_lead.abs() <= 0.25
+        && lead_one.a_lead_k.abs() <= 0.3
+        && (lead_one.v_rel + ctx.v_ego).abs() <= 0.3
+        && (!lead_two.status
+            || lead_two.radar_track_id == lead_one.radar_track_id
+            || lead_two.d_rel > lead_one.d_rel + 2.0)
+        && ctx.pitch_rad.is_some_and(|p| p.abs() <= 0.025)
+        && ctx.drive
+        && !ctx.standstill
+        && !ctx.brake_pressed
+        && !ctx.gas_pressed
+        && ctx.target_acceleration >= -2.0
+        && ctx.stop_distance >= 3.2)
+    {
+        return None;
+    }
+    let distance = lead_one.d_rel - ctx.stop_distance - 0.35;
+    let profile = stopped_lead_profile(ctx.v_ego, ctx.a_ego, distance, ctx.action_time)?;
+    // Existing planner still owns a more urgent stop or appreciably stronger braking.
+    let relief = if ctx.target_acceleration >= -1.0 {
+        0.25
+    } else {
+        0.0
+    };
+    if profile.accel <= ctx.target_acceleration + relief
+        && (!ctx.should_stop || profile.duration <= ctx.action_time + 1.0)
+    {
+        Some(SmoothLeadStopOutput {
+            track_id: lead_one.radar_track_id,
+            min_range: maximum(ctx.stop_distance, lead_one.d_rel - ctx.v_ego * 0.15 - 0.25),
+            accel: profile.accel,
+            jerk: profile.jerk,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LaneChangeAccelContext {
+    is_ev4: bool,
+    longitudinal_control: bool,
+    mode: PlannerMode,
+    source: MpcSource,
+    reset: bool,
+    gas_pressed: bool,
+    brake_pressed: bool,
+    should_stop: bool,
+    fcw: bool,
+    lane_change_closing: bool,
+    lane_change_accel_boost: bool,
+    lane_change_ignore_lead_active: bool,
+    v_ego: f64,
+    dt: f64,
+    previous_a_target: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LaneChangeAccelState {
+    target_acceleration: f64,
+    desired_acceleration: f64,
+    target_speed: f64,
+    target_jerk: f64,
+    coasting_target: f64,
+    releasing: bool,
+}
+
+fn apply_limit_lane_change_acceleration_step(
+    ctx: LaneChangeAccelContext,
+    state: &mut LaneChangeAccelState,
+) {
+    // Smooth positive acceleration only. A returning lead, cut-in or brake request must take effect immediately.
+    if !ctx.is_ev4
+        || !ctx.longitudinal_control
+        || ctx.mode != PlannerMode::Acc
+        || ctx.reset
+        || ctx.gas_pressed
+        || ctx.brake_pressed
+        || ctx.should_stop
+        || ctx.fcw
+        || !ctx.dt.is_finite()
+        || ctx.dt <= 0.0
+        || !ctx.previous_a_target.is_finite()
+    {
+        state.releasing = false;
+        return;
+    }
+    if ctx.lane_change_closing {
+        // Cancel residual propulsion immediately. Ease into the same limited
+        // deceleration as closing-merge coast while the full lead plan recovers.
+        let ceiling = minimum(
+            0.0,
+            maximum(
+                CLOSING_MERGE_MIN_ACCEL,
+                ctx.previous_a_target - CLOSING_MERGE_JERK_LIMIT * ctx.dt,
+            ),
+        );
+        if state.target_acceleration > ceiling {
+            state.target_acceleration = ceiling;
+            state.desired_acceleration = minimum(state.desired_acceleration, ceiling);
+            state.target_speed = minimum(
+                state.target_speed,
+                maximum(0.0, ctx.v_ego + ceiling * ctx.dt),
+            );
+            state.target_jerk = minimum(
+                state.target_jerk,
+                (ceiling - ctx.previous_a_target) / ctx.dt,
+            );
+            state.coasting_target = 0.0;
+        }
+        state.releasing = true;
+        return;
+    }
+    if !(ctx.lane_change_accel_boost || state.releasing) {
+        return;
+    }
+
+    let previous_accel = maximum(0.0, ctx.previous_a_target);
+    let mut ceiling = previous_accel + EV4_LANE_CHANGE_ACCEL_RISE_MPS3 * ctx.dt;
+    if ctx.lane_change_ignore_lead_active && ctx.source == MpcSource::Cruise {
+        // While the departing lead is still being ignored, hold back extra acceleration.
+        // Preserve acceleration that was already established before the manoeuvre.
+        ceiling = minimum(
+            ceiling,
+            maximum(previous_accel, EV4_IGNORED_LEAD_ACCEL_MAX_MPS2),
+        );
+    }
+    state.releasing = state.target_acceleration > ceiling;
+    if state.releasing {
+        state.target_acceleration = ceiling;
+        state.desired_acceleration = minimum(state.desired_acceleration, ceiling);
+        state.target_speed = minimum(state.target_speed, ctx.v_ego + ceiling * ctx.dt);
+        state.target_jerk = minimum(state.target_jerk, (ceiling - previous_accel) / ctx.dt);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ClosingMergeContext {
@@ -104,6 +310,8 @@ impl LongitudinalPlanner {
         if self.coasting_param_time >= 1. {
             self.coasting_param_time = 0.;
             self.coasting_percent = parameters.integer("CruiseCoastingPercent")?.clamp(0, 10);
+            self.lead2_predecel_enabled = parameters.boolean("Lead2PreDecelEnable")?;
+            self.smooth_lead_stop_enabled = parameters.boolean("SmoothLeadStop")?;
         }
         self.mpc.mode = if input.experimental {
             PlannerMode::Blended
@@ -179,6 +387,17 @@ impl LongitudinalPlanner {
             .filter(|d| d.active)
             .map(|d| maximum(0., d.distance - crate::tesla_traffic_stop::STOP_BUFFER));
         let previous_constraint = !(reset || car.standstill);
+        if self.vehicle.is_ev4 {
+            carrot.protect_lane_change_follow(
+                &input.carrot,
+                self.vehicle.longitudinal_control
+                    && self.mpc.mode == PlannerMode::Acc
+                    && !reset
+                    && input.long_active
+                    && !car.gas_pressed
+                    && !car.brake_pressed,
+            );
+        }
         let (limits, mut turn_limits) = if self.mpc.mode == PlannerMode::Acc {
             let limits = [-2., carrot.acceleration(speed)?];
             let future =
@@ -240,9 +459,29 @@ impl LongitudinalPlanner {
         } else {
             None
         };
+        self.lead2_predecel_decision = self.lead2_predecel.update(&Lead2PreDecelInput {
+            enabled: self.lead2_predecel_enabled,
+            reset_state: reset || input.force_deceleration,
+            dt: self.dt,
+            v_ego: speed,
+            a_ego: car.a_ego,
+            gas_pressed: car.gas_pressed,
+            blinker_active: car.left_blinker || car.right_blinker,
+            lane_change_active: carrot.lane_change_active,
+            lead_one: &input.carrot.radar.lead_one,
+            live_tracks: input.live_tracks,
+            live_tracks_ns: input.live_tracks_ns,
+            model_x: &input.carrot.model.position.x,
+            model_y: &input.carrot.model.position.y,
+        });
         turn_limits[0] = minimum(turn_limits[0], self.desired_acceleration + 0.05);
         turn_limits[1] =
             lead_obstacles::apply_predecel(turn_limits[1], self.desired_acceleration, cutin);
+        turn_limits[1] = lead2_predecel::apply_accel_limit(
+            turn_limits[1],
+            self.desired_acceleration,
+            self.lead2_predecel_decision.accel_limit,
+        );
         let observed = self.observe_tracks(
             input.carrot.radar,
             input.carrot.radar_ns,
@@ -284,10 +523,49 @@ impl LongitudinalPlanner {
                     && !input.force_deceleration
                     && !self.should_stop,
                 tesla_stop_distance,
+                t_follow_offset: self.lead2_predecel_decision.t_follow_offset,
             },
             mono_clock,
         )?;
-        self.targets(input, carrot, reset, parameters)?;
+        let action_time = self.targets(input, carrot, reset, parameters)?;
+        if let Some(smooth) = evaluate_smooth_lead_stop(&SmoothLeadStopContext {
+            smooth_lead_stop_car: self.vehicle.smooth_lead_stop_car,
+            longitudinal_control: self.vehicle.longitudinal_control,
+            smooth_lead_stop_enabled: self.smooth_lead_stop_enabled,
+            mode: self.mpc.mode,
+            source: self.mpc.source,
+            solution_status: self.mpc.solution_status,
+            reset,
+            force_deceleration: input.force_deceleration,
+            fcw: self.fcw,
+            cutin_predecel_active: cutin.is_some(),
+            lane_change_active: carrot.lane_change_active,
+            prepare_control_active: carrot.prepare_control_active,
+            start_hold: carrot.start_decision.as_ref().is_some_and(|d| d.hold),
+            smooth_lead_checks: input.smooth_lead_checks,
+            lead_one: &input.carrot.radar.lead_one,
+            lead_two: &input.carrot.radar.lead_two,
+            lead_one_track_frames: self.track_frames[0],
+            pitch_rad: input.pitch_rad,
+            drive: input.tesla.drive,
+            standstill: car.standstill,
+            brake_pressed: car.brake_pressed,
+            gas_pressed: car.gas_pressed,
+            v_ego: car.v_ego,
+            a_ego: car.a_ego,
+            target_acceleration: self.target_acceleration,
+            should_stop: self.should_stop,
+            stop_distance: carrot.config.stop_distance,
+            action_time,
+        }) {
+            self.smooth_lead_stop = true;
+            self.smooth_lead_track_id = smooth.track_id;
+            self.smooth_lead_min_range = smooth.min_range;
+            self.smooth_lead_accel = smooth.accel;
+            self.smooth_lead_jerk = smooth.jerk;
+        } else {
+            self.smooth_lead_stop = false;
+        }
         self.apply_stop_go_assist(input, carrot, reset, turn_limits[1], cruise);
         self.update_coasting(
             input,
@@ -306,6 +584,7 @@ impl LongitudinalPlanner {
             self.coasting.reset();
             if decision.hold {
                 self.should_stop = true;
+                self.smooth_lead_stop = false;
                 self.target_speed = 0.;
                 self.target_acceleration = minimum(self.target_acceleration, 0.);
                 self.desired_acceleration = minimum(self.desired_acceleration, 0.);
@@ -332,8 +611,53 @@ impl LongitudinalPlanner {
                 ego_accel: car.a_ego,
             });
         }
+        self.limit_lane_change_acceleration(input, carrot, previous_a_target, reset);
         self.apply_closing_merge_coast(input, carrot, previous_a_target, reset);
         Ok(warning)
+    }
+
+    fn limit_lane_change_acceleration(
+        &mut self,
+        input: &Input<'_>,
+        carrot: &CarrotPlanner,
+        previous_a_target: f64,
+        reset: bool,
+    ) {
+        let car = input.carrot.car;
+        let mut state = LaneChangeAccelState {
+            target_acceleration: self.target_acceleration,
+            desired_acceleration: self.desired_acceleration,
+            target_speed: self.target_speed,
+            target_jerk: self.target_jerk,
+            coasting_target: self.coasting_target,
+            releasing: self.lane_change_accel_releasing,
+        };
+        apply_limit_lane_change_acceleration_step(
+            LaneChangeAccelContext {
+                is_ev4: self.vehicle.is_ev4,
+                longitudinal_control: self.vehicle.longitudinal_control,
+                mode: self.mpc.mode,
+                source: self.mpc.source,
+                reset,
+                gas_pressed: car.gas_pressed,
+                brake_pressed: car.brake_pressed,
+                should_stop: self.should_stop,
+                fcw: self.fcw,
+                lane_change_closing: carrot.lane_change_closing,
+                lane_change_accel_boost: carrot.lane_change_accel_boost,
+                lane_change_ignore_lead_active: carrot.lane_change_ignore_lead_active,
+                v_ego: car.v_ego,
+                dt: self.dt,
+                previous_a_target,
+            },
+            &mut state,
+        );
+        self.target_acceleration = state.target_acceleration;
+        self.desired_acceleration = state.desired_acceleration;
+        self.target_speed = state.target_speed;
+        self.target_jerk = state.target_jerk;
+        self.coasting_target = state.coasting_target;
+        self.lane_change_accel_releasing = state.releasing;
     }
 
     fn apply_closing_merge_coast(
@@ -587,5 +911,302 @@ mod tests {
         assert!((state.target_acceleration - (-0.25)).abs() < 1e-12);
         assert_eq!(state.target_speed, 0.0);
         assert_eq!(state.coasting_target, 0.0);
+    }
+
+    fn stopped_lead() -> Lead {
+        Lead {
+            status: true,
+            radar: true,
+            radar_track_id: 42,
+            d_rel: 16.0,
+            v_rel: -4.0,
+            v_lead: 0.0,
+            a_lead_k: 0.0,
+            ..Lead::default()
+        }
+    }
+
+    fn smooth_ctx<'a>(lead_one: &'a Lead, lead_two: &'a Lead) -> SmoothLeadStopContext<'a> {
+        SmoothLeadStopContext {
+            smooth_lead_stop_car: true,
+            longitudinal_control: true,
+            smooth_lead_stop_enabled: true,
+            mode: PlannerMode::Acc,
+            source: MpcSource::Lead0,
+            solution_status: 0,
+            reset: false,
+            force_deceleration: false,
+            fcw: false,
+            cutin_predecel_active: false,
+            lane_change_active: false,
+            prepare_control_active: false,
+            start_hold: false,
+            smooth_lead_checks: true,
+            lead_one,
+            lead_two,
+            lead_one_track_frames: 10,
+            pitch_rad: Some(0.01),
+            drive: true,
+            standstill: false,
+            brake_pressed: false,
+            gas_pressed: false,
+            v_ego: 4.0,
+            a_ego: -0.4,
+            target_acceleration: -0.6,
+            should_stop: false,
+            stop_distance: 5.0,
+            action_time: 0.25,
+        }
+    }
+
+    #[test]
+    fn smooth_lead_stop_accepts_valid_stationary_approach_and_enforces_all_gates() {
+        let l1 = stopped_lead();
+        let l2 = Lead::default();
+        let base = smooth_ctx(&l1, &l2);
+        let out = evaluate_smooth_lead_stop(&base).expect("valid stationary lead should qualify");
+        assert_eq!(out.track_id, 42);
+        // min_range = max(5.0, 16.0 - 4.0 * 0.15 - 0.25) = 15.15
+        assert!((out.min_range - 15.15).abs() < 1e-12);
+        assert!((-2.0..=0.0).contains(&out.accel));
+        assert!(out.jerk.abs() <= 1.5);
+
+        // lead_two sharing track_id or > d_rel + 2.0 still passes; closer lead_two rejects
+        let l2_same = Lead {
+            status: true,
+            radar_track_id: 42,
+            d_rel: 16.5,
+            ..Lead::default()
+        };
+        assert!(evaluate_smooth_lead_stop(&smooth_ctx(&l1, &l2_same)).is_some());
+        let l2_far = Lead {
+            status: true,
+            radar_track_id: 99,
+            d_rel: 18.5,
+            ..Lead::default()
+        };
+        assert!(evaluate_smooth_lead_stop(&smooth_ctx(&l1, &l2_far)).is_some());
+        let l2_close = Lead {
+            status: true,
+            radar_track_id: 99,
+            d_rel: 18.0,
+            ..Lead::default()
+        };
+        assert!(evaluate_smooth_lead_stop(&smooth_ctx(&l1, &l2_close)).is_none());
+
+        // Test every boolean/numeric gate
+        let gate_cases: &[(&str, fn(&mut SmoothLeadStopContext<'_>))] = &[
+            ("not_smooth_car", |c| c.smooth_lead_stop_car = false),
+            ("no_long_control", |c| c.longitudinal_control = false),
+            ("param_disabled", |c| c.smooth_lead_stop_enabled = false),
+            ("blended_mode", |c| c.mode = PlannerMode::Blended),
+            ("cruise_source", |c| c.source = MpcSource::Cruise),
+            ("bad_solver", |c| c.solution_status = 1),
+            ("reset", |c| c.reset = true),
+            ("force_decel", |c| c.force_deceleration = true),
+            ("fcw", |c| c.fcw = true),
+            ("cutin_active", |c| c.cutin_predecel_active = true),
+            ("lane_change", |c| c.lane_change_active = true),
+            ("prepare_active", |c| c.prepare_control_active = true),
+            ("start_hold", |c| c.start_hold = true),
+            ("checks_failed", |c| c.smooth_lead_checks = false),
+            ("few_track_frames", |c| c.lead_one_track_frames = 9),
+            ("missing_pitch", |c| c.pitch_rad = None),
+            ("steep_pitch", |c| c.pitch_rad = Some(0.03)),
+            ("not_drive", |c| c.drive = false),
+            ("standstill", |c| c.standstill = true),
+            ("brake_pressed", |c| c.brake_pressed = true),
+            ("gas_pressed", |c| c.gas_pressed = true),
+            ("hard_target_accel", |c| c.target_acceleration = -2.1),
+            ("short_stop_distance", |c| c.stop_distance = 3.1),
+            // Existing planner braking significantly harder (-1.5, relief=0.0 -> profile.accel > -1.5)
+            ("stronger_planner_braking", |c| c.target_acceleration = -1.5),
+            // Exceeds +0.25 relief bound (-0.8 + 0.25 = -0.55 < -0.4481)
+            ("exceeds_relief", |c| c.target_acceleration = -0.8),
+            // should_stop with long remaining duration (> action_time + 1.0)
+            ("urgent_should_stop", |c| c.should_stop = true),
+        ];
+        for &(name, mutate) in gate_cases {
+            let mut ctx = smooth_ctx(&l1, &l2);
+            mutate(&mut ctx);
+            assert!(
+                evaluate_smooth_lead_stop(&ctx).is_none(),
+                "gate {name} should block smooth_lead_stop"
+            );
+        }
+
+        // Lead property rejections
+        for (name, mut l1_bad) in [
+            ("no_status", Lead { status: false, ..l1 }),
+            ("vision_only", Lead { radar: false, ..l1 }),
+            ("neg_track_id", Lead { radar_track_id: -1, ..l1 }),
+            ("moving_v_lead", Lead { v_lead: 0.3, ..l1 }),
+            ("accel_lead", Lead { a_lead_k: 0.35, ..l1 }),
+            ("vrel_mismatch", Lead { v_rel: -3.5, ..l1 }),
+        ] {
+            l1_bad.d_rel = 16.0;
+            assert!(
+                evaluate_smooth_lead_stop(&smooth_ctx(&l1_bad, &l2)).is_none(),
+                "lead gate {name} should block smooth_lead_stop"
+            );
+        }
+    }
+
+    fn lc_accel_ctx() -> LaneChangeAccelContext {
+        LaneChangeAccelContext {
+            is_ev4: true,
+            longitudinal_control: true,
+            mode: PlannerMode::Acc,
+            source: MpcSource::Cruise,
+            reset: false,
+            gas_pressed: false,
+            brake_pressed: false,
+            should_stop: false,
+            fcw: false,
+            lane_change_closing: false,
+            lane_change_accel_boost: true,
+            lane_change_ignore_lead_active: true,
+            v_ego: 24.0,
+            dt: 0.05,
+            previous_a_target: 0.0,
+        }
+    }
+
+    fn step_lc_accel(
+        ctx: &mut LaneChangeAccelContext,
+        state: &mut LaneChangeAccelState,
+        target: f64,
+    ) -> f64 {
+        ctx.previous_a_target = state.target_acceleration;
+        state.target_acceleration = target;
+        state.desired_acceleration = target;
+        state.target_speed = ctx.v_ego + 0.2;
+        state.target_jerk = 1.5;
+        state.coasting_target = 10.0;
+        apply_limit_lane_change_acceleration_step(*ctx, state);
+        state.target_acceleration
+    }
+
+    #[test]
+    fn lane_change_accel_caps_initial_rise_holds_ignored_ceiling_and_ramps_out() {
+        let mut ctx = lc_accel_ctx();
+        let mut state = LaneChangeAccelState {
+            target_acceleration: 0.0,
+            desired_acceleration: 0.0,
+            target_speed: 24.0,
+            target_jerk: 0.0,
+            coasting_target: 0.0,
+            releasing: false,
+        };
+        assert!((step_lc_accel(&mut ctx, &mut state, 1.2) - 0.045).abs() < 1e-12);
+        assert!((state.desired_acceleration - 0.045).abs() < 1e-12);
+        assert!((state.target_speed - 24.00225).abs() < 1e-12);
+        assert!((state.target_jerk - 0.9).abs() < 1e-12);
+        let mut target = 0.0;
+        for _ in 0..30 {
+            target = step_lc_accel(&mut ctx, &mut state, 1.2);
+        }
+        assert!((target - 0.8).abs() < 1e-12);
+        ctx.lane_change_accel_boost = false;
+        ctx.lane_change_ignore_lead_active = false;
+        assert!((step_lc_accel(&mut ctx, &mut state, 1.2) - 0.845).abs() < 1e-12);
+        for _ in 0..30 {
+            target = step_lc_accel(&mut ctx, &mut state, 1.2);
+        }
+        assert!((target - 1.2).abs() < 1e-12);
+        assert!(!state.releasing);
+    }
+
+    #[test]
+    fn lane_change_accel_preserves_in_progress_reacquired_braking_and_closing_coast() {
+        // Preserves acceleration already established before manoeuvre
+        let mut ctx = lc_accel_ctx();
+        let mut state = LaneChangeAccelState {
+            target_acceleration: 0.95,
+            desired_acceleration: 0.95,
+            target_speed: 24.2,
+            target_jerk: 1.5,
+            coasting_target: 0.0,
+            releasing: false,
+        };
+        assert!((step_lc_accel(&mut ctx, &mut state, 1.2) - 0.95).abs() < 1e-12);
+
+        // Reacquired lead can reduce acceleration immediately
+        let mut ctx = lc_accel_ctx();
+        let mut state = LaneChangeAccelState {
+            target_acceleration: 0.0,
+            desired_acceleration: 0.0,
+            target_speed: 24.0,
+            target_jerk: 0.0,
+            coasting_target: 0.0,
+            releasing: false,
+        };
+        for _ in 0..30 {
+            step_lc_accel(&mut ctx, &mut state, 1.2);
+        }
+        ctx.source = MpcSource::Lead0;
+        ctx.lane_change_ignore_lead_active = false;
+        assert_eq!(step_lc_accel(&mut ctx, &mut state, 0.1), 0.1);
+        assert_eq!(step_lc_accel(&mut ctx, &mut state, -2.0), -2.0);
+        assert!((step_lc_accel(&mut ctx, &mut state, 0.8) - 0.045).abs() < 1e-12);
+
+        // Closing lead cancels positive target immediately, ramps to -0.25, preserves -1.8, then ramps out from 0.045
+        let mut ctx = lc_accel_ctx();
+        ctx.lane_change_accel_boost = false;
+        ctx.lane_change_ignore_lead_active = false;
+        ctx.lane_change_closing = true;
+        ctx.source = MpcSource::Lead0;
+        let mut state = LaneChangeAccelState {
+            target_acceleration: 0.171,
+            desired_acceleration: 0.171,
+            target_speed: 24.2,
+            target_jerk: 1.5,
+            coasting_target: 10.0,
+            releasing: false,
+        };
+        assert_eq!(step_lc_accel(&mut ctx, &mut state, 0.111), 0.0);
+        assert_eq!(state.desired_acceleration, 0.0);
+        assert_eq!(state.target_speed, ctx.v_ego);
+        assert!(state.target_jerk < 0.0);
+        assert_eq!(state.coasting_target, 0.0);
+        assert!((step_lc_accel(&mut ctx, &mut state, 0.08) - (-0.0375)).abs() < 1e-12);
+        let mut a = 0.0;
+        for _ in 0..10 {
+            a = step_lc_accel(&mut ctx, &mut state, 0.08);
+        }
+        assert!((a - (-0.25)).abs() < 1e-12);
+        assert_eq!(step_lc_accel(&mut ctx, &mut state, -1.8), -1.8);
+        ctx.lane_change_closing = false;
+        assert!((step_lc_accel(&mut ctx, &mut state, 0.9) - 0.045).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lane_change_accel_bypasses_when_any_gate_fails() {
+        for reason in ["reset", "gas", "brake", "stop", "fcw", "other_car", "inactive"] {
+            let mut ctx = lc_accel_ctx();
+            ctx.lane_change_closing = reason != "inactive";
+            ctx.reset = reason == "reset";
+            ctx.gas_pressed = reason == "gas";
+            ctx.brake_pressed = reason == "brake";
+            ctx.should_stop = reason == "stop";
+            ctx.fcw = reason == "fcw";
+            if reason == "other_car" {
+                ctx.is_ev4 = false;
+            }
+            let mut state = LaneChangeAccelState {
+                target_acceleration: 0.0,
+                desired_acceleration: 0.0,
+                target_speed: 24.0,
+                target_jerk: 0.0,
+                coasting_target: 0.0,
+                releasing: reason != "inactive",
+            };
+            if reason == "inactive" {
+                ctx.lane_change_accel_boost = false;
+                ctx.lane_change_ignore_lead_active = false;
+            }
+            assert_eq!(step_lc_accel(&mut ctx, &mut state, 0.9), 0.9, "reason {reason}");
+            assert!(!state.releasing, "reason {reason}");
+        }
     }
 }

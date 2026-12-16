@@ -2,6 +2,27 @@ use super::{CarrotPlanner, DrivingMode, GapParameters};
 use crate::{parameters::Parameters, Error};
 use openpilot_control_policy::math::interp;
 
+pub const LANE_CHANGE_ACCEL_SCALE: f64 = 1.5;
+pub const LANE_CHANGE_ACCEL_MAX: f64 = 1.2;
+pub const LANE_CHANGE_ACCEL_RISE_S: f64 = 0.5;
+pub const LANE_CHANGE_ACCEL_FALL_S: f64 = 1.5;
+
+pub fn ramp_lane_change_accel_scale(scale: f64, boost: bool, dt: f64) -> f64 {
+    if boost {
+        (scale + (LANE_CHANGE_ACCEL_SCALE - 1.0) * dt / LANE_CHANGE_ACCEL_RISE_S)
+            .min(LANE_CHANGE_ACCEL_SCALE)
+    } else {
+        (scale - (LANE_CHANGE_ACCEL_SCALE - 1.0) * dt / LANE_CHANGE_ACCEL_FALL_S).max(1.0)
+    }
+}
+
+pub fn lane_change_accel_limit(accel: f64, scale: f64) -> f64 {
+    if scale <= 1.0 || accel <= 0.0 {
+        return accel;
+    }
+    accel.max((accel * scale).min(LANE_CHANGE_ACCEL_MAX))
+}
+
 #[derive(Debug)]
 pub struct Config {
     pub automatic_mode: i32,
@@ -10,6 +31,8 @@ pub struct Config {
     pub response_base: i32,
     pub response_overrides: [i32; 4],
     pub lane_change_ratio: f64,
+    pub lane_change_fast_accel: bool,
+    pub lane_change_ignore_lead: bool,
     pub cruise_maximum: [f64; 7],
     pub stop_distance: f64,
     pub eco_over_speed: i32,
@@ -31,6 +54,8 @@ impl Default for Config {
             response_base: 0,
             response_overrides: [-1; 4],
             lane_change_ratio: 1.,
+            lane_change_fast_accel: false,
+            lane_change_ignore_lead: true,
             cruise_maximum: [1.6, 1.6, 1.2, 1., 0.8, 0.7, 0.6],
             stop_distance: 6.,
             eco_over_speed: 2,
@@ -90,6 +115,9 @@ impl CarrotPlanner {
                     let ratio = raw / 100.;
                     self.config.lane_change_ratio = if ratio.is_finite() { ratio } else { 1. };
                 }
+                self.config.lane_change_fast_accel = parameters.boolean("LaneChangeFastAccel")?;
+                self.config.lane_change_ignore_lead =
+                    parameters.boolean_or_default("LaneChangeIgnoreLead", true)?;
                 self.config.gaps.speed_factor = parameters.integer("SpeedTFFactor")?.clamp(10, 30);
                 let boost = parameters.float("TFollowDecelBoost")?;
                 if boost.is_finite() && boost >= 0. {
@@ -175,6 +203,7 @@ impl CarrotPlanner {
             ],
             &self.config.cruise_maximum,
         )? * factor;
+        accel = lane_change_accel_limit(accel, self.lane_change_accel_scale);
         if self.vehicle_navi_junction_accel_limited {
             accel = accel.min(0.8);
         }
@@ -223,6 +252,94 @@ mod junction_assist_tests {
         planner.vehicle_navi_junction_accel_limited = true;
         let capped = planner.acceleration(12.0).unwrap();
         assert!((capped - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lane_change_accel_limit_raises_low_ceilings_preserves_high_and_yields_to_junction_cap() {
+        use super::{lane_change_accel_limit, ramp_lane_change_accel_scale};
+
+        for (user, expected) in [(0.7, 1.05), (0.8, 1.2), (1.0, 1.2), (1.6, 1.6), (0.0, 0.0)] {
+            assert_eq!(lane_change_accel_limit(user, 1.0), user);
+            assert!((lane_change_accel_limit(user, 1.5) - expected).abs() < 1e-12);
+        }
+
+        // Scale ramps in over ~0.5 s and out over ~1.5 s without steps.
+        let mut scale = 1.0;
+        let mut rising = Vec::new();
+        for _ in 0..20 {
+            scale = ramp_lane_change_accel_scale(scale, true, 0.05);
+            rising.push(scale);
+        }
+        assert!(rising[0] < 1.1 && (*rising.last().unwrap() - 1.5).abs() < 1e-12);
+        let rise_steps = rising.iter().filter(|&&s| s < 1.5 - 1e-12).count();
+        assert!((8..=10).contains(&rise_steps));
+
+        let mut falling = Vec::new();
+        for _ in 0..40 {
+            scale = ramp_lane_change_accel_scale(scale, false, 0.05);
+            falling.push(scale);
+        }
+        assert!(falling.windows(2).all(|w| w[1] <= w[0]));
+        assert!(falling[0] > 1.45 && *falling.last().unwrap() == 1.0);
+        let fall_steps = falling.iter().filter(|&&s| s > 1.0 + 1e-12).count();
+        assert!((28..=30).contains(&fall_steps));
+
+        // Highway base accel (80 kph -> 0.8) lifts to 1.2 under scale 1.5,
+        // but junction assist cap (0.8) still wins afterwards.
+        let mut planner = CarrotPlanner::new(&mut ZeroParams).unwrap();
+        let speed = 80.0 / 3.6;
+        assert!((planner.acceleration(speed).unwrap() - 0.8).abs() < 1e-9);
+        planner.lane_change_accel_scale = 1.5;
+        assert!((planner.acceleration(speed).unwrap() - 1.2).abs() < 1e-9);
+        planner.vehicle_navi_junction_accel_limited = true;
+        assert!((planner.acceleration(speed).unwrap() - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lane_change_params_read_at_frame_20_with_ignore_lead_default_true() {
+        struct BoolParams {
+            fast: bool,
+            ignore: Option<bool>,
+        }
+        impl Parameters for BoolParams {
+            fn integer(&mut self, _: &'static str) -> Result<i32, Error> {
+                Ok(0)
+            }
+            fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+                Ok(0.)
+            }
+            fn boolean(&mut self, key: &'static str) -> Result<bool, Error> {
+                Ok(match key {
+                    "LaneChangeFastAccel" => self.fast,
+                    _ => false,
+                })
+            }
+            fn boolean_or_default(&mut self, key: &'static str, default: bool) -> Result<bool, Error> {
+                Ok(match key {
+                    "LaneChangeIgnoreLead" => self.ignore.unwrap_or(default),
+                    _ => default,
+                })
+            }
+        }
+
+        let mut params = BoolParams {
+            fast: true,
+            ignore: None,
+        };
+        let mut planner = CarrotPlanner::new(&mut params).unwrap();
+        assert!(!planner.config.lane_change_fast_accel);
+        assert!(planner.config.lane_change_ignore_lead);
+        planner.params_count = 19;
+        planner.parameters_update(&mut params).unwrap();
+        assert!(planner.config.lane_change_fast_accel);
+        assert!(planner.config.lane_change_ignore_lead);
+
+        params.fast = false;
+        params.ignore = Some(false);
+        planner.params_count = 19;
+        planner.parameters_update(&mut params).unwrap();
+        assert!(!planner.config.lane_change_fast_accel);
+        assert!(!planner.config.lane_change_ignore_lead);
     }
 }
 

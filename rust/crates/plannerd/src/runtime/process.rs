@@ -115,6 +115,15 @@ impl Planner {
         if !model_ready || gap {
             self.carrot.interrupt_model();
             self.lateral.interrupt_model();
+            if let Some(guard) = &mut self.lane_avoidance {
+                guard.reset("stale");
+            }
+        } else if let Some(guard) = self
+            .lane_avoidance
+            .as_mut()
+            .filter(|_| model_topic.updated && !lateral_due)
+        {
+            guard.reset("stale");
         }
         let live = state.topic("liveTracks")?;
         // A delayed frame can have a recent receive time and an old source stamp.
@@ -158,6 +167,9 @@ impl Planner {
         }
         if !lateral {
             self.lateral.interrupt_model();
+            if let Some(guard) = &mut self.lane_avoidance {
+                guard.reset("stale");
+            }
         }
         tick.longitudinal_run = run && longitudinal;
         if tick.longitudinal_run {

@@ -41,6 +41,8 @@ pub struct Input<'a> {
     pub cutout_enabled: bool,
     /// carrot's Tesla stop-line endpoint (already less STOP_BUFFER).
     pub tesla_stop_distance: Option<f64>,
+    /// Extra following time (seconds) from lead2 predecel.
+    pub t_follow_offset: f64,
 }
 
 pub struct LongitudinalMpc {
@@ -73,6 +75,7 @@ pub struct LongitudinalMpc {
     gap_predicted_speed: [f64; 13],
     pub gap_margins: [[f64; 2]; 13],
     pub close_extra: f64,
+    pub lane_change_boost: bool,
     pub status: bool,
     pub crash_count: u64,
     pub solution_status: i32,
@@ -116,6 +119,7 @@ impl LongitudinalMpc {
             gap_predicted_speed: [0.; 13],
             gap_margins: [[0.; 2]; 13],
             close_extra: 0.,
+            lane_change_boost: false,
             status: false,
             crash_count: 0,
             solution_status: 0,
@@ -165,6 +169,7 @@ impl LongitudinalMpc {
         self.response_state = LeadResponseState::default();
         self.gap_states = std::array::from_fn(|_| LeadGapState::default());
         self.gap_margins = [[0.; 2]; 13];
+        self.lane_change_boost = false;
         self.initial = [0.; 3];
         self.set_weights(Weights::default())
     }

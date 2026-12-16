@@ -7,6 +7,45 @@ use crate::{
 };
 use openpilot_control_policy::math::{interp, maximum};
 
+pub(super) const LC_BOOST_A_CHANGE_FACTOR: f64 = 0.15;
+pub(super) const LC_BOOST_JERK_FACTOR: f64 = 0.35;
+pub(super) const LC_BOOST_SPEED_ERROR: f64 = 0.5;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LaneChangeBoostInput {
+    pub mode: PlannerMode,
+    pub cutout_enabled: bool,
+    pub reset: bool,
+    pub restore_follow: bool,
+    pub accel_boost: bool,
+    pub speed_error: f64,
+    pub source: MpcSource,
+    pub lane_change_credit_active: bool,
+}
+
+pub(super) fn apply_lane_change_boost(
+    input: LaneChangeBoostInput,
+    a_change_factor: f64,
+    jerk_factor: f64,
+) -> (bool, f64, f64) {
+    let active = input.mode == PlannerMode::Acc
+        && input.cutout_enabled
+        && !input.reset
+        && !input.restore_follow
+        && input.accel_boost
+        && input.speed_error > LC_BOOST_SPEED_ERROR
+        && (input.source == MpcSource::Cruise || input.lane_change_credit_active);
+    if active {
+        (
+            true,
+            a_change_factor.min(LC_BOOST_A_CHANGE_FACTOR),
+            jerk_factor.min(LC_BOOST_JERK_FACTOR),
+        )
+    } else {
+        (false, a_change_factor, jerk_factor)
+    }
+}
+
 fn reset_warning(status: i32, now: f64, last: &mut f64) -> Option<i32> {
     if status != 0 && now > *last + 5. {
         *last = now;
@@ -36,6 +75,9 @@ impl LongitudinalMpc {
             self.close_extra = 0.;
         }
         following += self.close_extra;
+        if input.t_follow_offset.is_finite() && input.t_follow_offset > 0.0 {
+            following += input.t_follow_offset;
+        }
         let (lead0, speed0) = trajectory::lead(&input.radar.lead_one, speed);
         let (lead1, speed1) = trajectory::lead(&input.radar.lead_two, speed);
         let brake = input.carrot.comfort_brake;
@@ -104,6 +146,22 @@ impl LongitudinalMpc {
         let request = self
             .response_state
             .update(request, self.dt, response_lead.radar_track_id)?;
+        let (lane_change_boost, response_a_change_factor, response_jerk_factor) =
+            apply_lane_change_boost(
+                LaneChangeBoostInput {
+                    mode,
+                    cutout_enabled: input.cutout_enabled,
+                    reset: input.reset,
+                    restore_follow: input.carrot.lane_change_restore_follow,
+                    accel_boost: input.carrot.lane_change_accel_boost,
+                    speed_error: cruise - speed,
+                    source: self.source,
+                    lane_change_credit_active: obstacles.lane_change_credit_active,
+                },
+                request.a_change_cost_factor,
+                request.jerk_cost_factor,
+            );
+        self.lane_change_boost = lane_change_boost;
         self.response_active = request.active;
         self.response_level = if request.active { request.level } else { 0 };
         self.set_weights(Weights {
@@ -111,18 +169,16 @@ impl LongitudinalMpc {
             jerk_factor: input.carrot.following.jerk_factor,
             change_cost_starting: input.change_cost_starting,
             change_cost_factor: if close_brake {
-                request
-                    .a_change_cost_factor
-                    .min(lead_close_brake::a_change_cost_factor_scaled(
-                        speed,
-                        &input.radar.lead_one,
-                        200.,
-                        stop_strength,
-                    ))
+                response_a_change_factor.min(lead_close_brake::a_change_cost_factor_scaled(
+                    speed,
+                    &input.radar.lead_one,
+                    200.,
+                    stop_strength,
+                ))
             } else {
-                request.a_change_cost_factor
+                response_a_change_factor
             },
-            jerk_cost_factor: request.jerk_cost_factor,
+            jerk_cost_factor: response_jerk_factor,
             obstacle_cost_factor: if close_brake {
                 lead_close_brake::obstacle_cost_factor(self.close_extra)
             } else {
@@ -302,7 +358,10 @@ impl LongitudinalMpc {
 
 #[cfg(test)]
 mod tests {
-    use super::reset_warning;
+    use super::{
+        apply_lane_change_boost, reset_warning, LaneChangeBoostInput, MpcSource, PlannerMode,
+        LC_BOOST_A_CHANGE_FACTOR, LC_BOOST_JERK_FACTOR, LC_BOOST_SPEED_ERROR,
+    };
 
     #[test]
     fn solver_status_and_warning_cooldown_are_independent() {
@@ -312,5 +371,83 @@ mod tests {
         assert_eq!(reset_warning(0, 10., &mut last), None);
         assert_eq!(reset_warning(3, 11., &mut last), None);
         assert_eq!(reset_warning(3, 11.05, &mut last), Some(3));
+    }
+
+    #[test]
+    fn lane_change_boost_relaxes_weights_only_under_safe_cruise_or_credited_lead() {
+        let base = LaneChangeBoostInput {
+            mode: PlannerMode::Acc,
+            cutout_enabled: true,
+            reset: false,
+            restore_follow: false,
+            accel_boost: true,
+            speed_error: LC_BOOST_SPEED_ERROR + 0.5,
+            source: MpcSource::Cruise,
+            lane_change_credit_active: false,
+        };
+
+        // Active on Cruise source -> caps factors at 0.15 / 0.35
+        assert_eq!(
+            apply_lane_change_boost(base, 1.0, 1.0),
+            (true, LC_BOOST_A_CHANGE_FACTOR, LC_BOOST_JERK_FACTOR)
+        );
+        // Preserves even lower existing factors
+        assert_eq!(apply_lane_change_boost(base, 0.10, 0.20), (true, 0.10, 0.20));
+
+        // Active on Lead0 when lane_change_credit_active is true
+        assert_eq!(
+            apply_lane_change_boost(
+                LaneChangeBoostInput {
+                    source: MpcSource::Lead0,
+                    lane_change_credit_active: true,
+                    ..base
+                },
+                1.0,
+                1.0
+            ),
+            (true, LC_BOOST_A_CHANGE_FACTOR, LC_BOOST_JERK_FACTOR)
+        );
+
+        // Inactive on Lead0 / Lead1 / E2e without credit, or when any veto/gate triggers
+        for blocked in [
+            LaneChangeBoostInput {
+                source: MpcSource::Lead0,
+                ..base
+            },
+            LaneChangeBoostInput {
+                source: MpcSource::Lead1,
+                ..base
+            },
+            LaneChangeBoostInput {
+                source: MpcSource::E2e,
+                ..base
+            },
+            LaneChangeBoostInput {
+                mode: PlannerMode::Blended,
+                ..base
+            },
+            LaneChangeBoostInput {
+                cutout_enabled: false,
+                ..base
+            },
+            LaneChangeBoostInput {
+                reset: true,
+                ..base
+            },
+            LaneChangeBoostInput {
+                restore_follow: true,
+                ..base
+            },
+            LaneChangeBoostInput {
+                accel_boost: false,
+                ..base
+            },
+            LaneChangeBoostInput {
+                speed_error: LC_BOOST_SPEED_ERROR,
+                ..base
+            },
+        ] {
+            assert_eq!(apply_lane_change_boost(blocked, 0.8, 0.9), (false, 0.8, 0.9));
+        }
     }
 }

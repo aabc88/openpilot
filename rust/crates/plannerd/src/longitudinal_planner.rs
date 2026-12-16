@@ -25,6 +25,8 @@ pub struct Vehicle {
     pub tesla_traffic_stop: bool,
     #[serde(default)]
     pub is_ev4: bool,
+    #[serde(default)]
+    pub smooth_lead_stop_car: bool,
 }
 
 pub struct Input<'a> {
@@ -42,12 +44,22 @@ pub struct Input<'a> {
     /// The same stop-line sample from the NOO model (`nooAux`, drivingd
     /// `noo_aux.rs`) with this carState, when drivingd publishes one.
     pub noo: Option<crate::tesla_traffic_stop::Car>,
+    /// Raw `carControl.longActive`.
+    pub long_active: bool,
     /// `carControl.longActive` and all checks of carState, carControl,
     /// selfdriveState, controlsState and modelV2.
     pub long_active_checks: bool,
     /// `radarState` valid, `carControl.longActive`, and all checks of
     /// radarState, carState and carControl.
     pub closing_merge_checks: bool,
+    /// `radarState` valid and all checks of carState, carControl and radarState.
+    pub smooth_lead_checks: bool,
+    /// Vehicle pitch in radians from `carControl.orientationNED[1]` when len == 3.
+    pub pitch_rad: Option<f64>,
+    /// Decoded `liveTracks` points when seen, valid and alive.
+    pub live_tracks: Option<&'a [crate::radar::RadarPoint]>,
+    /// `liveTracks` logMonoTime ns when `live_tracks` is Some, else 0.
+    pub live_tracks_ns: u64,
     /// carState `logMonoTime`-domain now (boot time ns).
     pub boot_ns: u64,
 }
@@ -101,6 +113,13 @@ pub struct LongitudinalPlanner {
     desired_speed: FirstOrderFilter,
     pub target_acceleration: f64,
     pub base_acceleration: f64,
+    lane_change_accel_releasing: bool,
+    pub smooth_lead_stop: bool,
+    pub smooth_lead_track_id: i32,
+    pub smooth_lead_min_range: f64,
+    pub smooth_lead_accel: f64,
+    pub smooth_lead_jerk: f64,
+    smooth_lead_stop_enabled: bool,
     pub target_speed: f64,
     pub target_jerk: f64,
     pub should_stop: bool,
@@ -120,6 +139,9 @@ pub struct LongitudinalPlanner {
     pub coasting_percent: i32,
     coasting_param_time: f64,
     pub coasting_target: f64,
+    lead2_predecel: crate::lead2_predecel::Lead2PreDecelTracker,
+    lead2_predecel_enabled: bool,
+    pub lead2_predecel_decision: crate::lead2_predecel::Lead2PreDecelDecision,
     since_standstill: f64,
     signal_constraints: crate::signal::longitudinal::Constraints,
     tesla_stop: Option<crate::tesla_traffic_stop::TeslaTrafficStop>,
@@ -160,6 +182,13 @@ impl LongitudinalPlanner {
             desired_speed: FirstOrderFilter::new(speed, 2., dt, true),
             target_acceleration: 0.,
             base_acceleration: 0.,
+            lane_change_accel_releasing: false,
+            smooth_lead_stop: false,
+            smooth_lead_track_id: -1,
+            smooth_lead_min_range: 0.,
+            smooth_lead_accel: 0.,
+            smooth_lead_jerk: 0.,
+            smooth_lead_stop_enabled: false,
             target_speed: 0.,
             target_jerk: 0.,
             should_stop: false,
@@ -179,6 +208,9 @@ impl LongitudinalPlanner {
             coasting_percent: 0,
             coasting_param_time: 1.,
             coasting_target: 0.,
+            lead2_predecel: crate::lead2_predecel::Lead2PreDecelTracker::default(),
+            lead2_predecel_enabled: false,
+            lead2_predecel_decision: crate::lead2_predecel::Lead2PreDecelDecision::default(),
             // No standstill seen yet: StopGo departure assist needs a real stop first.
             since_standstill: f64::INFINITY,
             signal_constraints: crate::signal::longitudinal::Constraints::default(),
@@ -282,11 +314,11 @@ mod tests {
     fn inconsistent_or_invalid_observations_break_confirmation() {
         let radar = selection(3, 7);
         for (stamp, current, valid) in [
-            (0, radar, true),
-            (90, radar, true),
+            (0, radar.clone(), true),
+            (90, radar.clone(), true),
             (100, selection(7, 3), true),
             (110, selection(7, 7), true),
-            (u64::MAX, radar, false),
+            (u64::MAX, radar.clone(), false),
         ] {
             let mut history = TrackHistory::default();
             let mut frames = [0; 2];
@@ -294,7 +326,7 @@ mod tests {
             assert!(history.observe(&mut frames, &radar, 100, true));
             assert!(!history.observe(&mut frames, &current, stamp, valid));
             assert_eq!(frames, [0, 0]);
-            let mut recovered = radar;
+            let mut recovered = radar.clone();
             recovered.lead_two.radar = false;
             assert!(history.observe(&mut frames, &recovered, 150, true));
             assert_eq!(frames, [1, 0]);

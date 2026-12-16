@@ -219,7 +219,7 @@ impl FastRadarOverlay {
             }
         }
         let mut result = FastResult {
-            radar_state: *radar,
+            radar_state: radar.clone(),
             lead_mask: 0,
             lead_one_track_id: -1,
             selection_age_s: age,

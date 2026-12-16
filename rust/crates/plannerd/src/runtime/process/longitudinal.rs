@@ -76,7 +76,24 @@ impl Planner {
             live.log_mono_time,
             live_mask,
         )?;
-        let input = decoded.longitudinal(views, &stopping, radar_valid)?;
+        let live_tracks_ready = live.seen && live.valid && live.alive;
+        let live_tracks_points = if live_tracks_ready {
+            Some(radar_decode::points(views.tracks()?)?)
+        } else {
+            None
+        };
+        let live_tracks_ns = if live_tracks_ready {
+            live.log_mono_time
+        } else {
+            0
+        };
+        let input = decoded.longitudinal(
+            views,
+            &stopping,
+            radar_valid,
+            live_tracks_points.as_deref(),
+            live_tracks_ns,
+        )?;
         let mut signals = super::super::signals::Source::new(
             &mut self.signals,
             views,

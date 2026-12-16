@@ -34,8 +34,13 @@ pub fn radar(value: radar_state::Reader<'_>) -> Result<Radar, Error> {
     Ok(Radar {
         lead_one: lead(value.get_lead_one()?),
         lead_two: lead(value.get_lead_two()?),
+        lead_left: lead(value.get_lead_left()?),
+        lead_right: lead(value.get_lead_right()?),
+        leads_left: value.get_leads_left()?.iter().map(lead).collect(),
+        leads_right: value.get_leads_right()?.iter().map(lead).collect(),
         lead_cut_in_risk: lead(value.get_lead_cut_in_risk()?),
         closing_merge: value.get_closing_merge(),
+        radar_fault: !healthy(value.get_radar_errors()?),
     })
 }
 
@@ -44,7 +49,9 @@ fn point(value: radar_data::radar_point::Reader<'_>) -> RadarPoint {
         track_id: value.get_track_id(),
         measured: value.get_measured(),
         d_rel: f64::from(value.get_d_rel()),
+        y_rel: f64::from(value.get_y_rel()),
         v_rel: f64::from(value.get_v_rel()),
+        yv_rel: f64::from(value.get_yv_rel()),
         a_rel: f64::from(value.get_a_rel()),
         a_lead: f64::from(value.get_a_lead()),
         j_lead: f64::from(value.get_j_lead()),
@@ -52,6 +59,7 @@ fn point(value: radar_data::radar_point::Reader<'_>) -> RadarPoint {
             Ok(source) => source.into(),
             Err(capnp::NotInSchema(raw)) => raw,
         }),
+        track_state: value.get_track_state(),
     }
 }
 
@@ -187,6 +195,98 @@ mod tests {
         assert!(!omitted.closing_merge);
         let parsed: Radar = serde_json::from_str(r#"{"closingMerge": true}"#).unwrap();
         assert!(parsed.closing_merge);
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_side_leads_radar_fault_and_point_lateral_and_track_state() -> Result<(), Error> {
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut state = msg.init_root::<radar_state::Builder<'_>>();
+            state.reborrow().init_radar_errors().set_can_error(true);
+            {
+                let mut left = state.reborrow().init_lead_left();
+                left.set_status(true);
+                left.set_radar_track_id(11);
+                left.set_d_rel(22.5);
+                left.set_y_rel(3.25);
+            }
+            {
+                let mut right = state.reborrow().init_lead_right();
+                right.set_status(true);
+                right.set_radar_track_id(12);
+                right.set_d_rel(30.0);
+                right.set_y_rel(-3.5);
+            }
+            {
+                let mut list = state.reborrow().init_leads_left(1);
+                let mut item = list.reborrow().get(0);
+                item.set_status(true);
+                item.set_radar_track_id(21);
+                item.set_d_rel(41.0);
+            }
+            {
+                let mut list = state.reborrow().init_leads_right(2);
+                list.reborrow().get(0).set_radar_track_id(31);
+                list.reborrow().get(1).set_radar_track_id(32);
+            }
+        }
+        let decoded = radar(msg.get_root_as_reader::<radar_state::Reader<'_>>()?)?;
+        assert!(decoded.radar_fault);
+        assert!(decoded.lead_left.status);
+        assert_eq!(decoded.lead_left.radar_track_id, 11);
+        assert!((decoded.lead_left.d_rel - 22.5).abs() < 1e-6);
+        assert!((decoded.lead_left.y_rel - 3.25).abs() < 1e-6);
+        assert!(decoded.lead_right.status);
+        assert_eq!(decoded.lead_right.radar_track_id, 12);
+        assert_eq!(decoded.leads_left.len(), 1);
+        assert_eq!(decoded.leads_left[0].radar_track_id, 21);
+        assert_eq!(decoded.leads_right.len(), 2);
+        assert_eq!(decoded.leads_right[1].radar_track_id, 32);
+
+        let mut clean = capnp::message::Builder::new_default();
+        let _ = clean.init_root::<radar_state::Builder<'_>>();
+        let clean_decoded = radar(clean.get_root_as_reader::<radar_state::Reader<'_>>()?)?;
+        assert!(!clean_decoded.radar_fault);
+
+        let mut data_msg = capnp::message::Builder::new_default();
+        {
+            let data = data_msg.init_root::<radar_data::Builder<'_>>();
+            let mut pts = data.init_points(2);
+            {
+                let mut p0 = pts.reborrow().get(0);
+                p0.set_track_id(100);
+                p0.set_measured(true);
+                p0.set_d_rel(15.0);
+                p0.set_y_rel(-2.25);
+                p0.set_v_rel(-8.0);
+                p0.set_yv_rel(0.25);
+                p0.set_track_state(3);
+                p0.set_radar_source(radar_data::radar_point::RadarSource::FrontRadar);
+            }
+            {
+                let mut p1 = pts.reborrow().get(1);
+                p1.set_track_id(200);
+                p1.set_measured(true);
+                p1.set_y_rel(1.5);
+                p1.set_yv_rel(-0.5);
+                p1.set_track_state(2);
+                p1.set_radar_source(radar_data::radar_point::RadarSource::Corner235);
+            }
+        }
+        let decoded_pts = points(data_msg.get_root_as_reader::<radar_data::Reader<'_>>()?)?;
+        assert_eq!(decoded_pts.len(), 2);
+        assert!(decoded_pts[0].radar_source.is_front_radar());
+        assert!(!decoded_pts[0].radar_source.is_scc());
+        assert!(!decoded_pts[0].radar_source.is_corner235());
+        assert!((decoded_pts[0].y_rel - (-2.25)).abs() < 1e-6);
+        assert!((decoded_pts[0].yv_rel - 0.25).abs() < 1e-6);
+        assert_eq!(decoded_pts[0].track_state, 3);
+        assert!(decoded_pts[1].radar_source.is_corner235());
+        assert!(decoded_pts[1].radar_source.corner());
+        assert!((decoded_pts[1].y_rel - 1.5).abs() < 1e-6);
+        assert!((decoded_pts[1].yv_rel - (-0.5)).abs() < 1e-6);
+        assert_eq!(decoded_pts[1].track_state, 2);
         Ok(())
     }
 }

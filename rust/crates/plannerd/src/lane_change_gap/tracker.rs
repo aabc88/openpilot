@@ -14,9 +14,13 @@ pub struct Input<P = Vec<f64>> {
     pub path_y: P,
     pub primary: Option<Lead>,
     pub secondary: Option<Lead>,
+    #[serde(default)]
+    pub side_lead: Option<Lead>,
     pub blindspot: bool,
     pub valid: bool,
     pub legacy_side_input: bool,
+    #[serde(default)]
+    pub fast: bool,
 }
 
 #[derive(Debug)]
@@ -28,11 +32,13 @@ pub struct Tracker {
     ego_y: f64,
     primary_id: i32,
     history: VecDeque<(f64, f64, f64)>,
-    target_id: Option<i32>,
+    target_ids: [Option<i32>; 2],
     targets_since: f64,
-    previous_leads: [Option<GapLead>; 2],
+    previous_leads: [Option<GapLead>; 3],
     entry_ids: [i32; 2],
     selection_changed: bool,
+    fast: bool,
+    confirmed_since: Option<f64>,
 }
 
 impl Default for Tracker {
@@ -45,11 +51,13 @@ impl Default for Tracker {
             ego_y: 0.,
             primary_id: -1,
             history: VecDeque::new(),
-            target_id: None,
+            target_ids: [None; 2],
             targets_since: 0.,
-            previous_leads: [None; 2],
+            previous_leads: [None; 3],
             entry_ids: [-1; 2],
             selection_changed: false,
+            fast: false,
+            confirmed_since: None,
         }
     }
 }
@@ -78,7 +86,10 @@ impl Tracker {
             || !active
             || !input.valid
             || !input.now.is_finite()
-            || (repeated && (input.direction != self.direction || input.now != self.last_time))
+            || (repeated
+                && (input.direction != self.direction
+                    || input.fast != self.fast
+                    || input.now != self.last_time))
         {
             self.reset();
             let reason = if input.legacy_side_input {
@@ -99,9 +110,10 @@ impl Tracker {
         let target = second.filter(|lead| lead.distance > 0.);
         let invalid_target = input.secondary.is_some_and(|lead| lead.status) && second.is_none();
         let selected_ids = [lead, second].map(|lead| lead.map_or(-1, |lead| lead.id));
-        if self.direction != input.direction {
+        if self.direction != input.direction || self.fast != input.fast {
             self.reset();
             self.direction = input.direction;
+            self.fast = input.fast;
             self.started = input.now;
             self.last_time = input.now;
             self.primary_id = lead.map_or(-1, |lead| lead.id);
@@ -111,7 +123,22 @@ impl Tracker {
         {
             self.selection_changed = true;
         }
-        self.selection_changed |= self.entry_ids != selected_ids;
+        let side = if self.fast {
+            GapLead::read(input.side_lead.as_ref()).filter(|side| {
+                side.distance > 0.
+                    && lead.is_none_or(|l| side.id != l.id)
+                    && target.is_none_or(|t| side.id != t.id)
+            })
+        } else {
+            None
+        };
+        if self.fast {
+            // Only the departing lead anchors the session; destination leads are
+            // re-evaluated every frame and may appear, change or vanish.
+            self.selection_changed |= selected_ids[0] != self.entry_ids[0];
+        } else {
+            self.selection_changed |= self.entry_ids != selected_ids;
+        }
 
         // Reuse the plan buffers, but never carry relief through a failed check.
         let prior_reason = base.reason;
@@ -121,12 +148,14 @@ impl Tracker {
         base.primary_id = self.primary_id;
         base.targets.clear();
         base.targets.extend(target);
+        base.targets.extend(side);
         base.entry_ids.clear();
         base.entry_ids.extend(self.entry_ids);
         base.selected_ids.clear();
         base.selected_ids.extend(selected_ids);
         base.clearance = 0.;
         base.confidence = 0.;
+        base.fast = self.fast;
         if ![input.speed, input.yaw_rate].iter().all(|v| v.is_finite())
             || !(5. ..=35.).contains(&input.speed)
             || input.yaw_rate.abs() > 0.08
@@ -134,6 +163,7 @@ impl Tracker {
             self.history.clear();
             self.selection_changed = true;
             self.last_time = input.now;
+            self.confirmed_since = None;
             return Ok(Plan {
                 reason: Reason::PoseOrSpeed,
                 ..base
@@ -142,6 +172,7 @@ impl Tracker {
         if self.selection_changed {
             self.history.clear();
             self.last_time = input.now;
+            self.confirmed_since = None;
             return Ok(Plan {
                 reason: Reason::SelectedLeadsChanged,
                 ..base
@@ -151,8 +182,12 @@ impl Tracker {
         self.ego_y += input.speed * (self.heading + input.yaw_rate * dt * 0.5).sin() * dt;
         self.heading += input.yaw_rate * dt;
         self.last_time = input.now;
-        // There are only two roles. A duplicate ID is rejected below.
-        let current = [lead.filter(|a| target.is_none_or(|b| a.id != b.id)), target];
+        // At most three roles (primary, secondary, side_lead). A duplicate primary/secondary ID is rejected below.
+        let current = [
+            lead.filter(|a| target.is_none_or(|b| a.id != b.id)),
+            target,
+            side,
+        ];
         let discontinuous = current.iter().flatten().any(|lead| {
             self.previous_leads
                 .iter()
@@ -170,12 +205,14 @@ impl Tracker {
         if discontinuous {
             self.history.clear();
             self.targets_since = input.now;
+            self.confirmed_since = None;
             return Ok(Plan {
                 reason: Reason::TrackDiscontinuity,
                 ..base
             });
         }
         if input.now - self.started > 6. || self.heading.abs() > 0.15 {
+            self.confirmed_since = None;
             return Ok(Plan {
                 reason: Reason::SessionLimit,
                 ..base
@@ -185,6 +222,7 @@ impl Tracker {
             .filter(|lead| lead.id == self.primary_id && 8. < lead.distance && lead.distance < 60.)
         else {
             self.history.clear();
+            self.confirmed_since = None;
             return Ok(Plan {
                 reason: Reason::PrimaryChanged,
                 ..base
@@ -193,29 +231,59 @@ impl Tracker {
         if input.blindspot
             || invalid_target
             || second.is_some_and(|lead| lead.distance <= 3.)
-            || base.targets.is_empty()
+            || (base.targets.is_empty() && !self.fast)
             || base.targets.iter().any(|target| target.id == lead.id)
         {
             self.targets_since = input.now;
+            self.confirmed_since = None;
             return Ok(Plan {
                 reason: Reason::DestinationUnconfirmed,
                 ..base
             });
         }
-        let id = target.map(|target| target.id);
-        if id != self.target_id {
-            self.targets_since = input.now;
-            self.target_id = id;
+        let ids = match (target, side) {
+            (None, None) => [None, None],
+            (Some(a), None) | (None, Some(a)) => [Some(a.id), None],
+            (Some(a), Some(b)) => [Some(a.id.min(b.id)), Some(a.id.max(b.id))],
+        };
+        if ids != self.target_ids {
+            if !self.fast {
+                self.targets_since = input.now;
+            }
+            self.target_ids = ids;
         }
-        if repeated && prior_reason != Reason::ConfirmedDeparture {
+        if repeated
+            && !matches!(
+                prior_reason,
+                Reason::ConfirmedDeparture | Reason::MovingInLaneCheck
+            )
+        {
             base.reason = prior_reason;
             return Ok(base);
         }
         let mut plan = self.check_path(input, lead, base, repeated)?;
-        // A faster radar tick may withdraw or restrict clearance, never add it.
-        if repeated && plan.reason == Reason::ConfirmedDeparture {
-            plan.clearance = plan.clearance.max(prior_clearance);
-            plan.confidence = plan.confidence.min(prior_confidence);
+        // A faster radar tick may withdraw or restrict clearance, never add it
+        // or promote MovingInLaneCheck to ConfirmedDeparture.
+        if repeated {
+            match (prior_reason, plan.reason) {
+                (Reason::ConfirmedDeparture, Reason::ConfirmedDeparture) => {
+                    plan.clearance = plan.clearance.max(prior_clearance);
+                    plan.confidence = plan.confidence.min(prior_confidence);
+                }
+                (Reason::MovingInLaneCheck, Reason::ConfirmedDeparture) => {
+                    plan.clearance = 0.;
+                    plan.confidence = plan.confidence.min(prior_confidence);
+                    plan.reason = Reason::MovingInLaneCheck;
+                }
+                (
+                    Reason::MovingInLaneCheck | Reason::ConfirmedDeparture,
+                    Reason::MovingInLaneCheck,
+                ) => {
+                    plan.clearance = 0.;
+                    plan.confidence = plan.confidence.min(prior_confidence);
+                }
+                _ => {}
+            }
         }
         Ok(plan)
     }
@@ -249,9 +317,11 @@ mod tests {
                 y_rel: 3.,
                 ..lead
             }),
+            side_lead: None,
             blindspot: false,
             valid: true,
             legacy_side_input: false,
+            fast: false,
         };
         let mut tracker = Tracker::default();
         let mut plan = Plan::default();
@@ -315,6 +385,298 @@ mod tests {
         let plan = tracker.update_frame(&input, plan, true)?;
         assert_eq!(plan.reason, Reason::PoseOrSpeed);
         assert_eq!(plan.confidence, 0.);
+        Ok(())
+    }
+
+    const SIM_V_EGO: f64 = 25.0;
+    const SIM_T_FOLLOW: f64 = 0.7;
+    const SIM_STOP_DISTANCE: f64 = 5.0;
+    const SIM_MAX_ACCEL: f64 = 0.8;
+
+    fn sim_lead(distance: f64, speed: f64, lateral: f64, track: i32) -> Lead {
+        Lead {
+            status: true,
+            radar: true,
+            radar_track_id: track,
+            d_rel: distance,
+            y_rel: lateral,
+            v_rel: speed - SIM_V_EGO,
+            v_lead: speed,
+            a_lead_k: 0.0,
+            ..Lead::default()
+        }
+    }
+
+    struct SimOpts {
+        fast: bool,
+        lead_distance: f64,
+        lead_speed: f64,
+        direction: i32,
+        yaw: f64,
+        blindspot: bool,
+        path_reentry: bool,
+        second: Option<Lead>,
+        second_from: Option<usize>,
+        side: Option<Lead>,
+        swap_primary_at: Option<usize>,
+        frames: usize,
+    }
+
+    impl Default for SimOpts {
+        fn default() -> Self {
+            Self {
+                fast: true,
+                lead_distance: 60.0,
+                lead_speed: 21.0,
+                direction: -1,
+                yaw: 0.04,
+                blindspot: false,
+                path_reentry: false,
+                second: None,
+                second_from: None,
+                side: None,
+                swap_primary_at: None,
+                frames: 50,
+            }
+        }
+    }
+
+    fn simulate(opts: SimOpts) -> Result<(Tracker, Vec<Plan>, Vec<Lead>, Input), Error> {
+        let mut tracker = Tracker::default();
+        let mut heading = 0.0_f64;
+        let mut ego_y = 0.0_f64;
+        let mut plans = Vec::with_capacity(opts.frames);
+        let mut leads = Vec::with_capacity(opts.frames);
+        let dir = f64::from(opts.direction);
+        let times: Vec<f64> = (0..81).map(|k| f64::from(k) * 0.05).collect();
+        let xs: Vec<f64> = times.iter().map(|&t| SIM_V_EGO * t).collect();
+        let mut last_input = Input {
+            now: 10.0,
+            direction: opts.direction,
+            speed: SIM_V_EGO,
+            yaw_rate: dir * opts.yaw,
+            path_t: times.clone(),
+            path_x: xs.clone(),
+            path_y: vec![0.0; 81],
+            primary: None,
+            secondary: None,
+            side_lead: opts.side,
+            blindspot: opts.blindspot,
+            valid: true,
+            legacy_side_input: false,
+            fast: opts.fast,
+        };
+        for i in 0..opts.frames {
+            let t = 10.0 + (i as f64) * 0.05;
+            if i > 0 {
+                ego_y += SIM_V_EGO * (heading + dir * opts.yaw * 0.025).sin() * 0.05;
+                heading += dir * opts.yaw * 0.05;
+            }
+            let distance = opts.lead_distance + (opts.lead_speed - SIM_V_EGO) * (i as f64) * 0.05;
+            let radar_y = -(0.0 - ego_y - distance * heading.sin()) / heading.cos();
+            let ys: Vec<f64> = times
+                .iter()
+                .zip(&xs)
+                .map(|(&ts, &x)| {
+                    let mut world_y = dir * (3.6 - (3.6 - dir * ego_y) * (-ts).exp());
+                    if opts.path_reentry && ts > 2.0 {
+                        world_y = 0.0;
+                    }
+                    (world_y - ego_y - x * heading.sin()) / heading.cos()
+                })
+                .collect();
+            let track = if opts.swap_primary_at.is_some_and(|at| i >= at) {
+                9
+            } else {
+                1
+            };
+            let primary = sim_lead(distance, opts.lead_speed, radar_y, track);
+            let secondary = if opts.second_from.is_none_or(|from| i >= from) {
+                opts.second
+            } else {
+                None
+            };
+            last_input = Input {
+                now: t,
+                direction: opts.direction,
+                speed: SIM_V_EGO,
+                yaw_rate: dir * opts.yaw,
+                path_t: times.clone(),
+                path_x: xs.clone(),
+                path_y: ys,
+                primary: Some(primary),
+                secondary,
+                side_lead: opts.side,
+                blindspot: opts.blindspot,
+                valid: true,
+                legacy_side_input: false,
+                fast: opts.fast,
+            };
+            plans.push(tracker.update(&last_input)?);
+            leads.push(primary);
+        }
+        Ok((tracker, plans, leads, last_input))
+    }
+
+    fn sim_credit(plan: &Plan, primary: &Lead) -> Result<Vec<f64>, Error> {
+        let horizons: Vec<f64> = (0..61).map(super::super::check_time).collect();
+        plan.credit(
+            Some(primary),
+            &horizons,
+            super::super::CreditInput {
+                speed: SIM_V_EGO,
+                max_accel: SIM_MAX_ACCEL,
+                follow: SIM_T_FOLLOW,
+                stop_distance: SIM_STOP_DISTANCE,
+                ratio: 1.0,
+            },
+        )
+    }
+
+    #[test]
+    fn fast_clear_destination_grants_full_follow_release_only_in_fast_mode() -> Result<(), Error> {
+        let (_, plans, leads, _) = simulate(SimOpts::default())?;
+        assert_eq!(plans.last().unwrap().confidence, 1.0);
+        let values = sim_credit(plans.last().unwrap(), leads.last().unwrap())?;
+        let max_val = values.iter().copied().fold(0.0_f64, f64::max);
+        assert!((max_val - SIM_T_FOLLOW * SIM_V_EGO).abs() < 1e-9);
+        assert_eq!(values[0], 0.0);
+
+        // Ramp in without a step and start well before 1.0 s.
+        let mut amounts = Vec::new();
+        for (p, l) in plans.iter().zip(&leads) {
+            let v = sim_credit(p, l)?;
+            amounts.push(v.into_iter().fold(0.0_f64, f64::max));
+        }
+        let first = amounts.iter().position(|&a| a > 0.0).unwrap();
+        assert!((first as f64) * 0.05 <= 1.0);
+        assert!(amounts[first] < 0.5 * SIM_T_FOLLOW * SIM_V_EGO);
+        assert!((amounts[first + 3] - SIM_T_FOLLOW * SIM_V_EGO).abs() < 1e-9);
+
+        let (_, slow, slow_leads, _) = simulate(SimOpts {
+            fast: false,
+            ..SimOpts::default()
+        })?;
+        assert!(slow.iter().all(|p| p.confidence == 0.0));
+        assert!(sim_credit(slow.last().unwrap(), slow_leads.last().unwrap())?
+            .iter()
+            .all(|&v| v == 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn fast_close_departing_lead_uses_moving_in_lane_check_and_blocks_credit() -> Result<(), Error> {
+        for (distance, speed) in [(14.6, 24.6), (20.0, 24.7), (25.0, 20.0)] {
+            let (_, plans, leads, _) = simulate(SimOpts {
+                lead_distance: distance,
+                lead_speed: speed,
+                frames: 30,
+                ..SimOpts::default()
+            })?;
+            let mut saw_moving_in_lane = false;
+            for (plan, lead) in plans.iter().zip(&leads) {
+                if plan.reason == Reason::MovingInLaneCheck {
+                    saw_moving_in_lane = true;
+                    assert_eq!(plan.clearance, 0.0);
+                }
+                if plan.clearance == 0.0 {
+                    assert!(sim_credit(plan, lead)?.iter().all(|&v| v == 0.0));
+                }
+            }
+            assert!(saw_moving_in_lane);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_blindspot_reentry_and_zero_yaw_never_grant_credit() -> Result<(), Error> {
+        for opts in [
+            SimOpts {
+                blindspot: true,
+                ..SimOpts::default()
+            },
+            SimOpts {
+                path_reentry: true,
+                ..SimOpts::default()
+            },
+            SimOpts {
+                yaw: 0.0,
+                ..SimOpts::default()
+            },
+        ] {
+            let (_, plans, leads, _) = simulate(opts)?;
+            for (p, l) in plans.iter().zip(&leads) {
+                assert!(sim_credit(p, l)?.iter().all(|&v| v == 0.0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_side_lead_mid_manoeuvre_secondary_and_primary_swap() -> Result<(), Error> {
+        let slower = sim_lead(12.0, 18.0, 3.5, 1105);
+        let (_, plans, leads, _) = simulate(SimOpts {
+            side: Some(slower),
+            ..SimOpts::default()
+        })?;
+        assert!(sim_credit(plans.last().unwrap(), leads.last().unwrap())?
+            .iter()
+            .all(|&v| v == 0.0));
+
+        let faster = sim_lead(12.0, 30.0, 3.5, 1105);
+        let (_, plans, leads, _) = simulate(SimOpts {
+            side: Some(faster),
+            ..SimOpts::default()
+        })?;
+        assert!(sim_credit(plans.last().unwrap(), leads.last().unwrap())?
+            .iter()
+            .any(|&v| v > 0.0));
+        assert_eq!(plans.last().unwrap().targets.last().unwrap().id, 1105);
+
+        let far_target = sim_lead(120.0, 26.0, 3.5, 2);
+        let (_, plans, leads, _) = simulate(SimOpts {
+            second: Some(far_target),
+            second_from: Some(20),
+            ..SimOpts::default()
+        })?;
+        assert!(sim_credit(plans.last().unwrap(), leads.last().unwrap())?
+            .iter()
+            .any(|&v| v > 0.0));
+
+        let (_, plans, leads, _) = simulate(SimOpts {
+            swap_primary_at: Some(30),
+            ..SimOpts::default()
+        })?;
+        assert!(sim_credit(&plans[25], &leads[25])?.iter().any(|&v| v > 0.0));
+        for (p, l) in plans[30..].iter().zip(&leads[30..]) {
+            assert!(sim_credit(p, l)?.iter().all(|&v| v == 0.0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_tick_cannot_promote_moving_in_lane_check_to_confirmed_departure()
+    -> Result<(), Error> {
+        // Frame 23 is right below the clearance threshold in MovingInLaneCheck (clearance == 0.0).
+        let (mut tracker, plans, _, mut input) = simulate(SimOpts {
+            lead_distance: 20.0,
+            lead_speed: 24.7,
+            frames: 24,
+            ..SimOpts::default()
+        })?;
+        let plan = plans.last().unwrap().clone();
+        assert_eq!(plan.reason, Reason::MovingInLaneCheck);
+        assert_eq!(plan.clearance, 0.0);
+        let prior_conf = plan.confidence;
+        assert!(prior_conf > 0.0);
+
+        // Shift lead 0.5 m aside (< 0.8 m discontinuity limit) on a repeated tick so
+        // unguarded check_path would report ConfirmedDeparture; guard must block promotion.
+        input.primary.as_mut().unwrap().y_rel -= 0.5;
+        let repeated = tracker.update_frame(&input, plan, true)?;
+        assert_eq!(repeated.reason, Reason::MovingInLaneCheck);
+        assert_eq!(repeated.clearance, 0.0);
+        assert!(repeated.confidence <= prior_conf);
         Ok(())
     }
 }

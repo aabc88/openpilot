@@ -70,6 +70,8 @@ impl Decoded {
         views: &Views<'_>,
         radar: &'a Radar,
         radar_valid: bool,
+        live_tracks: Option<&'a [crate::radar::RadarPoint]>,
+        live_tracks_ns: u64,
     ) -> Result<longitudinal_planner::Input<'a>, Error> {
         let control = views.controls()?;
         let selfdrive = views.selfdrive()?;
@@ -77,7 +79,10 @@ impl Decoded {
         let angular = pose.get_angular_velocity_device()?;
         let car = views.car()?;
         let tesla = tesla_car(car)?;
-        let long_active = views.control()?.get_long_active();
+        let car_control = views.control()?;
+        let long_active = car_control.get_long_active();
+        let orientation = car_control.get_orientation_n_e_d()?;
+        let pitch_rad = (orientation.len() == 3).then(|| f64::from(orientation.get(1)));
         Ok(longitudinal_planner::Input {
             carrot: carrot::Input {
                 car: &self.car,
@@ -96,6 +101,9 @@ impl Decoded {
                     && views.available(&["carState", "modelV2"])?,
                 model_ns: views.0.topic("modelV2")?.log_mono_time,
                 radar_ns: views.0.topic("radarState")?.log_mono_time,
+                car_ns: views.0.topic("carState")?.log_mono_time,
+                live_tracks_ns: views.0.topic("liveTracks")?.log_mono_time,
+                sensors_valid: views.available(&["carState", "modelV2", "radarState"])?,
                 pose_ns: views.0.topic("livePose")?.log_mono_time,
                 pose_valid: views.available(&["livePose"])?
                     && pose.get_inputs_o_k()
@@ -121,6 +129,7 @@ impl Decoded {
             navigation_seen: views.0.topic("carrotMan")?.seen,
             noo: noo_car(views, &tesla)?,
             tesla,
+            long_active,
             long_active_checks: long_active
                 && views.0.all_checks(&[
                     "carState",
@@ -132,6 +141,11 @@ impl Decoded {
             closing_merge_checks: radar_valid
                 && long_active
                 && views.0.all_checks(&["radarState", "carState", "carControl"])?,
+            smooth_lead_checks: radar_valid
+                && views.0.all_checks(&["carState", "carControl", "radarState"])?,
+            pitch_rad,
+            live_tracks,
+            live_tracks_ns,
             boot_ns: boot_ns(),
         })
     }

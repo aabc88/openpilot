@@ -11,6 +11,15 @@ pub trait Parameters {
     fn optional_float(&mut self, key: &'static str) -> Result<Option<f64>, Error> {
         Ok(Some(self.float(key)?))
     }
+    fn boolean(&mut self, key: &'static str) -> Result<bool, Error> {
+        Ok(self.integer(key)? != 0)
+    }
+    fn integer_or_default(&mut self, key: &'static str, _default: i32) -> Result<i32, Error> {
+        self.integer(key)
+    }
+    fn boolean_or_default(&mut self, key: &'static str, _default: bool) -> Result<bool, Error> {
+        self.boolean(key)
+    }
     fn stopping_speed(&mut self) -> Result<f64, Error> {
         let stored = self.float("VEgoStopping").unwrap_or(f64::NAN);
         Ok(openpilot_control_policy::stopping::speed(stored).meters_per_second)

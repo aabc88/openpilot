@@ -6,6 +6,12 @@ pub use credit::CreditInput;
 mod tracker;
 pub use tracker::{Input, Tracker};
 
+pub(crate) const FAST_COMFORT_BRAKE: f64 = 2.4;
+pub(crate) const FAST_CONFIDENCE_RISE_S: f64 = 0.20;
+pub(crate) const FAST_MIN_OFFSET_M: f64 = 0.15;
+pub(crate) const FAST_MIN_PROGRESS_M: f64 = 0.05;
+pub(crate) const FAST_MIN_RATE_MPS: f64 = 0.15;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct GapLead {
     pub id: i32,
@@ -60,6 +66,8 @@ pub struct Plan {
     pub reason: Reason,
     pub entry_ids: Vec<i32>,
     pub selected_ids: Vec<i32>,
+    #[serde(default)]
+    pub fast: bool,
 }
 
 impl Default for Plan {
@@ -73,6 +81,7 @@ impl Default for Plan {
             reason: Reason::Inactive,
             entry_ids: Vec::new(),
             selected_ids: Vec::new(),
+            fast: false,
         }
     }
 }
@@ -95,6 +104,7 @@ pub enum Reason {
     NoClearance,
     PathReentry,
     ConfirmedDeparture,
+    MovingInLaneCheck,
 }
 
 fn check_time(index: u32) -> f64 {

@@ -46,6 +46,7 @@ pub fn model(value: model_data_v2::Reader<'_>) -> Result<Model, Error> {
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(Model {
         frame_id: value.get_frame_id(),
+        timestamp_eof: value.get_timestamp_eof(),
         position: trajectory(value.get_position()?)?,
         velocity: trajectory(value.get_velocity()?)?,
         acceleration: trajectory(value.get_acceleration()?)?,
@@ -66,6 +67,7 @@ pub fn model(value: model_data_v2::Reader<'_>) -> Result<Model, Error> {
             lane_width_left: f64::from(meta.get_lane_width_left()),
             lane_width_right: f64::from(meta.get_lane_width_right()),
             gas_press_probs: floats(meta.get_disengage_predictions()?.get_gas_press_probs()?),
+            hard_brake_predicted: meta.get_hard_brake_predicted(),
         },
         action: ModelAction {
             desired_acceleration: f64::from(action.get_desired_acceleration()),

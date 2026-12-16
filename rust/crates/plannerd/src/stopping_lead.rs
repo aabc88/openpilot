@@ -37,7 +37,7 @@ impl StoppingLeadFilter {
         if !input.stopping || !input.valid || !input.speed.is_finite() || input.mono_time_ns == 0 {
             self.leads = [None, None];
             self.last_time = [None, None];
-            return Ok(*radar);
+            return Ok(radar.clone());
         }
         for (index, lead) in [&radar.lead_one, &radar.lead_two].into_iter().enumerate() {
             let stamp = if live_mask & (1 << index) != 0 {
@@ -68,7 +68,7 @@ impl StoppingLeadFilter {
                 self.held_mask |= 1 << index;
             }
         }
-        let mut output = *radar;
+        let mut output = radar.clone();
         for (index, lead) in [&mut output.lead_one, &mut output.lead_two]
             .into_iter()
             .enumerate()

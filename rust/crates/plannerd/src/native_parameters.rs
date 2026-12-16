@@ -67,6 +67,28 @@ impl Parameters for RuntimeParameters {
             })
             .map_err(Error::from)
     }
+    fn boolean(&mut self, key: &'static str) -> Result<bool, Error> {
+        match self.0.get_bool(key) {
+            Ok(value) => Ok(value),
+            Err(openpilot_params::Error::Io(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+    fn integer_or_default(&mut self, key: &'static str, default: i32) -> Result<i32, Error> {
+        Ok(match self.optional_raw(key)? {
+            Some(bytes) => std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+                .unwrap_or(default),
+            None => default,
+        })
+    }
+    fn boolean_or_default(&mut self, key: &'static str, default: bool) -> Result<bool, Error> {
+        Ok(match self.optional_raw(key)? {
+            Some(bytes) if !bytes.is_empty() => bytes == b"1",
+            _ => default,
+        })
+    }
 }
 
 // A bounded persistent worker keeps Params fsync and external-write repairs off
@@ -182,5 +204,42 @@ mod tests {
         assert_eq!(planner.config.response_overrides, [-1, 1, -1, -1]);
         assert_eq!(planner.config.stop_go_stop_strength, 5);
         assert_eq!(planner.config.stop_go_start_strength, 5);
+    }
+
+    #[test]
+    fn boolean_and_defaulted_settings_handle_missing_empty_corrupt_and_valid_values() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = RuntimeParameters(Params::open(root.path(), "defaults").unwrap());
+
+        assert!(!settings.boolean("SmoothLeadStop").unwrap());
+        assert_eq!(settings.integer_or_default("LaneAvoidanceMode", 1).unwrap(), 1);
+        assert!(settings.boolean_or_default("ClampEnable", true).unwrap());
+        assert!(settings.boolean_or_default("LaneChangeIgnoreLead", true).unwrap());
+
+        settings.0.put("LaneAvoidanceMode", b"").unwrap();
+        assert_eq!(settings.integer_or_default("LaneAvoidanceMode", 1).unwrap(), 1);
+        settings.0.put("LaneAvoidanceMode", b"corrupt").unwrap();
+        assert_eq!(settings.integer_or_default("LaneAvoidanceMode", 1).unwrap(), 1);
+        settings.0.put("LaneAvoidanceMode", b" 2 \n").unwrap();
+        assert_eq!(settings.integer_or_default("LaneAvoidanceMode", 1).unwrap(), 2);
+        settings.0.put("LaneAvoidanceMode", b"0").unwrap();
+        assert_eq!(settings.integer_or_default("LaneAvoidanceMode", 1).unwrap(), 0);
+
+        settings.0.put("ClampEnable", b"").unwrap();
+        assert!(settings.boolean_or_default("ClampEnable", true).unwrap());
+        settings.0.put("ClampEnable", b"0").unwrap();
+        assert!(!settings.boolean_or_default("ClampEnable", true).unwrap());
+        settings.0.put("ClampEnable", b"1").unwrap();
+        assert!(settings.boolean_or_default("ClampEnable", false).unwrap());
+        settings.0.put("ClampEnable", b"corrupt").unwrap();
+        assert!(!settings.boolean_or_default("ClampEnable", true).unwrap());
+
+        settings.0.put("SmoothLeadStop", b"1").unwrap();
+        assert!(settings.boolean("SmoothLeadStop").unwrap());
+        settings.0.put("SmoothLeadStop", b"0").unwrap();
+        assert!(!settings.boolean("SmoothLeadStop").unwrap());
+        assert!(settings.boolean("../SmoothLeadStop").is_err());
+        assert!(settings.integer_or_default("../LaneAvoidanceMode", 1).is_err());
+        assert!(settings.boolean_or_default("../ClampEnable", true).is_err());
     }
 }

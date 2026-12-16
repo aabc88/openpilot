@@ -11,6 +11,7 @@ pub mod driving_mode;
 pub mod fast_radar;
 pub mod following;
 pub mod gap_recovery;
+pub mod lane_avoidance;
 pub mod lane_change_gap;
 pub mod lane_departure;
 pub mod lane_model_speed;
@@ -20,6 +21,7 @@ pub mod lateral_mpc;
 #[cfg(feature = "native-skip-miri")]
 pub mod lateral_planner;
 pub mod lead;
+pub mod lead2_predecel;
 pub mod lead_close_brake;
 pub mod lead_dynamics;
 pub mod lead_obstacles;
@@ -28,6 +30,7 @@ pub mod lead_response;
 pub mod longitudinal_mpc;
 #[cfg(feature = "native-skip-miri")]
 pub mod longitudinal_planner;
+pub mod longitudinal_stop_profile;
 pub mod model;
 pub mod model_decode;
 #[cfg(feature = "native-skip-miri")]

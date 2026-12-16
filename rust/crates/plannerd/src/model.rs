@@ -43,6 +43,7 @@ pub struct ModelMeta {
     pub lane_width_left: f64,
     pub lane_width_right: f64,
     pub gas_press_probs: Vec<f64>,
+    pub hard_brake_predicted: bool,
 }
 
 impl Default for ModelMeta {
@@ -56,6 +57,7 @@ impl Default for ModelMeta {
             lane_width_left: 0.,
             lane_width_right: 0.,
             gas_press_probs: Vec::new(),
+            hard_brake_predicted: false,
         }
     }
 }
@@ -64,6 +66,7 @@ impl Default for ModelMeta {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Model {
     pub frame_id: u32,
+    pub timestamp_eof: u64,
     pub position: Trajectory,
     pub velocity: Trajectory,
     pub acceleration: Trajectory,

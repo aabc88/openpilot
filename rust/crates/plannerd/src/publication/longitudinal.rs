@@ -73,6 +73,14 @@ pub fn longitudinal(
     plan.set_v_target_now(float32(owner.target_speed)?);
     plan.set_j_target_now(float32(owner.target_jerk)?);
     plan.set_should_stop(owner.should_stop);
+    write_smooth_lead_stop(
+        plan.reborrow(),
+        owner.smooth_lead_stop,
+        owner.smooth_lead_track_id,
+        owner.smooth_lead_min_range,
+        owner.smooth_lead_accel,
+        owner.smooth_lead_jerk,
+    )?;
     plan.set_allow_brake(true);
     plan.set_allow_throttle(true);
     plan.set_signal_detection_suspended(carrot.signal_detection_suspended);
@@ -108,6 +116,24 @@ pub fn longitudinal(
     write_events(plan.reborrow(), &carrot.events)?;
     plan.set_my_driving_mode(i32::from(carrot.driving_mode));
     Ok(serialize::write_message_to_words(&message))
+}
+
+fn write_smooth_lead_stop(
+    mut plan: longitudinal_plan::Builder<'_>,
+    active: bool,
+    track_id: i32,
+    min_range: f64,
+    accel: f64,
+    jerk: f64,
+) -> Result<(), Error> {
+    plan.set_smooth_lead_stop(active);
+    if active {
+        plan.set_smooth_lead_track_id(track_id);
+        plan.set_smooth_lead_min_range(float32(min_range)?);
+        plan.set_smooth_lead_accel(float32(accel)?);
+        plan.set_smooth_lead_jerk(float32(jerk)?);
+    }
+    Ok(())
 }
 
 fn write_events(
@@ -229,6 +255,58 @@ mod tests {
             err,
             Error::Contract("unrecognized Carrot planner event")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn smooth_lead_stop_serializes_fields_only_when_active() -> Result<(), Error> {
+        let mut active_msg = Builder::new_default();
+        write_smooth_lead_stop(
+            active_msg
+                .init_root::<event::Builder<'_>>()
+                .init_longitudinal_plan(),
+            true,
+            42,
+            12.25,
+            -0.75,
+            -0.35,
+        )?;
+        let active_bytes = serialize::write_message_to_words(&active_msg);
+        let decoded = serialize::read_message(active_bytes.as_slice(), ReaderOptions::new())?;
+        let event::LongitudinalPlan(plan) = decoded.get_root::<event::Reader<'_>>()?.which()?
+        else {
+            panic!("expected longitudinalPlan");
+        };
+        let plan = plan?;
+        assert!(plan.get_smooth_lead_stop());
+        assert_eq!(plan.get_smooth_lead_track_id(), 42);
+        assert!((f64::from(plan.get_smooth_lead_min_range()) - 12.25).abs() < 1e-6);
+        assert!((f64::from(plan.get_smooth_lead_accel()) - (-0.75)).abs() < 1e-6);
+        assert!((f64::from(plan.get_smooth_lead_jerk()) - (-0.35)).abs() < 1e-6);
+
+        let mut inactive_msg = Builder::new_default();
+        write_smooth_lead_stop(
+            inactive_msg
+                .init_root::<event::Builder<'_>>()
+                .init_longitudinal_plan(),
+            false,
+            42,
+            12.25,
+            -0.75,
+            -0.35,
+        )?;
+        let inactive_bytes = serialize::write_message_to_words(&inactive_msg);
+        let decoded = serialize::read_message(inactive_bytes.as_slice(), ReaderOptions::new())?;
+        let event::LongitudinalPlan(plan) = decoded.get_root::<event::Reader<'_>>()?.which()?
+        else {
+            panic!("expected longitudinalPlan");
+        };
+        let plan = plan?;
+        assert!(!plan.get_smooth_lead_stop());
+        assert_eq!(plan.get_smooth_lead_track_id(), 0);
+        assert_eq!(plan.get_smooth_lead_min_range(), 0.0);
+        assert_eq!(plan.get_smooth_lead_accel(), 0.0);
+        assert_eq!(plan.get_smooth_lead_jerk(), 0.0);
         Ok(())
     }
 }

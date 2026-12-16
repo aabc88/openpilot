@@ -24,7 +24,7 @@ impl LongitudinalPlanner {
         carrot: &CarrotPlanner,
         reset: bool,
         parameters: &mut impl Parameters,
-    ) -> Result<(), Error> {
+    ) -> Result<f64, Error> {
         for (i, time) in TIMES[..17].iter().enumerate() {
             self.speed_trajectory[i] = interp(*time, &longitudinal_mpc::TIMES, &self.mpc.speed)?;
             self.accel_trajectory[i] =
@@ -91,7 +91,7 @@ impl LongitudinalPlanner {
         }
         self.base_acceleration = base;
         self.target_jerk = self.jerk_trajectory[0];
-        Ok(())
+        Ok(action_time)
     }
 
     pub fn acceleration_from_plan(

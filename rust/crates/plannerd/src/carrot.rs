@@ -20,7 +20,7 @@ mod navigation;
 mod signal;
 mod traffic;
 mod update;
-pub use config::Config;
+pub use config::{lane_change_accel_limit, ramp_lane_change_accel_scale, Config};
 pub use signal::{PrepareRead, SignalSource, Signals, StartRead};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -67,6 +67,9 @@ pub struct Input<'a> {
     pub lane_valid: bool,
     pub model_ns: u64,
     pub radar_ns: u64,
+    pub car_ns: u64,
+    pub live_tracks_ns: u64,
+    pub sensors_valid: bool,
     pub pose_ns: u64,
     pub pose_valid: bool,
     pub yaw_rate: f64,
@@ -107,6 +110,18 @@ pub struct CarrotPlanner {
     pub lane_change_gap: Plan,
     lane_change_tracker: Tracker,
     lane_change_model_ns: u64,
+    pub lane_change_ignore_lead_active: bool,
+    lc_ignore_active_session: bool,
+    lc_ignore_started_s: f64,
+    lc_ignore_entry_id: Option<i32>,
+    lc_ignore_last_drel: Option<f64>,
+    lc_ignore_departed: bool,
+    pub lane_change_accel_boost: bool,
+    pub lane_change_restore_follow: bool,
+    pub lane_change_closing: bool,
+    lane_change_closing_track: Option<(i32, u64)>,
+    lane_change_boost_hold: f64,
+    lane_change_accel_scale: f64,
     pub desire_state: f64,
     pub desire_state_count: u64,
     traffic_state_carrot: i32,
@@ -188,6 +203,18 @@ impl CarrotPlanner {
             lane_change_gap: Plan::default(),
             lane_change_tracker: Tracker::default(),
             lane_change_model_ns: 0,
+            lane_change_ignore_lead_active: false,
+            lc_ignore_active_session: false,
+            lc_ignore_started_s: 0.,
+            lc_ignore_entry_id: None,
+            lc_ignore_last_drel: None,
+            lc_ignore_departed: false,
+            lane_change_accel_boost: false,
+            lane_change_restore_follow: false,
+            lane_change_closing: false,
+            lane_change_closing_track: None,
+            lane_change_boost_hold: 0.,
+            lane_change_accel_scale: 1.,
             desire_state: 0.,
             desire_state_count: 0,
             traffic_state_carrot: 0,
@@ -235,6 +262,13 @@ impl CarrotPlanner {
         self.desire_state_count = 0;
         self.lane_change_tracker.reset();
         self.lane_change_model_ns = 0;
+        self.reset_lane_change_ignore_lead();
+        self.lane_change_accel_boost = false;
+        self.lane_change_restore_follow = false;
+        self.lane_change_closing = false;
+        self.lane_change_closing_track = None;
+        self.lane_change_boost_hold = 0.;
+        self.lane_change_accel_scale = 1.;
     }
 
     // Several liveTracks ticks may use the same camera result. Only a newer
@@ -388,6 +422,9 @@ mod signal_refresh_tests {
             lane_valid: false,
             model_ns: 0,
             radar_ns: 0,
+            car_ns: 0,
+            live_tracks_ns: 0,
+            sensors_valid: false,
             pose_ns: 0,
             pose_valid: false,
             yaw_rate: 0.,
@@ -462,6 +499,9 @@ mod stop_release_tests {
             lane_valid: false,
             model_ns: 0,
             radar_ns: 0,
+            car_ns: 0,
+            live_tracks_ns: 0,
+            sensors_valid: false,
             pose_ns: 0,
             pose_valid: false,
             yaw_rate: 0.,
@@ -674,7 +714,7 @@ mod stop_release_tests {
             ..car.clone()
         };
         let radar = Radar::default();
-        let mut near = radar;
+        let mut near = radar.clone();
         near.lead_one.status = true;
         near.lead_one.d_rel = 12.;
         let mut go = Model::default();
