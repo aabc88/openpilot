@@ -2,9 +2,9 @@ use crate::{
     default_network_metered, get_cmdline, get_default_route_iface,
     io::{monotonic, read_integer, read_integer_default, read_text, sudo_read},
     keyfile::{ssid_bytes, Keyfile},
-    networks, numeric, value, wpa_supplicant_cmd, Commands, Error, HardwareInfo, HardwarePaths,
-    JsonValue, JsonView, NativeCommands, NetworkStrength, NetworkType, Networks, Number,
-    ThermalConfig, ThermalZone,
+    networks, numeric, qmi, value, wpa_supplicant_cmd, Commands, Error, HardwareInfo,
+    HardwarePaths, JsonValue, JsonView, NativeCommands, NetworkStrength, NetworkType, Networks,
+    Number, ThermalConfig, ThermalZone,
 };
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
@@ -33,17 +33,23 @@ impl Default for Tici {
 }
 impl Tici {
     pub fn with_paths(paths: HardwarePaths) -> Self {
+        Self::with_paths_and_commands(paths, NativeCommands)
+    }
+}
+impl<C: Commands> Tici<C> {
+    pub fn with_paths_and_commands(paths: HardwarePaths, commands: C) -> Self {
         Self {
             paths,
-            commands: NativeCommands,
+            commands,
             wpa_timeout: Duration::from_millis(200),
             params_root: None,
             params_prefix: "d".into(),
         }
     }
-}
-impl<C: Commands> Tici<C> {
     pub fn get_modem_state(&self) -> Result<JsonValue, Error> {
+        if self.get_device_type()? == "tici" {
+            return qmi::query_modem_state(&self.commands, &self.paths.wwan_stats);
+        }
         let text = match read_text(&self.paths.modem) {
             Ok(text) => text,
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -416,5 +422,358 @@ impl<C: Commands> HardwareInfo for Tici<C> {
     }
     fn has_internal_panda(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tici;
+    use crate::{Commands, Error, HardwareInfo, HardwarePaths, JsonView, NetworkStrength, NetworkType};
+    use serde_json::json;
+    use std::{
+        cell::RefCell,
+        ffi::{OsStr, OsString},
+        fs,
+        path::Path,
+        time::Duration,
+    };
+
+    struct ScriptedCommands {
+        managed: RefCell<Result<String, Error>>,
+        sim: RefCell<Result<String, Error>>,
+        calls: RefCell<Vec<(String, Vec<String>)>>,
+    }
+
+    impl ScriptedCommands {
+        fn new(managed: String, sim: String) -> Self {
+            Self {
+                managed: RefCell::new(Ok(managed)),
+                sim: RefCell::new(Ok(sim)),
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                managed: RefCell::new(Err(Error::Timeout)),
+                sim: RefCell::new(Err(Error::Timeout)),
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Commands for ScriptedCommands {
+        fn output(&self, program: &OsStr, args: &[OsString]) -> Result<String, Error> {
+            self.calls.borrow_mut().push((
+                program.to_string_lossy().into_owned(),
+                args.iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            ));
+            Err(Error::Value("unexpected output call"))
+        }
+
+        fn output_quiet_timeout(
+            &self,
+            program: &OsStr,
+            args: &[OsString],
+            _timeout: Duration,
+        ) -> Result<String, Error> {
+            let arg_list: Vec<String> = args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            self.calls
+                .borrow_mut()
+                .push((program.to_string_lossy().into_owned(), arg_list.clone()));
+            if arg_list.iter().any(|arg| arg == "GetManagedObjects") {
+                match &*self.managed.borrow() {
+                    Ok(text) => Ok(text.clone()),
+                    Err(_) => Err(Error::Timeout),
+                }
+            } else if arg_list.iter().any(|arg| arg == "GetAll") {
+                match &*self.sim.borrow() {
+                    Ok(text) => Ok(text.clone()),
+                    Err(_) => Err(Error::Timeout),
+                }
+            } else {
+                Err(Error::Value("unexpected busctl call"))
+            }
+        }
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn qmi_managed(state: i64, access: i64, signal: i64, sim: &str, unlock: i64, rev: &str) -> String {
+        json!({
+            "type": "a{oa{sa{sv}}}",
+            "data": [{
+                "/org/freedesktop/ModemManager1/Modem/0": {
+                    "org.freedesktop.ModemManager1.Modem": {
+                        "State": {"type": "i", "data": state},
+                        "AccessTechnologies": {"type": "u", "data": access},
+                        "Sim": {"type": "o", "data": sim},
+                        "UnlockRequired": {"type": "u", "data": unlock},
+                        "SignalQuality": {"type": "(ub)", "data": [signal, true]},
+                        "EquipmentIdentifier": {"type": "s", "data": "351234567890123"},
+                        "Revision": {"type": "s", "data": rev}
+                    },
+                    "org.freedesktop.ModemManager1.Modem.Modem3gpp": {
+                        "OperatorName": {"type": "s", "data": "SKTelecom"}
+                    }
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    fn qmi_sim(iccid: &str, mcc_mnc: &str) -> String {
+        json!({
+            "type": "a{sv}",
+            "data": [{
+                "SimIdentifier": {"type": "s", "data": iccid},
+                "OperatorIdentifier": {"type": "s", "data": mcc_mnc}
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn tici_end_to_end_qmi_network_sim_imei_metered_strength_and_usage() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = HardwarePaths::under(root.path());
+        write_file(&paths.model, "comma tici\0");
+        write_file(&paths.route, "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\n");
+        write_file(&paths.wwan_stats.join("tx_bytes"), "12345\n");
+        write_file(&paths.wwan_stats.join("rx_bytes"), "67890\n");
+
+        let params_root = root.path().join("data/params");
+        let params = openpilot_params::Params::open(&params_root, "d").unwrap();
+        params.put_bool("GsmMetered", true).unwrap();
+
+        let commands = ScriptedCommands::new(
+            qmi_managed(11, 1 << 14, 72, "/org/freedesktop/ModemManager1/SIM/0", 1, "EG25G-test"),
+            qmi_sim("8982051234567890123", "45005"),
+        );
+        let mut device = Tici::with_paths_and_commands(paths.clone(), commands);
+        device.params_root = Some(params_root);
+
+        assert_eq!(device.get_device_type().unwrap(), "tici");
+        assert_eq!(device.get_network_type().unwrap(), NetworkType::CELL_4G);
+        assert_eq!(
+            device.get_network_strength(NetworkType::CELL_4G).unwrap(),
+            NetworkStrength::Good
+        );
+        assert!(device.get_network_metered(NetworkType::CELL_4G).unwrap());
+        params.put_bool("GsmMetered", false).unwrap();
+        assert!(!device.get_network_metered(NetworkType::CELL_4G).unwrap());
+
+        assert_eq!(
+            device.get_imei(0).unwrap().to_utf8().as_deref(),
+            Some("351234567890123")
+        );
+        assert_eq!(device.get_imei(1).unwrap().to_utf8().as_deref(), Some(""));
+        assert_eq!(
+            device.get_modem_version().unwrap().to_utf8().as_deref(),
+            Some("EG25G-test")
+        );
+        assert_eq!(
+            device.get_modem_temperatures().unwrap().to_json().unwrap(),
+            "[]"
+        );
+
+        let sim_info = device.get_sim_info().unwrap();
+        assert_eq!(
+            sim_info.get("sim_id").unwrap().to_utf8().as_deref(),
+            Some("8982051234567890123")
+        );
+        assert_eq!(
+            sim_info.get("mcc_mnc").unwrap().to_utf8().as_deref(),
+            Some("45005")
+        );
+        assert_eq!(
+            sim_info.get("sim_state").unwrap().to_json().unwrap(),
+            r#"["READY"]"#
+        );
+        assert!(matches!(
+            sim_info.get("data_connected").unwrap().view(),
+            JsonView::Bool(true)
+        ));
+
+        let net_info = device.get_network_info().unwrap().unwrap();
+        assert_eq!(
+            net_info.get("technology").unwrap().to_utf8().as_deref(),
+            Some("LTE")
+        );
+        assert_eq!(
+            net_info.get("operator").unwrap().to_utf8().as_deref(),
+            Some("SKTelecom")
+        );
+        assert_eq!(
+            net_info.get("state").unwrap().to_utf8().as_deref(),
+            Some("CONNECTED")
+        );
+
+        let (tx, rx) = device.get_modem_data_usage().unwrap();
+        assert!(matches!(tx.view(), JsonView::Integer("12345")));
+        assert!(matches!(rx.view(), JsonView::Integer("67890")));
+
+        // Verify missing wwan_stats yields (-1, -1) and unavailable ModemManager yields null version / NONE network.
+        fs::remove_dir_all(&paths.wwan_stats).unwrap();
+        let (tx_missing, rx_missing) = device.get_modem_data_usage().unwrap();
+        assert!(matches!(tx_missing.view(), JsonView::Integer("-1")));
+        assert!(matches!(rx_missing.view(), JsonView::Integer("-1")));
+
+        let offline = Tici::with_paths_and_commands(paths.clone(), ScriptedCommands::failing());
+        assert_eq!(offline.get_modem_state().unwrap().to_json().unwrap(), "{}");
+        assert_eq!(offline.get_network_type().unwrap(), NetworkType::NONE);
+        assert!(matches!(
+            offline.get_modem_version().unwrap().view(),
+            JsonView::Null
+        ));
+        assert_eq!(
+            offline
+                .get_sim_info()
+                .unwrap()
+                .get("sim_state")
+                .unwrap()
+                .to_json()
+                .unwrap(),
+            r#"["ABSENT"]"#
+        );
+        let (tx_off, rx_off) = offline.get_modem_data_usage().unwrap();
+        assert!(matches!(tx_off.view(), JsonView::Integer("-1")));
+        assert!(matches!(rx_off.view(), JsonView::Integer("-1")));
+
+        // Verify 3G/2G mapping, disconnected NONE, and SIM PIN propagation through Tici.
+        let utran = Tici::with_paths_and_commands(
+            paths.clone(),
+            ScriptedCommands::new(
+                qmi_managed(11, 1 << 5, 40, "/org/freedesktop/ModemManager1/SIM/0", 2, ""),
+                qmi_sim("iccid-pin", "45008"),
+            ),
+        );
+        assert_eq!(utran.get_network_type().unwrap(), NetworkType::CELL_3G);
+        assert_eq!(
+            utran.get_network_strength(NetworkType::CELL_3G).unwrap(),
+            NetworkStrength::Moderate
+        );
+        assert_eq!(
+            utran
+                .get_sim_info()
+                .unwrap()
+                .get("sim_state")
+                .unwrap()
+                .to_json()
+                .unwrap(),
+            r#"["SIM PIN"]"#
+        );
+        assert!(matches!(
+            utran.get_modem_version().unwrap().view(),
+            JsonView::Null
+        ));
+
+        let gsm_disconnected = Tici::with_paths_and_commands(
+            paths,
+            ScriptedCommands::new(
+                qmi_managed(8, 1 << 1, 10, "/", 0, "EG25G-test"),
+                String::new(),
+            ),
+        );
+        assert_eq!(
+            gsm_disconnected.get_network_type().unwrap(),
+            NetworkType::NONE
+        );
+        assert_eq!(
+            gsm_disconnected
+                .get_network_strength(NetworkType::CELL_2G)
+                .unwrap(),
+            NetworkStrength::Poor
+        );
+        assert_eq!(
+            gsm_disconnected
+                .get_sim_info()
+                .unwrap()
+                .get("sim_state")
+                .unwrap()
+                .to_json()
+                .unwrap(),
+            r#"["ABSENT"]"#
+        );
+    }
+
+    #[test]
+    fn tizi_and_mici_keep_shm_modem_json_without_calling_busctl() {
+        for device_type in ["tizi", "mici"] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = HardwarePaths::under(root.path());
+            write_file(&paths.model, &format!("comma {device_type}\0"));
+            write_file(&paths.route, "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\n");
+            write_file(
+                &paths.modem,
+                &json!({
+                    "state": "CONNECTED",
+                    "connected": true,
+                    "network_type": "lte",
+                    "operator": "Carrier",
+                    "signal_quality": 85,
+                    "imei": "ppp-imei",
+                    "modem_version": "PPP-FW",
+                    "sim_state": "READY",
+                    "iccid": "ppp-iccid",
+                    "mcc_mnc": "45005",
+                    "tx_bytes": 111,
+                    "rx_bytes": 222
+                })
+                .to_string(),
+            );
+
+            let device = Tici::with_paths_and_commands(paths.clone(), ScriptedCommands::failing());
+            assert_eq!(device.get_device_type().unwrap(), device_type);
+            assert_eq!(device.get_network_type().unwrap(), NetworkType::CELL_4G);
+            assert_eq!(
+                device.get_network_strength(NetworkType::CELL_4G).unwrap(),
+                NetworkStrength::Great
+            );
+            assert_eq!(
+                device.get_imei(0).unwrap().to_utf8().as_deref(),
+                Some("ppp-imei")
+            );
+            assert_eq!(
+                device.get_modem_version().unwrap().to_utf8().as_deref(),
+                Some("PPP-FW")
+            );
+            let (tx, rx) = device.get_modem_data_usage().unwrap();
+            assert!(matches!(tx.view(), JsonView::Integer("111")));
+            assert!(matches!(rx.view(), JsonView::Integer("222")));
+            if device_type == "mici" {
+                assert!(device.get_network_info().unwrap().is_none());
+            } else {
+                let info = device.get_network_info().unwrap().unwrap();
+                assert_eq!(
+                    info.get("technology").unwrap().to_utf8().as_deref(),
+                    Some("LTE")
+                );
+            }
+            assert!(
+                device.commands.calls.borrow().is_empty(),
+                "{device_type} must never call busctl"
+            );
+
+            // Missing or malformed /dev/shm/modem falls back to {} without invoking busctl.
+            fs::write(&paths.modem, "{bad-json").unwrap();
+            assert_eq!(device.get_modem_state().unwrap().to_json().unwrap(), "{}");
+            fs::remove_file(&paths.modem).unwrap();
+            assert_eq!(device.get_modem_state().unwrap().to_json().unwrap(), "{}");
+            assert!(
+                device.commands.calls.borrow().is_empty(),
+                "{device_type} must never call busctl on missing/malformed shm json"
+            );
+        }
     }
 }

@@ -6,6 +6,7 @@ mod keyfile;
 mod networks;
 mod numeric;
 pub mod paths;
+pub mod qmi;
 mod thermal;
 mod tici;
 mod value;

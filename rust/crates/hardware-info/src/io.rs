@@ -4,6 +4,7 @@ use num_traits::{ToPrimitive, Zero};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
+    io::Read,
     os::unix::net::UnixDatagram,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -29,6 +30,7 @@ pub struct HardwarePaths {
     pub nm_connections: [PathBuf; 2],
     pub encoder_state: PathBuf,
     pub wpa_control: PathBuf,
+    pub wwan_stats: PathBuf,
 }
 impl HardwarePaths {
     /// An alternate filesystem root is explicit; defaults always use real paths.
@@ -55,6 +57,7 @@ impl HardwarePaths {
             ],
             encoder_state: path("/sys/kernel/debug/msm_vidc/core0/info"),
             wpa_control: path("/run/wpa_supplicant/wlan0"),
+            wwan_stats: path("/sys/class/net/wwan0/statistics"),
         }
     }
 }
@@ -66,6 +69,14 @@ impl Default for HardwarePaths {
 
 pub trait Commands {
     fn output(&self, program: &OsStr, args: &[OsString]) -> Result<String, Error>;
+    fn output_quiet_timeout(
+        &self,
+        program: &OsStr,
+        args: &[OsString],
+        _timeout: Duration,
+    ) -> Result<String, Error> {
+        self.output(program, args)
+    }
 }
 #[derive(Default)]
 pub struct NativeCommands;
@@ -80,6 +91,49 @@ impl Commands for NativeCommands {
             return Err(Error::Command(output.status));
         }
         decode_text(output.stdout)
+    }
+    fn output_quiet_timeout(
+        &self,
+        program: &OsStr,
+        args: &[OsString],
+        timeout: Duration,
+    ) -> Result<String, Error> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("child stdout pipe unavailable"))?;
+        let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            stdout.read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Timeout);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        };
+        let bytes = reader
+            .join()
+            .map_err(|_| std::io::Error::other("stdout reader thread panicked"))??;
+        if !status.success() {
+            return Err(Error::Command(status));
+        }
+        decode_text(bytes)
     }
 }
 pub(crate) fn sudo_read(commands: &impl Commands, path: &Path) -> String {
@@ -228,5 +282,95 @@ pub fn wpa_supplicant_cmd(
                     .map(|(key, value)| (key.into(), value.into()))
             })
             .collect());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Commands, HardwarePaths, NativeCommands};
+    use crate::Error;
+    use std::{
+        ffi::{OsStr, OsString},
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn hardware_paths_populate_wwan_stats() {
+        assert_eq!(
+            HardwarePaths::default().wwan_stats,
+            Path::new("/sys/class/net/wwan0/statistics")
+        );
+        assert_eq!(
+            HardwarePaths::under(Path::new("/tmp/fixture")).wwan_stats,
+            Path::new("/tmp/fixture/sys/class/net/wwan0/statistics")
+        );
+    }
+
+    #[test]
+    fn output_quiet_timeout_reads_small_and_large_stdout_without_deadlock() {
+        let commands = NativeCommands;
+        let out = commands
+            .output_quiet_timeout(
+                OsStr::new("/bin/sh"),
+                &[
+                    OsString::from("-c"),
+                    OsString::from("printf 'hello\\n'; printf 'err\\n' >&2"),
+                ],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(out, "hello\n");
+
+        // Emit 131,072 bytes (> 64 KiB pipe buffer) to verify concurrent stdout draining.
+        let large = commands
+            .output_quiet_timeout(
+                OsStr::new("/bin/sh"),
+                &[
+                    OsString::from("-c"),
+                    OsString::from(
+                        "a='aaaaaaaa'; i=0; while [ $i -lt 14 ]; do a=\"$a$a\"; i=$((i+1)); done; printf '%s' \"$a\"",
+                    ),
+                ],
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(large.len(), 131_072);
+        assert!(large.bytes().all(|b| b == b'a'));
+    }
+
+    #[test]
+    fn output_quiet_timeout_propagates_nonzero_exit_status() {
+        let commands = NativeCommands;
+        let err = commands
+            .output_quiet_timeout(
+                OsStr::new("/bin/sh"),
+                &[OsString::from("-c"), OsString::from("exit 7")],
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+        match err {
+            Error::Command(status) => assert_eq!(status.code(), Some(7)),
+            other => panic!("expected Error::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn output_quiet_timeout_kills_and_reaps_timed_out_child() {
+        let commands = NativeCommands;
+        let start = Instant::now();
+        let err = commands
+            .output_quiet_timeout(
+                OsStr::new("/bin/sh"),
+                &[OsString::from("-c"), OsString::from("exec sleep 5")],
+                Duration::from_millis(60),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout), "expected Error::Timeout, got {err:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timed out command took too long: {:?}",
+            start.elapsed()
+        );
     }
 }
