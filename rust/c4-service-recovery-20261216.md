@@ -42,7 +42,7 @@
 
 메시지 스키마 해시(`C4_APPLY_SCHEMA`, `44aff85e7601543ccb8275a11d37486396b4ce948909ac8953b6f146c4e25352`)는 유지한 채, 혼합 대상 크레이트의 오프라인 패리티 보완(`bluetooth` 홀드 취소·BlueZ 재등록, `xiaoge` HW4 Tesla DBC·조건부 송신, `webrtc` host-only ICE, `ssikssik-services` `obdd` `NO DATA`·짝수 16진수·`CLEAR` 검증, `tombstoned`·`crash-reporting` `COMMA_CONNECT_ENABLED` 게이트·`dsm` 단독 업로드, `process-supervision` 프로세스 그룹 `SIGTERM`, `runtime-core` `/proc/stat` 비숫자 행, `navd` 비UTF-8 처리, `ublox` 빈 슬라이스 가드, `ui-core` `:v` 접미사 정리)을 반영해 Linux ARM64 오프라인 환경에서 경로 정규화 옵션으로 8개 빌드 구성을 재실행했다(31개 실행 파일).
 
-- [검증 목록](../openpilot/system/manager/rust_runtime.py)의 `C4_APPLY_SCHEMA` 핀 12개 중 미변경 2개(`ipc`, `recording`)는 `3c1fc8eb92`와 비트 단위로 일치했고, 코드가 바뀐 10개(`decoder`, `support`, `guidance`, `obd`, `ccnc`, `xiaoge`, `receiver`, `buttons`, `webrtc`, `webcam`)를 갱신했다(`C4_PREV_APPLY_SCHEMA`·`C4_TIMING_SCHEMA` 보존).
+- [검증 목록](../openpilot/system/manager/rust_runtime.py)의 `C4_APPLY_SCHEMA` 핀 12개 중 미변경 2개(`ipc`, `recording`)는 `3c1fc8eb92`와 비트 단위로 일치했고, 코드가 바뀐 10개(`decoder`, `support`, `guidance`, `obd`, `ccnc`, `xiaoge`, `receiver`, `buttons`, `webrtc`, `webcam`)를 갱신했다(`C4_PREV_APPLY_SCHEMA`·`C4_TIMING_SCHEMA` 보존). 이어 `1ba670a05e`의 `web-upload` 기본 URL(`logs.ssikssik.synology.me`)·`archiveTag` 정렬은 `openpilot-tombstoned`(`support` 번들 1건)에만 영향을 주었으며, `support` 9개 실행 파일 재빌드·`ldd -r` 검증 후 `support` 핀(`3b970d54736f...`)을 갱신했다.
 - 31개 실행 파일 전체 `ldd -r` 의존성 검사와 `20.8-ssikssik-bt2` 모의 29개(+자식 실행기 2개) 개별 분리·복원(`0`·`8`·`9`·`17`·`27`·`28` → 29) 및 회귀 시험 104건·카탈로그 검사를 통과했다. 콤마 4 단독전원 실기 재시험과 운영 경로 전환은 별도다.
 
 ## 기동 조건과 장애 범위
