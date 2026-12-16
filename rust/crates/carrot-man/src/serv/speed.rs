@@ -41,13 +41,8 @@ impl CarrotServ {
     // The stored GPS/ego ratio converts enforcement targets to cluster km/h.
     // A disabled or unlearned ratio and the 250 sentinel pass through.
     pub(super) fn camera_target(&self, target: f64, car: Option<&CarState>) -> f64 {
-        let k = self.settings.gps_speed_ratio;
         let ratio = car.map_or(0., |c| c.v_clu_ratio);
-        if (0.90..=1.05).contains(&k) && ratio.is_finite() && ratio > 0.5 && target < 250. {
-            target / (k * ratio)
-        } else {
-            target
-        }
+        crate::speed_calib::camera_target_kph(target, self.settings.gps_speed_ratio, ratio)
     }
 
     // As in ssikssik_serv._effective_vehicle_bump_distance, take the hold

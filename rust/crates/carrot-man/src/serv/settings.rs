@@ -150,8 +150,10 @@ impl Settings {
         Ok(Self {
             is_ev4,
             gps_speed_ratio: if params.get_bool("GpsSpeedCalib")? {
-                let bytes = params.get("GpsSpeedRatio")?.unwrap_or_default();
-                openpilot_calibrationd::parameters::parse_float(&bytes).unwrap_or_default()
+                params
+                    .get("GpsSpeedRatio")?
+                    .as_deref()
+                    .map_or(0., crate::speed_calib::parse_f64)
             } else {
                 0.
             },

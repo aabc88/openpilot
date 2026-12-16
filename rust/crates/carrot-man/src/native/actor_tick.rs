@@ -32,6 +32,7 @@ pub(super) struct Tick<'a> {
     pub sub: &'a mut SubMaster,
     pub publisher: &'a mut PubMaster,
     pub vision: &'a mut VisionCurveSpeed,
+    pub speed_calib: &'a mut crate::speed_calib::GpsSpeedCalib,
     pub geos: Option<&'a Geos>,
     pub params: &'a Params,
     pub writes: &'a Writes,
@@ -46,6 +47,7 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
         sub,
         publisher,
         vision,
+        speed_calib,
         geos,
         params,
         writes,
@@ -259,6 +261,7 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
             clock::timestamp()?,
         )?,
     )?;
+    speed_calib.update(params, &inputs.speed_calib)?;
     broadcast.send(owner, &inputs, params, writes, config, mono)?;
     Ok::<_, Error>(())
 }

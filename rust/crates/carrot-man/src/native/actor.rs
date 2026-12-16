@@ -98,6 +98,7 @@ pub fn run(config: Config) -> Result<(), Error> {
     let mut sub = SubMaster::for_runtime(&topics, Options::default())?;
     let mut publisher = PubMaster::for_runtime(&["carrotMan", "navRoute", "navInstructionCarrot"])?;
     let mut vision = VisionCurveSpeed::default();
+    let mut speed_calib = crate::speed_calib::GpsSpeedCalib::default();
     let geos = config
         .geos_library
         .as_ref()
@@ -135,6 +136,7 @@ pub fn run(config: Config) -> Result<(), Error> {
                 sub: &mut sub,
                 publisher: &mut publisher,
                 vision: &mut vision,
+                speed_calib: &mut speed_calib,
                 geos: geos.as_ref(),
                 params: &params,
                 writes: &writes,
@@ -158,6 +160,9 @@ pub fn run(config: Config) -> Result<(), Error> {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    if let Err(error) = speed_calib.finish(&params) {
+        eprintln!("carrot_man speed_calib finish: {error}");
     }
     Ok(())
 }

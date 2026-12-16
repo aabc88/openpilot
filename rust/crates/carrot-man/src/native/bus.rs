@@ -33,6 +33,7 @@ pub struct Inputs {
     pub network_connected: bool,
     /// preLaneChange side from modelV2.meta: 1 left, 2 right, 0 not waiting.
     pub lane_change_wait: u8,
+    pub speed_calib: crate::speed_calib::SpeedCalibInput,
 }
 
 macro_rules! topic {
@@ -138,8 +139,9 @@ pub fn fallback(state: &State) -> Result<Option<nav_instruction::Reader<'_>>, Er
 
 pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
     let car_topic = state.topic("carState")?;
+    let car_reader = topic!(state, "carState", CarState);
     let car = if car_topic.alive {
-        let mut sample = car(topic!(state, "carState", CarState))?;
+        let mut sample = car(car_reader)?;
         sample.can_valid &= car_topic.valid;
         sample.car_state_invalid = !car_topic.valid;
         Some(sample)
@@ -182,18 +184,20 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
             .map(f64::from)
             .collect(),
     };
-    let gps = if gps_service == "gpsLocationExternal" {
+    let gps_reader = if gps_service == "gpsLocationExternal" {
         topic!(state, gps_service, GpsLocationExternal)
     } else {
         topic!(state, gps_service, GpsLocation)
     };
     let gps_topic = state.topic(gps_service)?;
-    let vehicle = topic!(state, "carState", CarState).get_vehicle_gps()?;
+    let v_ned = gps_reader.get_v_n_e_d()?;
+    let gps_v_ned_down = (v_ned.len() == 3).then(|| f64::from(v_ned.get(2)));
+    let vehicle = car_reader.get_vehicle_gps()?;
     let gps = GpsInput {
         gps_alive: gps_topic.alive,
         gps_valid: gps_topic.valid,
         gps_received: gps_topic.receive_time,
-        gps_speed: f64::from(gps.get_speed()),
+        gps_speed: f64::from(gps_reader.get_speed()),
         car_valid: car_topic.alive && car_topic.valid,
         vehicle_valid: vehicle.get_valid(),
         vehicle_latitude: vehicle.get_latitude(),
@@ -204,11 +208,11 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
             .then(|| f64::from(vehicle.get_heading_deg())),
         car_updated: car_topic.updated,
         control_updated: state.topic("carControl")?.updated,
-        gps_updated: state.topic(gps_service)?.updated,
-        has_fix: gps.get_has_fix(),
-        bearing_deg: f64::from(gps.get_bearing_deg()),
-        latitude: gps.get_latitude(),
-        longitude: gps.get_longitude(),
+        gps_updated: gps_topic.updated,
+        has_fix: gps_reader.get_has_fix(),
+        bearing_deg: f64::from(gps_reader.get_bearing_deg()),
+        latitude: gps_reader.get_latitude(),
+        longitude: gps_reader.get_longitude(),
     };
     let navi_topic = state.topic("carrotNavi")?;
     let v2_alive = navi_topic.alive && navi_topic.valid;
@@ -234,7 +238,26 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
     let instruction = fallback(state)?.map(instruction).transpose()?;
     let plan_topic = state.topic("longitudinalPlan")?;
     let plan = topic!(state, "longitudinalPlan", LongitudinalPlan);
+    let device_topic = state.topic("deviceState")?;
     let device = topic!(state, "deviceState", DeviceState);
+    let speed_calib = crate::speed_calib::SpeedCalibInput {
+        device_alive: device_topic.alive,
+        device_started: device.get_started(),
+        device_mono_ns: device_topic.log_mono_time,
+        car_updated: car_topic.updated,
+        car_mono_ns: car_topic.log_mono_time,
+        v_ego: f64::from(car_reader.get_v_ego()),
+        a_ego: f64::from(car_reader.get_a_ego()),
+        steering_angle_deg: f64::from(car_reader.get_steering_angle_deg()),
+        standstill: car_reader.get_standstill(),
+        gps_updated: gps_topic.updated,
+        gps_mono_ns: gps_topic.log_mono_time,
+        gps_has_fix: gps_reader.get_has_fix(),
+        gps_horizontal_accuracy: f64::from(gps_reader.get_horizontal_accuracy()),
+        gps_speed_accuracy: f64::from(gps_reader.get_speed_accuracy()),
+        gps_speed: f64::from(gps_reader.get_speed()),
+        gps_v_ned_down,
+    };
     Ok(Inputs {
         car,
         selfdrive_alive,
@@ -262,5 +285,6 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
         network_connected: device.get_network_type()?
             != openpilot_cereal::log_capnp::device_state::NetworkType::None,
         lane_change_wait,
+        speed_calib,
     })
 }
