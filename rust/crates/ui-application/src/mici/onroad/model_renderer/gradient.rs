@@ -3,43 +3,59 @@ use crate::{
     onroad::model_renderer::math::{byte, interp},
     Error,
 };
+use openpilot_ui_framework::geometry::{Point, Rect};
+
+pub(super) fn build_experimental_gradient(
+    projected: &[Point],
+    acceleration: &[f32],
+    rect: Rect,
+) -> Result<(Vec<u32>, Vec<f64>), Error> {
+    let maximum = (projected.len() / 2).min(acceleration.len());
+    let mut colors = Vec::new();
+    let mut stops = Vec::new();
+    let mut i = 0;
+    while i < maximum {
+        let y = projected[i].y;
+        if f64::from(y) < f64::from(rect.y)
+            || f64::from(y) > f64::from(rect.y) + f64::from(rect.height)
+        {
+            i += 1;
+            continue;
+        }
+        let position = 1_f32 - (y - rect.y) / rect.height;
+        let accel = acceleration[i];
+        let hue = (60_f32 + accel * 35.).clamp(0., 120.);
+        let saturation = (accel * 1.5).abs().min(1.);
+        let lightness = interp(f64::from(saturation), &[0., 1.], &[0.95, 0.62])?;
+        let alpha = interp(f64::from(position), &[0.75 / 2., 0.75], &[0.4, 0.])?;
+        colors.push(experimental_color(
+            hue / 360.,
+            lightness,
+            saturation,
+            alpha,
+        )?);
+        stops.push(f64::from(position));
+        i += if i + 2 < maximum { 2 } else { 1 };
+    }
+    Ok((colors, stops))
+}
+
 impl ModelRenderer {
     pub(super) fn update_gradient(&mut self) -> Result<(), Error> {
         if !self.common.experimental {
             return Ok(());
         }
-        let maximum = (self.common.path.projected.len() / 2).min(self.common.acceleration.len());
-        let mut colors = Vec::new();
-        let mut stops = Vec::new();
-        let mut i = 0;
-        while i < maximum {
-            let y = self.common.path.projected[i].y;
-            if f64::from(y) < f64::from(self.widget.rect.y)
-                || f64::from(y) > f64::from(self.widget.rect.y) + f64::from(self.widget.rect.height)
-            {
-                i += 1;
-                continue;
-            }
-            let position = 1_f32 - (y - self.widget.rect.y) / self.widget.rect.height;
-            let acceleration = self.common.acceleration[i];
-            let hue = (60_f32 + acceleration * 35.).clamp(0., 120.);
-            let saturation = (acceleration * 1.5).abs().min(1.);
-            let lightness = interp(f64::from(saturation), &[0., 1.], &[0.95, 0.62])?;
-            let alpha = interp(f64::from(position), &[0.75 / 2., 0.75], &[0.4, 0.])?;
-            colors.push(experimental_color(
-                hue / 360.,
-                lightness,
-                saturation,
-                alpha,
-            )?);
-            stops.push(f64::from(position));
-            i += if i + 2 < maximum { 2 } else { 1 };
-        }
+        let (colors, stops) = build_experimental_gradient(
+            &self.common.path.projected,
+            &self.common.acceleration,
+            self.widget.rect,
+        )?;
         self.gradient.colors = colors;
         self.gradient.stops = stops;
         Ok(())
     }
 }
+
 fn experimental_color(h: f32, l: f64, s: f32, a: f64) -> Result<u32, Error> {
     let rgb = if s == 0. {
         [l; 3]

@@ -1,12 +1,23 @@
 mod drawing;
 mod geometry;
 mod gradient;
-mod leads;
+pub mod lead_bar;
+pub mod lead_info;
 mod radar;
+#[cfg(test)]
+mod tests;
+
+pub use drawing::{lateral_only_path, LATERAL_ONLY_COLORS};
+
 use crate::{
+    cache::TimedCache,
     context::Context,
-    onroad::model_renderer::{common::Common, input::Input, points::ScreenPoint},
+    onroad::model_renderer::{common::Common, input::Input},
+    state::Status,
     Error,
+};
+use lead_bar::{
+    read_lead_info_param, render_lead_bar, AlignmentCache, LeadBar, LeadBarFrame,
 };
 use openpilot_ui_framework::{
     draw::Draw,
@@ -15,11 +26,6 @@ use openpilot_ui_framework::{
 };
 use serde::Serialize;
 
-#[derive(Serialize)]
-pub struct LeadRectangle {
-    pub corners: [ScreenPoint; 4],
-    pub color: u32,
-}
 #[derive(Serialize)]
 pub struct RadarItem {
     pub x: f64,
@@ -30,23 +36,24 @@ pub struct RadarItem {
     pub color: u32,
     pub star: bool,
 }
+
 #[derive(Serialize)]
 pub struct Filters {
     pub throttle: f64,
     pub acceleration: f32,
     pub acceleration_slow: f32,
-    pub torque: f64,
 }
+
 impl Default for Filters {
     fn default() -> Self {
         Self {
             throttle: 1.,
             acceleration: 0.,
             acceleration_slow: 0.,
-            torque: 0.,
         }
     }
 }
+
 pub struct ModelRenderer {
     overlay: openpilot_ui_framework::overlay::PaintLayer<Option<crate::overlay_state::Key>>,
     overlay_state: Option<crate::overlay_state::Shared>,
@@ -56,15 +63,21 @@ pub struct ModelRenderer {
     pub common: Common,
     pub filters: Filters,
     radar_frame: i64,
-    pub marking_codes: [i16; 4],
-    pub marking_segments: [Vec<Vec<openpilot_ui_framework::geometry::Point>>; 4],
-    pub lead: Option<LeadRectangle>,
-    pub lead_filter: Option<ScreenPoint>,
+    clip_ready: bool,
+    pub lead_bar: LeadBar,
+    lead_bar_context: Option<(i64, [f32; 4])>,
+    lead_info_param: TimedCache<bool>,
+    alignment: AlignmentCache,
     pub radar_items: Vec<RadarItem>,
     pub gradient: Gradient,
 }
+
 impl ModelRenderer {
     pub fn new(context: Context) -> Result<Self, Error> {
+        let now = (context.now_monotonic)();
+        let mut lead_info_param = TimedCache::new(true);
+        lead_info_param.refresh(now, || read_lead_info_param(context.params.as_ref()));
+        let alignment = AlignmentCache::new(context.params.as_ref(), now);
         Ok(Self {
             overlay: openpilot_ui_framework::overlay::PaintLayer::new(0),
             overlay_state: None,
@@ -74,35 +87,84 @@ impl ModelRenderer {
             context,
             filters: Filters::default(),
             radar_frame: -1,
-            marking_codes: [-1; 4],
-            marking_segments: std::array::from_fn(|_| Vec::new()),
-            lead: None,
-            lead_filter: None,
+            clip_ready: false,
+            lead_bar: LeadBar::new(),
+            lead_bar_context: None,
+            lead_info_param,
+            alignment,
             radar_items: Vec::new(),
             gradient: Gradient::new((0., 1.), (0., 0.), Vec::new(), Vec::new()),
         })
     }
+
     pub fn set_overlay_state(&mut self, state: crate::overlay_state::Shared) {
         self.overlay_state = Some(state);
     }
+
     pub fn set_transform(&mut self, transform: [[f64; 3]; 3]) {
         self.common.projection.set_transform(transform);
         self.common.transform_dirty = true;
     }
+
+    fn draw_lead_bar(&mut self, draw: &mut dyn Draw) -> Result<(), Error> {
+        let (started, started_frame, metric) = {
+            let ui = self.context.ui.borrow();
+            (ui.started, ui.started_frame, ui.realtime.value.is_metric)
+        };
+        let rect = self.widget.rect;
+        let current = (started_frame, [rect.x, rect.y, rect.width, rect.height]);
+        if self.lead_bar_context != Some(current) {
+            self.lead_bar.reset();
+            self.lead_bar_context = Some(current);
+        }
+        if !started || !self.common.longitudinal {
+            self.lead_bar.reset();
+            return Ok(());
+        }
+
+        let now = (self.context.now_monotonic)();
+        let lead_info = *self
+            .lead_info_param
+            .refresh(now, || read_lead_info_param(self.context.params.as_ref()));
+        let subscriber = self.context.messages.borrow();
+        let sm = &subscriber.state;
+        let alignment = self
+            .alignment
+            .resolve(sm, self.context.params.as_ref(), now);
+        render_lead_bar(
+            &mut self.lead_bar,
+            &mut self.lead_bar_context,
+            sm,
+            &LeadBarFrame {
+                started,
+                started_frame,
+                longitudinal: self.common.longitudinal,
+                model_frame: self.common.model_frame,
+                clip_ready: self.clip_ready,
+                path: &self.common.path.raw,
+                path_height: self.common.path_height,
+                projection: &self.common.projection,
+                rect,
+                metric,
+                lead_info,
+                alignment,
+                now,
+            },
+            draw,
+        )
+    }
+
     fn render_model(&mut self, draw: &mut dyn Draw) -> Result<(), Error> {
         self.clock.tick((self.context.now_monotonic)());
         let context = self.context.clone();
         let messages = context.messages.borrow();
         let input = Input::new(&messages.state)?;
-        let alpha = 1. - self.clock.retention(1. - 0.05 / (0.1 + 0.05));
-        self.filters.torque = (1. - alpha) * self.filters.torque
-            + alpha * (-f64::from(input.output.get_actuators_output()?.get_torque()));
         if !input.current(context.ui.borrow().started_frame)? {
             return Ok(());
         }
         self.common.header(&input, self.widget.rect)?;
+        self.clip_ready = true;
         let radar = input.valid("radarState")?;
-        let leads = self.common.longitudinal && radar;
         let radar_frame = input.messages.topic("radarState")?.receive_frame;
         if input.messages.topic("modelV2")?.receive_frame != self.common.model_frame
             || radar_frame != self.radar_frame
@@ -117,9 +179,6 @@ impl ModelRenderer {
                 return Ok(());
             }
             self.update_model(&input)?;
-            if leads {
-                self.update_lead(&input)?;
-            }
             if context.ui.borrow().slow.show_radar_info > 0 && radar {
                 self.update_radar(&input, draw)?;
             } else {
@@ -128,26 +187,29 @@ impl ModelRenderer {
             self.common.transform_dirty = false;
         }
         self.draw_lanes(draw)?;
-        if context.ui.borrow().status != crate::state::Status::Disengaged {
+        let (status, lat_active, show_radar_info) = {
+            let ui = context.ui.borrow();
+            (ui.status, ui.lat_active, ui.slow.show_radar_info)
+        };
+        if status != Status::Disengaged || lat_active {
             self.draw_path(&input, draw)?;
         }
-        self.draw_blindspots(&input, draw)?;
-        if leads {
-            self.draw_lead(draw)?;
-        }
-        if context.ui.borrow().slow.show_radar_info > 0 {
+        if show_radar_info > 0 {
             self.draw_radar(draw)?;
         }
         Ok(())
     }
 }
+
 impl Widget for ModelRenderer {
     fn state(&self) -> &WidgetState {
         &self.widget
     }
+
     fn state_mut(&mut self) -> &mut WidgetState {
         &mut self.widget
     }
+
     fn paint(
         &mut self,
         frame: &Frame<'_>,
@@ -173,6 +235,8 @@ impl Widget for ModelRenderer {
         );
         self.overlay = overlay;
         result?;
+        // Animate the small marker every display frame, outside the cached road layer.
+        self.draw_lead_bar(draw)?;
         Ok(RenderResult::None)
     }
 }

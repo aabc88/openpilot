@@ -13,7 +13,7 @@ use openpilot_ui_framework::{
     assets::Texture,
     canvas::Canvas,
     draw::{Draw, RoundedOutline},
-    geometry::{Point, Rect},
+    geometry::{MouseEvent, Point, Rect},
     text::Font,
     text_layout::{float, Horizontal, Vertical},
     unified_label::UnifiedLabel,
@@ -79,6 +79,24 @@ impl Alerts {
         }
     }
 }
+enum Driver {
+    Big(Box<onroad::driver_preview::DriverPreview>),
+    Compact(Box<compact::wayon_driver_preview::WayonDriverPreview>),
+}
+impl Driver {
+    fn draw_onroad(
+        &mut self,
+        parent: Rect,
+        alert_visible: bool,
+        now: f64,
+        draw: &mut dyn Draw,
+    ) -> Result<bool, crate::Error> {
+        match self {
+            Self::Big(driver) => driver.draw_onroad(parent, alert_visible, now, draw),
+            Self::Compact(driver) => driver.draw_onroad(parent, alert_visible, now, draw),
+        }
+    }
+}
 pub struct Road {
     overlay_state: crate::overlay_state::Shared,
     state: WidgetState,
@@ -88,9 +106,11 @@ pub struct Road {
     model: Model,
     hud: Hud,
     alerts: Alerts,
-    driver: onroad::driver_preview::DriverPreview,
+    driver: Driver,
     navigation: Option<compact::navigation::Navigation>,
     clock: Option<compact::clock_face::ClockFace>,
+    robot: Option<compact::robot_face::RobotFace>,
+    mochi: Option<compact::mochi::MochiScreensaver>,
     /// Last frame was settled on this screen while onroad (the side
     /// column label trigger).
     side_shown: bool,
@@ -176,13 +196,33 @@ impl Road {
             model,
             hud,
             alerts,
-            driver: onroad::driver_preview::DriverPreview::new(context.clone(), canvas, name)?,
+            driver: if big {
+                Driver::Big(Box::new(onroad::driver_preview::DriverPreview::new(
+                    context.clone(),
+                    canvas,
+                    name,
+                )?))
+            } else {
+                Driver::Compact(Box::new(
+                    compact::wayon_driver_preview::WayonDriverPreview::new(
+                        context.clone(),
+                        canvas,
+                        20.0,
+                    )?,
+                ))
+            },
             navigation: (!big).then(|| compact::navigation::Navigation::new(context.clone())),
             clock: if big {
                 None
             } else {
                 Some(compact::clock_face::ClockFace::new(canvas, 20.0)?)
             },
+            robot: if big {
+                None
+            } else {
+                Some(compact::robot_face::RobotFace::new(canvas)?)
+            },
+            mochi: (!big).then(|| compact::mochi::MochiScreensaver::new((context.now_monotonic)())),
             side_shown: false,
             fade: if big {
                 None
@@ -291,6 +331,17 @@ impl Widget for Road {
         }
         Ok(())
     }
+    fn mouse_event(
+        &mut self,
+        event: MouseEvent,
+        _: &Frame<'_>,
+        _: &mut dyn Draw,
+    ) -> Result<(), Error> {
+        if let Some(mochi) = &mut self.mochi {
+            mochi.handle_mouse_event(&self.context, event);
+        }
+        Ok(())
+    }
     fn mouse_release(
         &mut self,
         _: Point,
@@ -298,6 +349,13 @@ impl Widget for Road {
         _: &mut dyn Draw,
     ) -> Result<(), Error> {
         if !self.context.big {
+            if self
+                .mochi
+                .as_ref()
+                .is_some_and(|mochi| mochi.gestures_enabled(&self.context))
+            {
+                return Ok(());
+            }
             // With the OBD dongle connected the first tap names the side
             // numbers for 5 s and stays here; a tap while they show (or
             // without the dongle) goes home as before.
@@ -376,13 +434,17 @@ impl Widget for Road {
             )),
             Alerts::Big(_) => None,
         };
-        // NewUi 2: the clock replaces the camera, model and HUD while onroad;
-        // alerts still draw on top. NewUi 3 (robot face, not ported) keeps
-        // the camera view.
-        let clock = self.clock.is_some()
+        // NewUi 2/3: a clock or a robot face replaces the camera, model and HUD
+        // while onroad; alerts still draw on top.
+        let robot = self.robot.is_some()
             && compact_alerts
                 .as_ref()
-                .is_some_and(|(_, _, new_ui)| compact::clock_face::replaces_view(started, *new_ui));
+                .is_some_and(|(_, _, new_ui)| compact::robot_face::replaces_view(started, *new_ui));
+        let clock = robot
+            || (self.clock.is_some()
+                && compact_alerts.as_ref().is_some_and(|(_, _, new_ui)| {
+                    compact::clock_face::replaces_view(started, *new_ui)
+                }));
         let mut values = [0.0; 6];
         let mut measure =
             |index: usize, run: &mut dyn FnMut() -> Result<(), Error>| -> Result<(), Error> {
@@ -409,11 +471,24 @@ impl Widget for Road {
                     width: rect.width.trunc(),
                     height: rect.height.trunc(),
                 }))?;
-                if let Some(face) = &mut self.clock {
+                if robot {
+                    if let Some(face) = &mut self.robot {
+                        face.render(&self.context, rect, draw)?;
+                    }
+                } else if let Some(face) = &mut self.clock {
                     face.render(&self.context, rect, draw)?;
                 }
             } else if self.suppress_camera || matches!(mode, 2 | 3) {
                 draw.rounded(content, 0.0, color(0, 0, 0, 255))?;
+                if !self.suppress_camera && mode == 2 {
+                    let speed = f64::from(
+                        messages::car_state(&self.context.messages.borrow().state)?.get_v_ego(),
+                    );
+                    let (_, model) =
+                        self.calibration
+                            .matrices(content, self.camera.stream(), speed, big)?;
+                    self.model.transform(model);
+                }
             } else {
                 self.camera.prepare(frame, draw)?;
                 if self.camera.frame().is_some() {
@@ -578,7 +653,19 @@ impl Widget for Road {
                     hud.show_side_labels();
                 }
                 self.side_shown = shown;
-                hud.draw_obd_side(rect, badge_height, draw)
+                hud.draw_obd_side(rect, badge_height, draw)?;
+                if !clock {
+                    if let Some(mochi) = &mut self.mochi {
+                        let alert_visible = alert.is_some();
+                        mochi.update_gesture(&self.context, alert_visible, frame.last_event.down);
+                        if mochi.is_active(&self.context, alert_visible) {
+                            mochi.render(&self.context, content, draw)?;
+                        } else if !alert_visible {
+                            mochi.render_press_progress(&self.context, content, draw)?;
+                        }
+                    }
+                }
+                Ok(())
             })?;
         }
         if big {
