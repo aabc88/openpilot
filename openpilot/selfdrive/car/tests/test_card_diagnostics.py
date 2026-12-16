@@ -54,7 +54,7 @@ class TestInvalidCanMessages(unittest.TestCase):
 @pytest.mark.parametrize("hda2", [1, 0])  # CanfdHDA2: HDA2 and non-HDA2 branches of the ALT_BUTTONS check
 def test_ioniq5pe_missing_1cf_keeps_cruise_buttons(monkeypatch, hda2):
   from opendbc.car import gen_empty_fingerprint
-  from opendbc.car.hyundai import carstate, interface
+  from opendbc.car.hyundai import carcontroller, carstate, hyundaicanfd, interface
   from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiSafetyFlags
   values = {"HyundaiCameraSCC": 2, "CanfdHDA2": hda2}
 
@@ -67,6 +67,8 @@ def test_ioniq5pe_missing_1cf_keeps_cruise_buttons(monkeypatch, hda2):
   fake = FakeParams()
   monkeypatch.setattr(interface, "Params", lambda: fake)
   monkeypatch.setattr(carstate, "Params", lambda: fake)
+  monkeypatch.setattr(carcontroller, "Params", lambda: fake)
+  monkeypatch.setattr(hyundaicanfd, "Params", lambda: fake)
   # Another CAN-FD car without 0x1CF is still the ALT_BUTTONS variant
   ev6 = interface.CarInterface.get_params(CAR.KIA_EV6, gen_empty_fingerprint(), [], False, False, False)
   assert ev6.flags & HyundaiFlags.CANFD_ALT_BUTTONS

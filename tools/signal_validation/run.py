@@ -10,6 +10,11 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'opendbc_repo'), str(ROOT / 'tools/jetlink
 
 class IsolatedParams:
   """Only the documented defaults used by vehicle fixtures; never device IO."""
+  def get(self, key):
+    defaults = {'LanguageSetting': 'en', 'SoundLanguageSetting': 'auto'}
+    assert key in defaults, key
+    return defaults[key]
+
   def get_bool(self, key):
     assert key in {'TeslaAutoTurnSignals', 'TeslaManualLaneSignals', 'TeslaModelDesireSignals', 'TeslaModelPathSignals',
                    'TeslaCanTrafficStop', 'NNFF', 'NNFFLite', 'DisableMinSteerSpeed'}, key
@@ -19,8 +24,9 @@ class IsolatedParams:
     assert (key, value) == ('LongitudinalPersonalityMax', 3)
 
   def get_int(self, key):
-    assert key in {'SoundVolumeAdjustEngage'}, key
-    return 100
+    defaults = {'SoundVolumeAdjustEngage': 100, 'Ioniq9ClusterTest': 0}
+    assert key in defaults, key
+    return defaults[key]
 
 
 def blocked(*args, **kwargs):
