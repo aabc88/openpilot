@@ -456,7 +456,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .state
             .topic("navInstructionCarrot")
             .ok()
-            .is_some_and(|t| t.seen && t.valid && (0. ..2.).contains(&(now - t.receive_time)));
+            .is_some_and(|t| instruction_fresh(t, now));
         if now >= demand_checked {
             wanted = demand(&params);
             let mode = text(&params, "MapCarHeading");
@@ -600,9 +600,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn instruction_fresh(topic: &openpilot_messaging::state::Topic, now: f64) -> bool {
+    if !topic.seen
+        || !topic.valid
+        || topic.log_mono_time == 0
+        || !now.is_finite()
+        || !topic.receive_time.is_finite()
+    {
+        return false;
+    }
+    let published = topic.log_mono_time as f64 / 1e9;
+    (0. ..2.).contains(&(now - topic.receive_time)) && (0. ..2.).contains(&(now - published))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_or_future_instruction_is_not_fresh() {
+        let make_inst = |log_mono_time: u64| {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut ev = msg.init_root::<event::Builder<'_>>();
+            ev.set_valid(true);
+            ev.set_log_mono_time(log_mono_time);
+            let _ = ev.init_nav_instruction_carrot();
+            capnp::serialize::write_message_to_words(&msg)
+        };
+
+        let mut state = openpilot_messaging::state::State::new(
+            &["navInstructionCarrot"],
+            openpilot_messaging::state::Options::default(),
+        )
+        .unwrap();
+        state.update(11.5, &[make_inst(10_000_000_000)]).unwrap();
+        assert!(instruction_fresh(
+            state.topic("navInstructionCarrot").unwrap(),
+            11.9
+        ));
+        // Queued 2.1 s after publication even if received 0.1 s ago.
+        state.update(12.0, &[make_inst(10_000_000_000)]).unwrap();
+        assert!(!instruction_fresh(
+            state.topic("navInstructionCarrot").unwrap(),
+            12.1
+        ));
+        // Future log_mono_time or unstamped envelope.
+        state.update(12.05, &[make_inst(13_000_000_000)]).unwrap();
+        assert!(!instruction_fresh(
+            state.topic("navInstructionCarrot").unwrap(),
+            12.1
+        ));
+        state.update(12.08, &[make_inst(0)]).unwrap();
+        assert!(!instruction_fresh(
+            state.topic("navInstructionCarrot").unwrap(),
+            12.1
+        ));
+    }
 
     #[test]
     fn loss_blanks_immediately_and_recovery_does_not_wait_for_the_next_blank() {

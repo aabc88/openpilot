@@ -85,11 +85,10 @@ impl NavigationInput {
         subscriber.update(Duration::ZERO)?;
         let topic = subscriber.state.topic("navInstructionCarrot")?;
         let now = crate::clock::monotonic();
-        let age = now - topic.receive_time;
-        if !topic.seen || !topic.valid || !(0. ..2.).contains(&age) {
+        let Some(age) = instruction_age(topic, now) else {
             self.tracker = Tracker::default();
             return Ok([0.; NAVIGATION_LEN]);
-        }
+        };
         let event::Which::NavInstructionCarrot(instruction) = topic.event()?.which()? else {
             self.tracker = Tracker::default();
             return Ok([0.; NAVIGATION_LEN]);
@@ -248,9 +247,44 @@ impl Tracker {
     }
 }
 
+fn instruction_age(topic: &openpilot_messaging::state::Topic, now: f64) -> Option<f64> {
+    if !topic.seen || !topic.valid {
+        return None;
+    }
+    crate::bus::publication_age(topic, now).filter(|age| (0. ..2.).contains(age))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instruction_age_rejects_queued_future_or_unstamped_messages() {
+        use openpilot_messaging::state::{Options, State};
+
+        let make_inst = |log_mono_time: u64| {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut ev = msg.init_root::<event::Builder<'_>>();
+            ev.set_valid(true);
+            ev.set_log_mono_time(log_mono_time);
+            let _ = ev.init_nav_instruction_carrot();
+            capnp::serialize::write_message_to_words(&msg)
+        };
+
+        let mut state = State::new(&["navInstructionCarrot"], Options::default()).unwrap();
+        state.update(11.5, &[make_inst(10_000_000_000)]).unwrap();
+        // Normal fresh message (published 1.6s ago, received 0.1s ago).
+        let age = instruction_age(state.topic("navInstructionCarrot").unwrap(), 11.6).unwrap();
+        assert!((age - 1.6).abs() < 1e-9);
+        // Queued message (published 2.1s ago, even though received 0.1s ago) is rejected.
+        state.update(12.0, &[make_inst(10_000_000_000)]).unwrap();
+        assert!(instruction_age(state.topic("navInstructionCarrot").unwrap(), 12.1).is_none());
+        // Future published timestamp or missing timestamp is rejected.
+        state.update(12.05, &[make_inst(13_000_000_000)]).unwrap();
+        assert!(instruction_age(state.topic("navInstructionCarrot").unwrap(), 12.1).is_none());
+        state.update(12.08, &[make_inst(0)]).unwrap();
+        assert!(instruction_age(state.topic("navInstructionCarrot").unwrap(), 12.1).is_none());
+    }
 
     #[test]
     fn switching_to_noo_drops_the_previous_arrival() {

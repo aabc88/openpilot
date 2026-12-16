@@ -592,4 +592,50 @@ mod tests {
         );
         assert!(drive.run(6, RED, false).active);
     }
+
+    #[test]
+    fn record_only_mode_never_emits_control_and_resets_state_on_toggle() {
+        let mut monitor = StopMonitor::default();
+        let mut drive = Drive::new(10., 60.);
+        // Observe 6 red frames with enabled == false (record-only):
+        // observed becomes active, but control decision must stay None.
+        let mut last_observed = Decision::default();
+        for _ in 0..6 {
+            drive.now += FRAME;
+            drive.line -= 0.5;
+            let car = drive.car(RED, false);
+            let (obs, ctrl) = monitor.tick(&car, drive.now, true, true, false);
+            assert!(ctrl.is_none(), "record-only must never emit control");
+            last_observed = obs;
+        }
+        assert!(last_observed.active);
+
+        // Enabling control on a hot frame resets confirmation window so control does not
+        // engage immediately on frame 1 from prior record-only state.
+        drive.now += FRAME;
+        drive.line -= 0.5;
+        let car = drive.car(RED, false);
+        let (obs_first, ctrl_first) = monitor.tick(&car, drive.now, true, true, true);
+        assert!(!obs_first.active);
+        assert!(!ctrl_first.unwrap().active);
+
+        // After full confirmation under enabled == true, control engages.
+        let mut ctrl_active = false;
+        for _ in 0..5 {
+            drive.now += FRAME;
+            drive.line -= 0.5;
+            let car = drive.car(RED, false);
+            let (_, ctrl) = monitor.tick(&car, drive.now, true, true, true);
+            ctrl_active = ctrl.unwrap().active;
+        }
+        assert!(ctrl_active);
+
+        // Switching back to record-only immediately clears control output and resets monitor.
+        drive.now += FRAME;
+        drive.line -= 0.5;
+        let car = drive.car(RED, false);
+        let (obs_off, ctrl_off) = monitor.tick(&car, drive.now, true, true, false);
+        assert!(ctrl_off.is_none());
+        assert!(!obs_off.active);
+    }
 }

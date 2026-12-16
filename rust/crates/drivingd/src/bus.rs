@@ -293,11 +293,10 @@ pub fn nav_lane(state: &State) -> Result<Option<NavLane>, Error> {
     if !navi_on_route(navi)? {
         return Ok(None);
     }
-    current_lane(
-        navi,
-        topic.log_mono_time,
-        crate::clock::monotonic() - topic.receive_time,
-    )
+    let Some(age) = publication_age(topic, crate::clock::monotonic()) else {
+        return Ok(None);
+    };
+    current_lane(navi, topic.log_mono_time, age)
 }
 
 /// Keep the model and the desire helper on the same visible lane guidance.
@@ -348,6 +347,36 @@ mod stop_line_tests {
         assert!(!lane_recent(sent, sent, -0.1));
         assert!(lane_recent(0, sent, 0.5));
         assert!(!lane_recent(0, sent, 3.1));
+    }
+
+    #[test]
+    fn nav_lane_publication_age_includes_queue_delay_and_rejects_future_stamps() {
+        use super::{lane_recent, publication_age};
+        use openpilot_cereal::log_capnp::event;
+        use openpilot_messaging::state::{Options, State};
+
+        let make_navi = |log_mono_time: u64| {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut ev = msg.init_root::<event::Builder<'_>>();
+            ev.set_valid(true);
+            ev.set_log_mono_time(log_mono_time);
+            let _ = ev.init_carrot_navi();
+            capnp::serialize::write_message_to_words(&msg)
+        };
+
+        let mut state = State::new(&["carrotNavi"], Options::default()).unwrap();
+        state.update(13.0, &[make_navi(10_000_000_000)]).unwrap();
+        let topic = state.topic("carrotNavi").unwrap();
+        // Published at 10.0s, received at 13.0s, read at 13.1s => age is 3.1s (queued), not 0.1s.
+        let age = publication_age(topic, 13.1).unwrap();
+        assert!((age - 3.1).abs() < 1e-9);
+        assert!(!lane_recent(10_000_000_000, 10_000_000_000, age));
+
+        // Future log_mono_time or zero log_mono_time must be rejected.
+        state.update(13.05, &[make_navi(14_000_000_000)]).unwrap();
+        assert!(publication_age(state.topic("carrotNavi").unwrap(), 13.1).is_none());
+        state.update(13.08, &[make_navi(0)]).unwrap();
+        assert!(publication_age(state.topic("carrotNavi").unwrap(), 13.1).is_none());
     }
 
     #[test]

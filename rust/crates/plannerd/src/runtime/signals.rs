@@ -118,15 +118,15 @@ fn vehicle(views: &Views<'_>) -> Result<VehicleContext, Error> {
         drive: views.car()?.get_gear_shifter()? == GearShifter::Drive,
     })
 }
-fn suspended(views: &Views<'_>, now: f64) -> Result<bool, Error> {
+fn navi_motorway(views: &Views<'_>, now: f64) -> Result<Option<bool>, Error> {
     let status = service(views.0, "carrotNavi");
     if !status.fresh(now, 2.) {
-        return Ok(false);
+        return Ok(None);
     }
     let event = views.0.topic("carrotNavi")?.event()?;
     let navi = match event.which()? {
         event::CarrotNavi(value) => value?,
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
     let lane = navi.get_lane_current()?;
     let lane_meta = lane.get_meta()?;
@@ -143,7 +143,17 @@ fn suspended(views: &Views<'_>, now: f64) -> Result<bool, Error> {
         road_category: u8::try_from(lane.get_road_category()).unwrap_or(u8::MAX),
         received_mono_ns: lane_meta.get_received_mono_time_nanos(),
     }
-    .suspended(now))
+    .motorway(now))
+}
+fn suspended(views: &Views<'_>, now: f64) -> Result<bool, Error> {
+    if let Some(motorway) = navi_motorway(views, now)? {
+        return Ok(motorway);
+    }
+    if !service(views.0, "carState").fresh(now, 0.35) {
+        return Ok(false);
+    }
+    let car = views.car()?;
+    Ok(car.get_can_valid() && car.get_navi_motorway())
 }
 #[derive(Default)]
 struct ModelGeometry(Option<Geometry>);
@@ -479,5 +489,68 @@ mod constructor_tests {
         assert_eq!(runtime.mode.read(100.5, || Ok::<_, ()>(2)), Mode::Prepare);
         assert!(runtime.start.enabled());
         assert!(runtime.prepare.enabled());
+    }
+
+    #[test]
+    fn stock_hda_motorway_suspends_only_when_carrot_navi_cannot_classify() -> Result<(), Error> {
+        use openpilot_messaging::state::{Options, State};
+
+        let make_car = |can_valid: bool, motorway: bool| {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut event = msg.init_root::<event::Builder<'_>>();
+            event.set_valid(true);
+            let mut cs = event.init_car_state();
+            cs.set_can_valid(can_valid);
+            cs.set_navi_motorway(motorway);
+            capnp::serialize::write_message_to_words(&msg)
+        };
+        let make_navi = |connected: bool, category_valid: bool, category: i16, off_route: bool| {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut event = msg.init_root::<event::Builder<'_>>();
+            event.set_valid(true);
+            let mut navi = event.init_carrot_navi();
+            navi.set_schema_version(1);
+            navi.set_connected(connected);
+            navi.set_session_id("s1");
+            {
+                let mut ns = navi.reborrow().init_navigation_status();
+                ns.reborrow().init_meta().set_present(true);
+                ns.set_off_route(off_route);
+            }
+            {
+                let mut lane = navi.init_lane_current();
+                lane.set_road_category_valid(category_valid);
+                lane.set_road_category(category);
+                let mut meta = lane.init_meta();
+                meta.set_present(true);
+                meta.set_received_mono_time_nanos(19_500_000_000);
+            }
+            capnp::serialize::write_message_to_words(&msg)
+        };
+
+        let mut state = State::new(&["carState", "carrotNavi"], Options::default())?;
+        state.update(20.0, &[make_car(true, true)])?;
+        // No carrotNavi yet -> fresh carState.canValid && naviMotorway suspends.
+        assert!(suspended(&Views(&state), 20.2)?);
+        // Stale carState (> 0.35s) does not suspend.
+        assert!(!suspended(&Views(&state), 20.36)?);
+        // Invalid CAN does not suspend.
+        state.update(20.02, &[make_car(false, true)])?;
+        assert!(!suspended(&Views(&state), 20.1)?);
+        state.update(20.04, &[make_car(true, true)])?;
+        // Explicit non-motorway from carrotNavi overrides stock HDA motorway.
+        state.update(20.06, &[make_navi(true, true, 3, false)])?;
+        assert!(!suspended(&Views(&state), 20.1)?);
+        // Off-route carrotNavi cannot classify -> falls back to stock HDA motorway.
+        state.update(20.08, &[make_navi(true, true, 3, true)])?;
+        assert!(suspended(&Views(&state), 20.1)?);
+        // Unknown road category -> falls back to stock HDA motorway.
+        state.update(20.10, &[make_navi(true, false, 3, false)])?;
+        assert!(suspended(&Views(&state), 20.12)?);
+        // Stale carrotNavi (> 2s) with fresh carState -> falls back to stock HDA motorway.
+        state.update(20.12, &[make_navi(true, true, 3, false)])?;
+        state.update(22.20, &[make_car(true, true)])?;
+        assert!(suspended(&Views(&state), 22.30)?);
+        Ok(())
     }
 }

@@ -400,10 +400,9 @@ pub fn run(
         }
         // The v0 command layout is only confirmed for the T6w5 Jetson graph.
         // All other models keep their map and the original command contract.
-        let noo_mode = navigation_input.mode() == 3;
-        let empty = [0.; openpilot_modeld::navigation::NAVIGATION_LEN];
+        let usb_nav = select_usb_navigation(navigation_input.mode(), navigation);
         if let Some(model) = usb_navigation {
-            model.set_navigation(if noo_mode { &empty } else { &navigation })?;
+            model.set_navigation(&usb_nav)?;
         }
         external.begin(
             openpilot_jetlink::runtime::FrameInput {
@@ -417,13 +416,11 @@ pub fn run(
                 desire,
                 traffic,
                 action: [lateral as f32, longitudinal as f32],
-                navigation: if noo_mode
-                    && external.selected_sha() != openpilot_jetlink::jetson_pick::T6W5_SHA
-                {
-                    empty
-                } else {
-                    navigation
-                },
+                navigation: select_jetlink_navigation(
+                    navigation_input.mode(),
+                    external.selected_sha(),
+                    navigation,
+                ),
             },
             |warped| {
                 runtime
@@ -775,4 +772,61 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+fn select_usb_navigation(
+    mode: i64,
+    navigation: [f32; openpilot_modeld::navigation::NAVIGATION_LEN],
+) -> [f32; openpilot_modeld::navigation::NAVIGATION_LEN] {
+    if mode == 3 {
+        [0.; openpilot_modeld::navigation::NAVIGATION_LEN]
+    } else {
+        navigation
+    }
+}
+
+fn select_jetlink_navigation(
+    mode: i64,
+    selected_sha: &str,
+    navigation: [f32; openpilot_modeld::navigation::NAVIGATION_LEN],
+) -> [f32; openpilot_modeld::navigation::NAVIGATION_LEN] {
+    if mode == 3 && selected_sha != openpilot_jetlink::jetson_pick::T6W5_SHA {
+        [0.; openpilot_modeld::navigation::NAVIGATION_LEN]
+    } else {
+        navigation
+    }
+}
+
+#[cfg(test)]
+mod navigation_gating_tests {
+    use super::*;
+    use openpilot_jetlink::jetson_pick::T6W5_SHA;
+    use openpilot_modeld::navigation::NAVIGATION_LEN;
+
+    #[test]
+    fn noo_47_command_layout_only_reaches_compatible_t6w5_jetlink_model() {
+        let zeros = [0.0f32; NAVIGATION_LEN];
+        let mut non_zero = [0.0f32; NAVIGATION_LEN];
+        non_zero[0] = 1.0;
+        non_zero[29] = 0.5;
+        non_zero[46] = 0.25;
+
+        // Mode 3 (NOO v0 47 floats) is strictly restricted to Jetlink T6W5_SHA.
+        assert_eq!(select_jetlink_navigation(3, T6W5_SHA, non_zero), non_zero);
+        for other_sha in ["", "n16-other-sha", "kr-v5-sha", "kr-v8-sha"] {
+            assert_eq!(select_jetlink_navigation(3, other_sha, non_zero), zeros);
+        }
+        // USB backend never receives mode-3 NOO vector.
+        assert_eq!(select_usb_navigation(3, non_zero), zeros);
+
+        // Ordinary navigation modes (0, 1) pass through unchanged on all backends.
+        for mode in [0, 1] {
+            assert_eq!(select_usb_navigation(mode, non_zero), non_zero);
+            assert_eq!(select_jetlink_navigation(mode, T6W5_SHA, non_zero), non_zero);
+            assert_eq!(
+                select_jetlink_navigation(mode, "n16-other-sha", non_zero),
+                non_zero
+            );
+        }
+    }
 }
