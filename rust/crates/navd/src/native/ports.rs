@@ -44,14 +44,43 @@ fn masked(error: RequestError, token: &str) -> RequestError {
     }
 }
 
+fn read_utf8_quiet(params: &Params, name: &str) -> Result<Option<String>, Error> {
+    let info = openpilot_params::metadata(name)
+        .ok_or_else(|| openpilot_params::Error::UnknownKey(name.to_owned()))?;
+    if info.kind != 0 {
+        return Err(openpilot_params_typed::Error::NotString {
+            key: name.to_owned(),
+            kind: info.kind,
+        }
+        .into());
+    }
+    Ok(match params.get(name) {
+        Ok(Some(bytes)) if !bytes.is_empty() => String::from_utf8(bytes).ok(),
+        Ok(_) | Err(openpilot_params::Error::Io(_)) => None,
+        Err(error) => return Err(error.into()),
+    })
+}
+
+fn read_persistent_parameter(
+    params: &Params,
+    name: &str,
+    logger: &mut Logger,
+) -> Result<Option<String>, Error> {
+    if matches!(name, "LastGPSPosition" | "NavDestination") {
+        return read_utf8_quiet(params, name);
+    }
+    Ok(openpilot_params_typed::get_string(params, name, logger)?)
+}
+
 impl Ports for NativePorts<'_> {
     fn parameter(&mut self, name: &str) -> Result<Option<String>, Error> {
         self.stop.check()?;
-        Ok(openpilot_params_typed::get_string(
-            &self.params,
-            name,
-            &mut self.logger,
-        )?)
+        read_persistent_parameter(&self.params, name, &mut self.logger)
+    }
+
+    fn coordinate_parameter(&mut self, name: &str) -> Result<Option<String>, Error> {
+        self.stop.check()?;
+        read_utf8_quiet(&self.params, name)
     }
 
     fn remove_parameter(&mut self, name: &str) -> Result<(), Error> {
@@ -137,5 +166,72 @@ impl Ports for NativePorts<'_> {
 
     fn diagnostic(&mut self, event: Diagnostic) {
         diagnostics::event(&mut self.logger, event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_logging::producer::Factory;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "openpilot-navd-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn non_utf8_persistent_last_gps_position_returns_none_without_warning() {
+        let dir = TempDir::new("ports");
+        let params = Params::open(&dir.0, "d").unwrap();
+        params
+            .put("LastGPSPosition", b"\xff\xfe\x80legacy-binary")
+            .unwrap();
+        params
+            .put("NavDestination", b"\x80\xffcorrupt-destination")
+            .unwrap();
+        params.put("LanguageSetting", b"\xff\xfe").unwrap();
+
+        // An invalid ZMQ endpoint turns any logger.emit() warning into an Err,
+        // proving no spurious cast warning is logged for LastGPSPosition/NavDestination.
+        let mut logger = Factory::new("invalid-endpoint".into()).unwrap().logger();
+        assert_eq!(read_utf8_quiet(&params, "LastGPSPosition").unwrap(), None);
+        assert_eq!(
+            read_persistent_parameter(&params, "LastGPSPosition", &mut logger).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_persistent_parameter(&params, "NavDestination", &mut logger).unwrap(),
+            None
+        );
+        assert!(
+            read_persistent_parameter(&params, "LanguageSetting", &mut logger).is_err(),
+            "expected ordinary STRING params to still emit cast warning through logger"
+        );
+
+        let valid = r#"{"latitude": 37.5, "longitude": 127.1}"#;
+        params.put("LastGPSPosition", valid.as_bytes()).unwrap();
+        assert_eq!(
+            read_persistent_parameter(&params, "LastGPSPosition", &mut logger).unwrap(),
+            Some(valid.to_owned())
+        );
     }
 }

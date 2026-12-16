@@ -49,7 +49,12 @@ impl Decoder {
         let pending_keys = std::mem::take(&mut self.pending_keys);
         for (key, duration) in pending_keys {
             let hold = self.holds.shift_remove(&HoldSource::Key(key));
-            if hold.is_none_or(|hold| hold.last.is_none() && !hold.expired && !hold.short_fired) {
+            if hold.is_none_or(|hold| {
+                hold.last.is_none()
+                    && !hold.expired
+                    && !hold.short_fired
+                    && !(hold.cancelled && duration.0 >= 0.7)
+            }) {
                 releases.push((self.key_token(key), duration));
             }
         }
@@ -113,8 +118,12 @@ impl Decoder {
             self.track = None;
             let duration = event.at.0 - self.started.0;
             if let Some(token) = token {
-                if hold.is_none_or(|hold| hold.last.is_none() && !hold.expired && !hold.short_fired)
-                    && (0.0..=10.0).contains(&duration)
+                if hold.is_none_or(|hold| {
+                    hold.last.is_none()
+                        && !hold.expired
+                        && !hold.short_fired
+                        && !(hold.cancelled && duration >= 0.7)
+                }) && (0.0..=10.0).contains(&duration)
                     && (duration <= 1.5 || self.clicks.assigned(&token, Gesture::Long))
                 {
                     releases.push((token, Seconds(duration)));

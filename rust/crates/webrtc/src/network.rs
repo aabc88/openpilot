@@ -143,6 +143,22 @@ impl Network {
     }
 
     #[must_use]
+    pub fn host_only() -> Self {
+        Self {
+            addresses: None,
+            stun: None,
+            mdns: Arc::new(mdns::Resolver::new(None)),
+        }
+    }
+
+    #[must_use]
+    pub fn stun_server(&self) -> Option<(&str, u16)> {
+        self.stun
+            .as_ref()
+            .map(|(host, port)| (host.as_str(), *port))
+    }
+
+    #[must_use]
     pub fn owned(addresses: Vec<IpAddr>, stun: Option<(String, u16)>) -> Self {
         Self {
             addresses: Some(addresses),
@@ -237,5 +253,38 @@ impl Network {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Network;
+    use crate::Error;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn host_only_disables_stun_while_runtime_retains_default_stun() {
+        assert_eq!(Network::host_only().stun_server(), None);
+        assert_eq!(
+            Network::for_runtime().stun_server(),
+            Some(("stun.l.google.com", 19302))
+        );
+    }
+
+    #[tokio::test]
+    async fn host_only_gather_emits_only_host_candidates() -> Result<(), Error> {
+        let network = Network::owned(vec![Ipv4Addr::LOCALHOST.into()], None);
+        assert_eq!(network.stun_server(), None);
+        let gathered = network.gather().await?;
+        assert!(!gathered.candidates.is_empty());
+        assert!(gathered
+            .candidates
+            .iter()
+            .all(|candidate| candidate.candidate.contains(" typ host")));
+        assert!(gathered.candidates.iter().all(|candidate| {
+            !candidate.candidate.contains(" typ srflx")
+                && !candidate.candidate.contains(" typ relay")
+        }));
+        Ok(())
     }
 }

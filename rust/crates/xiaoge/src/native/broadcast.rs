@@ -6,9 +6,7 @@ use super::{
     vision, Error,
 };
 use crate::wire;
-use openpilot_cereal::log_capnp::event;
 use openpilot_logging::{Fields, Value};
-use openpilot_messaging::{runtime::SubMaster, state::Options as SubscriptionOptions};
 use openpilot_params::Params;
 use std::{
     net::UdpSocket,
@@ -52,26 +50,37 @@ pub fn run(options: Options) -> Result<(), Error> {
     }
 }
 
-fn controls_packet(subscriber: &SubMaster) -> Result<Option<Fields>, Error> {
-    let controls = subscriber.state.topic("controlsState")?;
-    if !controls.alive {
-        return Ok(None);
-    }
-    let event::ControlsState(reader) = controls.event()?.which().map_err(capnp::Error::from)?
-    else {
-        return Err(Error::Contract("unexpected controlsState event"));
+pub(crate) fn collect_broadcast_data(
+    tesla_data: Option<[(&'static str, Value); 2]>,
+) -> Option<Fields> {
+    let values = tesla_data?;
+    let mut car_state = Fields::new();
+    car_state.extend(
+        values
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value)),
+    );
+    let mut data = Fields::new();
+    data.insert("carState".to_owned(), Value::Object(car_state));
+    Some(data)
+}
+
+fn broadcast_step(
+    tesla_data: Option<[(&'static str, Value); 2]>,
+    sequence: &mut u64,
+    timestamp: impl FnOnce() -> Result<f64, Error>,
+    ip: &str,
+    mut send: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    let Some(data) = collect_broadcast_data(tesla_data) else {
+        return Ok(false);
     };
-    let system = subscriber.state.topic("selfdriveState")?;
-    let state = if system.alive {
-        let event::SelfdriveState(reader) = system.event()?.which().map_err(capnp::Error::from)?
-        else {
-            return Err(Error::Contract("unexpected selfdriveState event"));
-        };
-        Some(reader?)
-    } else {
-        None
-    };
-    Ok(Some(wire::controls(reader?, state)?))
+    let packet = wire::packet(*sequence, timestamp()?, ip, data)?;
+    send(&packet)?;
+    *sequence = sequence
+        .checked_add(1)
+        .ok_or(Error::Contract("TCP sequence overflow"))?;
+    Ok(true)
 }
 
 fn owner(options: Options, interrupted: &Arc<AtomicBool>) -> Result<(), Error> {
@@ -80,10 +89,6 @@ fn owner(options: Options, interrupted: &Arc<AtomicBool>) -> Result<(), Error> {
         None => device_ip().unwrap_or_else(|_| "127.0.0.1".to_owned()),
     };
     let params = Params::for_runtime()?;
-    let mut subscriber = SubMaster::for_runtime(
-        &["carState", "modelV2", "selfdriveState", "controlsState"],
-        SubscriptionOptions::default(),
-    )?;
     let running = Arc::new(AtomicBool::new(true));
     let clients = Arc::new(Mutex::new(Vec::new()));
     let _tcp = tcp::start(options.tcp, Arc::clone(&clients), Arc::clone(&running))?;
@@ -109,57 +114,20 @@ fn owner(options: Options, interrupted: &Arc<AtomicBool>) -> Result<(), Error> {
         })?;
     let mut tesla = Tesla::default();
     let mut sequence = 0u64;
+    let mut ticks = 0u64;
     let mut next = None;
     let result = (|| {
         while running.load(Ordering::Acquire) && !interrupted.load(Ordering::Acquire) {
-            subscriber.update(Duration::ZERO)?;
-            let mut data = Fields::new();
-            let car = subscriber.state.topic("carState")?;
-            if car.alive {
-                let event::CarState(reader) = car.event()?.which().map_err(capnp::Error::from)?
-                else {
-                    return Err(Error::Contract("unexpected carState event"));
-                };
-                let mut value = wire::car(reader?);
-                if let Some(tesla) = tesla.collect(&params, &options.root)? {
-                    value.extend(
-                        tesla
-                            .into_iter()
-                            .map(|(name, value)| (name.to_owned(), value)),
-                    );
-                }
-                data.insert("carState".to_owned(), Value::Object(value));
-            }
-            let model = subscriber.state.topic("modelV2")?;
-            if model.alive {
-                let event::ModelV2(reader) = model.event()?.which().map_err(capnp::Error::from)?
-                else {
-                    return Err(Error::Contract("unexpected modelV2 event"));
-                };
-                data.insert("modelV2".to_owned(), Value::Object(wire::model(reader?)?));
-            }
-            let system = subscriber.state.topic("selfdriveState")?;
-            if system.alive {
-                let event::SelfdriveState(reader) =
-                    system.event()?.which().map_err(capnp::Error::from)?
-                else {
-                    return Err(Error::Contract("unexpected selfdriveState event"));
-                };
-                data.insert(
-                    "systemState".to_owned(),
-                    Value::Object(wire::system(reader?)),
-                );
-            }
-            if let Some(controls) = controls_packet(&subscriber)? {
-                data.insert("controlsState".to_owned(), Value::Object(controls));
-            }
-            tcp::broadcast(
-                &clients,
-                &wire::packet(sequence, platform::monotonic()?, &ip, data)?,
+            broadcast_step(
+                tesla.collect(&params, &options.root)?,
+                &mut sequence,
+                platform::monotonic,
+                &ip,
+                |packet| tcp::broadcast(&clients, packet),
             )?;
-            sequence = sequence
+            ticks = ticks
                 .checked_add(1)
-                .ok_or(Error::Contract("TCP sequence overflow"))?;
+                .ok_or(Error::Contract("frame counter overflow"))?;
             let deadline = match next {
                 Some(value) => value,
                 None => platform::monotonic()? + 0.05,
@@ -169,10 +137,7 @@ fn owner(options: Options, interrupted: &Arc<AtomicBool>) -> Result<(), Error> {
             if remaining > 0.0 {
                 platform::sleep(remaining)?;
             }
-            if options
-                .frames
-                .is_some_and(|frames| sequence >= frames.get())
-            {
+            if options.frames.is_some_and(|frames| ticks >= frames.get()) {
                 break;
             }
         }
@@ -184,4 +149,120 @@ fn owner(options: Options, interrupted: &Arc<AtomicBool>) -> Result<(), Error> {
     running.store(false, Ordering::Release);
     tcp::shutdown(&clients)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn collect_broadcast_data_contains_only_tesla_fields_when_present() {
+        assert_eq!(collect_broadcast_data(None), None);
+        let data = collect_broadcast_data(Some([
+            ("stopLineDist", Value::Float(42.5)),
+            ("trafficLightColor", Value::Integer(2)),
+        ]))
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&data.to_json().unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "carState": {
+                    "stopLineDist": 42.5,
+                    "trafficLightColor": 2
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn broadcast_step_skips_empty_frames_and_only_increments_sequence_when_sent() {
+        let mut sequence = 0u64;
+        let mut sent = Vec::<Vec<u8>>::new();
+
+        // Absent Tesla traffic data: no broadcast, no sequence increment.
+        let mut timestamp_called = false;
+        for _ in 0..3 {
+            let emitted = broadcast_step(
+                None,
+                &mut sequence,
+                || {
+                    timestamp_called = true;
+                    Ok(0.0)
+                },
+                "127.0.0.1",
+                |packet| {
+                    sent.push(packet.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(!emitted);
+        }
+        assert!(!timestamp_called);
+        assert!(sent.is_empty());
+        assert_eq!(sequence, 0);
+
+        // Valid Tesla traffic data emits packet with sequence 0 and advances sequence to 1.
+        let emitted = broadcast_step(
+            Some([
+                ("stopLineDist", Value::Float(80.0)),
+                ("trafficLightColor", Value::Integer(1)),
+            ]),
+            &mut sequence,
+            || Ok(12.5),
+            "127.0.0.1",
+            |packet| {
+                sent.push(packet.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(emitted);
+        assert_eq!(sequence, 1);
+        assert_eq!(sent.len(), 1);
+        let first: serde_json::Value = serde_json::from_slice(&sent[0]).unwrap();
+        assert_eq!(first["version"], 1);
+        assert_eq!(first["sequence"], 0);
+        assert_eq!(first["timestamp"], 12.5);
+        assert_eq!(first["ip"], "127.0.0.1");
+        assert_eq!(
+            first["data"],
+            json!({"carState": {"stopLineDist": 80.0, "trafficLightColor": 1}})
+        );
+
+        // Intervening absent frame does not increment sequence.
+        assert!(!broadcast_step(None, &mut sequence, || Ok(12.55), "127.0.0.1", |packet| {
+            sent.push(packet.to_vec());
+            Ok(())
+        })
+        .unwrap());
+        assert_eq!(sequence, 1);
+        assert_eq!(sent.len(), 1);
+
+        // Next valid frame gets sequence 1 (contiguous with previous emission).
+        assert!(broadcast_step(
+            Some([
+                ("stopLineDist", Value::Float(25.0)),
+                ("trafficLightColor", Value::Integer(2)),
+            ]),
+            &mut sequence,
+            || Ok(12.6),
+            "127.0.0.1",
+            |packet| {
+                sent.push(packet.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap());
+        assert_eq!(sequence, 2);
+        assert_eq!(sent.len(), 2);
+        let second: serde_json::Value = serde_json::from_slice(&sent[1]).unwrap();
+        assert_eq!(second["sequence"], 1);
+        assert_eq!(
+            second["data"],
+            json!({"carState": {"stopLineDist": 25.0, "trafficLightColor": 2}})
+        );
+    }
 }

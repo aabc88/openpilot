@@ -27,10 +27,6 @@ pub trait Provider: Send + Sync + 'static {
         path: &Path,
         stop: &AtomicBool,
     ) -> io::Result<bool>;
-    /// Carrot Logs is optional; an unset destination is skipped, not retried.
-    fn carrot_logs_configured(&self) -> bool {
-        true
-    }
 }
 pub struct Collector {
     stop: Arc<AtomicBool>,
@@ -170,22 +166,14 @@ fn upload_pending(
             let Some(Value::Object(payload)) = report.get("payload") else {
                 return Err(io::Error::other("invalid crash payload"));
             };
-            for target in ["dsm", "carrot_logs"] {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if target == "carrot_logs" && !provider.carrot_logs_configured() {
-                    continue;
-                }
-                if mutex(store)?.acknowledged(&path, target)? {
-                    continue;
-                }
-                if provider
-                    .upload(target, payload, &path.with_extension("txt"), stop)
-                    .unwrap_or(false)
-                {
-                    mutex(store)?.acknowledge(&path, target)?;
-                }
+            if mutex(store)?.acknowledged(&path, "dsm")? {
+                return Ok::<_, io::Error>(());
+            }
+            if provider
+                .upload("dsm", payload, &path.with_extension("txt"), stop)
+                .unwrap_or(false)
+            {
+                mutex(store)?.acknowledge(&path, "dsm")?;
             }
             Ok::<_, io::Error>(())
         })();
@@ -274,5 +262,78 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(collector);
         assert!(!socket.exists());
+    }
+
+    struct Recording {
+        deliver: AtomicBool,
+        targets: Mutex<Vec<String>>,
+    }
+
+    impl Provider for Recording {
+        fn capture(&self, _: &Fields) -> io::Result<String> {
+            Ok("captured".into())
+        }
+        fn payload(&self, _: &Fields) -> io::Result<Fields> {
+            Ok([("tmux_why".into(), Value::Text("process_crash".into()))]
+                .into_iter()
+                .collect())
+        }
+        fn upload(&self, target: &str, _: &Fields, _: &Path, _: &AtomicBool) -> io::Result<bool> {
+            self.targets.lock().unwrap().push(target.to_owned());
+            Ok(self.deliver.load(Ordering::Relaxed))
+        }
+    }
+
+    #[test]
+    fn upload_pending_targets_only_dsm_and_acknowledges_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Mutex::new(Store::new(directory.path().into()));
+        let event = store::fields(
+            br#"{"id":"1-201-1","name":"worker","pid":201,"exitcode":-11,"git_commit":"abc"}"#,
+        )
+        .unwrap();
+        let prepared = Prepared::capture(
+            event,
+            1700000000.0,
+            |_| Ok("stack".into()),
+            |_| {
+                Ok([("tmux_why".into(), Value::Text("process_crash".into()))]
+                    .into_iter()
+                    .collect())
+            },
+        )
+        .unwrap();
+        store.lock().unwrap().record(prepared).unwrap();
+        let path = directory.path().join("1-201-1.json");
+        // Even if a legacy report already recorded retired carrot_logs, only dsm is uploaded.
+        store
+            .lock()
+            .unwrap()
+            .acknowledge(&path, "carrot_logs")
+            .unwrap();
+
+        let provider = Recording {
+            deliver: AtomicBool::new(false),
+            targets: Mutex::new(Vec::new()),
+        };
+        let stop = AtomicBool::new(false);
+
+        upload_pending(&store, &provider, 0.0, &stop).unwrap();
+        assert_eq!(*provider.targets.lock().unwrap(), vec!["dsm"]);
+        assert!(!store.lock().unwrap().acknowledged(&path, "dsm").unwrap());
+
+        // Deferred until retry window expires.
+        upload_pending(&store, &provider, 30.0, &stop).unwrap();
+        assert_eq!(*provider.targets.lock().unwrap(), vec!["dsm"]);
+
+        // Retry succeeds and marks dsm acknowledged.
+        provider.deliver.store(true, Ordering::Relaxed);
+        upload_pending(&store, &provider, 60.0, &stop).unwrap();
+        assert_eq!(*provider.targets.lock().unwrap(), vec!["dsm", "dsm"]);
+        assert!(store.lock().unwrap().acknowledged(&path, "dsm").unwrap());
+
+        // Once acknowledged, no further upload attempts are made.
+        upload_pending(&store, &provider, 120.0, &stop).unwrap();
+        assert_eq!(*provider.targets.lock().unwrap(), vec!["dsm", "dsm"]);
     }
 }

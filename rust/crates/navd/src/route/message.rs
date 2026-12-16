@@ -86,6 +86,11 @@ pub enum RequestError {
 
 pub trait Ports {
     fn parameter(&mut self, name: &str) -> Result<Option<String>, Error>;
+    /// Read a persistent coordinate parameter (`LastGPSPosition`, `NavDestination`)
+    /// without logging a spurious cast warning on legacy non-UTF-8 binary bytes.
+    fn coordinate_parameter(&mut self, name: &str) -> Result<Option<String>, Error> {
+        self.parameter(name)
+    }
     fn remove_parameter(&mut self, name: &str) -> Result<(), Error>;
     /// `/dev/shm/params`: the session-scoped `NavDestinationTemporary`.
     fn memory_parameter(&mut self, name: &str) -> Result<Option<String>, Error>;

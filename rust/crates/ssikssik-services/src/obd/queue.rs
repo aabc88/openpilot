@@ -46,12 +46,12 @@ fn answer<L: Link>(
         .and_then(|v| u16::try_from(v).ok())
         .unwrap_or_default();
     let cmd = req["req"].as_str().unwrap_or_default();
-    let deadline = req["deadline"].as_f64().unwrap_or_default();
-    let permit = || parked() && deadline.is_finite() && seconds() < deadline;
+    let deadline = req["deadline"].as_f64().unwrap_or(f64::NAN);
+    let permit = || deadline.is_finite() && seconds() < deadline && parked();
     let Some(mut raw) = elm.request(ecu, cmd, 2500, permit)? else {
-        let reason = if cmd != CLEAR {
+        let reason = if !elm::allowed(ecu, cmd) {
             "허용되지 않는 요청"
-        } else if seconds() >= deadline {
+        } else if !deadline.is_finite() || seconds() >= deadline {
             "고장코드 삭제 요청 만료"
         } else {
             "P단 정차 상태에서만 지울 수 있습니다"
@@ -167,4 +167,71 @@ fn expired_clear_and_pending_read() {
     write(dir, "watch.json", &json!({"ecu":0x7e4})).unwrap();
     let last = BTreeMap::from([((0x7e4, 0x101), 1)]);
     assert_eq!(extra(dir, &last).unwrap(), [(0x7e4, 0x102), (0x7e4, 0x103)]);
+}
+
+#[test]
+fn clear_disallowed_ecu_and_gate_error_reasons() {
+    #[derive(Default)]
+    struct Fake {
+        sent: Vec<String>,
+    }
+    impl Link for Fake {
+        fn cmd(&mut self, c: &str, _: Duration) -> Result<String> {
+            self.sent.push(c.to_owned());
+            Ok(if c.starts_with("AT") { "OK" } else { "54" }.into())
+        }
+    }
+    let mut elm = Elm::init(Fake::default()).unwrap();
+    let mut count = 0;
+    let future = seconds() + 60.;
+
+    // Unknown/disallowed ECU on CLEAR must report disallowed request regardless of deadline/park.
+    for (req, is_parked) in [
+        (json!({"ecu":0x123,"req":CLEAR,"deadline":0}), false),
+        (json!({"ecu":0x123,"req":CLEAR,"deadline":future}), false),
+        (json!({"ecu":0x123,"req":CLEAR,"deadline":future}), true),
+        (json!({"ecu":"7E4","req":CLEAR,"deadline":future}), true),
+        (json!({"req":CLEAR,"deadline":future}), true),
+    ] {
+        let res = answer(Some(&mut elm), "polling", &req, || is_parked, &mut count).unwrap();
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["error"], "허용되지 않는 요청", "req={req}");
+    }
+    assert!(!elm.link.sent.iter().any(|c| c == CLEAR));
+
+    // Known ECU with expired or missing deadline reports expiry.
+    for req in [
+        json!({"ecu":0x7e4,"req":CLEAR,"deadline":0}),
+        json!({"ecu":0x7e4,"req":CLEAR}),
+    ] {
+        let res = answer(Some(&mut elm), "polling", &req, || true, &mut count).unwrap();
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["error"], "고장코드 삭제 요청 만료", "req={req}");
+    }
+
+    // Known ECU with valid deadline while not parked reports Park-only error.
+    let res = answer(
+        Some(&mut elm),
+        "polling",
+        &json!({"ecu":0x7e4,"req":CLEAR,"deadline":future}),
+        || false,
+        &mut count,
+    )
+    .unwrap();
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["error"], "P단 정차 상태에서만 지울 수 있습니다");
+    assert_eq!(count, 0);
+
+    // Known ECU with valid deadline while parked succeeds.
+    let res = answer(
+        Some(&mut elm),
+        "polling",
+        &json!({"ecu":0x7e4,"req":CLEAR,"deadline":future}),
+        || true,
+        &mut count,
+    )
+    .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["hex"], "");
+    assert_eq!(count, 1);
 }

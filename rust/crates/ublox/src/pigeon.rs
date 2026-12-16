@@ -16,6 +16,9 @@ pub struct Pigeon<P> {
     pub platform: P,
 }
 fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
     bytes.windows(needle.len()).any(|window| window == needle)
 }
 pub fn add_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
@@ -174,5 +177,98 @@ impl<P: Platform> Pigeon<P> {
     pub fn deinitialize(&mut self) -> Result<(), Error> {
         self.platform.send(STOP)?;
         self.platform.power(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct FakePlatform {
+        chunks: VecDeque<Vec<u8>>,
+        now: f64,
+        logs: Vec<(String, String)>,
+    }
+
+    impl FakePlatform {
+        fn new(chunks: Vec<Vec<u8>>) -> Self {
+            Self {
+                chunks: chunks.into(),
+                now: 0.0,
+                logs: Vec::new(),
+            }
+        }
+    }
+
+    impl Platform for FakePlatform {
+        fn send(&mut self, _: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Vec<u8>, Error> {
+            Ok(self.chunks.pop_front().unwrap_or_default())
+        }
+        fn baud(&mut self, _: u32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn power(&mut self, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn monotonic(&mut self) -> f64 {
+            self.now
+        }
+        fn sleep(&mut self, seconds: f64) -> Result<(), Error> {
+            self.now += seconds;
+            Ok(())
+        }
+        fn log(&mut self, level: &str, text: &str) -> Result<(), Error> {
+            self.logs.push((level.to_owned(), text.to_owned()));
+            Ok(())
+        }
+        fn current_time(&mut self) -> Result<Option<Vec<u8>>, Error> {
+            Ok(None)
+        }
+        fn token(&mut self) -> Result<Option<String>, Error> {
+            Ok(None)
+        }
+        fn assist(&mut self, _: &str) -> Result<Vec<Vec<u8>>, Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn contains_handles_empty_needle_without_panicking() {
+        assert!(contains(b"", b""));
+        assert!(contains(b"abc", b""));
+        assert!(!contains(b"", b"a"));
+        assert!(contains(b"abcdef", b"cde"));
+        assert!(!contains(b"abcdef", b"cdf"));
+        assert!(!contains(b"ab", b"abc"));
+    }
+
+    #[test]
+    fn wait_ack_does_not_panic_on_empty_ack_or_nack() {
+        let mut pigeon = Pigeon {
+            platform: FakePlatform::new(vec![b"hello".to_vec()]),
+        };
+        assert!(pigeon.wait_ack(b"", UBLOX_NACK).unwrap());
+        assert_eq!(
+            pigeon.platform.logs,
+            vec![("debug".into(), "Received ACK from ublox".into())]
+        );
+
+        let mut pigeon = Pigeon {
+            platform: FakePlatform::new(vec![b"hello".to_vec()]),
+        };
+        assert!(!pigeon.wait_ack(UBLOX_ACK, b"").unwrap());
+        assert_eq!(
+            pigeon.platform.logs,
+            vec![("error".into(), "Received NACK from ublox".into())]
+        );
+
+        let mut pigeon = Pigeon {
+            platform: FakePlatform::new(vec![UBLOX_ACK[..3].to_vec(), UBLOX_ACK[3..].to_vec()]),
+        };
+        assert!(pigeon.wait_ack(UBLOX_ACK, UBLOX_NACK).unwrap());
     }
 }

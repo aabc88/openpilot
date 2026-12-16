@@ -144,22 +144,50 @@ fn sample(state: &State, now: f64) -> Result<(Sample, bool), Error> {
     Ok((sample, external))
 }
 
-/// navd.py `refresh_token`: `MAPBOX_TOKEN`, else `MapboxPublicKey`.
-fn token(
-    params: &Params,
-    logger: &mut openpilot_logging::producer::Logger,
-) -> Result<String, Error> {
-    // carrot 0bf62edd4: a pasted key often carries a newline or spaces.
-    if let Ok(token) = std::env::var("MAPBOX_TOKEN") {
-        if !token.trim().is_empty() {
-            return Ok(token.trim().to_owned());
+fn decode_utf8_ignore(mut bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len());
+    while !bytes.is_empty() {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                output.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let (valid, rest) = bytes.split_at(error.valid_up_to());
+                if let Ok(text) = std::str::from_utf8(valid) {
+                    output.push_str(text);
+                }
+                let skip = error.error_len().unwrap_or(rest.len());
+                bytes = &rest[skip..];
+            }
         }
     }
-    Ok(
-        openpilot_params_typed::get_string(params, "MapboxPublicKey", logger)?
-            .map(|t| t.trim().to_owned())
-            .unwrap_or_default(),
-    )
+    output
+}
+
+/// navd.py `refresh_token`: `MAPBOX_TOKEN`, else `MapboxPublicKey`.
+fn token(params: &Params) -> Result<String, Error> {
+    token_with_env(std::env::var_os("MAPBOX_TOKEN"), params)
+}
+
+fn token_with_env(
+    env_token: Option<std::ffi::OsString>,
+    params: &Params,
+) -> Result<String, Error> {
+    // carrot 0bf62edd4: a pasted key often carries a newline or spaces.
+    if let Some(token) = env_token {
+        let token = decode_utf8_ignore(token.as_encoded_bytes());
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let bytes = match params.get("MapboxPublicKey") {
+        Ok(Some(bytes)) if !bytes.is_empty() => bytes,
+        Ok(_) | Err(openpilot_params::Error::Io(_)) => return Ok(String::new()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(decode_utf8_ignore(&bytes).trim().to_owned())
 }
 
 fn ui_pid(state: &State) -> Result<Option<i32>, Error> {
@@ -242,7 +270,7 @@ pub fn run(options: Options) -> Result<(), Error> {
             // navd polls at 1 Hz: a 1.5 s gap still counts as continuous.
             position: parked.update(&sample, 1.5),
             external,
-            token: token(&ports.params, &mut ports.logger)?,
+            token: token(&ports.params)?,
         };
         engine.update(tick, &mut ports)?;
         let deadline = match next {
@@ -275,5 +303,76 @@ pub fn run(options: Options) -> Result<(), Error> {
             Ok(())
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        ffi::OsString,
+        os::unix::ffi::OsStringExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "openpilot-navd-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn decode_utf8_ignore_strips_invalid_bytes_like_python_errors_ignore() {
+        assert_eq!(decode_utf8_ignore(b""), "");
+        assert_eq!(decode_utf8_ignore(b"pk.clean"), "pk.clean");
+        assert_eq!(decode_utf8_ignore(b"pk.\xffabc\xfe123\x80"), "pk.abc123");
+        assert_eq!(decode_utf8_ignore(b"pk.\xe2\x82"), "pk.");
+        assert_eq!(decode_utf8_ignore(b"pk.\xe2\x82xyz"), "pk.xyz");
+        assert_eq!(decode_utf8_ignore(b"pk.\xc3\xa9\xffok"), "pk.\u{e9}ok");
+        assert_eq!(decode_utf8_ignore(b"\xff\xfe\x80"), "");
+    }
+
+    #[test]
+    fn mapbox_public_key_ignores_invalid_utf8_bytes_instead_of_dropping_token() {
+        let dir = TempDir::new("token");
+        let params = Params::open(&dir.0, "d").unwrap();
+
+        assert_eq!(token_with_env(None, &params).unwrap(), "");
+
+        params
+            .put("MapboxPublicKey", b"  pk.eyJ1\xff\xfeIjoi\x80test  \n")
+            .unwrap();
+        assert_eq!(token_with_env(None, &params).unwrap(), "pk.eyJ1Ijoitest");
+
+        assert_eq!(
+            token_with_env(Some(OsString::from("  \n\t ")), &params).unwrap(),
+            "pk.eyJ1Ijoitest"
+        );
+
+        assert_eq!(
+            token_with_env(
+                Some(OsString::from_vec(b" pk.env\xff123 \n".to_vec())),
+                &params
+            )
+            .unwrap(),
+            "pk.env123"
+        );
+
+        params.put("MapboxPublicKey", b"\xff\xfe\x80").unwrap();
+        assert_eq!(token_with_env(None, &params).unwrap(), "");
     }
 }

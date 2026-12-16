@@ -49,6 +49,9 @@ pub trait Sdk {
 }
 /// Runtime I/O seams are evaluated in the same order as the source policy.
 pub trait Inputs {
+    fn comma_connect_enabled(&self) -> bool {
+        false
+    }
     fn build_metadata(&mut self) -> Result<BuildMetadata, Error>;
     fn params(&mut self) -> Result<Params, Error>;
     fn is_pc(&self) -> bool;
@@ -69,8 +72,11 @@ pub struct Reporter<S, I> {
     pub logger: Logger,
 }
 impl<S: Sdk, I: Inputs> Reporter<S, I> {
-    /// Initialize only for a comma remote, registered device and non-PC hardware, in that order.
+    /// Initialize only when comma Connect is enabled, for a comma remote, registered device and non-PC hardware, in that order.
     pub fn init(&mut self, project: Project) -> Result<bool, Error> {
+        if !self.inputs.comma_connect_enabled() {
+            return Ok(false);
+        }
         let build = self.inputs.build_metadata()?;
         if !build.openpilot.comma_remote()? {
             return Ok(false);
@@ -195,5 +201,172 @@ impl<S: Sdk, I: Inputs> Reporter<S, I> {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_logging::producer::Factory;
+    use openpilot_runtime_version::OpenpilotMetadata;
+
+    #[derive(Default)]
+    struct FakeSdk {
+        inits: Vec<Configuration>,
+        user: Option<Option<String>>,
+        tags: Vec<(String, JsonValue)>,
+    }
+
+    impl Sdk for FakeSdk {
+        fn init(&mut self, configuration: Configuration) -> Result<(), Error> {
+            self.inits.push(configuration);
+            Ok(())
+        }
+        fn set_user(&mut self, id: Option<String>) -> Result<(), Error> {
+            self.user = Some(id);
+            Ok(())
+        }
+        fn set_tag(&mut self, key: &str, value: &JsonValue) -> Result<(), Error> {
+            self.tags.push((key.to_owned(), value.clone()));
+            Ok(())
+        }
+        fn set_extra(&mut self, _: &str, _: &JsonValue) -> Result<(), Error> {
+            Ok(())
+        }
+        fn capture_message(&mut self, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+        fn capture_exception(&mut self, _: &NativeException) -> Result<(), Error> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    struct FakeInputs {
+        comma_connect: bool,
+        build_metadata_calls: usize,
+    }
+
+    fn comma_build_metadata() -> BuildMetadata {
+        BuildMetadata {
+            channel: JsonValue::text("nightly"),
+            openpilot: OpenpilotMetadata {
+                version: JsonValue::text("0.9.7"),
+                release_notes: JsonValue::text(""),
+                git_commit: JsonValue::text("abcdef0123456789"),
+                git_origin: JsonValue::text("https://github.com/commaai/openpilot.git"),
+                git_commit_date: JsonValue::text("2026-12-16"),
+                build_style: JsonValue::text("release"),
+                is_dirty: false,
+            },
+        }
+    }
+
+    impl Inputs for FakeInputs {
+        fn comma_connect_enabled(&self) -> bool {
+            self.comma_connect
+        }
+        fn build_metadata(&mut self) -> Result<BuildMetadata, Error> {
+            self.build_metadata_calls += 1;
+            Ok(comma_build_metadata())
+        }
+        fn params(&mut self) -> Result<Params, Error> {
+            Err(Error::Unicode("unused params in fake inputs"))
+        }
+        fn is_pc(&self) -> bool {
+            false
+        }
+        fn version(&mut self) -> Result<String, Error> {
+            Ok("0.9.7".into())
+        }
+        fn device_type(&mut self) -> Result<String, Error> {
+            Ok("tizi".into())
+        }
+        fn dongle_id(&mut self, _: &mut Logger) -> Result<Option<String>, Error> {
+            Ok(Some("0123456789abcdef".into()))
+        }
+    }
+
+    struct DefaultConnectInputs;
+
+    impl Inputs for DefaultConnectInputs {
+        fn build_metadata(&mut self) -> Result<BuildMetadata, Error> {
+            Ok(comma_build_metadata())
+        }
+        fn params(&mut self) -> Result<Params, Error> {
+            Err(Error::Unicode("unused params in default inputs"))
+        }
+        fn is_pc(&self) -> bool {
+            false
+        }
+        fn version(&mut self) -> Result<String, Error> {
+            Ok("0.9.7".into())
+        }
+        fn device_type(&mut self) -> Result<String, Error> {
+            Ok("tizi".into())
+        }
+        fn dongle_id(&mut self, _: &mut Logger) -> Result<Option<String>, Error> {
+            Ok(Some("0123456789abcdef".into()))
+        }
+    }
+
+    fn test_logger() -> Logger {
+        Factory::new("ipc:///tmp/openpilot-crash-reporting-policy-test".into())
+            .unwrap()
+            .logger()
+    }
+
+    #[test]
+    fn init_short_circuits_when_comma_connect_disabled_even_for_registered_comma_device() {
+        let mut reporter = Reporter {
+            sdk: FakeSdk::default(),
+            inputs: FakeInputs {
+                comma_connect: false,
+                build_metadata_calls: 0,
+            },
+            logger: test_logger(),
+        };
+        assert!(!reporter.init(Project::SelfdriveNative).unwrap());
+        assert_eq!(reporter.inputs.build_metadata_calls, 0);
+        assert!(reporter.sdk.inits.is_empty());
+        assert!(reporter.sdk.user.is_none());
+        assert!(reporter.sdk.tags.is_empty());
+    }
+
+    #[test]
+    fn init_enables_sentry_when_comma_connect_enabled_for_registered_comma_device() {
+        let mut reporter = Reporter {
+            sdk: FakeSdk::default(),
+            inputs: FakeInputs {
+                comma_connect: true,
+                build_metadata_calls: 0,
+            },
+            logger: test_logger(),
+        };
+        assert!(reporter.init(Project::SelfdriveNative).unwrap());
+        assert_eq!(reporter.inputs.build_metadata_calls, 1);
+        assert_eq!(reporter.sdk.inits.len(), 1);
+        assert_eq!(reporter.sdk.inits[0].project, Project::SelfdriveNative);
+        assert_eq!(reporter.sdk.inits[0].environment, "release");
+        assert_eq!(reporter.sdk.user, Some(Some("0123456789abcdef".into())));
+        assert!(reporter
+            .sdk
+            .tags
+            .iter()
+            .any(|(k, v)| k == "device" && v.text_eq("tizi")));
+    }
+
+    #[test]
+    fn default_inputs_trait_disables_comma_connect() {
+        let mut reporter = Reporter {
+            sdk: FakeSdk::default(),
+            inputs: DefaultConnectInputs,
+            logger: test_logger(),
+        };
+        assert!(!reporter.inputs.comma_connect_enabled());
+        assert!(!reporter.init(Project::Selfdrive).unwrap());
+        assert!(reporter.sdk.inits.is_empty());
     }
 }

@@ -55,7 +55,7 @@ pub fn parameter_coordinate<P: Ports>(
     ports: &mut P,
     name: &str,
 ) -> Result<(Option<Endpoint>, Option<Value>), Error> {
-    coordinate_from(ports.parameter(name)?)
+    coordinate_from(ports.coordinate_parameter(name)?)
 }
 
 /// `coordinate_from_param` on a parameter's text.

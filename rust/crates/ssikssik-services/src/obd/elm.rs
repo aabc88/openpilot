@@ -87,55 +87,107 @@ impl<L: Link> Elm<L> {
     }
 }
 
-pub fn parse(resp: &str, req: &str) -> std::result::Result<Vec<u8>, String> {
-    let mut fields = resp.split_ascii_whitespace().peekable();
-    let length = fields
-        .peek()
-        .filter(|s| s.len() == 3)
-        .and_then(|s| usize::from_str_radix(s, 16).ok());
-    if length.is_some() {
-        fields.next();
+fn frame_prefix_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let hex_len = bytes.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    (hex_len > 0 && bytes.get(hex_len) == Some(&b':')).then_some(hex_len + 1)
+}
+
+fn strip_frame_prefixes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    if let Some(skip) = frame_prefix_len(input) {
+        pos = skip;
     }
-    let mut body = String::new();
-    for s in fields {
-        let text = s
-            .split_once(':')
-            .filter(|(prefix, _)| prefix.bytes().all(|c| c.is_ascii_hexdigit()))
-            .map_or(s, |(_, suffix)| suffix);
-        if text.bytes().all(|c| c.is_ascii_hexdigit()) {
-            body.push_str(text);
+    while let Some(ch) = input[pos..].chars().next() {
+        let next = pos + ch.len_utf8();
+        if ch.is_whitespace() {
+            if let Some(skip) = frame_prefix_len(&input[next..]) {
+                pos = next + skip;
+                continue;
+            }
+        }
+        out.push(ch);
+        pos = next;
+    }
+    out
+}
+
+fn extract_hex_pairs(body: &str) -> String {
+    let mut hx = String::new();
+    let mut pending: Option<u8> = None;
+    for b in body.bytes() {
+        if b == b' ' {
+            continue;
+        }
+        if b.is_ascii_hexdigit() {
+            let upper = b.to_ascii_uppercase();
+            if let Some(first) = pending.take() {
+                hx.push(first as char);
+                hx.push(upper as char);
+            } else {
+                pending = Some(upper);
+            }
+        } else {
+            pending = None;
         }
     }
-    let bytes = hex::decode(body).map_err(|_| "응답 길이 부족")?;
-    let mut echo = hex::decode(req).map_err(|_| "요청 형식 오류")?;
-    let sid = *echo.first().ok_or("요청 형식 오류")?;
-    echo.truncate(match sid {
+    hx
+}
+
+pub fn parse(resp: &str, req: &str) -> std::result::Result<Vec<u8>, String> {
+    let s = resp.trim();
+    let (length, after_len) = {
+        let mut chars = s.char_indices();
+        let hex3 = (0..3).all(|_| chars.next().is_some_and(|(_, c)| c.is_ascii_hexdigit()));
+        match (hex3, chars.next()) {
+            (true, Some((idx, c))) if c.is_whitespace() => (
+                usize::from_str_radix(&s[..3], 16).ok(),
+                &s[idx + c.len_utf8()..],
+            ),
+            _ => (None, s),
+        }
+    };
+    let body = strip_frame_prefixes(after_len);
+    let hx = extract_hex_pairs(&body);
+    let mut echo_bytes = hex::decode(req).map_err(|_| "요청 형식 오류")?;
+    let sid = *echo_bytes.first().ok_or("요청 형식 오류")?;
+    echo_bytes.truncate(match sid {
         0x22 => 3,
         0x19 | 1 => 2,
         0x14 => 1,
         _ => return Err("허용되지 않는 요청".into()),
     });
-    echo[0] += 0x40;
-    if let Some(i) = bytes.windows(echo.len()).position(|b| b == echo) {
-        let mut data = &bytes[i + echo.len()..];
+    echo_bytes[0] += 0x40;
+    let echo = hex::encode_upper(&echo_bytes);
+    if let Some(i) = hx.find(&echo) {
+        let rest = &hx[i + echo.len()..];
+        let even_len = rest.len() / 2 * 2;
+        let mut data = hex::decode(&rest[..even_len]).map_err(|_| "응답 길이 부족")?;
         if let Some(total) = length {
-            data = data
-                .get(..total.checked_sub(echo.len()).ok_or("응답 길이 부족")?)
-                .ok_or("응답 길이 부족")?;
+            let size = total.checked_sub(echo.len() / 2).ok_or("응답 길이 부족")?;
+            if size > data.len() {
+                return Err("응답 길이 부족".into());
+            }
+            data.truncate(size);
         }
         if req == "1902FF" && (data.is_empty() || (data.len() - 1) % 4 != 0) {
             return Err("불완전한 고장코드 목록".into());
         }
-        return Ok(data.to_vec());
+        return Ok(data);
     }
-    if let Some(neg) = bytes.windows(3).find(|b| b[..2] == [0x7f, sid]) {
-        return Err(format!("거부 {:02X}: {}", neg[2], nrc(neg[2])));
+    let neg_prefix = format!("7F{sid:02X}");
+    if let Some(pos) = hx.find(&neg_prefix) {
+        if let Some(code_hex) = hx.get(pos + 4..pos + 6) {
+            if let Ok(code) = u8::from_str_radix(code_hex, 16) {
+                return Err(format!("거부 {code:02X}: {}", nrc(code)));
+            }
+        }
     }
-    if bytes.is_empty() {
-        Err("응답 없음".into())
-    } else {
-        Err(format!("알 수 없는 응답: {resp:.60}"))
+    if s.to_ascii_uppercase().contains("NO DATA") || hx.is_empty() {
+        return Err("응답 없음".into());
     }
+    Err(format!("알 수 없는 응답: {s:.60}"))
 }
 
 #[cfg(test)]
@@ -262,6 +314,54 @@ mod tests {
             assert_eq!(parse(&raw, "22C00B").unwrap(), [1, 2]);
             assert_eq!(elm.header, Some(0x7a0));
         }
+    }
+    #[test]
+    fn parse_no_data_case_insensitive_and_with_stray_hex() {
+        for reply in [
+            "NO DATA",
+            "no data",
+            "  No Data  ",
+            "4100 NO DATA",
+            "SEARCHING... 41 00 NO DATA",
+            "410098188013\r\nNO DATA",
+            "",
+            "   ",
+            "???",
+        ] {
+            assert_eq!(
+                parse(reply, "220101").unwrap_err(),
+                "응답 없음",
+                "reply={reply:?}"
+            );
+        }
+        assert_eq!(
+            parse("CAN ERROR", "220101").unwrap_err(),
+            "알 수 없는 응답: CAN ERROR"
+        );
+        assert_eq!(
+            parse("  410098188013  ", "220101").unwrap_err(),
+            "알 수 없는 응답: 410098188013"
+        );
+    }
+    #[test]
+    fn parse_extracts_even_hex_pairs_and_handles_odd_noise_and_multiframe() {
+        assert_eq!(parse("62 01 01 0A B", "220101").unwrap(), [0x0a]);
+        assert_eq!(parse("A\r\n6201010203", "220101").unwrap(), [0x02, 0x03]);
+        assert_eq!(parse("F6201010506", "220101").unwrap(), [0x05]);
+        assert_eq!(
+            parse("SEARCHING... 62 01 01 DE AD", "220101").unwrap(),
+            [0xde, 0xad]
+        );
+        assert_eq!(parse("54", CLEAR).unwrap(), Vec::<u8>::new());
+        assert_eq!(parse("54A", CLEAR).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            parse("7F2222 NO DATA", "220101").unwrap_err(),
+            "거부 22: 지금 조건에서는 안 됨"
+        );
+        assert_eq!(
+            parse("00B 0:5902FFC10100 1:2FD18A0108AAAA", "1902FF").unwrap(),
+            [0xff, 0xc1, 0x01, 0x00, 0x2f, 0xd1, 0x8a, 0x01, 0x08]
+        );
     }
 }
 fn nrc(code: u8) -> &'static str {

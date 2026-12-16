@@ -30,29 +30,27 @@ impl Bluez {
         }
         let path = self.locate(address).await?;
         let peer = self.ensure().await?;
-        if !self.registered {
-            let owner = peer.owner().await?;
-            self.shared.lock()?.owner = Some(owner);
-            let agent = dbus::Path::new(AGENT).map_err(Error::Request)?;
-            peer.call::<_, ()>(
-                Endpoint {
-                    path: "/org/bluez",
-                    interface: "org.bluez.AgentManager1",
-                    method: "RegisterAgent",
-                    seconds: 10,
-                },
-                (
-                    agent,
-                    if headless {
-                        "NoInputNoOutput"
-                    } else {
-                        "KeyboardDisplay"
-                    },
-                ),
-            )
-            .await?;
-            self.registered = true;
-        }
+        let owner_peer = peer.clone();
+        let register_peer = peer.clone();
+        self.ensure_agent(
+            headless,
+            move || async move { owner_peer.owner().await },
+            move |capability| async move {
+                let agent = dbus::Path::new(AGENT).map_err(Error::Request)?;
+                register_peer
+                    .call::<_, ()>(
+                        Endpoint {
+                            path: "/org/bluez",
+                            interface: "org.bluez.AgentManager1",
+                            method: "RegisterAgent",
+                            seconds: 10,
+                        },
+                        (agent, capability),
+                    )
+                    .await
+            },
+        )
+        .await?;
         {
             let mut state = self.shared.lock()?;
             state.target = Some(path.to_string());
@@ -120,6 +118,43 @@ impl Bluez {
         Ok(())
     }
 
+    /// obdd can restart BlueZ without restarting the web server. Agent
+    /// registrations belong to the old bus owner, so re-query the current
+    /// owner on every pairing attempt and re-register if it changed.
+    async fn ensure_agent<FOwner, FutOwner, FRegister, FutRegister>(
+        &mut self,
+        headless: bool,
+        get_owner: FOwner,
+        register_agent: FRegister,
+    ) -> Result<(), Error>
+    where
+        FOwner: FnOnce() -> FutOwner,
+        FutOwner: std::future::Future<Output = Result<String, Error>>,
+        FRegister: FnOnce(&'static str) -> FutRegister,
+        FutRegister: std::future::Future<Output = Result<(), Error>>,
+    {
+        let current_owner = get_owner().await?;
+        let needs_register = {
+            let state = self.shared.lock()?;
+            !self.registered || state.owner.as_deref() != Some(current_owner.as_str())
+        };
+        if needs_register {
+            self.registered = false;
+            {
+                let mut state = self.shared.lock()?;
+                state.owner = Some(current_owner);
+            }
+            let capability = if headless {
+                "NoInputNoOutput"
+            } else {
+                "KeyboardDisplay"
+            };
+            register_agent(capability).await?;
+            self.registered = true;
+        }
+        Ok(())
+    }
+
     pub fn respond(&self, id: &str, value: JsonValue) -> Result<(), Error> {
         self.shared.respond(id, value)
     }
@@ -168,5 +203,123 @@ impl Bluez {
             self.shared.finish()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn pairing_agent_renews_only_after_bluez_owner_changes() {
+        let mut client = Bluez::new(None);
+        let registered_caps = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        for (owner, expected_count) in [(":1.2", 1), (":1.2", 1), (":1.3", 2)] {
+            let caps = Arc::clone(&registered_caps);
+            client
+                .ensure_agent(
+                    false,
+                    || async move { Ok(owner.to_owned()) },
+                    |capability| async move {
+                        caps.lock().unwrap().push(capability);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(client.registered);
+            assert_eq!(client.shared.lock().unwrap().owner.as_deref(), Some(owner));
+            assert_eq!(registered_caps.lock().unwrap().len(), expected_count);
+        }
+        assert_eq!(
+            *registered_caps.lock().unwrap(),
+            vec!["KeyboardDisplay", "KeyboardDisplay"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_reregister_after_owner_change_stays_unregistered_and_retries() {
+        let mut client = Bluez::new(None);
+        let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let calls_first = Arc::clone(&calls);
+        client
+            .ensure_agent(
+                false,
+                || async { Ok(":1.2".to_owned()) },
+                |cap| async move {
+                    calls_first.lock().unwrap().push(cap);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(client.registered);
+
+        let calls_fail = Arc::clone(&calls);
+        let err = client
+            .ensure_agent(
+                true,
+                || async { Ok(":1.3".to_owned()) },
+                |cap| async move {
+                    calls_fail.lock().unwrap().push(cap);
+                    Err(Error::Timeout)
+                },
+            )
+            .await;
+        assert!(matches!(err, Err(Error::Timeout)));
+        assert!(!client.registered);
+        assert_eq!(client.shared.lock().unwrap().owner.as_deref(), Some(":1.3"));
+
+        // Even though state.owner is already ":1.3", !self.registered must force retry.
+        let calls_retry = Arc::clone(&calls);
+        client
+            .ensure_agent(
+                true,
+                || async { Ok(":1.3".to_owned()) },
+                |cap| async move {
+                    calls_retry.lock().unwrap().push(cap);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(client.registered);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["KeyboardDisplay", "NoInputNoOutput", "NoInputNoOutput"]
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_query_error_preserves_existing_registration_state() {
+        let mut client = Bluez::new(None);
+        client
+            .ensure_agent(
+                false,
+                || async { Ok(":1.2".to_owned()) },
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+
+        let registered = Arc::new(Mutex::new(false));
+        let registered_flag = Arc::clone(&registered);
+        let err = client
+            .ensure_agent(
+                false,
+                || async { Err(Error::Closed) },
+                |_| async move {
+                    *registered_flag.lock().unwrap() = true;
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(matches!(err, Err(Error::Closed)));
+        assert!(!*registered.lock().unwrap());
+        assert!(client.registered);
+        assert_eq!(client.shared.lock().unwrap().owner.as_deref(), Some(":1.2"));
     }
 }

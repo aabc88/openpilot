@@ -6,6 +6,9 @@ pub(crate) struct Hold {
     pub started: Seconds,
     pub last: Option<Seconds>,
     pub expired: bool,
+    /// Long gesture blocked (daemon: not in D, brake, gas, button, or disengage).
+    /// Unlike `expired`, a cancelled hold still allows short swipes/taps/keys.
+    pub cancelled: bool,
     /// Fired on press as an immediate short token.
     pub short_fired: bool,
 }
@@ -16,12 +19,14 @@ pub(crate) fn update(
     token: Option<Token>,
     started: Seconds,
 ) {
+    let mut cancelled = false;
     if let Some(previous) = holds.get_mut(&source) {
         if Some(&previous.token) != token.as_ref() {
             if previous.last.is_some() || previous.expired || previous.short_fired {
                 previous.expired = true;
                 return;
             }
+            cancelled = previous.cancelled;
             holds.shift_remove(&source);
         }
     }
@@ -34,6 +39,7 @@ pub(crate) fn update(
                     started,
                     last: None,
                     expired: false,
+                    cancelled,
                     short_fired: false,
                 },
             );

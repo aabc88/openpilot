@@ -160,6 +160,19 @@ fn affinity() -> Result<(), Error> {
     Ok(())
 }
 
+fn runtime_network(carrot: bool, loopback: bool) -> Network {
+    // Local peer tests must not advertise external interfaces or contact STUN.
+    if loopback {
+        Network::owned(vec![std::net::Ipv4Addr::LOCALHOST.into()], None)
+    } else if carrot {
+        // Match ssikssik Vision's host-only browser ICE policy (LAN or Tailscale).
+        // Default STUN gathering can exhaust the web proxy's five-second deadline.
+        Network::host_only()
+    } else {
+        Network::for_runtime()
+    }
+}
+
 /// Executes the standalone original daemon CLI and native local event loop.
 ///
 /// # Errors
@@ -194,13 +207,10 @@ pub fn entrypoint(carrot: bool) -> Result<(), Error> {
             eprintln!("WebRTC ssikssik Vision affinity failed: {error}");
         }
     }
-    // Local peer tests must not advertise external interfaces or contact STUN.
-    let network = if loopback {
+    if loopback {
         host = "127.0.0.1".to_owned();
-        Network::owned(vec![std::net::Ipv4Addr::LOCALHOST.into()], None)
-    } else {
-        Network::for_runtime()
-    };
+    }
+    let network = runtime_network(carrot, loopback);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -208,4 +218,20 @@ pub fn entrypoint(carrot: bool) -> Result<(), Error> {
         &runtime,
         serve(&host, port, Profile { carrot, debug }, network),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runtime_network;
+
+    #[test]
+    fn only_carrot_or_loopback_disables_external_stun() {
+        assert_eq!(runtime_network(true, false).stun_server(), None);
+        assert_eq!(
+            runtime_network(false, false).stun_server(),
+            Some(("stun.l.google.com", 19302))
+        );
+        assert_eq!(runtime_network(true, true).stun_server(), None);
+        assert_eq!(runtime_network(false, true).stun_server(), None);
+    }
 }

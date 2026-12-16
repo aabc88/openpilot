@@ -323,6 +323,9 @@ fn read_cpu_times(path: &Path) -> io::Result<Vec<CpuTimes>> {
         let Some(cpu) = fields.next().and_then(|v| v.strip_prefix("cpu")) else {
             break;
         };
+        if cpu.is_empty() || !cpu.as_bytes()[0].is_ascii_digit() {
+            break;
+        }
         let cpu = cpu.parse().map_err(|_| invalid_record())?;
         let mut ticks = [0; 7];
         for tick in &mut ticks {
@@ -366,4 +369,89 @@ fn read_memory(path: &Path) -> io::Result<Memory> {
         *target = kilobytes(fields.next())?;
     }
     Ok(memory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_cpu_times_stops_cleanly_at_non_numbered_cpu_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let stat = dir.path().join("stat");
+        fs::write(
+            &stat,
+            concat!(
+                "cpu  30 6 9 120 3 1 4 0 0 0\n",
+                "cpu0 10 2 3 40 1 0 1 0 0 0\n",
+                "cpu1 20 4 6 80 2 1 3 0 0 0\n",
+                "cpufreq 1200000 1800000\n",
+                "intr 12345 0 0\n",
+            ),
+        )
+        .unwrap();
+        let times = read_cpu_times(&stat).unwrap();
+        assert_eq!(
+            times,
+            vec![
+                CpuTimes {
+                    cpu: 0,
+                    ticks: [10, 2, 3, 40, 1, 0, 1],
+                },
+                CpuTimes {
+                    cpu: 1,
+                    ticks: [20, 4, 6, 80, 2, 1, 3],
+                },
+            ]
+        );
+
+        fs::write(
+            dir.path().join("meminfo"),
+            "MemTotal: 1024 kB\nMemFree: 512 kB\n",
+        )
+        .unwrap();
+        let mut collector = Collector::new(
+            dir.path(),
+            NonZeroU64::new(100).unwrap(),
+            NonZeroU64::new(4096).unwrap(),
+        );
+        let snapshot = collector.snapshot_at(1_000_000).unwrap();
+        assert_eq!(snapshot.cpu_times, times);
+        assert!(snapshot.warnings.is_empty());
+    }
+
+    #[test]
+    fn read_cpu_times_stops_at_bare_cpu_and_rejects_malformed_numbered_cpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let stat = dir.path().join("stat");
+        fs::write(
+            &stat,
+            concat!(
+                "cpu  10 2 3 40 1 0 1 0 0 0\n",
+                "cpu0 10 2 3 40 1 0 1 0 0 0\n",
+                "cpu 99 99 99 99 99 99 99\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_cpu_times(&stat).unwrap(),
+            vec![CpuTimes {
+                cpu: 0,
+                ticks: [10, 2, 3, 40, 1, 0, 1],
+            }]
+        );
+
+        fs::write(
+            &stat,
+            concat!(
+                "cpu  10 2 3 40 1 0 1 0 0 0\n",
+                "cpu0bad 10 2 3 40 1 0 1\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_cpu_times(&stat).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }

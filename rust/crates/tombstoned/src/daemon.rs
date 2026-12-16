@@ -263,3 +263,154 @@ impl<S: Sdk, I: Inputs, C: Clock> Daemon<S, I, C> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_crash_reporting::{Configuration, Error as ReportingError, NativeException};
+    use openpilot_logging::producer::{Factory, Logger};
+    use openpilot_params::Params;
+    use openpilot_runtime_version::{BuildMetadata, OpenpilotMetadata};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Default)]
+    struct FakeSdk {
+        inits: Vec<Configuration>,
+        captured_messages: Vec<String>,
+    }
+
+    impl Sdk for FakeSdk {
+        fn init(&mut self, configuration: Configuration) -> Result<(), ReportingError> {
+            self.inits.push(configuration);
+            Ok(())
+        }
+        fn set_user(&mut self, _: Option<String>) -> Result<(), ReportingError> {
+            Ok(())
+        }
+        fn set_tag(&mut self, _: &str, _: &JsonValue) -> Result<(), ReportingError> {
+            Ok(())
+        }
+        fn set_extra(&mut self, _: &str, _: &JsonValue) -> Result<(), ReportingError> {
+            Ok(())
+        }
+        fn capture_message(&mut self, message: &str) -> Result<(), ReportingError> {
+            self.captured_messages.push(message.to_owned());
+            Ok(())
+        }
+        fn capture_exception(&mut self, _: &NativeException) -> Result<(), ReportingError> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), ReportingError> {
+            Ok(())
+        }
+    }
+
+    struct FakeInputs {
+        comma_connect: bool,
+    }
+
+    impl Inputs for FakeInputs {
+        fn comma_connect_enabled(&self) -> bool {
+            self.comma_connect
+        }
+        fn build_metadata(&mut self) -> Result<BuildMetadata, ReportingError> {
+            Ok(BuildMetadata {
+                channel: JsonValue::text("nightly"),
+                openpilot: OpenpilotMetadata {
+                    version: JsonValue::text("0.9.7"),
+                    release_notes: JsonValue::text(""),
+                    git_commit: JsonValue::text("abcdef0123456789"),
+                    git_origin: JsonValue::text("https://github.com/commaai/openpilot.git"),
+                    git_commit_date: JsonValue::text("2026-12-16"),
+                    build_style: JsonValue::text("release"),
+                    is_dirty: false,
+                },
+            })
+        }
+        fn params(&mut self) -> Result<Params, ReportingError> {
+            Err(ReportingError::Unicode("unused params in fake inputs"))
+        }
+        fn is_pc(&self) -> bool {
+            false
+        }
+        fn version(&mut self) -> Result<String, ReportingError> {
+            Ok("0.9.7".into())
+        }
+        fn device_type(&mut self) -> Result<String, ReportingError> {
+            Ok("tizi".into())
+        }
+        fn dongle_id(&mut self, _: &mut Logger) -> Result<Option<String>, ReportingError> {
+            Ok(Some("0123456789abcdef".into()))
+        }
+    }
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn local_stamp(&mut self) -> String {
+            "2026-12-16--12-00-00".into()
+        }
+    }
+
+    fn test_logger() -> Logger {
+        Factory::new("ipc:///tmp/openpilot-tombstoned-daemon-test".into())
+            .unwrap()
+            .logger()
+    }
+
+    #[test]
+    fn daemon_start_disables_reporting_and_clears_new_crash_when_comma_connect_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let apport = dir.path().join("apport");
+        let log_root = dir.path().join("logs");
+        fs::create_dir_all(&apport).unwrap();
+        let reporter = Reporter {
+            sdk: FakeSdk::default(),
+            inputs: FakeInputs {
+                comma_connect: false,
+            },
+            logger: test_logger(),
+        };
+        let mut daemon = Daemon::start(
+            reporter,
+            apport.clone(),
+            log_root.clone(),
+            Retrace::default(),
+            FixedClock,
+        )
+        .unwrap();
+        assert!(!daemon.should_report());
+        assert!(daemon.reporter.sdk.inits.is_empty());
+
+        let crash = apport.join("sample.crash");
+        fs::write(&crash, "ExecutablePath: /data/openpilot/selfdrive/app\n").unwrap();
+        fs::set_permissions(&crash, fs::Permissions::from_mode(0o640)).unwrap();
+
+        daemon.cycle().unwrap();
+        assert!(!crash.exists());
+        assert!(!log_root.join("crash").exists());
+        assert!(daemon.reporter.sdk.captured_messages.is_empty());
+    }
+
+    #[test]
+    fn daemon_start_enables_reporting_when_comma_connect_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let apport = dir.path().join("apport");
+        let log_root = dir.path().join("logs");
+        fs::create_dir_all(&apport).unwrap();
+        let reporter = Reporter {
+            sdk: FakeSdk::default(),
+            inputs: FakeInputs {
+                comma_connect: true,
+            },
+            logger: test_logger(),
+        };
+        let daemon = Daemon::start(reporter, apport, log_root, Retrace::default(), FixedClock)
+            .unwrap();
+        assert!(daemon.should_report());
+        assert_eq!(daemon.reporter.sdk.inits.len(), 1);
+        assert_eq!(
+            daemon.reporter.sdk.inits[0].project,
+            Project::SelfdriveNative
+        );
+    }
+}

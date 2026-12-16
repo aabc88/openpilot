@@ -7,6 +7,7 @@ use std::collections::HashMap;
 struct Fake {
     params: HashMap<String, String>,
     memory: HashMap<String, String>,
+    coordinate_calls: Vec<String>,
     submitted: Vec<String>,
     answer: Option<Result<Value, RequestError>>,
     instructions: Vec<bool>,
@@ -16,6 +17,10 @@ struct Fake {
 impl Ports for Fake {
     fn parameter(&mut self, name: &str) -> Result<Option<String>, Error> {
         Ok(self.params.get(name).cloned())
+    }
+    fn coordinate_parameter(&mut self, name: &str) -> Result<Option<String>, Error> {
+        self.coordinate_calls.push(name.to_owned());
+        self.parameter(name)
     }
     fn remove_parameter(&mut self, name: &str) -> Result<(), Error> {
         self.params.remove(name);
@@ -201,4 +206,24 @@ fn invalid_last_gps_position_does_not_fail_startup_and_memory_takes_precedence()
     let engine_mem = engine(&mut ports);
     let pos = engine_mem.last_position.expect("memory position expected");
     assert_eq!(pos.to_string(), "Coordinate(37.5, 127.1)");
+}
+
+#[test]
+fn persistent_last_gps_position_uses_quiet_coordinate_parameter() {
+    let mut ports = Fake::default();
+    let engine_missing = engine(&mut ports);
+    assert!(engine_missing.last_position.is_none());
+    assert_eq!(ports.coordinate_calls, vec!["LastGPSPosition"]);
+
+    ports.coordinate_calls.clear();
+    ports.params.insert(
+        "LastGPSPosition".into(),
+        r#"{"latitude": 37.5, "longitude": 127.1}"#.into(),
+    );
+    let engine_persistent = engine(&mut ports);
+    assert_eq!(
+        engine_persistent.last_position.unwrap().to_string(),
+        "Coordinate(37.5, 127.1)"
+    );
+    assert_eq!(ports.coordinate_calls, vec!["LastGPSPosition"]);
 }
