@@ -1,6 +1,6 @@
 //! PMTiles v3 over any byte-range source (carrot `pmtiles.py`).
 use crate::Error;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::{collections::HashMap, io::Read};
 
 pub fn read_varint(data: &[u8], mut offset: usize) -> Result<(u64, usize), Error> {
@@ -107,7 +107,7 @@ pub fn decode_directory(data: &[u8]) -> Result<Directory, Error> {
 
 pub fn gunzip(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
-    GzDecoder::new(data)
+    MultiGzDecoder::new(data)
         .take((limit as u64).saturating_add(1))
         .read_to_end(&mut out)?;
     if out.len() > limit {
@@ -288,6 +288,15 @@ mod tests {
         assert!(gunzip(&data, 3).is_err());
         assert_eq!(gunzip(&data, 4).unwrap().as_slice(), b"tile");
         assert_eq!(gunzip(&data, usize::MAX).unwrap().as_slice(), b"tile");
+
+        let mut multi = gzip(b"ti");
+        multi.extend_from_slice(&gzip(b"le"));
+        assert!(gunzip(&multi, 3).is_err());
+        assert_eq!(gunzip(&multi, 4).unwrap().as_slice(), b"tile");
+
+        let mut bad_tail = gzip(b"ti");
+        bad_tail.extend_from_slice(b"corrupt");
+        assert!(gunzip(&bad_tail, 16).is_err());
     }
 
     #[test]

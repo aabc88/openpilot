@@ -22,7 +22,7 @@ impl Position {
                     0
                 },
                 count: road.count,
-                mapped: 0,
+                mapped: road.guidance.mapped,
                 ev4_controlled: road.controlled,
                 radar_extent: road.radar_lane_extent,
             },
@@ -131,5 +131,43 @@ impl Position {
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mismatched_mapped_lane_count_clears_count_and_confidence() {
+        let input = Input::default();
+        let sides = [SideState::new("left"), SideState::new("right")];
+        let mut pos = Position::default();
+        let mut road = Road {
+            lane: 2,
+            count: 3,
+            ..Road::default()
+        };
+        road.guidance.mapped = 2;
+        pos.update(&input, &road, [&sides[0], &sides[1]]);
+        assert!(!pos.sensor);
+        assert_eq!(pos.lane, 2);
+        assert_eq!(pos.count, 0);
+        assert_eq!(pos.confidence, 0);
+
+        road.lane = 3;
+        pos.update(&input, &road, [&sides[0], &sides[1]]);
+        assert!(!pos.sensor);
+        assert_eq!(pos.lane, 0);
+        assert_eq!(pos.count, 0);
+        assert_eq!(pos.confidence, 0);
+
+        road.lane = 2;
+        road.guidance.mapped = 3;
+        pos.update(&input, &road, [&sides[0], &sides[1]]);
+        assert!(!pos.sensor);
+        assert_eq!(pos.lane, 2);
+        assert_eq!(pos.count, 3);
+        assert_eq!(pos.confidence, 100);
     }
 }

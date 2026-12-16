@@ -74,6 +74,10 @@ fn render_action(
     }
 }
 
+fn should_write_map(wanted: bool, ready: bool, action: Render) -> bool {
+    wanted || ready || matches!(action, Render::Blank)
+}
+
 enum Source {
     Mapbox(Mapbox),
     Archive(Archive),
@@ -582,7 +586,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if wanted {
             status.count(reason, config.label(), finished, logger.as_mut());
         }
-        if wanted || ready {
+        if should_write_map(wanted, ready, action) {
             if let Err(error) = output::write(out, &map) {
                 eprintln!("mapsd: write map: {error}");
             }
@@ -694,5 +698,40 @@ mod tests {
         assert!(old != new);
         assert_eq!(old.label(), "mapbox");
         assert_eq!(new.label(), "mapbox");
+    }
+
+    #[test]
+    fn dropping_demand_flushes_an_invalid_blank_map() {
+        let path = std::env::temp_dir().join(format!("mapsd-blank-flush-{}", std::process::id()));
+        let valid = Map {
+            route_id: 9,
+            rendered_ns: 1_000_000_000,
+            valid: true,
+            image: vec![7; MAP_BYTES],
+        };
+        output::write(&path, &valid).unwrap();
+        assert!(output::live(&path, 1_100_000_000));
+
+        // Demand drops (wanted: true -> false), so ready transitions true -> false.
+        let action = render_action(10.05, 10.1, 0., true, false);
+        assert_eq!(action, Render::Blank);
+        assert!(should_write_map(false, false, action));
+        assert!(!should_write_map(false, false, Render::Wait));
+        assert!(should_write_map(true, true, Render::Draw));
+
+        let blank = Map {
+            route_id: 9,
+            rendered_ns: 1_200_000_000,
+            valid: false,
+            image: vec![0; MAP_BYTES],
+        };
+        if should_write_map(false, false, action) {
+            output::write(&path, &blank).unwrap();
+        }
+        let flushed = output::read(&path).unwrap();
+        assert!(!flushed.valid);
+        assert_eq!(flushed.image, vec![0; MAP_BYTES]);
+        assert!(!output::live(&path, 1_200_000_000));
+        let _ = std::fs::remove_file(&path);
     }
 }

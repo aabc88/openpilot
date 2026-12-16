@@ -315,10 +315,15 @@ pub(crate) fn current_lane(
         return Ok(None);
     }
     let count = i64::from(lane.get_count());
-    let current = i64::from(lane.get_current_lane());
-    if !(1..=count).contains(&current) {
+    if count <= 0 {
         return Ok(None);
     }
+    let raw_current = i64::from(lane.get_current_lane());
+    let current = if (1..=count).contains(&raw_current) {
+        raw_current
+    } else {
+        0
+    };
     let available = lane.get_available()?;
     Ok(Some(NavLane {
         count,
@@ -397,5 +402,63 @@ mod stop_line_tests {
         assert!(ground_distance(900.0, 1920, 1080, [0.0; 3]).is_none());
         assert!(ground_distance(1208., 1928, 1208, [0.; 3]).is_none());
         assert!(ground_distance(f64::NAN, 1928, 1208, [0.; 3]).is_none());
+    }
+
+    #[test]
+    fn current_lane_preserves_map_count_when_ego_lane_is_unknown() {
+        use super::current_lane;
+        use crate::{noo, noo_aux};
+        use openpilot_cereal::custom_capnp::carrot_navi_state;
+
+        let make = |count: i16, current: i16| {
+            let mut msg = capnp::message::Builder::new_default();
+            let navi = msg.init_root::<carrot_navi_state::Builder<'_>>();
+            let mut lane = navi.init_lane_current();
+            lane.reborrow().init_meta().set_present(true);
+            lane.set_visible(true);
+            lane.set_count(count);
+            lane.set_current_lane(current);
+            lane.set_distance_m(80);
+            let mut available = lane.init_available(3);
+            available.set(0, 1);
+            available.set(1, 1);
+            available.set(2, 0);
+            let reader: carrot_navi_state::Reader<'_> = msg.get_root_as_reader().unwrap();
+            current_lane(reader, 10_000_000_000, 0.2).unwrap()
+        };
+
+        assert!(make(0, -1).is_none());
+        assert!(make(-1, -1).is_none());
+
+        for unknown in [-1_i16, 0, 4] {
+            let nav_lane = make(3, unknown).expect("valid count preserved");
+            assert_eq!(nav_lane.count, 3);
+            assert_eq!(nav_lane.current, 0);
+            assert_eq!(nav_lane.on_route, vec![1, 2]);
+
+            // noo::vector must not fabricate a 1-based ego lane index when current == 0.
+            let inputs = noo::Inputs {
+                navi: Some(noo::Navi {
+                    lanes: Some(noo::Lanes {
+                        count: nav_lane.count,
+                        current: nav_lane.current,
+                        on_route: nav_lane.on_route.clone(),
+                    }),
+                    ..noo::Navi::default()
+                }),
+                recog: None,
+            };
+            let v = noo::vector(&inputs);
+            assert_eq!(&v[27..=29], &[0.0, 0.0, 0.0]);
+
+            // noo_aux::Filter receives the preserved map lane count with unknown ego lane 0.
+            let mut filter = noo_aux::Filter::default();
+            filter.set_map_lanes(nav_lane.count, nav_lane.current);
+            let out = filter.update(&[0.0; openpilot_modeld::prediction::NOO_AUX_LEN], 10., 1.0);
+            assert_eq!(out.map_lanes, [3, 0]);
+        }
+
+        let known = make(3, 2).expect("valid ego lane");
+        assert_eq!((known.count, known.current), (3, 2));
     }
 }

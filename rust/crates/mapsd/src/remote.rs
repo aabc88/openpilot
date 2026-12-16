@@ -7,7 +7,7 @@ use crate::{
     tiles::Remote,
     Error,
 };
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::{io::Read, time::Duration};
 
 const MAX_TILE_BYTES: u64 = 1 << 20;
@@ -59,7 +59,7 @@ fn decoded(data: Vec<u8>) -> Result<Vec<u8>, Error> {
         return Ok(data);
     }
     let mut out = Vec::new();
-    GzDecoder::new(data.as_slice())
+    MultiGzDecoder::new(data.as_slice())
         .take(MAX_TILE_BYTES + 1)
         .read_to_end(&mut out)
         .map_err(|_| Error::Remote("Mapbox tiles unavailable".into()))?;
@@ -275,5 +275,73 @@ mod tests {
         assert!(source.header.is_none());
         assert!(source.read(199, 2).is_err());
         assert!(source.read(u64::MAX, 2).is_err());
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn multi_member_gzip_bounds_total_decoded_size_and_rejects_corrupt_tail() {
+        let limit = MAX_TILE_BYTES as usize;
+        let half = limit / 2;
+
+        // Exact 1 MiB across one member and across two concatenated members.
+        let single = vec![b'a'; limit];
+        assert_eq!(decoded(gzip(&single)).unwrap(), single);
+
+        let mut exact_multi = gzip(&vec![b'x'; half]);
+        exact_multi.extend_from_slice(&gzip(&vec![b'y'; half]));
+        let mut expected = vec![b'x'; half];
+        expected.extend(std::iter::repeat_n(b'y', half));
+        assert_eq!(decoded(exact_multi).unwrap(), expected);
+
+        // Multi-member streams exceeding 1 MiB total decoded size must fail.
+        let mut over_one = gzip(&vec![b'x'; half]);
+        over_one.extend_from_slice(&gzip(&vec![b'y'; half + 1]));
+        assert!(matches!(
+            decoded(over_one),
+            Err(Error::Remote(ref msg)) if msg.contains("exceeds its limit")
+        ));
+
+        let member = gzip(&vec![b'z'; half]);
+        let mut three_members = Vec::with_capacity(member.len() * 3);
+        for _ in 0..3 {
+            three_members.extend_from_slice(&member);
+        }
+        assert!(matches!(
+            decoded(three_members),
+            Err(Error::Remote(ref msg)) if msg.contains("exceeds its limit")
+        ));
+
+        // Corrupt or truncated trailing members must fail instead of returning only member 1.
+        let first = gzip(b"tile");
+        let mut corrupt_second = gzip(b"more");
+        corrupt_second[10] = 0x07; // invalid DEFLATE block type
+        let mut with_corrupt_tail = first.clone();
+        with_corrupt_tail.extend_from_slice(&corrupt_second);
+        assert!(decoded(with_corrupt_tail).is_err());
+
+        let second = gzip(b"more");
+        let mut with_truncated_tail = first.clone();
+        with_truncated_tail.extend_from_slice(&second[..second.len() - 4]);
+        assert!(decoded(with_truncated_tail).is_err());
+
+        let mut with_garbage_tail = first;
+        with_garbage_tail.extend_from_slice(b"not-gzip");
+        assert!(decoded(with_garbage_tail).is_err());
+
+        // Exact 1 MiB followed by a corrupt trailing member must still be rejected.
+        let mut exact_with_bad_tail = gzip(&single);
+        exact_with_bad_tail.extend_from_slice(&corrupt_second);
+        assert!(decoded(exact_with_bad_tail).is_err());
+
+        // Non-gzip payloads pass through unchanged.
+        assert_eq!(decoded(b"raw-mvt".to_vec()).unwrap(), b"raw-mvt");
     }
 }

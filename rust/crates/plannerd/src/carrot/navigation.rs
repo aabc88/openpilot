@@ -46,8 +46,9 @@ impl CarrotPlanner {
         }
         self.active_carrot = navigation.active_carrot;
         self.distance_to_turn = navigation.x_dist_to_turn;
-        let active =
-            self.active_carrot > 1 && 0. < self.distance_to_turn && self.distance_to_turn < 100.;
+        let active = (self.active_carrot > 1 || navigation.x_turn_info > 0)
+            && 0. < self.distance_to_turn
+            && self.distance_to_turn < 100.;
         self.atc_type.clone_from(&navigation.atc_type);
         (minimum(cruise, navigation.desired_speed), active)
     }
@@ -75,5 +76,70 @@ impl CarrotPlanner {
             self.eco_target_speed = 0.;
         }
         apply
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        car_state::CarState, model::Model, parameters::Parameters, radar::Radar,
+        types::Personality, Error,
+    };
+
+    struct Settings;
+    impl Parameters for Settings {
+        fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+            Ok(if key == "MyDrivingMode" { 3 } else { 0 })
+        }
+        fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+            Ok(0.)
+        }
+    }
+
+    #[test]
+    fn atc_active_checks_turn_info_alongside_active_carrot() {
+        let mut planner = CarrotPlanner::new(&mut Settings).unwrap();
+        let car = CarState::default();
+        let model = Model::default();
+        let radar = Radar::default();
+        let input = Input {
+            car: &car,
+            model: &model,
+            radar: &radar,
+            personality: Personality::Standard,
+            navigation: None,
+            navigation_receive_time: None,
+            mode_checks: false,
+            lane_valid: false,
+            model_ns: 0,
+            radar_ns: 0,
+            pose_ns: 0,
+            pose_valid: false,
+            yaw_rate: 0.,
+        };
+        for (active_carrot, x_turn_info, dist, expected) in [
+            (1, 2, 50., true),
+            (0, 1, 99.9, true),
+            (1, 0, 50., false),
+            (1, -1, 50., false),
+            (2, 0, 50., true),
+            (1, 2, 0., false),
+            (1, 2, 100., false),
+        ] {
+            let nav = Navigation {
+                active_carrot,
+                x_turn_info,
+                x_dist_to_turn: dist,
+                desired_speed: 60.,
+                ..Navigation::default()
+            };
+            let (speed, active) = planner.navigation(&input, Some(&nav), 80., &mut || 100.);
+            assert_eq!(speed, 60.);
+            assert_eq!(
+                active, expected,
+                "active_carrot={active_carrot} x_turn_info={x_turn_info} dist={dist}"
+            );
+        }
     }
 }

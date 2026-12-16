@@ -116,6 +116,18 @@ impl Turns {
         self.vertex_turn(start, end, end + POSITION_EPS_M)
     }
 
+    /// True when the original polyline has a non-trivial heading change in
+    /// `[start, end]`, matching `RouteGeometry.speeds`' passed-bend release.
+    pub fn has_turn(&self, start: f64, end: f64) -> bool {
+        let first = self.0.partition_point(|&(d, _)| d < start - POSITION_EPS_M);
+        let total: f64 = self.0[first..]
+            .iter()
+            .take_while(|&&(d, _)| d <= end + POSITION_EPS_M)
+            .map(|&(_, delta)| delta.abs())
+            .sum();
+        total.to_radians() > 1e-5
+    }
+
     pub fn short_turn(&self, start: f64, centred: bool) -> f64 {
         let end = start + 40.;
         let last = if centred {
@@ -243,6 +255,46 @@ pub(super) fn junction_speed(
         road_limit
     };
     curvature_speed(k, floor)
+}
+
+/// Centred 40 m circumcircle for compact multi-vertex turns where no single
+/// vertex exceeds `JUNCTION_DEG` (`route_speed.py:169-182`). Requires real
+/// 20 m support on both sides and fades in over 30..45 deg chord angles so
+/// gentle map kinks and broad curves keep the existing estimator.
+pub(super) fn compact_turn_speed(
+    samples: &[Point],
+    index: usize,
+    half: usize,
+    center: usize,
+    end: usize,
+    road_limit: f64,
+) -> Option<f64> {
+    let half_short = half / 2;
+    if index < half_short || index + half_short >= samples.len() {
+        return None;
+    }
+    let (tight, delta) = chord(
+        samples[index - half_short],
+        samples[index],
+        samples[index + half_short],
+    );
+    let weight = ((delta.to_degrees() - 30.) / 15.).clamp(0., 1.);
+    if weight <= 0. {
+        return None;
+    }
+    let mut k = if end < samples.len() {
+        let (a, b, c) = (samples[center - half], samples[center], samples[end]);
+        let (k80, angle) = chord(a, b, c);
+        let mut base = k80.max(crate::geometry::curvature(a, b, c).abs());
+        if angle >= 60_f64.to_radians() {
+            base = base.max(angle / 80.);
+        }
+        base
+    } else {
+        0.
+    };
+    k += weight * (tight - k).max(0.);
+    Some(curvature_speed(k, road_limit))
 }
 
 pub(super) fn curvature_speed(k: f64, road_limit: f64) -> f64 {

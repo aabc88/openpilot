@@ -53,6 +53,7 @@ impl Decoded {
                     atc_type: navigation.get_atc_type()?.to_str()?.into(),
                     traffic_state: navigation.get_traffic_state(),
                     active_carrot: navigation.get_active_carrot(),
+                    x_turn_info: navigation.get_x_turn_info(),
                     x_dist_to_turn: f64::from(navigation.get_x_dist_to_turn()),
                     desired_speed: f64::from(navigation.get_desired_speed()),
                     vehicle_navi_junction_type: navigation.get_vehicle_navi_junction_type(),

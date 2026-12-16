@@ -200,6 +200,7 @@ impl CarrotPlanner {
                     } else if self.traffic_state == TrafficState::Red
                         && entry_allowed(car.steering_angle_deg)
                         && self.traffic_starting_count == 0
+                        && !car.gas_pressed
                     {
                         self.add_signal_event(EventName::TrafficStopping, clock);
                         self.x_state = XState::E2eStop;
@@ -211,5 +212,103 @@ impl CarrotPlanner {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        car_state::CarState, model::Model, parameters::Parameters, radar::Radar,
+        types::Personality, Error,
+    };
+
+    struct Settings;
+    impl Parameters for Settings {
+        fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+            Ok(if key == "MyDrivingMode" { 3 } else { 0 })
+        }
+        fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+            Ok(0.)
+        }
+    }
+
+    #[test]
+    fn held_gas_blocks_e2e_stop_entry_without_arming_red_ignore() {
+        let mut planner = CarrotPlanner::new(&mut Settings).unwrap();
+        planner.x_state = XState::E2eCruise;
+        planner.traffic_state = TrafficState::Red;
+        let model = Model::default();
+        let radar = Radar::default();
+        let mut car = CarState {
+            v_ego: 12.,
+            gas_pressed: true,
+            ..CarState::default()
+        };
+
+        // Two consecutive ticks with gas held must stay in E2eCruise and keep starting_count == 0.
+        for _ in 0..2 {
+            let input = Input {
+                car: &car,
+                model: &model,
+                radar: &radar,
+                personality: Personality::Standard,
+                navigation: None,
+                navigation_receive_time: None,
+                mode_checks: false,
+                lane_valid: false,
+                model_ns: 0,
+                radar_ns: 0,
+                pose_ns: 0,
+                pose_valid: false,
+                yaw_rate: 0.,
+            };
+            let (mut cruise, mut stop_model) = (20., 35.);
+            planner
+                .transition(
+                    &input,
+                    &mut cruise,
+                    [35., 35.],
+                    &mut stop_model,
+                    (TrafficState::Red, false),
+                    &mut || 100.,
+                )
+                .unwrap();
+            assert_eq!(planner.x_state, XState::E2eCruise);
+            assert_eq!(planner.traffic_starting_count, 0);
+            assert!(planner.events.is_empty());
+        }
+
+        // Releasing gas immediately allows entry into E2eStop.
+        car.gas_pressed = false;
+        let input = Input {
+            car: &car,
+            model: &model,
+            radar: &radar,
+            personality: Personality::Standard,
+            navigation: None,
+            navigation_receive_time: None,
+            mode_checks: false,
+            lane_valid: false,
+            model_ns: 0,
+            radar_ns: 0,
+            pose_ns: 0,
+            pose_valid: false,
+            yaw_rate: 0.,
+        };
+        let (mut cruise, mut stop_model) = (20., 35.);
+        planner
+            .transition(
+                &input,
+                &mut cruise,
+                [35., 35.],
+                &mut stop_model,
+                (TrafficState::Red, false),
+                &mut || 100.,
+            )
+            .unwrap();
+        assert_eq!(planner.x_state, XState::E2eStop);
+        assert_eq!(planner.actual_stop_distance, 35.);
+        assert!(planner.events.contains(&EventName::TrafficStopping));
     }
 }

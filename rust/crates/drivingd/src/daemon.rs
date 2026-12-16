@@ -524,10 +524,14 @@ pub fn run(
             // Use the current lines for desire, but commit the filter only once
             // this frame has passed the same publication deadline as modelV2.
             let mut noo_line_block = [false; 2];
-            let pending_aux = prediction.noo_aux.as_ref().map(|aux| {
-                let aux_now = process::monotonic();
-                let mut next = noo_aux_filter.clone();
-                let out = next.update(aux, v_ego, aux_now);
+            let aux_now = process::monotonic();
+            let pending_aux = step_noo_aux(
+                &mut noo_aux_filter,
+                prediction.noo_aux.as_ref(),
+                v_ego,
+                aux_now,
+            )
+            .map(|(aux, next, out)| {
                 noo_line_block = out.line_block;
                 (aux, next, out, (aux_now * 1e9) as u64, noo_aux::boot_ns())
             });
@@ -632,15 +636,17 @@ pub fn run(
             // A Jetlink frame may expire while publication is built.
             model_valid &= fresh;
             if model_valid {
-                noo_aux_filter.lane_change(
-                    match publication.desire.lane_change_state {
-                        openpilot_desire::types::State::Off => 0,
-                        openpilot_desire::types::State::PreLaneChange => 1,
-                        openpilot_desire::types::State::Starting => 2,
-                        openpilot_desire::types::State::Finishing => 3,
-                    },
-                    publication.desire.lane_change_direction,
-                );
+                if prediction.noo_aux.is_some() {
+                    noo_aux_filter.lane_change(
+                        match publication.desire.lane_change_state {
+                            openpilot_desire::types::State::Off => 0,
+                            openpilot_desire::types::State::PreLaneChange => 1,
+                            openpilot_desire::types::State::Starting => 2,
+                            openpilot_desire::types::State::Finishing => 3,
+                        },
+                        publication.desire.lane_change_direction,
+                    );
+                }
             } else {
                 // Never smooth the next action against a rejected model frame.
                 state.previous_action = previous_action;
@@ -781,6 +787,29 @@ pub fn run(
     Ok(())
 }
 
+fn step_noo_aux<'a>(
+    filter: &mut noo_aux::Filter,
+    aux: Option<&'a [f32; openpilot_modeld::prediction::NOO_AUX_LEN]>,
+    v_ego: f64,
+    now: f64,
+) -> Option<(
+    &'a [f32; openpilot_modeld::prediction::NOO_AUX_LEN],
+    noo_aux::Filter,
+    noo_aux::Output,
+)> {
+    match aux {
+        Some(aux) => {
+            let mut next = filter.clone();
+            let out = next.update(aux, v_ego, now);
+            Some((aux, next, out))
+        }
+        None => {
+            *filter = noo_aux::Filter::default();
+            None
+        }
+    }
+}
+
 fn select_usb_navigation(
     mode: i64,
     navigation: [f32; openpilot_modeld::navigation::NAVIGATION_LEN],
@@ -835,5 +864,46 @@ mod navigation_gating_tests {
                 non_zero
             );
         }
+    }
+
+    #[test]
+    fn noo_aux_filter_resets_cleanly_when_model_drops_noo_aux() {
+        use openpilot_modeld::prediction::NOO_AUX_LEN;
+
+        let mut filter = noo_aux::Filter::default();
+        filter.set_map_lanes(3, 0);
+        let mut active = [-10.0_f32; NOO_AUX_LEN];
+        active[0] = 10.0; // light visible
+        active[1] = 10.0; // red
+        active[6] = 10.0; // stop line visible
+        active[7] = 0.5; // 25 m
+        active[10] = 10.0; // left solid
+        active[14] = 10.0; // left yellow
+
+        let mut t = 10.0;
+        let mut last_out = noo_aux::Output::default();
+        for _ in 0..25 {
+            let (_, next, out) = step_noo_aux(&mut filter, Some(&active), 10.0, t).unwrap();
+            filter = next;
+            last_out = out;
+            t += 0.05;
+        }
+        assert_eq!(last_out.light, noo_aux::RED);
+        assert!(last_out.stop_m.is_some());
+        assert_eq!(last_out.line_block, [true, false]);
+        assert_eq!(last_out.lane, 1);
+
+        // Switching to a model without noo_aux resets all filter memory.
+        assert!(step_noo_aux(&mut filter, None, 10.0, t).is_none());
+
+        // Immediately (within 0.05 s < 0.5 s hold window), a neutral aux frame must see clean state.
+        let neutral = [-10.0_f32; NOO_AUX_LEN];
+        let (_, _, reset_out) =
+            step_noo_aux(&mut filter, Some(&neutral), 10.0, t + 0.05).unwrap();
+        assert_eq!(reset_out.light, noo_aux::NONE);
+        assert_eq!(reset_out.stop_m, None);
+        assert_eq!(reset_out.line_block, [false, false]);
+        assert_eq!(reset_out.lane, 0);
+        assert_eq!(reset_out.map_lanes, [0, 0]);
     }
 }

@@ -579,8 +579,8 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64, entry: Opti
             let forward_only = i < HALF;
             let center = if forward_only { i + HALF } else { i };
             let end = center + HALF;
-            if end < samples.len() {
-                if let Some(turn) = turns.junction(distance, end as f64 * STEP) {
+            let has_junction = end < samples.len()
+                && if let Some(turn) = turns.junction(distance, end as f64 * STEP) {
                     let confirmed = approach.has_floor() && turn > approach::JUNCTION_DEG;
                     let junction = approach::junction_speed(
                         &samples[center - HALF..=end],
@@ -598,6 +598,15 @@ fn curve_speed(path: &[Point], approach: &Approach, road_limit: f64, entry: Opti
                         junction.max(apex)
                     };
                     speed = speed.min(bound);
+                    true
+                } else {
+                    false
+                };
+            if !has_junction && turns.has_turn(distance, distance + 80.) {
+                if let Some(compact) =
+                    approach::compact_turn_speed(&samples, i, HALF, center, end, road_limit)
+                {
+                    speed = speed.min(compact);
                 }
             }
             // Anchor sharp vertices in the initial 80 m support window.
@@ -885,6 +894,133 @@ mod curve_speed_tests {
     fn too_little_route_sets_no_limit() {
         assert!(curve_speed(&[(0., 0.), (3., 0.)], 10., 1.2) >= 299.);
         assert!(curve_speed(&[], 10., 1.2) >= 299.);
+    }
+
+    fn trim_from(path: &[Point], at: f64) -> Vec<Point> {
+        let mut along = vec![0.];
+        for pair in path.windows(2) {
+            let last = *along.last().unwrap();
+            along.push(last + (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1));
+        }
+        for i in 0..path.len() - 1 {
+            if along[i + 1] >= at {
+                let span = (along[i + 1] - along[i]).max(1e-9);
+                let f = ((at - along[i]) / span).clamp(0., 1.);
+                let origin = (
+                    path[i].0 + f * (path[i + 1].0 - path[i].0),
+                    path[i].1 + f * (path[i + 1].1 - path[i].1),
+                );
+                let mut out = vec![(0., 0.)];
+                out.extend(
+                    path[i + 1..]
+                        .iter()
+                        .map(|p| (p.0 - origin.0, p.1 - origin.1)),
+                );
+                return out;
+            }
+        }
+        Vec::new()
+    }
+
+    #[test]
+    fn compact_multi_vertex_turn_is_not_smoothed_into_fast_curve() {
+        // Port of test_compact_multi_vertex_turn_is_not_smoothed_into_fast_curve:
+        // no single vertex exceeds 40 deg, yet 60 deg of turn occurs within 25 m.
+        for side in [-1.0_f64, 1.0] {
+            let mut points = vec![(0., 0.), (300., 0.)];
+            let mut heading = 0.0_f64;
+            for (turn, length) in [(-38.6_f64, 8.5), (-11.1, 6.), (-10.2, 26.), (-24.7, 200.)] {
+                heading += side * turn.to_radians();
+                let &(x, y) = points.last().unwrap();
+                points.push((x + length * heading.cos(), y + length * heading.sin()));
+            }
+            for phase in [0., 2.5, 5., 7.5] {
+                let sliced = trim_from(&points, 200. + phase);
+                // Resample at 2 m just as curve_speed does and verify the centred 40 m
+                // circumcircle produces a <= 25 km/h target within 120 m ahead.
+                let mut along = vec![0.];
+                for pair in sliced.windows(2) {
+                    let last = *along.last().unwrap();
+                    along.push(last + (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1));
+                }
+                let total = *along.last().unwrap();
+                let count = (total.min(340.) / 2.) as usize + 1;
+                let mut samples = Vec::with_capacity(count);
+                let mut seg = 0;
+                for i in 0..count {
+                    let s = i as f64 * 2.;
+                    while seg + 2 < along.len() && along[seg + 1] < s {
+                        seg += 1;
+                    }
+                    let f = ((s - along[seg]) / (along[seg + 1] - along[seg]).max(1e-9))
+                        .clamp(0., 1.);
+                    let (a, b) = (sliced[seg], sliced[seg + 1]);
+                    samples.push((a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1)));
+                }
+                let mut min_target = f64::INFINITY;
+                let mut min_offset = f64::INFINITY;
+                for i in (0..samples.len()).step_by(5) {
+                    let d = i as f64 * 2.;
+                    if d > 280. {
+                        break;
+                    }
+                    let forward_only = i < 20;
+                    let center = if forward_only { i + 20 } else { i };
+                    let end = center + 20;
+                    if let Some(sp) =
+                        super::approach::compact_turn_speed(&samples, i, 20, center, end, 70.)
+                    {
+                        let target = (sp * 3.6 * 1.17).max(18.);
+                        if target < min_target {
+                            min_target = target;
+                            min_offset = d;
+                        }
+                    }
+                }
+                assert!(
+                    min_target <= 25.,
+                    "side={side} phase={phase} min_target={min_target:.2}"
+                );
+                assert!(
+                    min_offset <= 120.,
+                    "side={side} phase={phase} min_offset={min_offset:.1}"
+                );
+                let approach = Approach::new(70. / 3.6, 1.5, 1.17, 18.);
+                let cap = super::curve_speed(&sliced, &approach, 70., None) * 1.17;
+                assert!(cap < 47., "side={side} phase={phase} cap={cap:.2}");
+            }
+            // Close approach (20 m before first vertex) drops below 25 km/h.
+            let near = trim_from(&points, 280.);
+            let approach = Approach::new(60. / 3.6, 1.5, 1.17, 18.);
+            let near_cap = super::curve_speed(&near, &approach, 70., None) * 1.17;
+            assert!(near_cap <= 25., "side={side} near_cap={near_cap:.2}");
+
+            // Once past the exit bend (342 m), the route releases completely.
+            let passed = trim_from(&points, 342.);
+            assert_eq!(super::curve_speed(&passed, &approach, 70., None), 300.);
+        }
+
+        // Small map kinks (<= 29 deg) must not trigger the 40 m circumcircle.
+        for angle in [6.0_f64, 12., 20., 29.] {
+            let mut samples = Vec::new();
+            for i in 0..=120 {
+                let s = i as f64 * 2.;
+                if s <= 100. {
+                    samples.push((s, 0.));
+                } else {
+                    let rem = s - 100.;
+                    samples.push((
+                        100. + rem * angle.to_radians().cos(),
+                        rem * angle.to_radians().sin(),
+                    ));
+                }
+            }
+            assert_eq!(
+                super::approach::compact_turn_speed(&samples, 50, 20, 50, 70, 0.),
+                None,
+                "angle={angle} should not activate 40 m chord"
+            );
+        }
     }
 }
 

@@ -49,6 +49,7 @@ pub struct Navigation {
     pub atc_type: String,
     pub traffic_state: i32,
     pub active_carrot: i32,
+    pub x_turn_info: i32,
     pub x_dist_to_turn: f64,
     pub desired_speed: f64,
     pub vehicle_navi_junction_type: u8,

@@ -277,7 +277,7 @@ impl CarrotServ {
                 kind.push_str(" canceled");
             }
         }
-        let desired = if speed > 0. && distance > 0. {
+        let desired = if speed > 0. && distance > 0. && !(check && self.speed.fork_cancel.paused) {
             250_f64.min(super::speed::current_speed(
                 distance - end,
                 (speed, 2.),
@@ -390,6 +390,44 @@ mod uturn_arrive_tests {
             100.,
             "forks keep TMAP's point"
         );
+    }
+
+    #[test]
+    fn fork_cancellation_releases_atc_braking_for_the_current_maneuver() {
+        use crate::serv::CarState;
+        let mut s = serv();
+        let neutral = CarState::default();
+        let against = CarState {
+            steering_pressed: true,
+            steering_torque: 0.5,
+            ..CarState::default()
+        };
+        s.speed.tick_now = 1.0;
+        let before = s.auto_turn((4, 100.), Some(&neutral), true);
+        assert_eq!(before.kind, "fork right");
+        assert!(before.desired < 250., "expected fork braking: {}", before.desired);
+
+        // Hold opposing steering torque past HOLD_S (0.5 s) to cancel the fork.
+        s.speed.tick_now = 1.1;
+        let _ = s.auto_turn((4, 100.), Some(&against), true);
+        s.speed.tick_now = 1.7;
+        let canceled = s.auto_turn((4, 100.), Some(&against), true);
+        assert_eq!(canceled.kind, "fork right canceled");
+        assert!(s.speed.fork_cancel.paused);
+        assert_eq!(canceled.desired, 250.);
+
+        // Cancelling the current fork must not drop braking for a subsequent turn (check = false).
+        let next = s.auto_turn((1, 50.), Some(&against), false);
+        assert!(next.desired < 250., "next turn still slows: {}", next.desired);
+
+        // Releasing the wheel past REARM_S (3.0 s) re-arms fork braking.
+        s.speed.tick_now = 2.0;
+        let _ = s.auto_turn((4, 100.), Some(&neutral), true);
+        s.speed.tick_now = 5.1;
+        let rearmed = s.auto_turn((4, 100.), Some(&neutral), true);
+        assert_eq!(rearmed.kind, "fork right");
+        assert!(!s.speed.fork_cancel.paused);
+        assert!(rearmed.desired < 250.);
     }
 }
 

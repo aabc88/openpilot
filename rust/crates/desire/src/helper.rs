@@ -2157,9 +2157,10 @@ impl DesireHelper {
         self.left.commit_last();
         self.right.commit_last();
         self.prev_desire_enabled = enabled;
-        // A retained EV4 direction must never hide an opposing push against
-        // the current blinker. Python checks both sources independently.
-        let indicates = |d| blinker == d || (self.ev4_enabled && self.lane_change_direction == d);
+        // A retained direction must still cancel on opposing torque even after
+        // the live blinker or ATC cue drops. Python checks both sources
+        // independently (desire_helper.py).
+        let indicates = |d| blinker == d || self.lane_change_direction == d;
         let against = car.steering_pressed
             && ((car.steering_torque < 0.0 && indicates(1))
                 || (car.steering_torque > 0.0 && indicates(2)));
@@ -4071,6 +4072,44 @@ mod pocket_tests {
                 .expect("valid model");
         }
         assert_eq!(helper.lane_change_state, State::Off);
+    }
+
+    #[test]
+    fn non_ev4_executing_atc_cancels_on_countersteer_after_live_cue_drops() {
+        let mut helper = atc_ready();
+        let keep = || Config {
+            atc_without_bsd: true,
+            ..Config::default()
+        };
+        let mut started = false;
+        for _ in 0..200 {
+            helper
+                .update(&middle_lane(60., "atc right"), keep, |_| None)
+                .expect("valid model");
+            if helper.lane_change_state == State::Starting {
+                started = true;
+                break;
+            }
+        }
+        assert!(started && !helper.ev4_enabled && helper.lane_change_direction == 2);
+
+        // Live ATC cue drops to "none" (blinker == 0): maneuver continues without torque.
+        helper
+            .update(&middle_lane(60., "none"), keep, |_| None)
+            .expect("valid model");
+        assert_eq!(helper.lane_change_state, State::Starting);
+        assert_eq!(helper.lane_change_direction, 2);
+
+        // Opposing torque cancels the executing maneuver even though the live cue already dropped.
+        let mut cancel_frame = middle_lane(60., "none");
+        cancel_frame.car.steering_pressed = true;
+        cancel_frame.car.steering_torque = 1.0;
+        helper
+            .update(&cancel_frame, keep, |_| None)
+            .expect("valid model");
+        assert_eq!(helper.lane_change_state, State::Off);
+        assert_eq!(helper.lane_change_direction, 0);
+        assert_eq!(helper.desire, 0);
     }
 }
 

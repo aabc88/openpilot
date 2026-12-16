@@ -101,9 +101,10 @@ impl Settings {
             Ok(_) => params.get("lang").ok().flatten(),
             Err(_) => None,
         };
-        let language = match language.as_deref() {
-            Some(b"main_ko") => "ko",
-            Some(b"main_zh-CHS") => "zh",
+        let language = language.as_deref().map(String::from_utf8_lossy);
+        let language = match language.as_deref().map(str::trim) {
+            Some("main_ko" | "ko") => "ko",
+            Some("main_zh-CHS" | "zh" | "zh-CHS") => "zh",
             _ => "en",
         };
         let curve_lower = params
@@ -140,7 +141,7 @@ impl Settings {
             vehicle_curve_speed_factor: {
                 let raw = integer("VehicleNaviCurveSpeedFactor")?;
                 let factor = if raw <= 0 { 100 } else { raw };
-                (factor as f64 * 0.01).clamp(0.5, 2.0)
+                (factor as f64 * 0.01).clamp(0.5, 3.0)
             },
             vehicle_curve_control_end: {
                 match params.get("VehicleNaviCurveCtrlEnd")? {
@@ -184,5 +185,61 @@ impl Settings {
             curve_factor: value("AutoCurveSpeedFactor")? * 0.01,
             language: language.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+    use openpilot_params::Params;
+
+    fn test_params() -> (tempfile::TempDir, Params) {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put("AutoCurveSpeedLowerLimit", b"25").unwrap();
+        (dir, params)
+    }
+
+    #[test]
+    fn vehicle_curve_speed_factor_clamps_up_to_three() {
+        let (_dir, params) = test_params();
+        for (raw, expected) in [
+            (&b"250"[..], 2.5),
+            (&b"350"[..], 3.0),
+            (&b"20"[..], 0.5),
+            (&b"0"[..], 1.0),
+        ] {
+            params.put("VehicleNaviCurveSpeedFactor", raw).unwrap();
+            let settings = Settings::read(&params).unwrap();
+            assert!(
+                (settings.vehicle_curve_speed_factor - expected).abs() < 1e-9,
+                "raw={:?} got={} expected={expected}",
+                std::str::from_utf8(raw),
+                settings.vehicle_curve_speed_factor
+            );
+        }
+    }
+
+    #[test]
+    fn language_setting_trims_whitespace_and_matches_short_codes() {
+        let (_dir, params) = test_params();
+        for (raw, expected) in [
+            (&b"  main_ko \n"[..], "ko"),
+            (&b" ko\r\n"[..], "ko"),
+            (&b" main_zh-CHS\n"[..], "zh"),
+            (&b"\tzh "[..], "zh"),
+            (&b" zh-CHS\n"[..], "zh"),
+            (&b" main_en "[..], "en"),
+            (&b""[..], "en"),
+        ] {
+            params.put("LanguageSetting", raw).unwrap();
+            let settings = Settings::read(&params).unwrap();
+            assert_eq!(
+                settings.language,
+                expected,
+                "raw={:?}",
+                std::str::from_utf8(raw)
+            );
+        }
     }
 }
