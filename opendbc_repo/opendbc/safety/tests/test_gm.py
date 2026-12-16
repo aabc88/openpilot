@@ -23,7 +23,8 @@ class GmLongitudinalBase(common.PandaCarSafetyTest, common.LongitudinalGasBrakeS
   MAX_POSSIBLE_BRAKE = 2 ** 12
   MAX_BRAKE = 400
 
-  MAX_POSSIBLE_GAS = 2 ** 12
+  MIN_POSSIBLE_GAS = -1000
+  MAX_POSSIBLE_GAS = 2000
 
   PCM_CRUISE = False  # openpilot can control the PCM state if longitudinal
 
@@ -70,6 +71,15 @@ class GmLongitudinalBase(common.PandaCarSafetyTest, common.LongitudinalGasBrakeS
     self._rx(self._button_msg(Buttons.CANCEL))
     self.assertFalse(self.safety.get_controls_allowed())
 
+  def test_gas_apply_never_enables_controls_allowed(self):
+    self.safety.set_controls_allowed(False)
+    msg = self.packer.make_can_msg_panda("ASCMGasRegenCmd", 0, {
+      "GasRegenCmd": self.INACTIVE_GAS,
+      "GasRegenCmdActive": 1,
+    })
+    self.assertFalse(self._tx(msg))
+    self.assertFalse(self.safety.get_controls_allowed())
+
 
 class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSafetyTest):
   STANDSTILL_THRESHOLD = 10 * 0.0311
@@ -114,8 +124,8 @@ class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSaf
     return self.packer.make_can_msg_panda("EBCMWheelSpdRear", 0, values)
 
   def _user_brake_msg(self, brake):
-    # GM safety has a brake threshold of 8
-    values = {"BrakePedalPos": 8 if brake else 0}
+    # GM ASCM safety uses a brake threshold of 10 (matches carstate.py TSB threshold)
+    values = {"BrakePedalPos": 10 if brake else 0}
     return self.packer.make_can_msg_panda("ECMAcceleratorPos", 0, values)
 
   def _user_regen_msg(self, regen):
@@ -151,9 +161,9 @@ class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
   FWD_BUS_LOOKUP: dict[int, int] = {}
   BRAKE_BUS = 2
 
-  MAX_GAS = 3072
-  MIN_GAS = 1404 # maximum regen
-  INACTIVE_GAS = 1404
+  MAX_GAS = 1018
+  MIN_GAS = -650  # maximum regen (Nm)
+  INACTIVE_GAS = -650
 
   def setUp(self):
     self.packer = CANPackerPanda("gm_global_a_powertrain_generated")
@@ -161,6 +171,15 @@ class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
     self.safety = libsafety_py.libsafety
     self.safety.set_safety_hooks(CarParams.SafetyModel.gm, 0)
     self.safety.init_tests()
+
+  def test_brake_threshold_matches_carstate(self):
+    self.safety.set_controls_allowed(True)
+    self._rx(self.packer.make_can_msg_panda("ECMAcceleratorPos", 0, {"BrakePedalPos": 9}))
+    self.assertFalse(self.safety.get_brake_pressed_prev())
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self.packer.make_can_msg_panda("ECMAcceleratorPos", 0, {"BrakePedalPos": 10}))
+    self.assertTrue(self.safety.get_brake_pressed_prev())
+    self.assertFalse(self.safety.get_controls_allowed())
 
 
 class TestGmCameraSafetyBase(TestGmSafetyBase):
@@ -212,9 +231,9 @@ class TestGmCameraLongitudinalSafety(GmLongitudinalBase, TestGmCameraSafetyBase)
   FWD_BLACKLISTED_ADDRS = {2: [0x180, 0x2CB, 0x370, 0x315], 0: [0x184]}  # block LKAS, ACC messages and PSCMStatus
   BUTTONS_BUS = 0  # rx only
 
-  MAX_GAS = 3400
-  MIN_GAS = 1514 # maximum regen
-  INACTIVE_GAS = 1554
+  MAX_GAS = 1346
+  MIN_GAS = -540  # maximum regen (Nm)
+  INACTIVE_GAS = -500
 
   def setUp(self):
     self.packer = CANPackerPanda("gm_global_a_powertrain_generated")

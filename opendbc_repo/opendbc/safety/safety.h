@@ -171,8 +171,7 @@ static void update_addr_timestamp(RxCheck addr_list[], int index) {
 static void update_counter(RxCheck addr_list[], int index, uint8_t counter) {
   if (index != -1) {
     uint8_t expected_counter = (addr_list[index].status.last_counter + 1U) % (addr_list[index].msg[addr_list[index].status.index].max_counter + 1U);
-    uint8_t expected_counter2 = (addr_list[index].status.last_counter + 2U) % (addr_list[index].msg[addr_list[index].status.index].max_counter + 1U);
-    addr_list[index].status.wrong_counters += (expected_counter == counter || expected_counter2 == counter) ? -1 : 1;
+    addr_list[index].status.wrong_counters += (expected_counter == counter) ? -1 : 1;
     addr_list[index].status.wrong_counters = CLAMP(addr_list[index].status.wrong_counters, 0, MAX_WRONG_COUNTERS);
     addr_list[index].status.last_counter = counter;
   }
@@ -264,39 +263,13 @@ static bool tx_msg_safety_check(const CANPacket_t *to_send, const CanMsg msg_lis
 
 //int _prev_error_addr = -1;
 bool safety_tx_hook(CANPacket_t *to_send) {
-  bool allowed = tx_msg_safety_check(to_send, current_safety_config.tx_msgs, current_safety_config.tx_msgs_len);
+  bool whitelisted = tx_msg_safety_check(to_send, current_safety_config.tx_msgs, current_safety_config.tx_msgs_len);
   if ((current_safety_mode == SAFETY_ALLOUTPUT) || (current_safety_mode == SAFETY_ELM327)) {
-    allowed = true;
+    whitelisted = true;
   }
 
-  const bool safety_allowed = current_hooks->tx(to_send);
-
-  /*
-  int addr = GET_ADDR(to_send);
-  if ((!allowed || !safety_allowed) && (addr!=_prev_error_addr)) {
-      int bus = GET_BUS(to_send);
-      int length = GET_LEN(to_send);
-      print("not allowed:");
-      if (!allowed) print("nowallowed,");
-      if (!safety_allowed) print("safety_allowed,");
-      print("addr = ");
-      putui((uint32_t)addr);
-      print(" bus=");
-      putui((uint32_t)bus);
-      print(" len=");
-      putui((uint32_t)length);
-      print(" ctrl=");
-      putui((uint32_t)controls_allowed);
-      print(" main=");
-      putui((uint32_t)acc_main_on);
-      print(" rely=");
-      putui((uint32_t)relay_malfunction);
-      print("\n");
-      _prev_error_addr = addr;
-  }
-  */
-
-  return !relay_malfunction && allowed && safety_allowed;
+  const bool safety_allowed = whitelisted && current_hooks->tx(to_send);
+  return !relay_malfunction && safety_allowed;
 }
 
 int safety_fwd_hook(CANPacket_t *to_send) {
@@ -630,13 +603,8 @@ int ROUND(float val) {
 
 // Safety checks for longitudinal actuation
 bool longitudinal_accel_checks(int desired_accel, const LongitudinalLimits limits) {
-    if(desired_accel != 0) {
-      if(!controls_allowed) print("@@@@@@@@ longitudinal_accel_checks... auto controls_allowed enabled...\n");
-      controls_allowed = true;
-    }
-    //bool accel_valid = get_longitudinal_allowed() && !max_limit_check(desired_accel, limits.max_accel, limits.min_accel);
-    bool accel_valid = !max_limit_check(desired_accel, limits.max_accel, limits.min_accel);
-    bool accel_inactive = desired_accel == limits.inactive_accel;
+  bool accel_valid = get_longitudinal_allowed() && !max_limit_check(desired_accel, limits.max_accel, limits.min_accel);
+  bool accel_inactive = desired_accel == limits.inactive_accel;
   return !(accel_valid || accel_inactive);
 }
 
@@ -672,10 +640,7 @@ bool steer_torque_cmd_checks(int desired_torque, int steer_req, const TorqueStee
   bool violation = false;
   uint32_t ts = microsecond_timer_get();
 
-  bool aol_allowed = true;
-  if (controls_allowed) acc_main_on = controls_allowed;
-  
-  if (controls_allowed || aol_allowed) {
+  if (controls_allowed) {
     // *** global torque limit check ***
     violation |= max_limit_check(desired_torque, limits.max_steer, -limits.max_steer);
 
@@ -702,7 +667,7 @@ bool steer_torque_cmd_checks(int desired_torque, int steer_req, const TorqueStee
   }
 
   // no torque if controls is not allowed
-  if (!(controls_allowed || aol_allowed) && (desired_torque != 0)) {
+  if (!controls_allowed && (desired_torque != 0)) {
     violation = true;
   }
 
@@ -744,7 +709,7 @@ bool steer_torque_cmd_checks(int desired_torque, int steer_req, const TorqueStee
   }
 
   // reset to 0 if either controls is not allowed or there's a violation
-  if (violation || !(controls_allowed || aol_allowed)) {
+  if (violation || !controls_allowed) {
     valid_steer_req_count = 0;
     invalid_steer_req_count = 0;
     desired_torque_last = 0;
@@ -757,12 +722,11 @@ bool steer_torque_cmd_checks(int desired_torque, int steer_req, const TorqueStee
 }
 
 // Safety checks for angle-based steering commands
-bool steer_angle_cmd_checks(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
+static bool steer_angle_cmd_checks_common(int desired_angle, bool steer_control_enabled,
+                                          const AngleSteeringLimits limits, bool lateral_allowed) {
   bool violation = false;
 
-  bool aol_allowed = true;
-  if (controls_allowed) acc_main_on = controls_allowed;
-  if ((controls_allowed || aol_allowed) && steer_control_enabled) {
+  if (lateral_allowed && steer_control_enabled) {
     // convert floating point angle rate limits to integers in the scale of the desired angle on CAN,
     // add 1 to not false trigger the violation. also fudge the speed by 1 m/s so rate limits are
     // always slightly above openpilot's in case we read an updated speed in between angle commands
@@ -849,9 +813,17 @@ bool steer_angle_cmd_checks(int desired_angle, bool steer_control_enabled, const
   }
 
   // No angle control allowed when controls are not allowed
-  violation |= !(controls_allowed || aol_allowed) && steer_control_enabled;
+  violation |= !lateral_allowed && steer_control_enabled;
 
   return violation;
+}
+
+bool steer_angle_cmd_checks(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
+  return steer_angle_cmd_checks_common(desired_angle, steer_control_enabled, limits, controls_allowed);
+}
+
+bool steer_angle_cmd_checks_aol(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
+  return steer_angle_cmd_checks_common(desired_angle, steer_control_enabled, limits, true);
 }
 
 void pcm_cruise_check(bool cruise_engaged) {

@@ -155,6 +155,7 @@ class LongitudinalAccelSafetyTest(PandaSafetyTestBase, abc.ABC):
           else:
             should_tx = False
           self.assertEqual(should_tx, self._tx(self._accel_msg(accel)))
+          self.assertEqual(self.safety.get_controls_allowed(), controls_allowed)
 
 
 class LongitudinalGasBrakeSafetyTest(PandaSafetyTestBase, abc.ABC):
@@ -166,6 +167,7 @@ class LongitudinalGasBrakeSafetyTest(PandaSafetyTestBase, abc.ABC):
   MIN_GAS: int = 0
   MAX_GAS: int | None = None
   INACTIVE_GAS = 0
+  MIN_POSSIBLE_GAS: int = 0
   MAX_POSSIBLE_GAS: int | None = None
 
   def test_gas_brake_limits_correct(self):
@@ -187,7 +189,7 @@ class LongitudinalGasBrakeSafetyTest(PandaSafetyTestBase, abc.ABC):
     self._generic_limit_safety_check(self._send_brake_msg, self.MIN_BRAKE, self.MAX_BRAKE, 0, self.MAX_POSSIBLE_BRAKE, 1)
 
   def test_gas_safety_check(self):
-    self._generic_limit_safety_check(self._send_gas_msg, self.MIN_GAS, self.MAX_GAS, 0, self.MAX_POSSIBLE_GAS, 1, self.INACTIVE_GAS)
+    self._generic_limit_safety_check(self._send_gas_msg, self.MIN_GAS, self.MAX_GAS, self.MIN_POSSIBLE_GAS, self.MAX_POSSIBLE_GAS, 1, self.INACTIVE_GAS)
 
 
 class TorqueSteeringSafetyTestBase(PandaSafetyTestBase, abc.ABC):
@@ -622,6 +624,21 @@ class AngleSteeringSafetyTest(PandaSafetyTestBase):
   def test_steering_angle_measurements(self):
     self._common_measurement_test(self._angle_meas_msg, -self.STEER_ANGLE_MAX, self.STEER_ANGLE_MAX, self.DEG_TO_CAN,
                                   self.safety.get_angle_meas_min, self.safety.get_angle_meas_max)
+
+  def test_non_whitelisted_tx_does_not_mutate_angle_state(self):
+    msg = self._angle_cmd_msg(10.0, True)
+    addr = msg[0].addr
+    tx_buses = {bus for tx_addr, bus in self.TX_MSGS if tx_addr == addr}
+    bad_buses = [bus for bus in range(4) if bus not in tx_buses]
+    if not bad_buses:
+      self.skipTest("no non-whitelisted bus for angle command")
+    msg[0].bus = bad_buses[0]
+    self.safety.set_controls_allowed(True)
+    self._reset_speed_measurement(0.)
+    self._reset_angle_measurement(0.)
+    self._set_prev_desired_angle(0.)
+    self.assertFalse(self._tx(msg))
+    self.assertEqual(self.safety.get_desired_angle_last(), 0)
 
   def test_angle_cmd_when_enabled(self):
     # when controls are allowed, angle cmd rate limit is enforced
