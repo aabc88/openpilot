@@ -42,6 +42,7 @@ pub fn run(action: Action, params: &mut Backend, engaged: bool) -> Result<Value,
                 "LiveParameters",
                 "LiveParametersV2",
                 "LiveDelay",
+                "LiveDelayRust",
             ] {
                 match params.remove(key) {
                     Ok(()) | Err(_) => {}
@@ -71,4 +72,39 @@ pub(crate) fn spawn_reboot(delay: f64) -> Result<(), Error> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recalibrate_clears_both_live_delay_and_live_delay_rust() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = openpilot_params::Params::open(dir.path(), "d").unwrap();
+        for key in [
+            "CalibrationParams",
+            "LiveTorqueParameters",
+            "LiveParameters",
+            "LiveParametersV2",
+            "LiveDelay",
+            "LiveDelayRust",
+        ] {
+            params.put(key, b"stale").unwrap();
+        }
+        let mut backend = Backend::native(params.clone(), std::path::PathBuf::new());
+        run(Action::Recalibrate, &mut backend, false).unwrap();
+        for key in [
+            "CalibrationParams",
+            "LiveTorqueParameters",
+            "LiveParameters",
+            "LiveParametersV2",
+            "LiveDelay",
+            "LiveDelayRust",
+        ] {
+            assert_eq!(params.get(key).unwrap(), None, "{key} should be cleared");
+        }
+        assert!(params.get_bool("OnroadCycleRequested").unwrap());
+        assert!(params.get_bool("DoReboot").unwrap());
+    }
 }

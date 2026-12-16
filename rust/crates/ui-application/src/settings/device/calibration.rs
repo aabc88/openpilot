@@ -1,11 +1,11 @@
 use crate::{context::Context, params::Read, Error};
 use openpilot_cereal::log_capnp::{event, live_calibration_data::Status};
 fn with_event<T>(
-    context: &Context,
+    params: &impl Read,
     key: &str,
     read: impl FnOnce(event::Reader<'_>) -> Result<T, Error>,
 ) -> Result<Option<T>, Error> {
-    let Some(bytes) = context.params.bytes(key)?.filter(|bytes| !bytes.is_empty()) else {
+    let Some(bytes) = params.bytes(key)?.filter(|bytes| !bytes.is_empty()) else {
         return Ok(None);
     };
     let result = (|| -> Result<T, Error> {
@@ -25,7 +25,7 @@ fn with_event<T>(
     }
 }
 fn angles(context: &Context) -> Result<Option<(f64, f64)>, Error> {
-    Ok(with_event(context, "CalibrationParams", |event| {
+    Ok(with_event(context.params.as_ref(), "CalibrationParams", |event| {
         let event::Which::LiveCalibration(calib) = event.which()? else {
             return Err(Error::Contract("CalibrationParams event type"));
         };
@@ -60,6 +60,20 @@ pub(super) fn write_position(context: &Context) -> Result<(), Error> {
     }
     Ok(())
 }
+fn lag_percent(params: &impl Read) -> Result<i8, Error> {
+    let read_lag = |key: &str| {
+        with_event(params, key, |event| {
+            let event::Which::LiveDelay(delay) = event.which()? else {
+                return Err(Error::Contract("LiveDelay event type"));
+            };
+            Ok(delay?.get_cal_perc())
+        })
+    };
+    Ok(match read_lag("LiveDelayRust")? {
+        Some(value) => value,
+        None => read_lag("LiveDelay")?.unwrap_or(0),
+    })
+}
 pub(super) fn description(context: &Context) -> Result<String, Error> {
     let mut desc = context.tr(super::build::CALIBRATION);
     if let Some((pitch, yaw)) = angles(context)? {
@@ -77,13 +91,7 @@ pub(super) fn description(context: &Context) -> Result<String, Error> {
         }
         desc.push_str(&text);
     }
-    let lag = with_event(context, "LiveDelay", |event| {
-        let event::Which::LiveDelay(delay) = event.which()? else {
-            return Err(Error::Contract("LiveDelay event type"));
-        };
-        Ok(delay?.get_cal_perc())
-    })?
-    .unwrap_or(0);
+    let lag = lag_percent(context.params.as_ref())?;
     desc.push_str(&if lag < 100 {
         context
             .tr("<br><br>Steering lag calibration is {}% complete.")
@@ -91,7 +99,7 @@ pub(super) fn description(context: &Context) -> Result<String, Error> {
     } else {
         context.tr("<br><br>Steering lag calibration is complete.")
     });
-    let torque = with_event(context, "LiveTorqueParameters", |event| {
+    let torque = with_event(context.params.as_ref(), "LiveTorqueParameters", |event| {
         let event::Which::LiveTorqueParameters(torque) = event.which()? else {
             return Err(Error::Contract("LiveTorqueParameters event type"));
         };
@@ -110,4 +118,33 @@ pub(super) fn description(context: &Context) -> Result<String, Error> {
     desc.push_str("<br><br>");
     desc.push_str(&context.tr("openpilot is continuously calibrating, resetting is rarely required. Resetting calibration will restart openpilot if the car is powered on."));
     Ok(desc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::{message::Builder, serialize};
+    use openpilot_params::Params;
+
+    fn live_delay_bytes(cal_perc: i8) -> Vec<u8> {
+        let mut message = Builder::new_default();
+        message
+            .init_root::<event::Builder<'_>>()
+            .init_live_delay()
+            .set_cal_perc(cal_perc);
+        serialize::write_message_to_words(&message)
+    }
+
+    #[test]
+    fn lag_percent_prefers_live_delay_rust_and_falls_back_to_live_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        assert_eq!(lag_percent(&params).unwrap(), 0);
+        params.put("LiveDelay", &live_delay_bytes(35)).unwrap();
+        assert_eq!(lag_percent(&params).unwrap(), 35);
+        params.put("LiveDelayRust", &live_delay_bytes(100)).unwrap();
+        assert_eq!(lag_percent(&params).unwrap(), 100);
+        params.remove("LiveDelayRust").unwrap();
+        assert_eq!(lag_percent(&params).unwrap(), 35);
+    }
 }

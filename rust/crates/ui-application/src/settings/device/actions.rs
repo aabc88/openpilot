@@ -60,6 +60,7 @@ impl Device {
                             "LiveParameters",
                             "LiveParametersV2",
                             "LiveDelay",
+                            "LiveDelayRust",
                         ] {
                             context.params.remove(key)?;
                         }

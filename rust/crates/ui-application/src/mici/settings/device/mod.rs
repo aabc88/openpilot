@@ -94,6 +94,7 @@ fn engaged(context: Context, operation: Operation, icon: Texture) {
                         "LiveParameters",
                         "LiveParametersV2",
                         "LiveDelay",
+                        "LiveDelayRust",
                     ] {
                         params.remove(key)?;
                     }
