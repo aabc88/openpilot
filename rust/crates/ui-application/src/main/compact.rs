@@ -1,15 +1,23 @@
 use super::*;
-use crate::mici::{
-    layouts::{home::Home, offroad_alerts::OffroadAlerts},
-    onroad::debug_plot::DebugPlot,
-    settings::layout::Settings,
+use crate::{
+    mici::{
+        layouts::{home::Home, offroad_alerts::OffroadAlerts},
+        onroad::debug_plot::DebugPlot,
+        settings::layout::Settings,
+    },
+    onroad::robot_face::{replaces_main_content, RobotFace},
 };
 use openpilot_ui_framework::{scroller::Scroller, widget::Property};
+
+const B1_BADGE_TOP: f64 = 52.0;
+const B1_BADGE_RIGHT_MARGIN: f64 = 24.0;
+
 pub(super) struct Compact {
     pub scroller: Scroller,
     pub settings: WidgetHandle,
     alerts: WidgetHandle,
     pub road: WidgetHandle,
+    pub robot_face: RobotFace,
     children: [WidgetHandle; 4],
     previous_onroad: bool,
     previous_standstill: bool,
@@ -17,6 +25,8 @@ pub(super) struct Compact {
     setup: bool,
     show_plot_mode: i32,
     pub in_plot_mode: bool,
+    pub settings_in_stack: bool,
+    onboarding_in_stack: bool,
     scroll_home: Rc<Cell<bool>>,
     timeout: Rc<Cell<bool>>,
 }
@@ -44,6 +54,8 @@ impl Compact {
         let request = scroll_home.clone();
         road.state_mut().click = Some(Box::new(move || request.set(true)));
         let road = WidgetHandle::new(road);
+        let mut robot_face = RobotFace::new_compact(context.clone(), canvas)?;
+        robot_face.set_rect(rect);
         let children = [
             alerts.clone(),
             WidgetHandle::new(home),
@@ -77,6 +89,7 @@ impl Compact {
             settings,
             alerts,
             road,
+            robot_face,
             children,
             previous_onroad: false,
             previous_standstill: false,
@@ -84,9 +97,17 @@ impl Compact {
             setup: false,
             show_plot_mode: 0,
             in_plot_mode: false,
+            settings_in_stack: false,
+            onboarding_in_stack: false,
             scroll_home,
             timeout,
         })
+    }
+    pub fn is_robot_face_active(&mut self) -> bool {
+        replaces_main_content(
+            self.robot_face.is_face_mode(),
+            self.settings_in_stack || self.onboarding_in_stack,
+        )
     }
     fn scroll(&mut self, index: usize) -> Result<(), Error> {
         let plot = index == 3;
@@ -160,7 +181,9 @@ impl Compact {
         frame: &Frame<'_>,
         sync_road: impl FnOnce(&WidgetHandle, bool, bool) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        if stack.contains(onboarding) {
+        self.onboarding_in_stack = stack.contains(onboarding);
+        self.settings_in_stack = stack.contains(&self.settings);
+        if self.onboarding_in_stack {
             return Ok(());
         }
         let started = context.ui.borrow().started;
@@ -246,13 +269,26 @@ impl Compact {
             });
         }
         self.scroller.set_rect(rect);
+        self.robot_face.set_rect(rect);
         Ok(())
     }
     pub fn paint(
         &mut self,
+        context: &Context,
         state: &WidgetState,
         frame: &Frame<'_>,
         draw: &mut dyn Draw,
+    ) -> Result<RenderResult, Error> {
+        self.paint_with_b1_status(state, frame, draw, || {
+            crate::indicator_display::b1_current_status((context.now_monotonic)())
+        })
+    }
+    fn paint_with_b1_status(
+        &mut self,
+        state: &WidgetState,
+        frame: &Frame<'_>,
+        draw: &mut dyn Draw,
+        b1_status: impl FnOnce() -> Option<&'static str>,
     ) -> Result<RenderResult, Error> {
         if !self.setup {
             let alerts = self.alerts.get::<OffroadAlerts>()?.active_alerts();
@@ -275,11 +311,26 @@ impl Compact {
             )?;
             self.setup = true;
         }
-        self.scroller.state.enabled = state.enabled.get().into();
-        let result = self.scroller.render(frame, draw)?;
-        if self.scroll_home.replace(false) {
-            self.scroll(1)?;
-        }
+        let result = if self.is_robot_face_active() {
+            self.scroll_home.set(false);
+            self.robot_face.set_rect(state.rect);
+            self.robot_face.state_mut().enabled = state.enabled.get().into();
+            self.robot_face.render(frame, draw)?
+        } else {
+            self.scroller.state.enabled = state.enabled.get().into();
+            let result = self.scroller.render(frame, draw)?;
+            if self.scroll_home.replace(false) {
+                self.scroll(1)?;
+            }
+            result
+        };
+        crate::indicator_display::draw_b1_badge_state(
+            draw,
+            b1_status(),
+            state.rect,
+            Some(B1_BADGE_TOP),
+            Some(B1_BADGE_RIGHT_MARGIN),
+        )?;
         Ok(result)
     }
 }
@@ -290,24 +341,152 @@ mod tests {
     use crate::{
         context::{Actions, Event, PrimeStatus, Translations},
         device::{Config as DeviceConfig, Device},
+        mici::onroad::robot_face as new_ui_robot_face,
+        onroad::robot_face::FaceState,
+        paint::color,
         params::store::Store,
         state::{ModelStatus, UiState},
     };
     use openpilot_cereal::log_capnp::event;
     use openpilot_messaging::runtime::SubMaster;
     use openpilot_ui_framework::{
+        draw::TextDraw,
         geometry::{MouseEvent, Point},
         keys::KeyboardInput,
         multilang::Multilang,
         stack::NavigationStack,
+        text::{Font, Measure},
         widget::NavigationQueue,
     };
     use std::{path::PathBuf, sync::Arc};
     use tempfile::tempdir;
 
+    const COMPACT_RECT: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 536.0,
+        height: 240.0,
+    };
+    const SCROLLER_MARKER: u32 = color(12, 34, 56, 255);
+    const ALERT_MARKER: u32 = color(200, 40, 40, 255);
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum DrawOp {
+        Rounded {
+            rect: (f32, f32, f32, f32),
+            roundness: f32,
+            color: u32,
+        },
+        RoundedSegments,
+        Circle {
+            center: (f32, f32),
+            radius: f32,
+            color: u32,
+        },
+        Line,
+        TriangleStrip,
+        Text {
+            text: String,
+            position: (f32, f32),
+            size: f32,
+            color: u32,
+            font: Font,
+        },
+        Scissor(bool),
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        ops: Vec<DrawOp>,
+    }
+
+    impl Measure for Recorder {
+        fn measure(&self, _: Font, text: &str, size: f32, _: f32) -> Point {
+            Point {
+                x: 0.5 * size * text.chars().count() as f32,
+                y: size,
+            }
+        }
+    }
+
+    impl Draw for Recorder {
+        fn text(&mut self, text: TextDraw<'_>) -> Result<(), Error> {
+            self.ops.push(DrawOp::Text {
+                text: text.text.into(),
+                position: (text.position.x, text.position.y),
+                size: text.size,
+                color: text.color,
+                font: text.font,
+            });
+            Ok(())
+        }
+        fn rounded(&mut self, rect: Rect, roundness: f32, color: u32) -> Result<(), Error> {
+            self.ops.push(DrawOp::Rounded {
+                rect: (rect.x, rect.y, rect.width, rect.height),
+                roundness,
+                color,
+            });
+            Ok(())
+        }
+        fn rounded_segments(
+            &mut self,
+            _: Rect,
+            _: f32,
+            _: i32,
+            _: u32,
+            _: bool,
+        ) -> Result<(), Error> {
+            self.ops.push(DrawOp::RoundedSegments);
+            Ok(())
+        }
+        fn border(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn texture(&mut self, _: bool, _: Rect, _: Point, _: f32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn scissor(&mut self, rect: Option<Rect>) -> Result<(), Error> {
+            self.ops.push(DrawOp::Scissor(rect.is_some()));
+            Ok(())
+        }
+        fn circle(&mut self, center: Point, radius: f32, color: u32) -> Result<(), Error> {
+            self.ops.push(DrawOp::Circle {
+                center: (center.x, center.y),
+                radius,
+                color,
+            });
+            Ok(())
+        }
+        fn line(&mut self, _: Point, _: Point, _: f32, _: u32) -> Result<(), Error> {
+            self.ops.push(DrawOp::Line);
+            Ok(())
+        }
+        fn triangle_strip(&mut self, _: &[Point], _: u32) -> Result<(), Error> {
+            self.ops.push(DrawOp::TriangleStrip);
+            Ok(())
+        }
+    }
+
     #[derive(Default)]
     struct StubWidget {
         state: WidgetState,
+        paints: Rc<Cell<u32>>,
+        last_rect: Rc<Cell<Rect>>,
+        marker: Option<u32>,
+    }
+    impl StubWidget {
+        fn tracked(
+            paints: Rc<Cell<u32>>,
+            last_rect: Rc<Cell<Rect>>,
+            marker: Option<u32>,
+        ) -> Self {
+            Self {
+                state: WidgetState::default(),
+                paints,
+                last_rect,
+                marker,
+            }
+        }
     }
     impl Widget for StubWidget {
         fn state(&self) -> &WidgetState {
@@ -316,12 +495,21 @@ mod tests {
         fn state_mut(&mut self) -> &mut WidgetState {
             &mut self.state
         }
-        fn paint(&mut self, _: &Frame<'_>, _: &mut dyn Draw) -> Result<RenderResult, Error> {
+        fn paint(&mut self, _: &Frame<'_>, draw: &mut dyn Draw) -> Result<RenderResult, Error> {
+            self.paints.set(self.paints.get() + 1);
+            self.last_rect.set(self.state.rect);
+            if let Some(tint) = self.marker {
+                draw.rounded(self.state.rect, 0.0, tint)?;
+            }
             Ok(RenderResult::None)
         }
     }
 
     fn test_context(tmp: &tempfile::TempDir) -> Context {
+        test_context_with_clock(tmp, Rc::new(Cell::new(10.0)))
+    }
+
+    fn test_context_with_clock(tmp: &tempfile::TempDir, clock: Rc<Cell<f64>>) -> Context {
         let params = Rc::new(Store::new(
             openpilot_params::Params::open(tmp.path(), "params").unwrap(),
         ));
@@ -359,7 +547,7 @@ mod tests {
             big: false,
             pc: false,
             device_type: "mici".into(),
-            now_monotonic: Rc::new(|| 10.0),
+            now_monotonic: Rc::new(move || clock.get()),
             model_status: Rc::new(|| Ok(ModelStatus::default())),
             now_wall: Rc::new(chrono::Local::now),
             source_root: tmp.path().into(),
@@ -368,9 +556,27 @@ mod tests {
         }
     }
 
-    fn test_compact(context: &Context) -> Compact {
+    struct TestCompact {
+        compact: Compact,
+        child_paints: [Rc<Cell<u32>>; 4],
+        alert_paints: Rc<Cell<u32>>,
+        alert_rect: Rc<Cell<Rect>>,
+    }
+
+    fn test_compact_harness(context: &Context) -> TestCompact {
+        let scroll_home = Rc::new(Cell::new(false));
+        let child_paints: [Rc<Cell<u32>>; 4] = std::array::from_fn(|_| Rc::new(Cell::new(0)));
         let children: [WidgetHandle; 4] = std::array::from_fn(|index| {
-            let handle = WidgetHandle::new(StubWidget::default());
+            let mut widget = StubWidget::tracked(
+                child_paints[index].clone(),
+                Rc::new(Cell::new(Rect::default())),
+                Some(SCROLLER_MARKER),
+            );
+            if index == 2 {
+                let request = scroll_home.clone();
+                widget.state.click = Some(Box::new(move || request.set(true)));
+            }
+            let handle = WidgetHandle::new(widget);
             handle.borrow_mut().unwrap().set_rect(Rect {
                 x: (index as f32) * 536.0,
                 y: 0.0,
@@ -384,38 +590,78 @@ mod tests {
         scroller.padding = 0.0;
         scroller.edge_shadows = false;
         scroller.reset_on_show = false;
+        scroller.set_rect(COMPACT_RECT);
         for child in &children {
             scroller
                 .add(Box::new(shared::Shared::new(child.clone()).unwrap()))
                 .unwrap();
         }
+        let alert_paints = Rc::new(Cell::new(0));
+        let alert_rect = Rc::new(Cell::new(Rect::default()));
+        let mut robot_face = RobotFace::with_custom_alerts(
+            context.clone(),
+            Box::new(StubWidget::tracked(
+                alert_paints.clone(),
+                alert_rect.clone(),
+                Some(ALERT_MARKER),
+            )),
+        );
+        robot_face.set_rect(COMPACT_RECT);
         let timeout = Rc::new(Cell::new(false));
         let request = timeout.clone();
         context.listen(
             Event::InteractiveTimeout,
             Callback::new(move |()| request.set(true)),
         );
-        Compact {
-            scroller,
-            settings: WidgetHandle::new(StubWidget::default()),
-            alerts: children[0].clone(),
-            road: children[2].clone(),
-            children,
-            previous_onroad: false,
-            previous_standstill: false,
-            onroad_delay: None,
-            setup: true,
-            show_plot_mode: 0,
-            in_plot_mode: false,
-            scroll_home: Rc::new(Cell::new(false)),
-            timeout,
+        TestCompact {
+            compact: Compact {
+                scroller,
+                settings: WidgetHandle::new(StubWidget::default()),
+                alerts: children[0].clone(),
+                road: children[2].clone(),
+                robot_face,
+                children,
+                previous_onroad: false,
+                previous_standstill: false,
+                onroad_delay: None,
+                setup: true,
+                show_plot_mode: 0,
+                in_plot_mode: false,
+                settings_in_stack: false,
+                onboarding_in_stack: false,
+                scroll_home,
+                timeout,
+            },
+            child_paints,
+            alert_paints,
+            alert_rect,
         }
+    }
+
+    fn test_compact(context: &Context) -> Compact {
+        test_compact_harness(context).compact
+    }
+
+    fn root_state() -> WidgetState {
+        let mut state = WidgetState::default();
+        state.rect = COMPACT_RECT;
+        state.enabled = true.into();
+        state
     }
 
     fn frame<'a>(
         now: f64,
         keyboard: &'a KeyboardInput,
         navigation: &'a NavigationQueue,
+    ) -> Frame<'a> {
+        frame_with_events(now, keyboard, navigation, &[])
+    }
+
+    fn frame_with_events<'a>(
+        now: f64,
+        keyboard: &'a KeyboardInput,
+        navigation: &'a NavigationQueue,
+        events: &'a [MouseEvent],
     ) -> Frame<'a> {
         Frame {
             index: 0,
@@ -426,8 +672,8 @@ mod tests {
             dt: 0.05,
             target_fps: 20.0,
             awake: true,
-            events: &[],
-            last_event: MouseEvent::default(),
+            events,
+            last_event: events.last().copied().unwrap_or_default(),
             cursor: Point::default(),
             wheel: 0.0,
             show_touches: false,
@@ -588,5 +834,408 @@ mod tests {
                 callback: Some(_),
             }) if target.same(&root)
         ));
+    }
+
+    #[test]
+    fn robot_face_replaces_scroller_when_enabled_or_in_test_mode_and_restores_when_off() {
+        let tmp = tempdir().unwrap();
+        let clock = Rc::new(Cell::new(10.0));
+        let context = test_context_with_clock(&tmp, clock.clone());
+        let mut harness = test_compact_harness(&context);
+        let state = root_state();
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+
+        // Default off: scroller paints, robot face and alerts do not.
+        let mut draw = Recorder::default();
+        let f = frame(10.0, &keyboard, &navigation);
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert!(!harness.compact.is_robot_face_active());
+        assert_eq!(harness.child_paints[0].get(), 1);
+        assert_eq!(harness.alert_paints.get(), 0);
+        assert!(draw.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Rounded { color: tint, .. } if *tint == SCROLLER_MARKER
+        )));
+
+        // Enable RobotFaceUI offroad: replaces scroller, draws Idle face, suppresses onroad alerts.
+        context.params.put_bool("RobotFaceUI", true).unwrap();
+        clock.set(11.0);
+        let mut draw = Recorder::default();
+        let f = frame(11.0, &keyboard, &navigation);
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert!(harness.compact.is_robot_face_active());
+        assert_eq!(harness.child_paints[0].get(), 1);
+        assert_eq!(harness.alert_paints.get(), 0);
+        assert_eq!(harness.compact.robot_face.engine.face_state, FaceState::Idle);
+        let face_rect = harness.compact.robot_face.state().rect;
+        assert_eq!(
+            (face_rect.x, face_rect.y, face_rect.width, face_rect.height),
+            (
+                COMPACT_RECT.x,
+                COMPACT_RECT.y,
+                COMPACT_RECT.width,
+                COMPACT_RECT.height
+            )
+        );
+        assert_eq!(
+            draw.ops[0],
+            DrawOp::Rounded {
+                rect: (0.0, 0.0, 536.0, 240.0),
+                roundness: 0.0,
+                color: color(0, 0, 0, 255),
+            }
+        );
+        assert!(draw.ops.iter().any(|op| *op == DrawOp::RoundedSegments));
+
+        // Onroad with RobotFaceUI: draws Engaged face AND alerts on top; taps do not trigger scroll_home.
+        {
+            let mut ui = context.ui.borrow_mut();
+            ui.started = true;
+            ui.engaged = true;
+        }
+        clock.set(11.5);
+        let tap = [
+            MouseEvent {
+                pos: Point { x: 200.0, y: 120.0 },
+                slot: 0,
+                pressed: true,
+                released: false,
+                down: true,
+                time: 11.5,
+            },
+            MouseEvent {
+                pos: Point { x: 200.0, y: 120.0 },
+                slot: 0,
+                pressed: false,
+                released: true,
+                down: false,
+                time: 11.55,
+            },
+        ];
+        let mut draw = Recorder::default();
+        let f = frame_with_events(11.55, &keyboard, &navigation, &tap);
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert_eq!(harness.child_paints[0].get(), 1);
+        assert_eq!(harness.alert_paints.get(), 1);
+        let alert_rect = harness.alert_rect.get();
+        assert_eq!(
+            (
+                alert_rect.x,
+                alert_rect.y,
+                alert_rect.width,
+                alert_rect.height
+            ),
+            (
+                COMPACT_RECT.x,
+                COMPACT_RECT.y,
+                COMPACT_RECT.width,
+                COMPACT_RECT.height
+            )
+        );
+        assert_eq!(
+            harness.compact.robot_face.engine.face_state,
+            FaceState::Engaged
+        );
+        assert!(!harness.compact.scroll_home.get());
+        assert!(!harness.compact.scroller.auto_scrolling());
+        let alert_idx = draw
+            .ops
+            .iter()
+            .position(|op| matches!(op, DrawOp::Rounded { color: tint, .. } if *tint == ALERT_MARKER))
+            .expect("alert marker drawn over robot face");
+        assert!(alert_idx > 0);
+
+        // Toggle OFF + RobotFaceTest != 0: stays active in test preview mode even offroad.
+        context.ui.borrow_mut().started = false;
+        context.ui.borrow_mut().engaged = false;
+        context.params.put_bool("RobotFaceUI", false).unwrap();
+        context
+            .params
+            .put_int("RobotFaceTest", FaceState::HardBrake as i32)
+            .unwrap();
+        clock.set(12.2);
+        let mut draw = Recorder::default();
+        let f = frame(12.2, &keyboard, &navigation);
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert!(harness.compact.is_robot_face_active());
+        assert_eq!(harness.child_paints[0].get(), 1);
+        assert_eq!(harness.alert_paints.get(), 1);
+        assert_eq!(
+            harness.compact.robot_face.engine.face_state,
+            FaceState::HardBrake
+        );
+        assert!(draw.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Text { text, .. } if text == "표정 테스트: 급제동 (10초 후 자동 복귀)"
+        )));
+
+        // Clearing RobotFaceTest returns control cleanly to the scroller.
+        context.params.put_int("RobotFaceTest", 0).unwrap();
+        clock.set(12.8);
+        let mut draw = Recorder::default();
+        let f = frame(12.8, &keyboard, &navigation);
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert!(!harness.compact.is_robot_face_active());
+        assert_eq!(harness.child_paints[0].get(), 2);
+    }
+
+    #[test]
+    fn robot_face_yields_to_settings_and_onboarding_on_navigation_stack() {
+        let tmp = tempdir().unwrap();
+        let context = test_context(&tmp);
+        let mut harness = test_compact_harness(&context);
+        let root = WidgetHandle::new(StubWidget::default());
+        let onboarding = WidgetHandle::new(StubWidget::default());
+        let mut stack = NavigationStack::default();
+        let state = root_state();
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+
+        context.params.put_bool("RobotFaceUI", true).unwrap();
+        let f = frame(10.0, &keyboard, &navigation);
+        stack.push(root.clone(), &f).unwrap();
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(harness.compact.is_robot_face_active());
+
+        // Settings on the nav stack suppresses robot face so the user sees the scroller behind it.
+        stack
+            .push(harness.compact.settings.clone(), &f)
+            .unwrap();
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(!harness.compact.is_robot_face_active());
+        let mut draw = Recorder::default();
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert_eq!(harness.child_paints[0].get(), 1);
+
+        // Popping Settings restores RobotFace immediately.
+        stack.pop(None, &f).unwrap();
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(harness.compact.is_robot_face_active());
+        let mut draw = Recorder::default();
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert_eq!(harness.child_paints[0].get(), 1);
+
+        // Onboarding on the nav stack also suppresses RobotFace even though tick returns early.
+        stack.push(onboarding.clone(), &f).unwrap();
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(!harness.compact.is_robot_face_active());
+        let mut draw = Recorder::default();
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert_eq!(harness.child_paints[0].get(), 2);
+
+        // Popping Onboarding restores RobotFace.
+        stack.pop(None, &f).unwrap();
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(harness.compact.is_robot_face_active());
+    }
+
+    #[test]
+    fn new_ui_mode_stays_separate_from_robot_face_ui_and_plot_mode_transitions_stay_synced() {
+        let tmp = tempdir().unwrap();
+        let clock = Rc::new(Cell::new(10.0));
+        let context = test_context_with_clock(&tmp, clock.clone());
+        let mut harness = test_compact_harness(&context);
+        let root = WidgetHandle::new(StubWidget::default());
+        let onboarding = WidgetHandle::new(StubWidget::default());
+        let stack = NavigationStack::default();
+        let state = root_state();
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+
+        // NewUi == 3 is the onroad-only compact robot face (Road), independent of RobotFaceUI.
+        assert!(new_ui_robot_face::replaces_view(true, 3));
+        assert!(!new_ui_robot_face::replaces_view(false, 3));
+        assert!(!new_ui_robot_face::replaces_view(true, 1));
+        assert!(!new_ui_robot_face::replaces_view(true, 2));
+
+        context.params.put_int("NewUi", 3).unwrap();
+        context.ui.borrow_mut().started = true;
+        assert!(!harness.compact.is_robot_face_active());
+        context.ui.borrow_mut().started = false;
+        assert!(!harness.compact.is_robot_face_active());
+
+        // While RobotFaceUI is active, ShowPlotMode and offroad reset still stay synchronized.
+        context.params.put_bool("RobotFaceUI", true).unwrap();
+        context.params.put_int("ShowPlotMode", 2).unwrap();
+        context.ui.borrow_mut().started = true;
+        clock.set(11.0);
+        let f = frame(11.0, &keyboard, &navigation);
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(harness.compact.in_plot_mode);
+        assert_eq!(harness.compact.show_plot_mode, 2);
+        assert!(harness.compact.is_robot_face_active());
+        let mut draw = Recorder::default();
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert_eq!(harness.child_paints[0].get(), 0);
+
+        context.ui.borrow_mut().started = false;
+        let f = frame(11.5, &keyboard, &navigation);
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(!harness.compact.in_plot_mode);
+        assert_eq!(harness.compact.show_plot_mode, 0);
+    }
+
+    #[test]
+    fn compact_paint_draws_b1_badge_on_top_with_c4_margins_or_omits_when_unenrolled() {
+        let tmp = tempdir().unwrap();
+        let clock = Rc::new(Cell::new(10.0));
+        let context = test_context_with_clock(&tmp, clock.clone());
+        let mut harness = test_compact_harness(&context);
+        let state = root_state();
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+
+        // Unenrolled (None) or unknown status draws no B1 badge.
+        let mut draw = Recorder::default();
+        let f = frame(10.0, &keyboard, &navigation);
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert!(!draw
+            .ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Text { text, .. } if text.starts_with("S3 ·"))));
+
+        // Enrolled ready state in scroller mode draws badge AFTER scroller at top=52, right_margin=24.
+        let mut draw = Recorder::default();
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || Some("ready"))
+            .unwrap();
+        let scroller_idx = draw
+            .ops
+            .iter()
+            .position(|op| matches!(op, DrawOp::Rounded { color: tint, .. } if *tint == SCROLLER_MARKER))
+            .expect("scroller painted");
+        let pill_idx = draw
+            .ops
+            .iter()
+            .position(|op| {
+                *op == DrawOp::Rounded {
+                    rect: (384.0, 52.0, 128.0, float(16.0 * 1.55)),
+                    roundness: 0.7,
+                    color: color(10, 18, 25, 220),
+                }
+            })
+            .expect("B1 badge pill at C4 top=52 right_margin=24");
+        assert!(pill_idx > scroller_idx);
+        assert_eq!(
+            draw.ops[pill_idx + 1],
+            DrawOp::Circle {
+                center: (float(384.0 + 16.0 * 0.62), float(52.0 + 16.0 * 0.77)),
+                radius: float(16.0 * 0.19),
+                color: color(96, 232, 162, 255),
+            }
+        );
+        assert_eq!(
+            draw.ops[pill_idx + 2],
+            DrawOp::Text {
+                text: "S3 · CAN 연결".into(),
+                position: (float(384.0 + 16.0 * 1.05), float(52.0 + 16.0 * 0.24)),
+                size: 16.0,
+                color: color(255, 255, 255, 255),
+                font: Font::Display,
+            }
+        );
+
+        // In RobotFaceUI mode onroad, B1 badge still draws ON TOP of robot face and alerts.
+        context.params.put_bool("RobotFaceUI", true).unwrap();
+        context.ui.borrow_mut().started = true;
+        clock.set(11.0);
+        let mut draw = Recorder::default();
+        let f = frame(11.0, &keyboard, &navigation);
+        harness
+            .compact
+            .paint_with_b1_status(&state, &f, &mut draw, || Some("driver_override"))
+            .unwrap();
+        assert!(!draw
+            .ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Rounded { color: tint, .. } if *tint == SCROLLER_MARKER)));
+        let alert_idx = draw
+            .ops
+            .iter()
+            .position(|op| matches!(op, DrawOp::Rounded { color: tint, .. } if *tint == ALERT_MARKER))
+            .expect("onroad alert painted over robot face");
+        let pill_idx = draw
+            .ops
+            .iter()
+            .position(|op| {
+                *op == DrawOp::Rounded {
+                    rect: (384.0, 52.0, 128.0, float(16.0 * 1.55)),
+                    roundness: 0.7,
+                    color: color(10, 18, 25, 220),
+                }
+            })
+            .expect("B1 badge pill over robot face");
+        assert!(pill_idx > alert_idx);
+        assert_eq!(
+            draw.ops[pill_idx + 1],
+            DrawOp::Circle {
+                center: (float(384.0 + 16.0 * 0.62), float(52.0 + 16.0 * 0.77)),
+                radius: float(16.0 * 0.19),
+                color: color(255, 197, 89, 255),
+            }
+        );
+        assert_eq!(
+            draw.ops[pill_idx + 2],
+            DrawOp::Text {
+                text: "S3 · 레버 우선".into(),
+                position: (float(384.0 + 16.0 * 1.05), float(52.0 + 16.0 * 0.24)),
+                size: 16.0,
+                color: color(255, 255, 255, 255),
+                font: Font::Display,
+            }
+        );
     }
 }

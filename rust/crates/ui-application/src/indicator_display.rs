@@ -10,7 +10,7 @@ use openpilot_ui_framework::{
     Error,
 };
 use serde_json::Value;
-use std::{cell::RefCell, io::Read, path::Path};
+use std::{cell::RefCell, io::Read, os::unix::fs::MetadataExt, path::Path};
 
 pub const PATH: &str = "/dev/shm/carrot-indicator-display.json";
 const MAX_BYTES: u64 = 1024;
@@ -165,7 +165,7 @@ struct Reader {
 
 thread_local! {
     static READER: RefCell<Reader> = RefCell::new(Reader::default());
-    static BADGE: RefCell<(f64, Option<&'static str>)> = const { RefCell::new((0., None)) };
+    static BADGE: RefCell<B1Reader> = RefCell::new(B1Reader::default());
 }
 
 /// The current indication, re-read at most every 0.2 s.
@@ -228,6 +228,8 @@ pub fn draw(
 
 const B1_ENROLLED: &str = "/data/carrot/b1-monitor.json";
 const B1_STATUS: &str = "/dev/shm/carrot-b1-link.json";
+const B1_UNENROLLED_BACKOFF: f64 = 3.0;
+const B1_POLL_INTERVAL: f64 = 0.35;
 
 fn b1_label(state: &str) -> Option<(&'static str, (u8, u8, u8))> {
     Some(match state {
@@ -255,44 +257,98 @@ const B1_STATES: [&str; 9] = [
     "error",
 ];
 
-/// `b1_badge.status`: `None` without an enrolled board.
-fn b1_status(now: f64) -> Option<&'static str> {
-    if !Path::new(B1_ENROLLED).is_file() {
-        return None;
-    }
-    let record = read_bounded(Path::new(B1_STATUS), 256);
-    let state = record.as_ref().and_then(|r| {
-        let time = r.get("time")?.as_f64()?;
-        let state = r.get("state")?.as_str()?;
-        if !(0. ..2.).contains(&(now - time)) {
+#[derive(Default)]
+pub(crate) struct B1Reader {
+    next_read: f64,
+    state: Option<&'static str>,
+    status_sig: Option<(i64, i64, u64, u64)>,
+    status_record: Option<Value>,
+}
+
+impl B1Reader {
+    fn parse_state(record: &Value, now: f64) -> Option<&'static str> {
+        let time = record.get("time")?.as_f64()?;
+        let state = record.get("state")?.as_str()?;
+        if !time.is_finite() || !(0. ..2.).contains(&(now - time)) {
             return None;
         }
         B1_STATES.iter().copied().find(|s| *s == state)
-    });
-    Some(state.unwrap_or("offline"))
+    }
+
+    /// `b1_badge._read_status_cached`: `None` without an enrolled board,
+    /// otherwise a valid recent state or `"offline"`, skipping JSON parsing
+    /// when the status file's `(mtime, mtime_nsec, size, ino)` is unchanged.
+    fn read_status_cached(
+        &mut self,
+        now: f64,
+        enrolled: &Path,
+        status: &Path,
+    ) -> Option<&'static str> {
+        if !enrolled.is_file() {
+            self.status_sig = None;
+            self.status_record = None;
+            return None;
+        }
+        let Ok(meta) = std::fs::metadata(status) else {
+            self.status_sig = None;
+            self.status_record = None;
+            return Some("offline");
+        };
+        let sig = (meta.mtime(), meta.mtime_nsec(), meta.size(), meta.ino());
+        if self.status_sig != Some(sig) || self.status_record.is_none() {
+            match read_bounded(status, 256) {
+                Some(record) => {
+                    self.status_sig = Some(sig);
+                    self.status_record = Some(record);
+                }
+                None => {
+                    self.status_sig = None;
+                    self.status_record = None;
+                    return Some("offline");
+                }
+            }
+        }
+        let state = self
+            .status_record
+            .as_ref()
+            .and_then(|record| Self::parse_state(record, now));
+        Some(state.unwrap_or("offline"))
+    }
+
+    /// `b1_badge.current_status`: backs off to 3.0 s while unenrolled and polls
+    /// at most every 0.35 s while enrolled.
+    pub(crate) fn poll(&mut self, now: f64, enrolled: &Path, status: &Path) -> Option<&'static str> {
+        if now >= self.next_read {
+            self.state = self.read_status_cached(now, enrolled, status);
+            self.next_read = now
+                + if self.state.is_none() {
+                    B1_UNENROLLED_BACKOFF
+                } else {
+                    B1_POLL_INTERVAL
+                };
+        }
+        self.state
+    }
 }
 
-/// `b1_badge.current_status`: [`b1_status`] re-read at most every 0.35 s.
+/// `b1_badge.current_status`: re-read at most every 3.0 s while unenrolled or
+/// 0.35 s while enrolled.
 pub(crate) fn b1_current_status(now: f64) -> Option<&'static str> {
     BADGE.with(|badge| {
-        let mut badge = badge.borrow_mut();
-        if now >= badge.0 {
-            badge.1 = b1_status(now);
-            badge.0 = now + 0.35;
-        }
-        badge.1
+        badge
+            .borrow_mut()
+            .poll(now, Path::new(B1_ENROLLED), Path::new(B1_STATUS))
     })
 }
 
-/// Persistent B1 link indicator on the home and driving screens.
-pub fn draw_b1_badge(
+/// Draws the persistent B1 link badge for an already-resolved link state.
+pub(crate) fn draw_b1_badge_state(
     draw: &mut dyn Draw,
-    now: f64,
+    state: Option<&str>,
     rect: Rect,
     top: Option<f64>,
     right_margin: Option<f64>,
 ) -> Result<(), Error> {
-    let state = b1_current_status(now);
     let Some((label, (r, g, b))) = state.and_then(b1_label) else {
         return Ok(());
     };
@@ -338,10 +394,96 @@ pub fn draw_b1_badge(
     })
 }
 
+/// Persistent B1 link indicator on the home and driving screens.
+pub fn draw_b1_badge(
+    draw: &mut dyn Draw,
+    now: f64,
+    rect: Rect,
+    top: Option<f64>,
+    right_margin: Option<f64>,
+) -> Result<(), Error> {
+    draw_b1_badge_state(draw, b1_current_status(now), rect, top, right_margin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openpilot_ui_framework::text::Measure;
     use serde_json::json;
+    use tempfile::tempdir;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum BadgeOp {
+        Rounded {
+            rect: (f32, f32, f32, f32),
+            roundness: f32,
+            color: u32,
+        },
+        Circle {
+            center: (f32, f32),
+            radius: f32,
+            color: u32,
+        },
+        Text {
+            text: String,
+            position: (f32, f32),
+            size: f32,
+            color: u32,
+            font: Font,
+        },
+    }
+
+    #[derive(Default)]
+    struct BadgeRecorder {
+        ops: Vec<BadgeOp>,
+    }
+
+    impl Measure for BadgeRecorder {
+        fn measure(&self, _: Font, text: &str, size: f32, _: f32) -> Point {
+            Point {
+                x: 0.5 * size * text.chars().count() as f32,
+                y: size,
+            }
+        }
+    }
+
+    impl Draw for BadgeRecorder {
+        fn text(&mut self, text: TextDraw<'_>) -> Result<(), Error> {
+            self.ops.push(BadgeOp::Text {
+                text: text.text.into(),
+                position: (text.position.x, text.position.y),
+                size: text.size,
+                color: text.color,
+                font: text.font,
+            });
+            Ok(())
+        }
+        fn rounded(&mut self, rect: Rect, roundness: f32, color: u32) -> Result<(), Error> {
+            self.ops.push(BadgeOp::Rounded {
+                rect: (rect.x, rect.y, rect.width, rect.height),
+                roundness,
+                color,
+            });
+            Ok(())
+        }
+        fn border(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+            unreachable!("b1 badge draws no borders")
+        }
+        fn texture(&mut self, _: bool, _: Rect, _: Point, _: f32) -> Result<(), Error> {
+            unreachable!("b1 badge uses no textures")
+        }
+        fn scissor(&mut self, _: Option<Rect>) -> Result<(), Error> {
+            unreachable!("b1 badge does not change scissor")
+        }
+        fn circle(&mut self, center: Point, radius: f32, color: u32) -> Result<(), Error> {
+            self.ops.push(BadgeOp::Circle {
+                center: (center.x, center.y),
+                radius,
+                color,
+            });
+            Ok(())
+        }
+    }
 
     #[test]
     fn clean_validates_and_lines_describe() {
@@ -359,5 +501,145 @@ mod tests {
         let mut bad = record;
         bad["reason"] = json!("idle");
         assert!(clean(&bad, 10.1).is_none());
+    }
+
+    #[test]
+    fn b1_reader_backs_off_unenrolled_and_validates_status_freshness() {
+        let tmp = tempdir().unwrap();
+        let enrolled = tmp.path().join("b1-monitor.json");
+        let status = tmp.path().join("carrot-b1-link.json");
+        let mut reader = B1Reader::default();
+
+        // Unenrolled returns None and backs off for 3.0 s.
+        assert_eq!(reader.poll(10.0, &enrolled, &status), None);
+        assert!((reader.next_read - 13.0).abs() < 1e-9);
+
+        // Even if files appear before backoff expires, cached None is returned until 13.0.
+        std::fs::write(&enrolled, "{}").unwrap();
+        std::fs::write(&status, r#"{"time": 11.0, "state": "ready"}"#).unwrap();
+        assert_eq!(reader.poll(11.0, &enrolled, &status), None);
+        assert_eq!(reader.poll(12.99, &enrolled, &status), None);
+
+        // At 13.0 with stale timestamp (13.0 - 11.0 == 2.0 >= 2.0), reports offline and polls at 0.35 s.
+        assert_eq!(reader.poll(13.0, &enrolled, &status), Some("offline"));
+        assert!((reader.next_read - 13.35).abs() < 1e-9);
+
+        // Fresh status switches to ready and caches stat signature.
+        // Use a distinct byte length so coarse-mtime filesystems always detect the write.
+        std::fs::write(&status, r#"{"time": 13.45, "state": "ready"}"#).unwrap();
+        assert_eq!(reader.poll(13.5, &enrolled, &status), Some("ready"));
+        assert!((reader.next_read - 13.85).abs() < 1e-9);
+        assert!(reader.status_sig.is_some());
+
+        // Same file still fresh at +0.4 s stays ready using cached record.
+        assert_eq!(reader.poll(13.9, &enrolled, &status), Some("ready"));
+
+        // Same cached record expires to offline once age >= 2.0 s without rewriting disk.
+        assert_eq!(reader.poll(15.5, &enrolled, &status), Some("offline"));
+
+        // Corrupt JSON or unknown state falls back to offline.
+        std::fs::write(&status, r#"{"time": 16.0, "state": "unknown_state"}"#).unwrap();
+        assert_eq!(reader.poll(16.0, &enrolled, &status), Some("offline"));
+        std::fs::write(&status, b"not-json").unwrap();
+        assert_eq!(reader.poll(16.4, &enrolled, &status), Some("offline"));
+
+        // Removing enrollment clears cache and restores 3.0 s backoff.
+        std::fs::remove_file(&enrolled).unwrap();
+        assert_eq!(reader.poll(16.8, &enrolled, &status), None);
+        assert!(reader.status_sig.is_none());
+        assert!(reader.status_record.is_none());
+        assert!((reader.next_read - 19.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn draw_b1_badge_state_matches_c4_and_c3_geometry_and_skips_inactive() {
+        let compact = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 536.0,
+            height: 240.0,
+        };
+        let mut draw = BadgeRecorder::default();
+        draw_b1_badge_state(&mut draw, None, compact, Some(52.0), Some(24.0)).unwrap();
+        draw_b1_badge_state(&mut draw, Some("unknown"), compact, Some(52.0), Some(24.0)).unwrap();
+        assert!(draw.ops.is_empty());
+
+        draw_b1_badge_state(&mut draw, Some("ready"), compact, Some(52.0), Some(24.0)).unwrap();
+        assert_eq!(draw.ops.len(), 3);
+        // C4: width=536 (<1200) => size=16, badge width=128, x=536-24-128=384, y=52.
+        assert_eq!(
+            draw.ops[0],
+            BadgeOp::Rounded {
+                rect: (384.0, 52.0, 128.0, float(16.0 * 1.55)),
+                roundness: 0.7,
+                color: color(10, 18, 25, 220),
+            }
+        );
+        assert_eq!(
+            draw.ops[1],
+            BadgeOp::Circle {
+                center: (float(384.0 + 16.0 * 0.62), float(52.0 + 16.0 * 0.77)),
+                radius: float(16.0 * 0.19),
+                color: color(96, 232, 162, 255),
+            }
+        );
+        assert_eq!(
+            draw.ops[2],
+            BadgeOp::Text {
+                text: "S3 · CAN 연결".into(),
+                position: (float(384.0 + 16.0 * 1.05), float(52.0 + 16.0 * 0.24)),
+                size: 16.0,
+                color: color(255, 255, 255, 255),
+                font: Font::Display,
+            }
+        );
+
+        // C3 (2160x1080) uses size=24, default x=2160*0.72 - 96 = 1459.2, y=24*0.55 = 13.2.
+        let big = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2160.0,
+            height: 1080.0,
+        };
+        let mut draw_big = BadgeRecorder::default();
+        draw_b1_badge_state(&mut draw_big, Some("error"), big, None, None).unwrap();
+        assert_eq!(draw_big.ops.len(), 3);
+        assert_eq!(
+            draw_big.ops[0],
+            BadgeOp::Rounded {
+                rect: (
+                    float(2160.0 * 0.72 - 96.0),
+                    float(24.0 * 0.55),
+                    192.0,
+                    float(24.0 * 1.55)
+                ),
+                roundness: 0.7,
+                color: color(10, 18, 25, 220),
+            }
+        );
+        assert_eq!(
+            draw_big.ops[1],
+            BadgeOp::Circle {
+                center: (
+                    float(2160.0 * 0.72 - 96.0 + 24.0 * 0.62),
+                    float(24.0 * 0.55 + 24.0 * 0.77)
+                ),
+                radius: float(24.0 * 0.19),
+                color: color(252, 128, 110, 255),
+            }
+        );
+        assert_eq!(
+            draw_big.ops[2],
+            BadgeOp::Text {
+                text: "S3 · CAN 오류".into(),
+                position: (
+                    float(2160.0 * 0.72 - 96.0 + 24.0 * 1.05),
+                    float(24.0 * 0.55 + 24.0 * 0.24)
+                ),
+                size: 24.0,
+                color: color(255, 255, 255, 255),
+                font: Font::Display,
+            }
+        );
     }
 }

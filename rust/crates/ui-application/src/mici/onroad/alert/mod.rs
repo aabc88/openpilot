@@ -230,6 +230,15 @@ impl Alerts {
     pub fn timer_visible(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.timer.is_some())
     }
+
+    /// Resets session and animation state when offroad without drawing.
+    pub(crate) fn clear(&mut self) {
+        self.session = None;
+        self.pending = None;
+        self.status = Timers::default();
+        self.previous = None;
+        self.alpha.x = 0.;
+    }
 }
 impl Widget for Alerts {
     fn state(&self) -> &WidgetState {

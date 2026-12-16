@@ -1,9 +1,10 @@
 //! Robot face view (`selfdrive/ui/onroad/robot_face.py`).
 //!
 //! When `RobotFaceUI` is enabled (or `RobotFaceTest` is non-zero), replaces the
-//! BIG_UI onroad road view and offroad home view with an expressive two-eye
-//! robot face while keeping `Settings` reachable and drawing safety alerts on
-//! top while onroad.
+//! onroad road view and offroad home view on both BIG_UI (`big.rs`) and compact
+//! C4 (`compact.rs`) with an expressive two-eye robot face while keeping
+//! `Settings` (and onboarding on C4) reachable and drawing each layout's safety
+//! alerts on top while onroad.
 mod paint;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ use openpilot_cereal::{
 };
 use openpilot_messaging::state::State;
 use openpilot_ui_framework::{
+    canvas::Canvas,
     draw::Draw,
     geometry::Rect,
     widget::{Frame, RenderResult, Widget, WidgetState},
@@ -631,19 +633,79 @@ impl Engine {
     }
 }
 
-/// BIG_UI robot face widget with cached params, tap callback support, and
-/// safety alert overlay.
+enum FaceAlerts {
+    Big(Box<Alerts>),
+    Compact(Box<crate::mici::onroad::alert::Alerts>),
+    #[cfg(test)]
+    Custom(Box<dyn Widget>),
+}
+
+impl FaceAlerts {
+    fn render_for_state(
+        &mut self,
+        started: bool,
+        rect: Rect,
+        frame: &Frame<'_>,
+        draw: &mut dyn Draw,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Big(alerts) => {
+                if started {
+                    alerts.set_rect(rect);
+                    alerts.render(frame, draw)?;
+                }
+            }
+            Self::Compact(alerts) => {
+                if started {
+                    alerts.set_rect(rect);
+                    alerts.render(frame, draw)?;
+                } else {
+                    alerts.clear();
+                }
+            }
+            #[cfg(test)]
+            Self::Custom(alerts) => {
+                if started {
+                    alerts.set_rect(rect);
+                    alerts.render(frame, draw)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Robot face widget with cached params, tap callback support, and per-layout
+/// safety alert overlay (BIG_UI `Alerts` or C4 `mici::onroad::alert::Alerts`).
 pub struct RobotFace {
     state: WidgetState,
     context: Context,
-    alerts: Alerts,
+    alerts: FaceAlerts,
     params: TimedCache<RobotFaceParams>,
     pub engine: Engine,
 }
 
 impl RobotFace {
     pub fn new(context: Context) -> Self {
-        let alerts = Alerts::new(context.clone());
+        let alerts = FaceAlerts::Big(Box::new(Alerts::new(context.clone())));
+        Self::with_face_alerts(context, alerts)
+    }
+
+    pub fn new_compact(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
+        let alerts = FaceAlerts::Compact(Box::new(crate::mici::onroad::alert::Alerts::new(
+            context.clone(),
+            canvas,
+            20.0,
+        )?));
+        Ok(Self::with_face_alerts(context, alerts))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_custom_alerts(context: Context, alerts: Box<dyn Widget>) -> Self {
+        Self::with_face_alerts(context, FaceAlerts::Custom(alerts))
+    }
+
+    fn with_face_alerts(context: Context, alerts: FaceAlerts) -> Self {
         Self {
             state: WidgetState::default(),
             context,
@@ -709,10 +771,7 @@ impl Widget for RobotFace {
         let snap = self.params.value;
         self.engine
             .paint(draw, rect, now, started, is_metric, snap)?;
-        if started {
-            self.alerts.set_rect(rect);
-            self.alerts.render(frame, draw)?;
-        }
+        self.alerts.render_for_state(started, rect, frame, draw)?;
         Ok(RenderResult::None)
     }
 }
