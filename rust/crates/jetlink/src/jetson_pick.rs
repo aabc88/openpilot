@@ -92,8 +92,8 @@ pub fn navigation_pick(sha: &str) -> Result<Option<AppPick>, Error> {
     let (name, url) = match key.as_str() {
         "default" => return Ok(None),
         "n16" => ("N16 Nav", "https://upload.shind0.synology.me/models/comma4-big-nav-n16-96244b1f/big_driving_supercombo.onnx"),
-        "n16-kr-v5" => ("N16 KR v5", ""),
-        "n16-kr-v8" => ("N16 KR v8", ""),
+        "n16-kr-v5" => ("N16 KR v5", "https://lunabox.myqnapcloud.com/share.cgi?ssid=ec8b9abb6b5d427b9989c723c326d71e&fid=ec8b9abb6b5d427b9989c723c326d71e&open=normal&ep="),
+        "n16-kr-v8" => ("N16 KR v8", "https://lunabox.myqnapcloud.com/share.cgi?ssid=457bbc977e3342c3bb6688927c638312&fid=457bbc977e3342c3bb6688927c638312&open=normal&ep="),
         "n16-kr-t6w5" => ("N16 KR T6w5 (v9)", "https://lunabox.myqnapcloud.com/share.cgi?ssid=a23dac96ecbe45f5b3a3d7dbb420dd3f&fid=a23dac96ecbe45f5b3a3d7dbb420dd3f&open=normal&ep="),
         _ => return Err(Error::Contract("unknown Orin model preference")),
     };
@@ -126,6 +126,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
         assert!(resolve(cache).unwrap().is_none());
+        let mut urls = std::collections::BTreeSet::new();
         for (key, sha) in [
             ("n16", N16_SHA),
             ("n16-kr-v5", KR_V5_SHA),
@@ -139,11 +140,18 @@ mod tests {
                 openpilot_ssikssik::model(key),
                 Some((sha, pick.name.as_str(), pick.spec.nbytes))
             );
-            if sha == T6W5_SHA {
+            assert!(pick.url.starts_with("https://"), "{key}: {}", pick.url);
+            assert!(urls.insert(pick.url.clone()), "duplicate URL for {key}");
+            if sha == KR_V5_SHA {
+                assert!(pick.url.contains("ssid=ec8b9abb6b5d427b9989c723c326d71e"));
+            } else if sha == KR_V8_SHA {
+                assert!(pick.url.contains("ssid=457bbc977e3342c3bb6688927c638312"));
+            } else if sha == T6W5_SHA {
                 assert_eq!(pick.spec.output_count().unwrap(), 18_597);
                 assert_eq!(pick.spec.range("noo_aux").unwrap(), [18_580, 18_597]);
                 assert!(pick.url.starts_with("https://lunabox.myqnapcloud.com/"));
-            } else {
+            }
+            if sha != T6W5_SHA {
                 assert_eq!(pick.spec.output_count().unwrap(), 18_580);
             }
             assert_eq!(pick.spec.packed_count(Version::V2).unwrap(), 59);
@@ -151,6 +159,7 @@ mod tests {
             assert!(save(cache, "unknown").is_err());
             assert_eq!(read(cache).unwrap(), key);
         }
+        assert_eq!(urls.len(), 4);
         save(cache, "default").unwrap();
         assert!(resolve(cache).unwrap().is_none());
     }

@@ -171,7 +171,12 @@ pub fn model_name(sha256: &str) -> String {
     match sha256 {
         "09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec" => "Cinque v2".into(),
         crate::contract::SHA256 => "Native Cinque v3".into(),
-        _ => format!("App model {}", sha256.chars().take(12).collect::<String>()),
+        _ => openpilot_ssikssik::model(sha256)
+            .filter(|model| model.0 == sha256)
+            .map(|(_, name, _)| name.to_owned())
+            .unwrap_or_else(|| {
+                format!("App model {}", sha256.chars().take(12).collect::<String>())
+            }),
     }
 }
 
@@ -219,6 +224,12 @@ pub struct Diagnostics {
     pub reason: String,
     pub addresses: Vec<String>,
     pub temp_c: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_load_pct: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_w: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fan_rpm: Option<Value>,
     pub active: bool,
     pub fresh: bool,
     /// The model the host serves or prepares, for the web's model library.
@@ -243,6 +254,9 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
         reason: String::new(),
         addresses: Vec::new(),
         temp_c: None,
+        gpu_load_pct: None,
+        power_w: None,
+        fan_rpm: None,
         active: truth(&model["active"]),
         fresh: false,
         sha256: link["sha256"]
@@ -317,6 +331,24 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
     {
         result.temp_c = Some(health["temp_c"].clone());
     }
+    if health["gpu_load_pct"]
+        .as_f64()
+        .is_some_and(|value| value.is_finite() && (0. ..=100.).contains(&value))
+    {
+        result.gpu_load_pct = Some(health["gpu_load_pct"].clone());
+    }
+    if health["power_w"]
+        .as_f64()
+        .is_some_and(|value| value.is_finite() && value > 0. && value <= 500.)
+    {
+        result.power_w = Some(health["power_w"].clone());
+    }
+    if health["fan_rpm"]
+        .as_f64()
+        .is_some_and(|value| value.is_finite() && (0. ..=50000.).contains(&value))
+    {
+        result.fan_rpm = Some(health["fan_rpm"].clone());
+    }
     if let Some(entries) = health["addresses"].as_array() {
         for entry in entries.iter().take(8) {
             let address = entry["address"]
@@ -387,7 +419,7 @@ pub fn write(path: &Path, value: &Value) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod freshness_tests {
-    use super::fresh;
+    use super::{diagnostics, fresh, model_name};
     use serde_json::json;
 
     #[test]
@@ -399,5 +431,61 @@ mod freshness_tests {
         assert!(!fresh(&json!({"updated": 100.}), 103.));
         assert!(!fresh(&json!({"updated": 105.}), 100.));
         assert!(!fresh(&json!({}), 100.));
+    }
+
+    #[test]
+    fn model_name_resolves_ssikssik_catalog_before_fallback() {
+        assert_eq!(
+            model_name("be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7"),
+            "Fairy Tale v1.1"
+        );
+        assert_eq!(model_name(crate::jetson_pick::N16_SHA), "N16 Nav");
+        assert_eq!(model_name(crate::jetson_pick::KR_V5_SHA), "N16 KR v5");
+        assert_eq!(model_name(crate::jetson_pick::KR_V8_SHA), "N16 KR v8");
+        assert_eq!(
+            model_name(crate::jetson_pick::T6W5_SHA),
+            "N16 KR T6w5 (v9)"
+        );
+        assert_eq!(
+            model_name("09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec"),
+            "Cinque v2"
+        );
+        assert_eq!(model_name(crate::contract::SHA256), "Native Cinque v3");
+        // Aliases like "default" or unknown hashes fall back to "App model <prefix>".
+        assert_eq!(model_name("default"), "App model default");
+        assert_eq!(
+            model_name("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"),
+            "App model abcdef012345"
+        );
+    }
+
+    #[test]
+    fn diagnostics_reads_v3_health_metrics_and_addresses() {
+        let link = json!({
+            "state": "ready",
+            "transport": "usb",
+            "peer": {"protocol": 3, "backend": "trt", "device": "NVIDIA Orin"},
+            "telemetry_updated": 100.0,
+            "telemetry": {
+                "carrot_health": {
+                    "age_s": 0.0,
+                    "severity": "ok",
+                    "temp_c": 55.5,
+                    "gpu_load_pct": 0,
+                    "power_w": 15.4,
+                    "fan_rpm": 2200,
+                    "addresses": [{"address": "192.168.1.3"}]
+                }
+            }
+        });
+        let diag = diagnostics(&link, &link, &json!({"active": true}), 100.5).unwrap();
+        assert!(diag.fresh);
+        assert_eq!(diag.label, "jetSON");
+        assert_eq!(diag.severity, "ok");
+        assert_eq!(diag.temp_c, Some(json!(55.5)));
+        assert_eq!(diag.gpu_load_pct, Some(json!(0)));
+        assert_eq!(diag.power_w, Some(json!(15.4)));
+        assert_eq!(diag.fan_rpm, Some(json!(2200)));
+        assert_eq!(diag.addresses, vec!["192.168.1.3"]);
     }
 }

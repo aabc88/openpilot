@@ -133,6 +133,7 @@ impl<T: Transport> Client<T> {
         if self.transport.gadget() && self.transport.version() == wire::Version::V3 {
             hello["client"]["ssikssik_n16"] = json!(1);
             hello["client"]["ssik_n16"] = json!(1);
+            hello["client"]["ssikssik_host_ip"] = json!(1);
         }
         let pick = self
             .app
@@ -216,7 +217,7 @@ impl<T: Transport> Client<T> {
             value["preparation"] = json!({"stage":stage});
             if let Some(peer) = peer {
                 let mut identity = serde_json::Map::new();
-                for key in ["protocol", "carrot_host", "backend", "device"] {
+                for key in ["protocol", "carrot_host", "backend", "device", "sleep_after"] {
                     if let Some(item) = peer.get(key) {
                         identity.insert(
                             key.into(),
@@ -234,27 +235,69 @@ impl<T: Transport> Client<T> {
             }
             if let Some(telemetry) = telemetry {
                 // Bounded display snapshot; no executable model context is copied.
-                let health = &telemetry["carrot_health"];
-                let mut compact = serde_json::Map::new();
-                for key in ["age_s", "temp_c", "severity", "reason"] {
-                    if let Some(item) = health.get(key) {
+                if telemetry["carrot_health"].is_object() {
+                    let health = &telemetry["carrot_health"];
+                    let mut compact = serde_json::Map::new();
+                    for key in ["age_s", "temp_c", "severity", "reason"] {
+                        if let Some(item) = health.get(key) {
+                            compact.insert(
+                                key.into(),
+                                if let Some(text) = item.as_str() {
+                                    json!(text.chars().take(240).collect::<String>())
+                                } else if item.is_number() || item.is_null() || item.is_boolean() {
+                                    item.clone()
+                                } else {
+                                    Value::Null
+                                },
+                            );
+                        }
+                    }
+                    if let Some(addresses) = health["addresses"].as_array() {
                         compact.insert(
-                            key.into(),
-                            if let Some(text) = item.as_str() {
-                                json!(text.chars().take(240).collect::<String>())
-                            } else if item.is_number() || item.is_null() || item.is_boolean() {
-                                item.clone()
-                            } else {
-                                Value::Null
-                            },
+                            "addresses".into(),
+                            Value::Array(
+                                addresses
+                                    .iter()
+                                    .take(8)
+                                    .filter_map(|entry| entry["address"].as_str())
+                                    .map(|address| {
+                                        json!({"address":address.chars().take(80).collect::<String>()})
+                                    })
+                                    .collect(),
+                            ),
                         );
                     }
+                    value["telemetry"] = json!({"carrot_health": compact});
+                    value["telemetry_updated"] = json!(crate::now_ns() as f64 / 1e9);
+                } else if let Some(v3) = parse_v3_health(telemetry) {
+                    let mut compact = serde_json::Map::new();
+                    compact.insert("age_s".into(), json!(0.0));
+                    compact.insert("severity".into(), json!("ok"));
+                    for key in ["temp_c", "gpu_load_pct", "power_w", "fan_rpm"] {
+                        if let Some(item) = v3.get(key) {
+                            compact.insert(key.into(), item.clone());
+                        }
+                    }
+                    if let Some(addresses) = v3.get("addresses").and_then(Value::as_array) {
+                        compact.insert(
+                            "addresses".into(),
+                            Value::Array(
+                                addresses
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|address| json!({"address": address}))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    let mut snapshot = v3;
+                    snapshot.insert("carrot_health".into(), Value::Object(compact));
+                    value["telemetry"] = Value::Object(snapshot);
+                    value["telemetry_updated"] = json!(crate::now_ns() as f64 / 1e9);
+                } else {
+                    value["telemetry"] = json!({"carrot_health": {}});
+                    value["telemetry_updated"] = json!(crate::now_ns() as f64 / 1e9);
                 }
-                if let Some(addresses) = health["addresses"].as_array() {
-                    compact.insert("addresses".into(), Value::Array(addresses.iter().take(8).filter_map(|entry| entry["address"].as_str()).map(|address| json!({"address":address.chars().take(80).collect::<String>()})).collect()));
-                }
-                value["telemetry"] = json!({"carrot_health":compact});
-                value["telemetry_updated"] = json!(crate::now_ns() as f64 / 1e9);
             }
         }
     }
@@ -685,17 +728,11 @@ impl<T: Transport> Client<T> {
         // ours, ask for it whatever the App has loaded (hot swap), else
         // follow the App's own choice.
         // ssikssik Jetsons advertise navigation in HELLO without carrot_host.
-        let n16_v3 = self.transport.version() == wire::Version::V3
-            && hello
-                .get("ssikssik_n16")
-                .or_else(|| hello.get("ssik_n16"))
-                .and_then(Value::as_u64)
-                == Some(1);
-        let orin_id = if path == "usb"
-            && (hello["carrot_host"] == "jetson" || n16_v3)
+        let n16_v3 = self.transport.version() == wire::Version::V3 && supports_n16(&hello);
+        let orin_peer = path == "usb"
             && hello["backend"] == "trt"
-            && crate::physical::legacy_usb_peer(&hello)
-        {
+            && crate::physical::legacy_usb_peer(&hello);
+        let orin_id = if orin_peer {
             let app = self
                 .app
                 .as_ref()
@@ -711,11 +748,11 @@ impl<T: Transport> Client<T> {
         self.last_n16_map = None;
         self.ssikssik_n16 = n16_v3 && orin.is_some();
         if let Some((sha, _, _)) = orin_id {
-            if sha == crate::jetson_pick::T6W5_SHA
+            if orin.is_some()
                 && self.transport.version() == wire::Version::V3
                 && !n16_v3
             {
-                return Err(Error::Contract("T6w5 requires ssikssik N16 support"));
+                return Err(Error::Contract("N16 requires the ssikssik Jetlink server"));
             }
             if orin.is_some()
                 && self.transport.version() == wire::Version::V2
@@ -768,6 +805,8 @@ impl<T: Transport> Client<T> {
                 .as_str()
                 .ok_or(Error::Contract("App loaded model identity"))?
                 .to_owned()
+        } else if orin_peer && self.transport.version() == wire::Version::V3 {
+            return Err(Error::Contract("Orin model selection required"));
         } else {
             fallback.sha256.clone()
         };
@@ -875,6 +914,9 @@ impl<T: Transport> Client<T> {
             return Err(Error::Contract(
                 "v2 navigation requires an Orin model selection",
             ));
+        }
+        if orin_id.is_some() && orin.is_none() && session.spec.navigation() {
+            return Err(Error::Contract("unknown navigation model"));
         }
         if session.spec.sha256 != selected || bytes != 0 && session.spec.nbytes != bytes {
             return Err(Error::Contract("App engine identity/extent changed"));
@@ -1305,6 +1347,61 @@ fn valid_sha(value: &str) -> bool {
         && value
             .bytes()
             .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+}
+
+pub(crate) fn supports_n16(hello: &Value) -> bool {
+    hello
+        .get("ssikssik_n16")
+        .or_else(|| hello.get("ssik_n16"))
+        .and_then(Value::as_u64)
+        == Some(1)
+}
+
+pub(crate) fn parse_v3_health(telemetry: &Value) -> Option<serde_json::Map<String, Value>> {
+    let object = telemetry.as_object()?;
+    let mut health = serde_json::Map::new();
+    for (key, low, high, nonzero) in [
+        ("temp_c", -20.0_f64, 150.0_f64, true),
+        ("gpu_load_pct", 0.0_f64, 100.0_f64, false),
+        ("power_w", 0.0_f64, 500.0_f64, true),
+        ("fan_rpm", 0.0_f64, 50000.0_f64, false),
+    ] {
+        if let Some(item) = object.get(key) {
+            if let Some(number) = item.as_f64() {
+                if number.is_finite()
+                    && (low..=high).contains(&number)
+                    && (!nonzero || number != 0.0)
+                {
+                    health.insert(key.into(), item.clone());
+                }
+            }
+        }
+    }
+    if let Some(entries) = object.get("addresses").and_then(Value::as_array) {
+        let mut addresses = Vec::new();
+        for entry in entries.iter().take(4) {
+            let Some(text) = entry.as_str().filter(|s| s.len() <= 15) else {
+                continue;
+            };
+            let Ok(ip) = text.parse::<std::net::Ipv4Addr>() else {
+                continue;
+            };
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.octets()[0] >= 240
+            {
+                continue;
+            }
+            if !addresses.iter().any(|existing: &Value| existing == text) {
+                addresses.push(json!(text));
+            }
+        }
+        health.insert("addresses".into(), Value::Array(addresses));
+    }
+    (!health.is_empty()).then_some(health)
 }
 
 #[cfg(test)]
@@ -1753,7 +1850,7 @@ mod tests {
             let cache = tempfile::tempdir().unwrap();
             crate::jetson_pick::save(cache.path(), "n16-kr-v8").unwrap();
             let hello = json!({"protocol":3,"backend":"trt","device":"NVIDIA Orin",
-                "carrot_host":"jetson","loaded":null});
+                "carrot_host":"jetson","ssikssik_n16":1,"loaded":null});
             let wire = AppWire {
                 version: wire::Version::V3,
                 replies: [json_reply(2, 1, hello)].into(),
@@ -2237,6 +2334,200 @@ mod tests {
         assert_eq!(
             crate::selection::approved(cache.path()).unwrap().unwrap(),
             crate::model_spec::ModelSpec::parse(&serde_json::to_vec(&next).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn v3_rejects_all_n16_models_without_n16_capability_and_never_falls_back_to_cinque() {
+        for key in ["n16", "n16-kr-v5", "n16-kr-v8", "n16-kr-t6w5"] {
+            for hello in [
+                json!({"protocol":3,"backend":"trt","device":"NVIDIA Orin","carrot_host":"jetson","loaded":null}),
+                json!({"protocol":3,"backend":"trt","device":"NVIDIA Orin","loaded":null}),
+                json!({"protocol":3,"backend":"trt","device":"NVIDIA Orin","ssik_n16":1,"ssikssik_n16":0,"loaded":null}),
+            ] {
+                let cache = tempfile::tempdir().unwrap();
+                crate::jetson_pick::save(cache.path(), key).unwrap();
+                let wire = AppWire {
+                    version: wire::Version::V3,
+                    replies: [json_reply(2, 1, hello.clone())].into(),
+                    sent: vec![],
+                    closed: false,
+                };
+                let mut client = Client::app(wire, cache.path().to_owned());
+                client.app.as_mut().unwrap().parked = std::sync::Arc::new(|| true);
+                let err = client.connect().unwrap_err();
+                assert!(
+                    err.to_string().contains("N16 requires the ssikssik Jetlink server"),
+                    "key={key} hello={hello} err={err}"
+                );
+                // Must reject immediately after HELLO, never sending ENGINE_REQ.
+                assert_eq!(client.transport.sent.len(), 1, "key={key} hello={hello}");
+            }
+        }
+
+        // Older ssikssik Jetson V3 server omitting carrot_host and ssikssik_n16:
+        // 1. With a non-N16 selection (Fairy Tale), requests Fairy Tale (not Cinque v2).
+        let fairy_sha = openpilot_ssikssik::model("default").unwrap().0;
+        let cache = tempfile::tempdir().unwrap();
+        crate::jetson_pick::save(cache.path(), fairy_sha).unwrap();
+        let older_hello = json!({"protocol":3,"backend":"trt","device":"NVIDIA Orin","loaded":null});
+        let wire = AppWire {
+            version: wire::Version::V3,
+            replies: [json_reply(2, 1, older_hello.clone())].into(),
+            sent: vec![],
+            closed: false,
+        };
+        let mut client = Client::app(wire, cache.path().to_owned());
+        client.app.as_mut().unwrap().parked = std::sync::Arc::new(|| true);
+        assert!(client.connect().is_err());
+        assert_eq!(client.transport.sent.len(), 2);
+        let req_pkt = &client.transport.sent[1];
+        let hdr = Header::decode_version(req_pkt[..32].try_into().unwrap(), wire::Version::V3)
+            .unwrap();
+        let req: Value = serde_json::from_slice(&req_pkt[32..32 + hdr.length as usize]).unwrap();
+        assert_eq!(req["sha256"], fairy_sha);
+
+        // 2. Without an Orin selection (desktop default), rejects instead of falling back to Cinque v2.
+        let empty_cache = tempfile::tempdir().unwrap();
+        let wire = AppWire {
+            version: wire::Version::V3,
+            replies: [json_reply(2, 1, older_hello)].into(),
+            sent: vec![],
+            closed: false,
+        };
+        let mut client = Client::app(wire, empty_cache.path().to_owned());
+        let err = client.connect().unwrap_err();
+        assert!(
+            err.to_string().contains("Orin model selection required"),
+            "{err}"
+        );
+        assert_eq!(client.transport.sent.len(), 1);
+    }
+
+    #[test]
+    fn n16_capability_precedence_matches_protocol_spec() {
+        assert!(supports_n16(&json!({"ssikssik_n16": 1})));
+        assert!(supports_n16(&json!({"ssik_n16": 1})));
+        assert!(!supports_n16(&json!({"ssik_n16": 1, "ssikssik_n16": 0})));
+        assert!(!supports_n16(&json!({"ssik_n16": 1, "ssikssik_n16": null})));
+        assert!(!supports_n16(&json!({})));
+    }
+
+    #[test]
+    fn v3_rejects_unexpected_nav_map_spec_for_non_n16_orin_selection() {
+        let fairy = openpilot_ssikssik::model("default").unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        crate::jetson_pick::save(cache.path(), fairy.0).unwrap();
+        let mut unexpected_nav_spec =
+            crate::model_spec::ModelSpec::parse(include_bytes!("../data/n16.json")).unwrap();
+        unexpected_nav_spec.sha256 = fairy.0.into();
+        unexpected_nav_spec.nbytes = fairy.2;
+        let hello = json!({
+            "protocol": 3,
+            "backend": "trt",
+            "device": "NVIDIA Orin",
+            "ssikssik_n16": 1,
+            "loaded": fairy.0
+        });
+        let wire = AppWire {
+            version: wire::Version::V3,
+            replies: [
+                json_reply(2, 1, hello),
+                json_reply(
+                    4,
+                    2,
+                    json!({"state":"ready","sha256":fairy.0,"spec":unexpected_nav_spec}),
+                ),
+            ]
+            .into(),
+            sent: vec![],
+            closed: false,
+        };
+        let mut client = Client::app(wire, cache.path().to_owned());
+        let err = client.connect().unwrap_err();
+        assert!(
+            err.to_string().contains("unknown navigation model"),
+            "{err}"
+        );
+        assert!(client.transport.closed);
+    }
+
+    #[test]
+    fn v3_hello_advertises_host_ip_and_parses_top_level_health_telemetry() {
+        assert_eq!(
+            parse_v3_health(&json!({"temp_c": 61.5})).map(Value::Object),
+            Some(json!({"temp_c": 61.5}))
+        );
+        assert_eq!(
+            parse_v3_health(&json!({"temp_c": 0, "power_w": 0, "gpu_load_pct": 0, "fan_rpm": 0}))
+                .map(Value::Object),
+            Some(json!({"gpu_load_pct": 0, "fan_rpm": 0}))
+        );
+        assert_eq!(
+            parse_v3_health(
+                &json!({"temp_c": null, "gpu_load_pct": 101, "fan_rpm": -1, "power_w": true})
+            ),
+            None
+        );
+        assert_eq!(
+            parse_v3_health(
+                &json!({"addresses": ["127.0.0.1", "169.254.1.2", "0.0.0.0", "<invalid>"]})
+            )
+            .map(Value::Object),
+            Some(json!({"addresses": []}))
+        );
+        assert_eq!(
+            parse_v3_health(
+                &json!({"addresses": ["10.0.0.5", "10.0.0.5", null, "192.168.1.9"]})
+            )
+            .map(Value::Object),
+            Some(json!({"addresses": ["10.0.0.5", "192.168.1.9"]}))
+        );
+
+        let cache = tempfile::tempdir().unwrap();
+        let spec: Value = serde_json::from_str(crate::model_spec::LEGACY_JSON).unwrap();
+        let mut transport = app_wire(&spec, 3);
+        transport.replies.push_back(json_reply(
+            13,
+            15,
+            json!({
+                "loaded": spec["sha256"],
+                "temp_c": 55.5,
+                "gpu_load_pct": 0,
+                "power_w": 15.4,
+                "fan_rpm": 2200,
+                "addresses": ["192.168.1.3"],
+                "extra": 123
+            }),
+        ));
+        let mut client = Client::app(transport, cache.path().to_owned());
+        client.connect().unwrap();
+        let hello_pkt = &client.transport.sent[0];
+        let hdr = Header::decode_version(hello_pkt[..32].try_into().unwrap(), wire::Version::V3)
+            .unwrap();
+        let sent_hello: Value =
+            serde_json::from_slice(&hello_pkt[32..32 + hdr.length as usize]).unwrap();
+        assert_eq!(sent_hello["client"]["ssikssik_host_ip"], 1);
+        assert_eq!(sent_hello["client"]["ssikssik_n16"], 1);
+        assert_eq!(sent_hello["client"]["ssik_n16"], 1);
+
+        client.release_app_request().unwrap();
+        client.idle_at = 0;
+        client.idle().unwrap();
+        let snapshot = client.status.lock().unwrap().clone();
+        assert_eq!(snapshot["telemetry"]["temp_c"], 55.5);
+        assert_eq!(snapshot["telemetry"]["gpu_load_pct"], 0);
+        assert_eq!(snapshot["telemetry"]["power_w"], 15.4);
+        assert_eq!(snapshot["telemetry"]["fan_rpm"], 2200);
+        assert_eq!(snapshot["telemetry"]["addresses"], json!(["192.168.1.3"]));
+        assert!(snapshot["telemetry"].get("extra").is_none());
+        assert_eq!(snapshot["telemetry"]["carrot_health"]["temp_c"], 55.5);
+        assert_eq!(snapshot["telemetry"]["carrot_health"]["gpu_load_pct"], 0);
+        assert_eq!(snapshot["telemetry"]["carrot_health"]["power_w"], 15.4);
+        assert_eq!(snapshot["telemetry"]["carrot_health"]["fan_rpm"], 2200);
+        assert_eq!(
+            snapshot["telemetry"]["carrot_health"]["addresses"],
+            json!([{"address": "192.168.1.3"}])
         );
     }
 }
