@@ -144,6 +144,8 @@ struct PathState<'a> {
     centering: &'a mut Centering,
     lane_change_boost: &'a mut crate::lane_change_boost::LaneChangeBoost,
     pocket_hold: &'a mut crate::pocket_hold::PocketHold,
+    lane_center: &'a mut crate::lane_center::LaneCenterCorrector,
+    camera_offset: &'a mut crate::camera_offset::CameraOffsetCorrector,
     desired: &'a mut f64,
     target: &'a mut f64,
 }
@@ -267,12 +269,22 @@ fn step_lateral_path(
             path_x: &model.path_x,
             path_y: &model.path_y,
         });
-        let target = model_curvature + correction + boost + pocket + boundary;
+        let lane_changing = model.maneuver || model.lane_change || cs.blinker;
+        let avoidance = crate::lane_center::active_avoidance(input, lane_changing);
+        let center_kappa =
+            state
+                .lane_center
+                .update(input, lane_changing, avoidance, params)?;
+        let offset_kappa = state.camera_offset.update(input, lane_changing, params)?;
+        let target =
+            model_curvature + boundary + center_kappa + offset_kappa + correction + boost + pocket;
         let growing = *state.desired * target > 0. && state.desired.abs() < target.abs();
         let clear = ev4
             && cs.can_valid
             && !cs.can_timeout
             && boundary == 0.
+            && center_kappa == 0.
+            && offset_kappa == 0.
             && correction == 0.
             && boost == 0.
             && pocket == 0.
@@ -369,6 +381,10 @@ pub struct Controls {
     pub lane_change_boost: crate::lane_change_boost::LaneChangeBoost,
     /// PocketLaneHold's state (see `pocket_hold.rs`).
     pub pocket_hold: crate::pocket_hold::PocketHold,
+    /// LaneCenterCorrector's state (see `lane_center.rs`).
+    pub lane_center: crate::lane_center::LaneCenterCorrector,
+    /// CameraOffsetCorrector's state (see `camera_offset.rs`).
+    pub camera_offset: crate::camera_offset::CameraOffsetCorrector,
     pub turn_speed: i32,
     pub calibration: [f64; 3],
     pub pose: Option<Pose>,
@@ -431,6 +447,8 @@ impl Controls {
             centering: Centering::default(),
             lane_change_boost: crate::lane_change_boost::LaneChangeBoost::default(),
             pocket_hold: crate::pocket_hold::PocketHold::default(),
+            lane_center: crate::lane_center::LaneCenterCorrector::default(),
+            camera_offset: crate::camera_offset::CameraOffsetCorrector::default(),
             turn_speed,
             calibration: [0.; 3],
             pose: None,
@@ -534,6 +552,8 @@ impl Controls {
                 centering: &mut self.centering,
                 lane_change_boost: &mut self.lane_change_boost,
                 pocket_hold: &mut self.pocket_hold,
+                lane_center: &mut self.lane_center,
+                camera_offset: &mut self.camera_offset,
                 desired: &mut self.desired,
                 target: &mut self.target,
             },
@@ -862,6 +882,8 @@ mod tests {
         centering: crate::centering::Centering,
         lane_change_boost: crate::lane_change_boost::LaneChangeBoost,
         pocket_hold: crate::pocket_hold::PocketHold,
+        lane_center: crate::lane_center::LaneCenterCorrector,
+        camera_offset: crate::camera_offset::CameraOffsetCorrector,
         desired: f64,
         target: f64,
     }
@@ -877,6 +899,8 @@ mod tests {
                 centering: Default::default(),
                 lane_change_boost: Default::default(),
                 pocket_hold: Default::default(),
+                lane_center: Default::default(),
+                camera_offset: Default::default(),
                 desired: 0.,
                 target: 0.,
             }
@@ -896,6 +920,8 @@ mod tests {
                     centering: &mut self.centering,
                     lane_change_boost: &mut self.lane_change_boost,
                     pocket_hold: &mut self.pocket_hold,
+                    lane_center: &mut self.lane_center,
+                    camera_offset: &mut self.camera_offset,
                     desired: &mut self.desired,
                     target: &mut self.target,
                 },
@@ -1092,5 +1118,182 @@ mod tests {
         ev4.step(&s, &mut params, true);
         assert!((ev4.target - 0.002).abs() < 1e-12);
         assert_eq!(ev4.ev4_path.cycle_clamp, Some(10.35));
+    }
+
+    #[test]
+    fn lane_center_and_camera_offset_apply_on_non_meb_and_suppress_curve_eligibility() {
+        // Non-MEB applies LaneCenterCorrector & CameraOffsetCorrector; VW MEB skips both.
+        let mut ev6 = Harness::new("KIA_EV6", "hyundai", 0);
+        let mut meb = Harness::new("VOLKSWAGEN_ID4", "volkswagen", 16);
+        let mut params = TestParams::default();
+        params.0.insert("ClampEnable", "0".into());
+        params.0.insert("LaneCenterEnable", "1".into());
+        params.0.insert("CameraOffset", "30".into());
+
+        let mut s = Inputs::default();
+        s.model_checks = true;
+        s.car.can_valid = true;
+        s.car.drive = true;
+        s.car.speed = 15.;
+        s.model.desired_curvature = 0.001;
+        s.model.lane_lines_len = 4;
+        s.model.lane_probs_len = 4;
+        s.model.lane_x = vec![0., 40.];
+        s.model.left_y = vec![-1.7, -1.7];
+        s.model.right_x = vec![0., 40.];
+        s.model.right_y = vec![1.7, 1.7];
+        s.model.far_left_prob = 0.0;
+        s.model.left_prob = 0.9;
+        s.model.right_prob = 0.9;
+        s.model.path_x = vec![0., 40.];
+        s.model.path_y = vec![-0.4, -0.4];
+        for i in 0..40u32 {
+            s.now = 10.0 + 0.05 * f64::from(i);
+            s.model.eof_ns = (s.now * 1e9).round() as u64;
+            s.model.eof = s.now;
+            ev6.step(&s, &mut params, true);
+            meb.step(&s, &mut params, true);
+        }
+        assert!(ev6.lane_center.last_correction > 0.);
+        assert!(ev6.camera_offset.last_correction > 0.);
+        assert!(
+            (ev6.target
+                - (0.001 + ev6.lane_center.last_correction + ev6.camera_offset.last_correction))
+                .abs()
+                < 1e-12
+        );
+        assert_eq!(meb.target, 0.001);
+        assert_eq!(meb.lane_center.last_correction, 0.);
+        assert_eq!(meb.camera_offset.last_correction, 0.);
+
+        // Verify curve_eligible suppresses high_speed_curve when either center_kappa != 0
+        // or offset_kappa != 0, while remaining active when both are 0.
+        let run_high_speed_curve = |center_on: bool, offset_cm: &str, path_offset: f64| {
+            let mut ev4 = Harness::new("KIA_EV4", "hyundai", 0);
+            let mut ev6 = Harness::new("KIA_EV6", "hyundai", 0);
+            let mut p = TestParams::default();
+            p.0.insert("ClampEnable", "0".into());
+            p.0.insert("LatEntryLead", "25".into());
+            p.0.insert(
+                "LaneCenterEnable",
+                if center_on { "1" } else { "0" }.into(),
+            );
+            p.0.insert("CameraOffset", offset_cm.into());
+
+            let mut inp = Inputs::default();
+            inp.model_checks = true;
+            inp.curve_clear = true;
+            inp.car.speed = 27.;
+            inp.car.drive = true;
+            inp.car.can_valid = true;
+            inp.model.confident_lanes = true;
+            inp.model.lane_lines_len = 4;
+            inp.model.lane_probs_len = 4;
+            inp.model.far_left_prob = 0.0;
+            inp.model.left_prob = 0.95;
+            inp.model.right_prob = 0.95;
+            let xs: Vec<f64> = (0..17u32).map(|i| 0.1875 * f64::from(i * i)).collect();
+            inp.model.lane_x = xs.clone();
+            inp.model.right_x = xs.clone();
+            inp.model.path_x = xs.clone();
+
+            let mut ev4_lead = 0.;
+            let mut ev6_lead = 0.;
+            for i in 0..48u32 {
+                let k = 0.00025 + 0.000012 * 27. * f64::from(i) * 0.05;
+                inp.model.eof_ns = 10_000_000_000 + u64::from(i) * 50_000_000;
+                inp.model.eof = inp.model.eof_ns as f64 * 1e-9;
+                inp.model.desired_curvature = k - 0.00010;
+                let center_y = |x: f64| 0.5 * k * x * x + 0.000012 * x.powi(3) / 6.;
+                inp.model.left_y = xs.iter().map(|&x| center_y(x) - 1.75).collect();
+                inp.model.right_y = xs.iter().map(|&x| center_y(x) + 1.75).collect();
+                inp.model.path_y = xs.iter().map(|&x| center_y(x) + path_offset).collect();
+                for j in 0..5u32 {
+                    inp.now = 10.06 + f64::from(i) * 0.05 + f64::from(j) * 0.01;
+                    ev4_lead = ev4.step(&inp, &mut p, true).2;
+                    ev6_lead = ev6.step(&inp, &mut p, true).2;
+                }
+            }
+            (
+                ev4_lead,
+                ev6_lead,
+                ev4.lane_center.last_correction,
+                ev4.camera_offset.last_correction,
+            )
+        };
+
+        let (base_ev4, base_ev6, base_c, base_o) = run_high_speed_curve(false, "0", 0.0);
+        assert_eq!(base_c, 0.);
+        assert_eq!(base_o, 0.);
+        assert!(
+            base_ev4 - base_ev6 > 1e-5,
+            "high_speed_curve should add lead when center_kappa == 0 and offset_kappa == 0"
+        );
+
+        let (center_ev4, center_ev6, center_c, center_o) = run_high_speed_curve(true, "0", -0.35);
+        assert!(center_c > 0.);
+        assert_eq!(center_o, 0.);
+        assert!(
+            (center_ev4 - center_ev6).abs() < 1e-12,
+            "center_kappa != 0 must suppress curve_eligible"
+        );
+
+        let (offset_ev4, offset_ev6, offset_c, offset_o) = run_high_speed_curve(false, "30", 0.0);
+        assert_eq!(offset_c, 0.);
+        assert!(offset_o > 0.);
+        assert!(
+            (offset_ev4 - offset_ev6).abs() < 1e-12,
+            "offset_kappa != 0 must suppress curve_eligible"
+        );
+
+        // Verify narrow_curve is also suppressed when offset_kappa != 0 during gate hold.
+        let mut with_offset = Harness::new("KIA_EV4", "hyundai", 0);
+        let mut without_offset = Harness::new("KIA_EV4", "hyundai", 0);
+        let mut p_on = TestParams::default();
+        p_on.0.insert("ClampEnable", "0".into());
+        p_on.0.insert("LaneCenterEnable", "0".into());
+        p_on.0.insert("CameraOffset", "30".into());
+        let mut p_off = TestParams::default();
+        p_off.0.insert("ClampEnable", "0".into());
+        p_off.0.insert("LaneCenterEnable", "0".into());
+        p_off.0.insert("CameraOffset", "0".into());
+
+        let x = vec![1., 5., 10.];
+        let mut n_in = Inputs::default();
+        n_in.model_checks = true;
+        n_in.narrow_clear = true;
+        n_in.car.can_valid = true;
+        n_in.car.drive = true;
+        n_in.car.speed = 9.;
+        n_in.model.desired_curvature = 0.02;
+        n_in.model.lane_probs_len = 4;
+        n_in.model.far_left_prob = 0.0;
+        n_in.model.left_prob = 0.9;
+        n_in.model.right_prob = 0.9;
+        n_in.model.road_edges_len = 2;
+        n_in.model.road_edge_stds_len = 2;
+        n_in.model.path_x = x.clone();
+        n_in.model.path_y = vec![0., 0.3, 0.6];
+        n_in.model.edges = [-1.8, 1.8].map(|y| Some((x.clone(), vec![y, y, y + 0.2], 0.3)));
+        for i in 0..25u32 {
+            n_in.now = 8.75 + 0.05 * f64::from(i);
+            n_in.model.eof = n_in.now;
+            n_in.model.eof_ns = (n_in.now * 1e9).round() as u64;
+            with_offset.step(&n_in, &mut p_on, true);
+            without_offset.step(&n_in, &mut p_off, true);
+        }
+        assert!(with_offset.camera_offset.last_correction > 0.);
+        n_in.model.left_prob = 0.1;
+        n_in.model.right_prob = 0.1;
+        for i in 0..12u32 {
+            n_in.now = 10.0 + 0.05 * f64::from(i);
+            n_in.model.eof = n_in.now;
+            n_in.model.eof_ns = (n_in.now * 1e9).round() as u64;
+            with_offset.step(&n_in, &mut p_on, true);
+            without_offset.step(&n_in, &mut p_off, true);
+        }
+        assert!(with_offset.camera_offset.last_correction > 0.);
+        assert_eq!(with_offset.ev4_path.narrow.scale(0.001, 9.), 0.001);
+        assert!(without_offset.ev4_path.narrow.scale(0.001, 9.) < 0.001);
     }
 }

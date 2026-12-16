@@ -62,6 +62,8 @@ pub struct Selfdrive {
 pub struct Model {
     pub maneuver: bool,
     pub eof: f64,
+    /// Exact `modelV2.timestampEof` in nanoseconds (`LaneCenterCorrector`).
+    pub eof_ns: u64,
     pub right_x: Vec<f64>,
     pub edges: [Option<(Vec<f64>, Vec<f64>, f64)>; 2],
     pub desired_curvature: f64,
@@ -91,6 +93,8 @@ pub struct Model {
     pub lane_x: Vec<f64>,
     pub left_y: Vec<f64>,
     pub right_y: Vec<f64>,
+    /// `laneLineProbs[0]`, for `CameraOffsetCorrector`.
+    pub far_left_prob: f64,
     pub left_prob: f64,
     pub right_prob: f64,
     /// laneLines[3], for PocketLaneHold.
@@ -119,13 +123,23 @@ pub struct LongPlan {
     pub traffic_state: i32,
     pub desired_distance: f64,
 }
+#[derive(Clone, Copy, Default)]
+pub struct LaneAvoidance {
+    pub apply_enabled: bool,
+    pub side: i8,
+    pub strength: f64,
+    pub approach_start: f64,
+}
 #[derive(Default)]
 pub struct LateralPlan {
+    pub valid: bool,
+    pub model_mono_time: u64,
     pub lane_lines: bool,
     pub solution_valid: bool,
     pub psis: Vec<f64>,
     pub curvatures: Vec<f64>,
     pub distances: Vec<f64>,
+    pub lane_avoidance: LaneAvoidance,
 }
 #[derive(Default)]
 pub struct Lead {

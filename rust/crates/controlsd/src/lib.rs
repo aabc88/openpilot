@@ -1,3 +1,4 @@
+pub mod camera_offset;
 pub mod centering;
 pub mod config;
 pub mod controller;
@@ -10,6 +11,7 @@ mod hud;
 pub mod input_decode;
 pub mod inputs;
 pub mod interface;
+pub mod lane_center;
 pub mod lane_change_boost;
 pub mod lateral;
 mod lateral_torque;

@@ -47,12 +47,14 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
     let side = phase
         .and(route)
         .and_then(|_| meta.get_lane_change_direction().ok());
+    let eof_ns = model.get_timestamp_eof();
     let mut value = Model {
         desired_curvature: f64::from(model.get_action()?.get_desired_curvature()),
         jetlink_latched: jetlink.get_loss_latched(),
         jetlink: jetlink.get_source() == Ok(log_capnp::jetlink_frame_status::Source::Jetlink),
         // An unknown phase inhibits centering but cannot request a lamp.
-        eof: model.get_timestamp_eof() as f64 * 1e-9,
+        eof: eof_ns as f64 * 1e-9,
+        eof_ns,
         maneuver: meta.get_desire() != Ok(log_capnp::Desire::None),
         lane_change: phase != Some(log_capnp::LaneChangeState::Off),
         lane_change_active: !matches!(
@@ -89,6 +91,9 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         }
         let probs = model.get_lane_line_probs()?;
         value.lane_probs_len = probs.len() as usize;
+        if let Some(prob) = probs.iter().next() {
+            value.far_left_prob = f64::from(prob);
+        }
         if probs.len() > 1 {
             value.left_prob = f64::from(probs.get(1));
         }
@@ -285,22 +290,31 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         desired_distance: f64::from(plan.get_desired_distance()),
     };
     let lateral = service!(state, "lateralPlan", LateralPlan);
+    let lateral_topic = state.topic("lateralPlan")?;
+    let lane_avoidance = lateral.get_lane_avoidance()?;
+    let avoidance_enabled = lane_avoidance.get_apply_enabled();
     let early_route_fresh = recent_valid(
         state,
         &["carState", "modelV2", "radarState", "carrotMan"],
         now,
     );
     let path_topics_fresh = early_route_fresh && recent_valid(state, &["lateralPlan"], now);
-    let curve_clear = !driver_signal
-        && !lateral.get_lane_avoidance()?.get_apply_enabled()
-        && path_topics_fresh;
-    let narrow_road = narrow_road && !lateral.get_lane_avoidance()?.get_apply_enabled();
+    let curve_clear = !driver_signal && !avoidance_enabled && path_topics_fresh;
+    let narrow_road = narrow_road && !avoidance_enabled;
     let lateral = LateralPlan {
+        valid: lateral_topic.seen && lateral_topic.valid,
+        model_mono_time: lateral.get_model_mono_time(),
         lane_lines: lateral.get_use_lane_lines(),
         solution_valid: lateral.get_mpc_solution_valid(),
         psis: floats(lateral.get_psis()?),
         curvatures: floats(lateral.get_curvatures()?),
         distances: floats(lateral.get_distances()?),
+        lane_avoidance: LaneAvoidance {
+            apply_enabled: avoidance_enabled,
+            side: lane_avoidance.get_side(),
+            strength: f64::from(lane_avoidance.get_strength()),
+            approach_start: f64::from(lane_avoidance.get_approach_start()),
+        },
     };
     let radar = service!(state, "radarState", RadarState);
     let errors = radar.get_radar_errors()?;
@@ -727,5 +741,48 @@ mod tests {
         let starting = decode(&state, 10.10).unwrap();
         assert!(starting.model.lane_change && starting.model.lane_change_active);
         assert_eq!(starting.model.lane_probs_len, 2);
+    }
+
+    #[test]
+    fn decodes_model_eof_far_left_prob_and_lateral_lane_avoidance() {
+        let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
+        let make = |mono_ns: u64, fill: &dyn Fn(&mut event::Builder<'_>)| {
+            let mut message = capnp::message::Builder::new_default();
+            let mut event = message.init_root::<event::Builder>();
+            event.set_valid(true);
+            event.set_log_mono_time(mono_ns);
+            fill(&mut event);
+            capnp::serialize::write_message_to_words(&message)
+        };
+        let model = make(10_000_000_000, &|ev| {
+            let mut m = ev.reborrow().init_model_v2();
+            m.set_timestamp_eof(9_999_123_456);
+            let mut probs = m.init_lane_line_probs(4);
+            probs.set(0, 0.37);
+            probs.set(1, 0.91);
+            probs.set(2, 0.82);
+            probs.set(3, 0.14);
+        });
+        let lateral = make(10_050_000_000, &|ev| {
+            let mut l = ev.reborrow().init_lateral_plan();
+            l.set_model_mono_time(9_980_000_000);
+            let mut av = l.init_lane_avoidance();
+            av.set_apply_enabled(true);
+            av.set_side(-1);
+            av.set_strength(0.75);
+            av.set_approach_start(12.5);
+        });
+        state.update(10.10, &[model, lateral]).unwrap();
+        let d = decode(&state, 10.10).unwrap();
+        assert_eq!(d.model.eof_ns, 9_999_123_456);
+        assert!((d.model.far_left_prob - 0.37).abs() < 1e-6);
+        assert!((d.model.left_prob - 0.91).abs() < 1e-6);
+        assert!((d.model.right_prob - 0.82).abs() < 1e-6);
+        assert!(d.lateral.valid);
+        assert_eq!(d.lateral.model_mono_time, 9_980_000_000);
+        assert!(d.lateral.lane_avoidance.apply_enabled);
+        assert_eq!(d.lateral.lane_avoidance.side, -1);
+        assert!((d.lateral.lane_avoidance.strength - 0.75).abs() < 1e-6);
+        assert!((d.lateral.lane_avoidance.approach_start - 12.5).abs() < 1e-6);
     }
 }

@@ -89,14 +89,14 @@ pub(crate) fn at(x: &[f64], y: &[f64], distance: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-fn setting(p: &mut impl Parameters, key: &'static str, default: f64) -> Result<f64, Error> {
+pub(crate) fn setting(p: &mut impl Parameters, key: &'static str, default: f64) -> Result<f64, Error> {
     Ok(p.string(key)?
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|n| n.is_finite())
         .unwrap_or(default))
 }
 
-fn flag(p: &mut impl Parameters, key: &'static str, default: bool) -> Result<bool, Error> {
+pub(crate) fn flag(p: &mut impl Parameters, key: &'static str, default: bool) -> Result<bool, Error> {
     Ok(match p.string(key)? {
         Some(v) => {
             let t = v.trim();
