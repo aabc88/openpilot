@@ -123,7 +123,7 @@ def compile_bundle(onnx, output, cameras, kind="cheddar"):
       raise ValueError(f'unexpected {kind} ONNX')
   env = os.environ | {'PYTHONPATH': str(runtime) + os.pathsep + os.environ.get('PYTHONPATH', '')}
   subprocess.run([sys.executable, str(runtime / 'examples/openpilot/compile_onnx.py'), str(onnx), str(output),
-                  '--out-of-band', '--benchmark-runs', '1'], env=env, check=True)
+                  '--out-of-band', '--benchmark-runs', '1'], env=env, check=True, timeout=510)
   from examples.openpilot.helpers import load_pickle
   from examples.openpilot.compile_warp import NV12Frame
   from openpilot.selfdrive.modeld.precompiled_artifact import compile_warp

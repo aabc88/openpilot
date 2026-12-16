@@ -24,6 +24,7 @@ pub struct GeometryContext {
     pub focal: f64,
     pub rpy: [f64; 3],
     pub turning: bool,
+    pub yaw_deg_s: Option<f64>,
 }
 /// Focal length (px) of the 1344x760 signal view: the OS04C10 road camera
 /// natively; the 1928x1208 AR0231/OX03C10 camera (focal 2648) after
@@ -78,6 +79,7 @@ impl Context {
             focal: focal(&self.sensor)?,
             rpy,
             turning: yaw.abs() > 1.5 || std > 2.,
+            yaw_deg_s: yaw.is_finite().then_some(yaw),
         })
     }
 }
@@ -91,5 +93,41 @@ mod tests {
         assert!((scaled - 1845.91).abs() < 0.01);
         assert_eq!(super::focal("ar0231"), Some(scaled));
         assert_eq!(super::focal("unsupported"), None);
+    }
+
+    #[test]
+    fn geometry_exposes_finite_yaw_rate_and_clears_nonfinite_overflow() {
+        let fresh = super::Service {
+            seen: true,
+            valid: true,
+            alive: true,
+            receive_time: 10.,
+        };
+        let mut context = super::Context {
+            calibration: fresh,
+            camera: fresh,
+            device: fresh,
+            pose: fresh,
+            calibrated: true,
+            device_type: "mici".into(),
+            sensor: "os04c10".into(),
+            rpy: vec![0., 0., 0.],
+            pose_timestamp_ns: 10_000_000_000,
+            inputs_ok: true,
+            posenet_ok: true,
+            sensors_ok: true,
+            angular_valid: true,
+            orientation_valid: true,
+            angular: vec![0., 0., (-1.6_f64).to_radians()],
+            angular_std: vec![0.001, 0.001, 0.001],
+        };
+        let geometry = context.geometry(10.).unwrap();
+        assert!(geometry.turning);
+        assert!((geometry.yaw_deg_s.unwrap() - (-1.6)).abs() < 1e-12);
+
+        context.angular[2] = 1e308;
+        let overflow = context.geometry(10.).unwrap();
+        assert!(overflow.turning);
+        assert_eq!(overflow.yaw_deg_s, None);
     }
 }

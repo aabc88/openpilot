@@ -963,7 +963,12 @@ impl Policy {
                 r,
                 side,
                 s,
-                if opening && r.controlled && !r.known() && fresh_line(i) {
+                if opening
+                    && s == 1
+                    && r.controlled
+                    && fresh_line(i)
+                    && !matches!(side.lane_line_info_raw, 10 | 15 | 20 | 25 | 30 | 35)
+                {
                     Move::Opening
                 } else {
                     Move::Navigation
@@ -973,7 +978,8 @@ impl Policy {
     fn clear_side(&self, i: &Input, r: &Road, side: &SideState, s: usize, purpose: Move) -> bool {
         let passing = matches!(purpose, Move::Overtake | Move::KeepRight);
         let now = i.indicator.now;
-        if (!side.lane_change_available && purpose != Move::Opening)
+        if !side.lane_change_available
+            || (purpose == Move::Opening && !side.lane_change_available_geom)
             || passing && (!side.lane_available || s == 1 && r.known() && r.lane == r.count)
             || side.side_object_detected
             || side.bsd_hold_counter > 0
@@ -1563,5 +1569,33 @@ mod tests {
         assert_eq!(request(&mut policy, &input), 2);
         input.ev4.as_mut().unwrap().rear_available = false;
         assert_eq!(request(&mut policy, &input), 0);
+    }
+
+    #[test]
+    fn opening_respects_lane_line_check_and_keeps_solid_hold_and_mainline_exit() {
+        let (mut i, _, mut sides) = scene();
+        let mut p = Policy::default();
+        i.indicator.now = 10.0;
+        i.car.lane_line_info_mono_time = 9_950_000_000;
+        sides[1].update_line(14);
+        sides[1].lane_change_available_geom = false;
+        sides[1].lane_change_available = false;
+        assert!(!p.atc_clear(&i, &sides[1], 2, true));
+        sides[1].lane_change_available = true;
+        assert!(!p.atc_clear(&i, &sides[1], 2, true));
+        sides[1].lane_change_available_geom = true;
+        assert!(p.atc_clear(&i, &sides[1], 2, true));
+        // EV4 retains its 1 s solid-line hold even at a lane opening.
+        p.solid_until[1] = 11.0;
+        assert!(!p.atc_clear(&i, &sides[1], 2, true));
+        // MainlineExit release on confirmed dashes stays active even when opening is true.
+        let mut p = Policy::default();
+        for t in [1000, 1100, 1200, 1250] {
+            exit_observation(&mut p, &mut i, &mut sides[1], t, false);
+        }
+        for t in [1300, 1350, 1400, 1450, 1510] {
+            exit_observation(&mut p, &mut i, &mut sides[1], t, true);
+        }
+        assert!(p.atc_clear(&i, &sides[1], 2, true));
     }
 }

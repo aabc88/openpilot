@@ -11,26 +11,31 @@ import numpy as np
 from openpilot.selfdrive.modeld.precompiled_artifact import compile_warp, load_warp, prepare_jit
 
 
-# Captured transfer API reviewed for the exact d39227 and ec91b74 runtime pairs.
+# Captured transfer API reviewed for the exact d39227, ec91b74 and 9ae5c0b runtime pairs.
 COMPILED_COPY_RUNTIME = 'cb9bf2cfa14746485f75b1dd89d8b7ab65011c10c8fc6c4aea4d41b45a47dc51'
 
 
 def use_compiled_copies(manifest):
   runtime = manifest.get('runtime')
-  from openpilot.selfdrive.modeld.egpu_usb_wait import LIGHT_SPEED_2_RUNTIME_SHA
-  return isinstance(runtime, dict) and runtime.get('sha256') in (COMPILED_COPY_RUNTIME, LIGHT_SPEED_2_RUNTIME_SHA)
+  from openpilot.selfdrive.modeld.egpu_usb_wait import LIGHT_SPEED_2_RUNTIME_SHA, SPRINGBOCK_RUNTIME_SHA
+  return isinstance(runtime, dict) and runtime.get('sha256') in (COMPILED_COPY_RUNTIME, LIGHT_SPEED_2_RUNTIME_SHA, SPRINGBOCK_RUNTIME_SHA)
 
 
 def compile_copy(tensor, *, exported=False):
   # Same construction as upstream #39187. Imports use the worker's pinned runtime.
   from tinygrad.engine.jit import CapturedJit
-  if exported:
-    from tinygrad import Tensor
-    fn, externs = Tensor.export(tensor)
-    jit = CapturedJit(tensor, Tensor.compile(fn), externs, [], [], {})
-    return lambda: jit([], {})
-  from tinygrad.engine.realize import compile_linear
-  jit = CapturedJit(tensor, compile_linear(tensor.schedule_linear()), [], [])
+  has_exported = hasattr(type(tensor), 'export') and hasattr(type(tensor), 'compile')
+  if exported or has_exported:
+    # Upstream #39484 captures the exported storage alongside the transfer.
+    if has_exported:
+      tensor_cls = type(tensor)
+    else:
+      from tinygrad import Tensor as tensor_cls
+    fn, externs = tensor_cls.export(tensor)
+    jit = CapturedJit(tensor, tensor_cls.compile(fn), externs, [], [], {})
+  else:
+    from tinygrad.engine.realize import compile_linear
+    jit = CapturedJit(tensor, compile_linear(tensor.schedule_linear()), [], [])
   return lambda: jit([], {})
 
 

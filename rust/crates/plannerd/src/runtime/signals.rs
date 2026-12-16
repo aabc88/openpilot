@@ -41,6 +41,7 @@ pub struct RuntimeSignals {
     prepare_path: PathBuf,
     prepare_mode: Option<Mode>,
     mode_since: f64,
+    yaw_deg_s: Option<f64>,
     extra: Option<SubMaster>,
     last_start: Option<serde_json::Value>,
     last_start_log: f64,
@@ -57,6 +58,7 @@ impl RuntimeSignals {
             prepare_path: transport::PREPARE_PATH.into(),
             prepare_mode: None,
             mode_since: f64::NEG_INFINITY,
+            yaw_deg_s: None,
             extra: None,
             last_start: None,
             last_start_log: -1.,
@@ -69,6 +71,12 @@ impl RuntimeSignals {
         self.prepare_path = inputs.prepare;
         self.extra = inputs.geometry;
         self
+    }
+    pub fn prepare_mode(&self) -> Option<Mode> {
+        self.prepare_mode
+    }
+    pub fn yaw_deg_s(&self) -> Option<f64> {
+        self.yaw_deg_s
     }
     fn mode(&mut self, now: f64) -> Result<Mode, Error> {
         self.ensure_params()?;
@@ -298,6 +306,7 @@ impl<C: Clock, O: Output> SignalSource for Source<'_, '_, C, O> {
         })
     }
     fn prepare(&mut self) -> Result<PrepareRead<'_>, Error> {
+        self.runtime.yaw_deg_s = None;
         let now = self.clock.monotonic();
         self.runtime.ensure_params()?;
         let params = self
@@ -348,6 +357,7 @@ impl<C: Clock, O: Output> SignalSource for Source<'_, '_, C, O> {
                 .ok()
                 .flatten();
             if let Some(g) = current {
+                self.runtime.yaw_deg_s = g.yaw_deg_s;
                 turning = g.turning;
                 self.geometry.0 = Some(Geometry {
                     focal: g.focal,
@@ -489,6 +499,8 @@ mod constructor_tests {
         assert_eq!(runtime.mode.read(100.5, || Ok::<_, ()>(2)), Mode::Prepare);
         assert!(runtime.start.enabled());
         assert!(runtime.prepare.enabled());
+        assert_eq!(runtime.prepare_mode(), None);
+        assert_eq!(runtime.yaw_deg_s(), None);
     }
 
     #[test]

@@ -128,8 +128,22 @@ def test_header_setup_accepts_noisy_ok_and_waits_longer():
   assert [w for c, w in waits if c.startswith(('ATSH', 'ATCRA'))] == [2.0, 2.0]
 
 
+@pytest.mark.parametrize('reply', ['410098188013 OK', '41 00 98 18 80 13 OK', '024 0:62C00BFFFFFF OK'])
+def test_header_setup_accepts_late_data_before_ok(reply):
+  # GV80 12-16: the previous query's data can arrive in front of the ATCRA OK; that is not a refusal.
+  class LateDataLink(FakeLink):
+    def cmd(self, text, wait):
+      if text.startswith('ATCRA'):
+        self.sent.append(text)
+        return reply
+      return super().cmd(text, wait)
+
+  link = LateDataLink(Clock(), replies={(0x7A0, '22C00B'): R0924[0x7A0, '22C00B']})
+  assert len(Elm(link).read(0x7A0, '22C00B')) == 33
+
+
 @pytest.mark.parametrize('command', ['ATSH7A0', 'ATCRA7A8'])
-@pytest.mark.parametrize('reply', ['?', 'NOT OK', 'BROKEN', 'OK ERROR', 'ATSH7E4 OK', ''])
+@pytest.mark.parametrize('reply', ['?', 'NOT OK', 'BROKEN', 'OK ERROR', 'ATSH7E4 OK', 'NO DATA', 'CAN ERROR', ''])
 def test_header_setup_failure_keeps_reply_in_error(command, reply):
   class RefusingLink(FakeLink):
     def cmd(self, text, wait):

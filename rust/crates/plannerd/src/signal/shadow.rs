@@ -1,0 +1,745 @@
+//! Read-only model-speed comparison, run after publishing the longitudinal plan.
+use super::{prepare_lead_blocked, transport::Mode, PrepareAccel};
+use crate::{
+    car_state::CarState,
+    carrot::{CarrotPlanner, TrafficState, XState},
+    driving_mode::DrivingMode,
+    model::Model,
+    radar::Radar,
+    types::PlannerMode,
+};
+use openpilot_cereal::log_capnp::LaneChangeState;
+use openpilot_control_policy::math::interp;
+use serde_json::{json, Value};
+
+const CONFIRM_S: f64 = 0.5;
+const MAX_GAP_S: f64 = 0.16;
+const REPORT_S: f64 = 0.5;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TopicStatus {
+    pub valid: bool,
+    pub alive: bool,
+    pub receive_time: f64,
+}
+
+impl TopicStatus {
+    fn fresh(self, received: f64) -> bool {
+        self.valid && self.alive && (0. ..=MAX_GAP_S).contains(&(received - self.receive_time))
+    }
+}
+
+pub struct Input<'a> {
+    pub model_mono_ns: u64,
+    pub received: f64,
+    /// `carState`, `carControl`, `radarState`, and `modelV2`.
+    pub services: [TopicStatus; 4],
+    pub can_valid: bool,
+    pub long_active: bool,
+    pub car: &'a CarState,
+    pub model: &'a Model,
+    pub radar: &'a Radar,
+    pub carrot: &'a CarrotPlanner,
+    pub prepare_mode: Option<Mode>,
+    pub yaw_deg_s: Option<f64>,
+    pub target: f64,
+    pub should_stop: bool,
+}
+
+fn round3(value: f64) -> f64 {
+    format!("{value:.3}").parse().unwrap_or(value)
+}
+
+fn round4(value: f64) -> f64 {
+    format!("{value:.4}").parse().unwrap_or(value)
+}
+
+fn x_state_name(state: XState) -> &'static str {
+    match state {
+        XState::Lead => "lead",
+        XState::Cruise => "cruise",
+        XState::E2eCruise => "e2eCruise",
+        XState::E2eStop => "e2eStop",
+        XState::E2ePrepare => "e2ePrepare",
+        XState::E2eStopped => "e2eStopped",
+        XState::E2eStopPrepare => "e2eStopPrepare",
+    }
+}
+
+struct Report {
+    rule: &'static str,
+    phase: &'static str,
+    reason: &'static str,
+    elapsed_s: f64,
+    shadow_a: f64,
+    target_delta_kph: f64,
+}
+
+#[derive(Debug)]
+struct Trial {
+    name: &'static str,
+    limit: PrepareAccel, // Never share the planner's acceleration limiter.
+    since: Option<f64>,
+    start: Option<f64>,
+    last_report: f64,
+    delta_a: f64,
+    integral: f64,
+}
+
+impl Trial {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            limit: PrepareAccel::default(),
+            since: None,
+            start: None,
+            last_report: f64::NEG_INFINITY,
+            delta_a: 0.,
+            integral: 0.,
+        }
+    }
+
+    fn step(
+        &mut self,
+        now: f64,
+        dt: f64,
+        previous: f64,
+        target: f64,
+        enter: bool,
+        reason: &'static str,
+    ) -> Option<Report> {
+        if self.start.is_some() {
+            // Integrate the previous interval only. This is a target difference,
+            // not an estimate of vehicle response or of the actual stopping distance.
+            self.integral += self.delta_a * dt;
+        }
+        if !reason.is_empty() {
+            self.since = None;
+            if self.start.is_none() {
+                return None;
+            }
+            let result = self.report(now, "end", reason, target);
+            self.limit = PrepareAccel::default();
+            self.start = None;
+            self.integral = 0.;
+            self.delta_a = 0.;
+            return Some(result);
+        }
+
+        if self.start.is_none() {
+            if !enter {
+                self.since = None;
+                return None;
+            }
+            let since = *self.since.get_or_insert(now);
+            if now - since < CONFIRM_S - 1e-9 {
+                return None;
+            }
+            self.start = Some(now);
+        }
+        let shadow = self.limit.apply(target, previous, dt, true);
+        self.delta_a = target - shadow;
+        if self.start == Some(now) {
+            return Some(self.report(now, "start", "red_model_drop", shadow));
+        }
+        if now - self.last_report >= REPORT_S {
+            return Some(self.report(now, "sample", "holding", shadow));
+        }
+        None
+    }
+
+    fn report(
+        &mut self,
+        now: f64,
+        phase: &'static str,
+        reason: &'static str,
+        shadow: f64,
+    ) -> Report {
+        self.last_report = now;
+        let elapsed = self.start.map_or(0., |start| now - start);
+        Report {
+            rule: self.name,
+            phase,
+            reason,
+            elapsed_s: round3(elapsed),
+            shadow_a: shadow,
+            target_delta_kph: round4(3.6 * self.integral),
+        }
+    }
+}
+
+/// Observe both replay policies on the model clock. The only output is a log event.
+#[derive(Debug)]
+pub struct SignalModelShadow {
+    trials: [Trial; 2],
+    last_ns: u64,
+    previous: f64,
+    failed: bool,
+}
+
+impl Default for SignalModelShadow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SignalModelShadow {
+    pub fn new() -> Self {
+        Self {
+            trials: [Trial::new("all_red"), Trial::new("bend")],
+            last_ns: 0,
+            previous: 0.,
+            failed: false,
+        }
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub fn record<E>(
+        &mut self,
+        input: &Input<'_>,
+        mut emit: impl FnMut(&str, Value) -> Result<(), E>,
+    ) {
+        if self.record_inner(input, &mut emit).is_err() {
+            self.handle_failure(&mut emit);
+        }
+    }
+
+    pub fn record_result<I, E>(
+        &mut self,
+        input: Result<Input<'_>, I>,
+        mut emit: impl FnMut(&str, Value) -> Result<(), E>,
+    ) {
+        let result = match input {
+            Ok(ref input) => self.record_inner(input, &mut emit),
+            Err(_) => Err(()),
+        };
+        if result.is_err() {
+            self.handle_failure(&mut emit);
+        }
+    }
+
+    fn handle_failure<E>(&mut self, emit: &mut impl FnMut(&str, Value) -> Result<(), E>) {
+        // A malformed optional input or a failed diagnostic must not interrupt planning.
+        self.trials = [Trial::new("all_red"), Trial::new("bend")];
+        self.last_ns = 0;
+        if !self.failed {
+            self.failed = true;
+            let _ = emit(
+                "signalModelShadow",
+                json!({
+                    "phase": "error",
+                    "reason": "observation_failed",
+                }),
+            );
+        }
+    }
+
+    fn record_inner<E>(
+        &mut self,
+        input: &Input<'_>,
+        emit: &mut impl FnMut(&str, Value) -> Result<(), E>,
+    ) -> Result<(), ()> {
+        let ns = input.model_mono_ns;
+        if ns == self.last_ns {
+            return Ok(()); // liveTracks can trigger more than one plan per model frame.
+        }
+        let now = ns as f64 * 1e-9;
+        let mut dt = (i128::from(ns) - i128::from(self.last_ns)) as f64 * 1e-9;
+        let previous = self.previous;
+        self.last_ns = ns;
+        self.previous = if input.target.is_finite() {
+            input.target
+        } else {
+            0.
+        };
+        let color = input.carrot.signal_observation_color;
+        if color != 1 && self.trials.iter().all(|trial| trial.since.is_none()) {
+            return Ok(());
+        }
+
+        let cs = input.car;
+        let model = input.model;
+        let carrot = input.carrot;
+        let state = x_state_name(carrot.x_state);
+        let mut reason = "";
+        let received = input.received;
+        if !(dt > 0. && dt <= MAX_GAP_S) {
+            reason = "model_gap";
+            dt = 0.;
+        } else if input.prepare_mode != Some(Mode::Prepare)
+            || carrot.config.traffic_light_mode == 0
+            || carrot.signal_detection_suspended
+            || carrot.driving_mode == DrivingMode::High
+        {
+            reason = "disabled";
+        } else if !input.can_valid
+            || !input.target.is_finite()
+            || !(0. ..=MAX_GAP_S).contains(&(received - now))
+            || !input.services.iter().all(|service| service.fresh(received))
+        {
+            reason = "invalid_input";
+        } else if cs.brake_pressed || cs.gas_pressed {
+            reason = if cs.brake_pressed { "brake" } else { "gas" };
+        } else if !input.long_active || carrot.mode != PlannerMode::Acc || cs.soft_hold_active != 0
+        {
+            reason = "control_inactive";
+        } else if cs.left_blinker
+            || cs.right_blinker
+            || model.meta.lane_change_state != LaneChangeState::Off
+        {
+            reason = "lane_change";
+        } else if input.should_stop
+            || carrot.traffic_state == TrafficState::Red
+            || !matches!(carrot.x_state, XState::E2eCruise | XState::E2eStopPrepare)
+        {
+            reason = "planner_handover";
+        } else if prepare_lead_blocked(input.radar) {
+            reason = "lead";
+        } else if !(25. ..82.).contains(&(cs.v_ego * 3.6)) {
+            reason = "speed";
+        } else if color != 1 {
+            reason = match color {
+                2 => "green",
+                3 => "mixed",
+                _ => "lost_red",
+            };
+        }
+
+        let (mut v0, mut v3, mut v5, mut y) = (None, None, None, None);
+        let yaw = input.yaw_deg_s.filter(|v| v.is_finite());
+        if reason.is_empty() {
+            let ts = &model.velocity.t;
+            let vs = &model.velocity.x;
+            let ys = &model.position.y;
+            if ts.len() != 33
+                || vs.len() != ts.len()
+                || ys.len() != ts.len()
+                || ts[0] != 0.
+                || ts[32] < 5.
+                || !ts.iter().all(|v| v.is_finite())
+                || !vs.iter().all(|v| v.is_finite())
+                || !ys[32].is_finite()
+                || ts.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                reason = "invalid_trajectory";
+            } else {
+                let v0_val = interp(0., ts, vs).map_err(|_| ())? * 3.6;
+                let v3_val = interp(3., ts, vs).map_err(|_| ())? * 3.6;
+                let v5_val = interp(5., ts, vs).map_err(|_| ())? * 3.6;
+                if ![v0_val, v3_val, v5_val].iter().all(|v| v.is_finite()) {
+                    reason = "invalid_trajectory";
+                } else {
+                    let y_val = ys[32];
+                    v0 = Some(v0_val);
+                    v3 = Some(v3_val);
+                    v5 = Some(v5_val);
+                    y = Some(y_val);
+                    if (v0_val - cs.v_ego * 3.6).abs() > 5. {
+                        reason = "speed_mismatch";
+                    } else if v0_val - v3_val < 2. || v0_val - v5_val < 4. {
+                        reason = "model_recovered";
+                    }
+                }
+            }
+        }
+
+        let enter = reason.is_empty()
+            && carrot.x_state == XState::E2eCruise
+            && !carrot.prepare_control_active
+            && matches!((v0, v3, v5), (Some(v0), Some(v3), Some(v5)) if v0 - v3 >= 4. && v0 - v5 >= 8.);
+        let bend = y.is_some_and(|v| v.abs() >= 5.) || yaw.is_some_and(|v| v.abs() > 1.5);
+        let ego_kph = cs.v_ego * 3.6;
+        let ego_kph = (cs.v_ego.is_finite() && ego_kph.is_finite()).then_some(ego_kph);
+        let target_a = input.target.is_finite().then_some(input.target);
+        let prepare_reason = carrot.prepare_decision.as_ref().map(|d| d.reason.as_str());
+        let current_target = self.previous;
+        for trial in &mut self.trials {
+            let trial_enter = enter && (trial.name == "all_red" || bend);
+            if let Some(report) =
+                trial.step(now, dt, previous, current_target, trial_enter, reason)
+            {
+                emit(
+                    "signalModelShadow",
+                    json!({
+                        "rule": report.rule,
+                        "phase": report.phase,
+                        "reason": report.reason,
+                        "elapsed_s": report.elapsed_s,
+                        "shadow_a": report.shadow_a,
+                        "target_delta_kph": report.target_delta_kph,
+                        "model_mono_ns": ns,
+                        "frame_id": model.frame_id,
+                        "color": color,
+                        "v0_kph": v0,
+                        "v3_kph": v3,
+                        "v5_kph": v5,
+                        "y_end_m": y,
+                        "yaw_deg_s": yaw,
+                        "x_state": state,
+                        "ego_kph": ego_kph,
+                        "target_a": target_a,
+                        "prepare_reason": prepare_reason,
+                    }),
+                )
+                .map_err(|_| ())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parameters::Parameters, signal::prepare::Decision as PrepareDecision, Error};
+
+    struct Settings;
+    impl Parameters for Settings {
+        fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+            Ok(match key {
+                "MyDrivingMode" => 3,
+                "TrafficLightDetectMode" => 2,
+                _ => 0,
+            })
+        }
+        fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+            Ok(0.)
+        }
+    }
+
+    fn prepare_decision(reason: &str) -> PrepareDecision {
+        PrepareDecision {
+            active: false,
+            entered: false,
+            reason: reason.into(),
+            track_id: -1,
+            distance_range: None,
+            track_ids: Vec::new(),
+            priority: "none",
+            priority_ids: Vec::new(),
+            side_green_ids: Vec::new(),
+            evidence_kind: "housing",
+            support_interval: None,
+        }
+    }
+
+    struct Harness {
+        car: CarState,
+        model: Model,
+        radar: Radar,
+        carrot: CarrotPlanner,
+        can_valid: bool,
+        long_active: bool,
+        valid: [bool; 4],
+        alive: [bool; 4],
+        prepare_mode: Option<Mode>,
+        yaw_deg_s: Option<f64>,
+        observer: SignalModelShadow,
+        events: Vec<Value>,
+        clock: f64,
+        model_mono_ns: u64,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let ts: Vec<f64> = (0_u32..33)
+                .map(|i| 10. * (f64::from(i) / 32.).powi(2))
+                .collect();
+            let vs: Vec<f64> = ts.iter().map(|t| 20. - t).collect();
+            let mut model = Model::default();
+            model.velocity.t = ts;
+            model.velocity.x = vs;
+            model.position.y = vec![0.; 33];
+            model.meta.lane_change_state = LaneChangeState::Off;
+            let mut carrot = CarrotPlanner::new(&mut Settings).unwrap();
+            carrot.x_state = XState::E2eCruise;
+            carrot.traffic_state = TrafficState::Green;
+            carrot.prepare_decision = Some(prepare_decision("no_red"));
+            carrot.signal_observation_color = 1;
+            let mut harness = Self {
+                car: CarState {
+                    v_ego: 20.,
+                    ..CarState::default()
+                },
+                model,
+                radar: Radar::default(),
+                carrot,
+                can_valid: true,
+                long_active: true,
+                valid: [true; 4],
+                alive: [true; 4],
+                prepare_mode: Some(Mode::Prepare),
+                yaw_deg_s: Some(0.),
+                observer: SignalModelShadow::new(),
+                events: Vec::new(),
+                clock: 100.,
+                model_mono_ns: 0,
+            };
+            harness.run(1, 0., 0.05); // establish the previous plan
+            harness
+        }
+
+        fn record_current(&mut self, target: f64, should_stop: bool) {
+            let services = std::array::from_fn(|i| TopicStatus {
+                valid: self.valid[i],
+                alive: self.alive[i],
+                receive_time: self.clock,
+            });
+            let input = Input {
+                model_mono_ns: self.model_mono_ns,
+                received: self.clock + 0.01,
+                services,
+                can_valid: self.can_valid,
+                long_active: self.long_active,
+                car: &self.car,
+                model: &self.model,
+                radar: &self.radar,
+                carrot: &self.carrot,
+                prepare_mode: self.prepare_mode,
+                yaw_deg_s: self.yaw_deg_s,
+                target,
+                should_stop,
+            };
+            let events = &mut self.events;
+            self.observer.record(&input, |name, event| -> Result<(), ()> {
+                assert_eq!(name, "signalModelShadow");
+                let encoded = serde_json::to_string(&event).unwrap();
+                assert!(!encoded.contains("NaN"));
+                events.push(event);
+                Ok(())
+            });
+        }
+
+        fn run(&mut self, n: usize, target: f64, step: f64) {
+            for _ in 0..n {
+                self.clock += step;
+                self.model_mono_ns = (self.clock * 1e9).round() as u64;
+                self.model.frame_id += 1;
+                self.record_current(target, false);
+            }
+        }
+    }
+
+    #[test]
+    fn red_then_green_independent_trials_and_no_control_writes() {
+        let mut h = Harness::new();
+        h.run(11, 0., 0.05);
+        let phases: Vec<_> = h
+            .events
+            .iter()
+            .map(|e| (e["phase"].as_str().unwrap(), e["rule"].as_str().unwrap()))
+            .collect();
+        assert_eq!(phases, vec![("start", "all_red")]);
+        let first = &h.events[0];
+        assert!((first["v3_kph"].as_f64().unwrap() - 61.2).abs() < 1e-6);
+        assert!((first["v5_kph"].as_f64().unwrap() - 54.).abs() < 1e-6);
+        assert_eq!(first["prepare_reason"], "no_red");
+        assert_eq!(first["x_state"], "e2eCruise");
+        h.model.position.y[32] = -8.;
+        h.run(11, 0., 0.05);
+        let starts: Vec<_> = h
+            .events
+            .iter()
+            .filter(|e| e["phase"] == "start")
+            .map(|e| e["rule"].as_str().unwrap())
+            .collect();
+        assert_eq!(starts, vec!["all_red", "bend"]);
+        h.run(45, 0., 0.05);
+        assert!((h.events.last().unwrap()["shadow_a"].as_f64().unwrap() - (-0.5)).abs() < 1e-9);
+        h.carrot.signal_observation_color = 2;
+        h.run(40, 0., 0.05);
+        let ends: Vec<_> = h.events.iter().filter(|e| e["phase"] == "end").collect();
+        assert_eq!(ends.len(), 2);
+        assert!(ends
+            .iter()
+            .all(|e| e["reason"] == "green" && e["shadow_a"].as_f64() == Some(0.)));
+        let d0 = ends[0]["target_delta_kph"].as_f64().unwrap();
+        let d1 = ends[1]["target_delta_kph"].as_f64().unwrap();
+        assert!(d0 > d1 && d1 > 0.);
+        assert!(h.events.len() < 18);
+        assert!(!h.carrot.prepare_control_active && h.carrot.x_state == XState::E2eCruise);
+        assert!(h.long_active);
+    }
+
+    #[test]
+    fn yaw_entry_stronger_braking_and_recovery() {
+        let mut h = Harness::new();
+        h.yaw_deg_s = Some(-1.6);
+        h.run(12, -1., 0.05);
+        assert_eq!(h.events.len(), 2);
+        assert!(h
+            .events
+            .iter()
+            .all(|e| e["shadow_a"].as_f64() == Some(-1.)));
+        h.yaw_deg_s = None;
+        h.model.velocity.x = h.model.velocity.t.iter().map(|t| 20. - 0.25 * t).collect();
+        h.carrot.x_state = XState::E2eStopPrepare;
+        h.run(10, -1., 0.05);
+        h.model.velocity.x = vec![20.; 33];
+        h.run(1, 0., 0.05);
+        let last_two = &h.events[h.events.len() - 2..];
+        assert!(last_two.iter().all(|e| e["phase"] == "end"
+            && e["reason"] == "model_recovered"
+            && e["target_delta_kph"].as_f64() == Some(0.)));
+    }
+
+    #[test]
+    fn curve_needs_both_red_and_a_sustained_model_drop() {
+        let mut h = Harness::new();
+        h.model.position.y[32] = 10.;
+        h.carrot.signal_observation_color = 0;
+        h.run(25, 0., 0.05);
+        h.carrot.signal_observation_color = 1;
+        h.model.velocity.x = vec![20.; 33];
+        h.run(25, 0., 0.05);
+        h.model.velocity.x = h.model.velocity.t.iter().map(|t| 20. - t).collect();
+        h.model.meta.lane_change_state = LaneChangeState::LaneChangeStarting;
+        h.run(25, 0., 0.05);
+        h.model.meta.lane_change_state = LaneChangeState::Off;
+        h.run(9, 0., 0.05);
+        assert!(h.events.is_empty());
+    }
+
+    #[test]
+    fn target_difference_integrates_only_completed_intervals() {
+        let mut h = Harness::new();
+        h.run(11, 0., 0.05);
+        h.run(1, 0., 0.05);
+        h.carrot.signal_observation_color = 2;
+        h.run(1, 0., 0.05);
+        let last = h.events.last().unwrap();
+        let expected = 3.6 * 0.05 * (0.0125 + 0.025);
+        assert!((last["target_delta_kph"].as_f64().unwrap() - expected).abs() < 0.00005);
+        assert!((last["elapsed_s"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cancel_and_clear_history() {
+        let reasons = [
+            "brake",
+            "gas",
+            "lane_change",
+            "lead",
+            "lost_red",
+            "mixed",
+            "disabled",
+            "invalid_input",
+            "invalid_trajectory",
+            "model_gap",
+            "planner_handover",
+            "control_inactive",
+            "speed",
+            "speed_mismatch",
+        ];
+        for reason in reasons {
+            let mut h = Harness::new();
+            h.run(14, 0., 0.05);
+            match reason {
+                "brake" => h.car.brake_pressed = true,
+                "gas" => h.car.gas_pressed = true,
+                "lane_change" => h.car.right_blinker = true,
+                "lead" => {
+                    h.radar.lead_two.status = true;
+                    h.radar.lead_two.d_rel = 50.;
+                }
+                "lost_red" => h.carrot.signal_observation_color = 0,
+                "mixed" => h.carrot.signal_observation_color = 3,
+                "disabled" => h.prepare_mode = Some(Mode::Off),
+                "invalid_input" => h.valid[2] = false,
+                "invalid_trajectory" => h.model.velocity.x[32] = f64::NAN,
+                "model_gap" => {}
+                "planner_handover" => h.carrot.x_state = XState::E2eStop,
+                "control_inactive" => h.long_active = false,
+                "speed" => h.car.v_ego = 5.,
+                "speed_mismatch" => h.model.velocity.x = vec![10.; 33],
+                _ => unreachable!(),
+            }
+            let step = if reason == "model_gap" { 0.25 } else { 0.05 };
+            h.run(1, 0., step);
+            let last = h.events.last().unwrap();
+            assert_eq!(last["phase"], "end", "{reason}");
+            assert_eq!(last["reason"], reason, "{reason}");
+            assert!(h.observer.trials.iter().all(|trial| trial.since.is_none()));
+        }
+    }
+
+    #[test]
+    fn nonfinite_target_cancels_with_null_target_a_and_zero_shadow_a() {
+        let mut h = Harness::new();
+        h.run(14, 0., 0.05);
+        h.run(1, f64::NAN, 0.05);
+        let last = h.events.last().unwrap();
+        assert_eq!(last["phase"], "end");
+        assert_eq!(last["reason"], "invalid_input");
+        assert!(last["target_a"].is_null());
+        assert_eq!(last["shadow_a"].as_f64(), Some(0.));
+    }
+
+    #[test]
+    fn no_confirmation_across_gap_or_repeated_radar_trigger() {
+        let mut h = Harness::new();
+        h.run(9, 0., 0.05);
+        for _ in 0..20 {
+            h.record_current(-1., false);
+        }
+        h.run(1, 0., 0.3);
+        h.run(10, 0., 0.05);
+        assert!(h.events.is_empty());
+        h.run(1, 0., 0.05);
+        assert_eq!(h.events[0]["phase"], "start");
+        assert!((h.events[0]["shadow_a"].as_f64().unwrap() - (-0.0125)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn diagnostic_failure_cannot_escape() {
+        let mut h = Harness::new();
+        for _ in 0..15 {
+            h.clock += 0.05;
+            h.model_mono_ns = (h.clock * 1e9).round() as u64;
+            h.model.frame_id += 1;
+            let services = std::array::from_fn(|i| TopicStatus {
+                valid: h.valid[i],
+                alive: h.alive[i],
+                receive_time: h.clock,
+            });
+            let input = Input {
+                model_mono_ns: h.model_mono_ns,
+                received: h.clock + 0.01,
+                services,
+                can_valid: h.can_valid,
+                long_active: h.long_active,
+                car: &h.car,
+                model: &h.model,
+                radar: &h.radar,
+                carrot: &h.carrot,
+                prepare_mode: h.prepare_mode,
+                yaw_deg_s: h.yaw_deg_s,
+                target: 0.,
+                should_stop: false,
+            };
+            h.observer
+                .record(&input, |_, _| -> Result<(), &'static str> {
+                    Err("log sink unavailable")
+                });
+        }
+        assert!(h.observer.failed());
+        assert!(!h.carrot.prepare_control_active);
+
+        let mut observer = SignalModelShadow::new();
+        let mut errors = Vec::new();
+        for _ in 0..2 {
+            observer.record_result(Err::<Input<'_>, _>("bad input"), |name, value| {
+                assert_eq!(name, "signalModelShadow");
+                errors.push(value);
+                Ok::<(), ()>(())
+            });
+        }
+        assert!(observer.failed());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["phase"], "error");
+        assert_eq!(errors[0]["reason"], "observation_failed");
+    }
+}

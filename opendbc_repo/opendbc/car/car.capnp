@@ -293,7 +293,7 @@ struct CarState {
   tbtRightRearBlocked @111 :Bool = true; # OEM right BSD warning or invalid/stale BSD; no corner-distance veto; manual admission unchanged
   laneLineInfoMonoTime @112 :UInt64; # exact OEM lane type/colour CAN observation; zero means unknown, manual indicator only
   teslaTrafficControl @113 :TeslaTrafficControl;
-  stockSccFault @114 :Bool; # original Casper FCA failure, before outgoing fault suppression
+  stockSccFault @114 :Bool; # Casper SCC12 controller fault (older logs used raw FCA11 here)
   cruiseCancelState @115 :Bool; # Carrot cruise CANCEL latch, cleared by SET/RES or +/-.
   # joongyu01: was @113..@117 before carrot-wip took @113 (2026-11-08), @114 (2026-11-09) and @115 (2026-11-10); logs from older merges decode these shifted
   naviTunnel @116 :Bool; # 0x4A3 TunnelExist in a tunnel the stock navigation announced as no-lane-change (0x162 SIGNS 16; TunnelLaneChangeHold)
@@ -341,8 +341,12 @@ struct CarState {
   vehicleNaviForkLane @154 :UInt8; # EV4 inferred mainline fork target from the left (may be a future lane), 0 unknown
   vehicleNaviForkLaneHold @155 :Bool; # inhibit another automatic lane change only, never authorizes a maneuver
   vehicleNaviForkLaneOpeningMonoTime @156 :UInt64; # start of continuous EV4 short exit observation, 0 when absent. Hold still applies.
-  stockSccNoLeadRecovery @157 :Bool; # Casper EV: fresh SCC no-target -> unavailable -> no-target, original FCA flag preserved
-  stockSccNoLeadInterruption @158 :Bool; # Casper EV: paired FCA/SCC interruption still in progress on an empty track
+  stockSccNoLeadRecovery @157 :Bool; # legacy Casper no-target recovery, retained for older logs
+  stockSccNoLeadInterruption @158 :Bool; # legacy Casper no-target interruption
+  stockFcaFault @159 :Bool; # original FCA11 status / failure, before TX processing
+  stockFcaFaultConfirmed @160 :Bool; # persistent FCA failure or explicit AEB failure
+  stockSccLeadUnavailable @161 :Bool; # sustained or repeated loss of SCC11 data
+  stockSccLeadFrozen @162 :Bool; # fresh SCC11 frames with implausibly frozen object data
 
   struct VehicleNaviForkPreview {
     distance @0 :Float32; # metres to the nearest corroborated diverge, 0 when absent

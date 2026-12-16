@@ -14,6 +14,19 @@ use std::{
 };
 
 pub const DEFAULT: &str = "n16";
+pub const INTERNAL_DEFAULT: &str = "springbock";
+pub const INTERNAL_MODELS: [(&str, &str); 4] = [
+    ("cd210", "CD210"),
+    ("cheddar", "Cheddar"),
+    ("springbock", "Scarab (1.0)"),
+    ("dtr6", "DTR6"),
+];
+
+fn internal_name(key: &str) -> Option<&'static str> {
+    INTERNAL_MODELS
+        .iter()
+        .find_map(|(id, name)| (*id == key).then_some(*name))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -196,6 +209,58 @@ impl Library {
             let mut value = read_json(&self.storage.join("selection.json"));
             value.insert("selected".into(), Value::String(key.into()));
             atomic_json(&self.storage.join("selection.json"), &Value::Object(value))
+        })
+    }
+
+    /// Pending internal driving model (`internal-selection.json`), independent
+    /// of external eGPU/Jetson model selection.
+    pub fn internal_selected(&self) -> String {
+        let value = read_json(&self.storage.join("internal-selection.json"));
+        match value.get("selected").and_then(Value::as_str) {
+            Some(key) if internal_name(key).is_some() => key.to_owned(),
+            _ => INTERNAL_DEFAULT.into(),
+        }
+    }
+
+    /// Frozen boot internal driving model (`internal-boot-selection.json`).
+    pub fn internal_effective_id(&self) -> String {
+        let value = read_json(&self.storage.join("internal-boot-selection.json"));
+        match (
+            value.get("boot").and_then(Value::as_str),
+            value.get("selected").and_then(Value::as_str),
+        ) {
+            (Some(boot), Some(key)) if boot == self.boot_id() && internal_name(key).is_some() => {
+                key.to_owned()
+            }
+            _ => INTERNAL_DEFAULT.into(),
+        }
+    }
+
+    pub fn select_internal(&self, key: &str) -> Result<(), Error> {
+        self.locked(|| {
+            if internal_name(key).is_none() {
+                return Err(Error::Invalid("unknown internal model"));
+            }
+            atomic_json(
+                &self.storage.join("internal-selection.json"),
+                &json!({"selected": key}),
+            )
+        })
+    }
+
+    /// `internal_model_catalog.status()`.
+    pub fn internal_status(&self) -> Value {
+        let current = self.internal_effective_id();
+        let pending = self.internal_selected();
+        let models: Vec<Value> = INTERNAL_MODELS
+            .iter()
+            .map(|(id, name)| json!({"id": id, "name": name}))
+            .collect();
+        json!({
+            "models": models,
+            "effective": current,
+            "selected": pending,
+            "reboot_required": current != pending,
         })
     }
 
@@ -433,9 +498,19 @@ impl Library {
             }));
         }
         let catalog = self.catalog()?;
+        let internal_selection = self.internal_status();
+        let internal_label = internal_selection["effective"]
+            .as_str()
+            .and_then(internal_name)
+            .unwrap_or("CD210");
+        let internal_reboot = internal_selection["reboot_required"]
+            .as_bool()
+            .unwrap_or(false);
         Ok(json!({
             "models": rows, "effective": effective, "selected": preferred,
-            "reboot_required": effective != preferred, "internal": "CD210",
+            "reboot_required": effective != preferred || internal_reboot,
+            "internal": internal_label,
+            "internal_selection": internal_selection,
             "effective_name": catalog[&effective]["name"], "effective_noo": self.noo(&effective)?,
             "jetson_inventory_fresh": host_fresh,
         }))
@@ -518,5 +593,77 @@ mod tests {
             lib.onnx_url("flip-flop").unwrap(),
             "https://upload.shind0.synology.me/models/comma4-big-md-v3-1365126a/big_driving_supercombo.onnx"
         );
+    }
+
+    #[test]
+    fn springbock_loads_from_catalog_with_expected_contract_and_non_noo() {
+        let lib = library();
+        let available = lib.available().unwrap();
+        assert!(available.contains_key("springbock"));
+        assert_eq!(available["springbock"]["name"], "Springbock");
+        let spec = lib.model_spec("springbock").unwrap();
+        assert_eq!(
+            spec["sha256"],
+            "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432"
+        );
+        assert_eq!(spec["nbytes"], 766_137_036);
+        assert_eq!(
+            lib.onnx_url("springbock").unwrap(),
+            "https://upload.shind0.synology.me/models/comma4-big-springbock-165e00a3/big_driving_supercombo.onnx"
+        );
+        assert!(!lib.noo("springbock").unwrap());
+
+        lib.select("springbock").unwrap();
+        assert_eq!(lib.preferred().unwrap(), "springbock");
+        let status = lib.status(0.).unwrap();
+        assert_eq!(status["reboot_required"], true);
+        let row = status["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "springbock")
+            .expect("springbock row in status");
+        assert_eq!(row["name"], "Springbock");
+        assert_eq!(row["noo"], false);
+        assert_eq!(
+            row["jetson_sha256"],
+            "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432"
+        );
+    }
+
+    #[test]
+    fn internal_selection_tracks_pending_choice_without_live_switch() {
+        let lib = library();
+        let status = lib.status(0.).unwrap();
+        assert_eq!(status["internal"], "Scarab (1.0)");
+        assert_eq!(status["internal_selection"]["effective"], "springbock");
+        assert_eq!(status["internal_selection"]["selected"], "springbock");
+        assert_eq!(status["internal_selection"]["reboot_required"], false);
+        assert_eq!(status["reboot_required"], false);
+
+        lib.select_internal("dtr6").unwrap();
+        assert_eq!(lib.internal_selected(), "dtr6");
+        assert_eq!(lib.internal_effective_id(), "springbock");
+        let status = lib.status(0.).unwrap();
+        assert_eq!(status["internal"], "Scarab (1.0)");
+        assert_eq!(status["internal_selection"]["selected"], "dtr6");
+        assert_eq!(status["internal_selection"]["reboot_required"], true);
+        assert_eq!(status["reboot_required"], true);
+
+        for invalid in ["unknown", "../cd210", "", "popv2"] {
+            assert!(lib.select_internal(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(lib.internal_selected(), "dtr6");
+
+        fs::write(
+            lib.storage.join("internal-boot-selection.json"),
+            r#"{"boot":"boot-a","selected":"dtr6"}"#,
+        )
+        .unwrap();
+        let status = lib.status(0.).unwrap();
+        assert_eq!(status["internal"], "DTR6");
+        assert_eq!(status["internal_selection"]["effective"], "dtr6");
+        assert_eq!(status["internal_selection"]["reboot_required"], false);
+        assert_eq!(status["reboot_required"], false);
     }
 }

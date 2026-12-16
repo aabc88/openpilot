@@ -7,6 +7,7 @@ pub mod longitudinal;
 pub mod prepare;
 pub mod priority;
 pub mod road_policy;
+pub mod shadow;
 pub mod start;
 pub mod statistics;
 pub mod tracker;

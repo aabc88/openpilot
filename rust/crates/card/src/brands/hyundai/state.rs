@@ -85,7 +85,7 @@ pub struct State {
     pub scc_hold: bool,
     pub ev4_stop_motion: Option<super::canfd_signals::Ev4StopMotion>,
     pub ev4_departure_plan: Option<super::ev4_lead_restart::DeparturePlan>,
-    pub(super) casper_scc: super::casper_scc::Recovery,
+    pub(super) casper_scc: super::casper_scc::CasperSccMonitor,
     /// Comma Pedal sensor state and OEM cruise blocking (Ray EV adapter).
     pub pedal: super::pedal::State,
     pub pedal_cruise_blocked: bool,

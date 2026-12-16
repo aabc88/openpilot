@@ -14,13 +14,17 @@ const CHANGED: &str = "model changed; refresh before requesting verification";
 const UNAVAILABLE: &str =
     "turn ignition off and wait for offroad; matching blocked-model diagnostics are required";
 
+const SPRINGBOCK_RUNTIME_SHA: &str =
+    "f0660608e381557aa51103b8cc4c3058826caac87da707f9c830a2bd6e3cd5bf";
+
 // Match the display classification in precompiled_model.gpu_restart_failure.
 // This list has no effect on whether the installer accepts a model.
-const USB_RUNTIMES: [&str; 4] = [
+const USB_RUNTIMES: [&str; 5] = [
     "90970e01f2ba70d553294c0f9d5c6fe1678827f750705cab679a7b19b7bcb0b2",
     "c7c58622652231359ecea1a4253b63e157d002242bf596ede1b853f941f937ac",
     "cb9bf2cfa14746485f75b1dd89d8b7ab65011c10c8fc6c4aea4d41b45a47dc51",
     "96c6ecc92fe5085096cddb4a0683e10d5ed5c8693184af301cd5f21753acf2dd",
+    SPRINGBOCK_RUNTIME_SHA,
 ];
 
 fn read(path: &Path) -> Option<Vec<u8>> {
@@ -192,5 +196,66 @@ impl ModelFiles {
             ),
             Err(err) => reject(StatusCode::CONFLICT, &err.to_string()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn springbock_runtime_classifies_usb_restart_failure() {
+        assert!(USB_RUNTIMES.contains(&SPRINGBOCK_RUNTIME_SHA));
+        assert!(restart_failure(
+            "RuntimeError: AMD failed with -7\nRuntimeError: Device hang detected",
+            SPRINGBOCK_RUNTIME_SHA,
+        ));
+        assert!(restart_failure(
+            "RuntimeError: AMD:0 failed with -7",
+            SPRINGBOCK_RUNTIME_SHA,
+        ));
+        assert!(!restart_failure(
+            "ValueError: invalid precompiled model output",
+            SPRINGBOCK_RUNTIME_SHA,
+        ));
+        let unknown = "0".repeat(64);
+        assert!(!restart_failure(
+            "RuntimeError: Device hang detected",
+            &unknown,
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sha = "a".repeat(64);
+        fs::write(
+            root.join("installed.json"),
+            json!({
+                "pickle": {"sha256": &sha},
+                "runtime": {"sha256": SPRINGBOCK_RUNTIME_SHA}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(root.join("rejected"), &sha).unwrap();
+        fs::write(
+            root.join("last_failure.json"),
+            json!({
+                "pickle_sha256": &sha,
+                "rejected": true,
+                "boot_id": "previous",
+                "phase": "boot_validation",
+                "error": "RuntimeError: AMD failed with -7\nRuntimeError: Device hang detected"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let boot = root.join("boot_id");
+        fs::write(&boot, b"boot-now\n").unwrap();
+
+        let result = status(root, &boot, true).unwrap();
+        assert!(result.get("blocked").truth());
+        assert!(result.get("can_request").truth());
+        assert!(!result.get("retry_pending").truth());
+        assert!(result.get("reason").text_eq("device_restart_required"));
     }
 }

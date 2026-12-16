@@ -185,13 +185,12 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
             != 0.
             || state.inputs.signal(cruise_channel, name, command, now)? != 0.;
         if state.config.candidate == "HYUNDAI_CASPER_EV" && name == "FCA11" {
-            let fault = state.casper_scc.publish(
+            state.casper_scc.publish(
                 state.inputs.parser_mut(cruise_channel)?,
                 now,
                 ret.reborrow(),
-                warning || scc_warning || braking,
             )?;
-            if fault {
+            if ret.reborrow_as_reader().get_stock_fca_fault() {
                 warning = false;
                 braking = false;
             }

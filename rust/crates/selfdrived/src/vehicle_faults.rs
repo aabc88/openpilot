@@ -140,16 +140,19 @@ impl VehicleFaultMonitor {
     }
 
     pub fn update_scc(&mut self, fault: bool, time: f64, valid: bool) -> bool {
-        self.update_scc_with_evidence(fault, time, valid, false, false)
+        self.update_scc_with_evidence(fault, time, valid, false, false, false, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_scc_with_evidence(
         &mut self,
-        fault: bool,
+        mut fault: bool,
         time: f64,
         valid: bool,
         no_lead_recovery: bool,
         no_lead_interruption: bool,
+        confirmed: bool,
+        fca_fault: bool,
     ) -> bool {
         if !valid || !time.is_finite() {
             self.reset_scc_evidence();
@@ -158,6 +161,12 @@ impl VehicleFaultMonitor {
         let previous = self.scc_last_time;
         if previous.is_some_and(|last| time <= last) {
             return self.scc_fault;
+        }
+        // The camera monitor has already qualified persistent faults. A raw
+        // FCA indication can hold a confirmed fault, never start one by itself.
+        if confirmed || (self.scc_fault && fca_fault) {
+            self.scc_fault = true;
+            fault = true;
         }
         self.scc_last_time = Some(time);
         let mut dt = previous.map_or(0.0, |last| time - last);
@@ -317,6 +326,8 @@ mod tests {
                     true,
                     recovered,
                     false,
+                    false,
+                    false,
                 );
             }
             assert_eq!(m.scc_fault, case != "verified", "{case}");
@@ -340,15 +351,19 @@ mod tests {
                     1. + f64::from(i) * 0.01,
                     true,
                     false,
-                    true
+                    true,
+                    false,
+                    false,
                 ));
             }
             // Duplicate delivery is not another fault or a recovery.
             assert!(!m.update_scc(false, 1.12, true));
             let confirmed = match case {
                 "recurrence" => {
-                    assert!(!m.update_scc_with_evidence(false, 1.13, true, true, false));
-                    m.update_scc_with_evidence(true, 1.14, true, false, true)
+                    assert!(!m.update_scc_with_evidence(
+                        false, 1.13, true, true, false, false, false
+                    ));
+                    m.update_scc_with_evidence(true, 1.14, true, false, true, false, false)
                 }
                 "nonfinite" => m.update_scc(false, f64::NAN, true),
                 "gap" => m.update_scc(false, 2., true),
@@ -375,6 +390,8 @@ mod tests {
                     true,
                     !fault,
                     fault,
+                    false,
+                    false,
                 );
                 assert_eq!(
                     latched,
@@ -390,7 +407,15 @@ mod tests {
         let mut m = VehicleFaultMonitor::default();
         for i in 0..=10 {
             assert_eq!(
-                m.update_scc_with_evidence(true, 1. + f64::from(i) * 0.01, true, true, false),
+                m.update_scc_with_evidence(
+                    true,
+                    1. + f64::from(i) * 0.01,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                ),
                 i == 10
             );
         }
@@ -400,9 +425,49 @@ mod tests {
                 1.11 + f64::from(i) * 0.01,
                 true,
                 true,
-                false
+                false,
+                false,
+                false,
             ));
         }
-        assert!(!m.update_scc_with_evidence(false, 3.12, true, true, false));
+        assert!(!m.update_scc_with_evidence(false, 3.12, true, true, false, false, false));
+    }
+
+    #[test]
+    fn casper_fca_observation_does_not_start_or_release_a_confirmed_fault() {
+        let mut m = VehicleFaultMonitor::default();
+        assert!(!m.update_scc_with_evidence(false, 1.0, true, false, false, false, true));
+        // Duplicate timestamp cannot confirm a fault.
+        assert!(!m.update_scc_with_evidence(false, 1.0, true, false, false, true, false));
+        assert!(!m.update_scc_with_evidence(false, 1.01, false, false, false, true, false));
+        assert!(m.update_scc_with_evidence(false, 1.02, true, false, false, true, false));
+        for i in 1..=250 {
+            assert!(m.update_scc_with_evidence(
+                false,
+                1.02 + f64::from(i) * 0.01,
+                true,
+                false,
+                false,
+                false,
+                i % 60 == 0,
+            ));
+        }
+        assert!(m.update_scc(false, 3.6, false));
+        for i in 0..200 {
+            assert!(m.update_scc(false, 3.61 + f64::from(i) * 0.01, true));
+        }
+        assert!(!m.update_scc(false, 5.62, true));
+    }
+
+    #[test]
+    fn explicit_controller_failure_keeps_normal_confirmation() {
+        let mut m = VehicleFaultMonitor::default();
+        assert!(!m.update_scc(false, 1.0, true));
+        for i in 1..=10 {
+            assert_eq!(
+                m.update_scc(true, 1.0 + f64::from(i) * 0.01, true),
+                i == 10
+            );
+        }
     }
 }

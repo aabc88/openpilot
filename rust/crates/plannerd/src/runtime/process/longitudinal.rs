@@ -1,10 +1,12 @@
 use super::super::inputs::Decoded;
 use super::super::{views::Views, Output, Planner};
 use crate::{
+    carrot::CarrotPlanner,
     fast_radar::{FastInput, FastReason},
     publication::{self, Metadata},
     radar::Radar,
     radar_decode,
+    signal::shadow::{Input as ShadowInput, TopicStatus},
     stopping_lead::StopInput,
     types::PlannerMode,
 };
@@ -124,6 +126,62 @@ impl Planner {
         if let Some(bytes) = publication::noo_stop(&self.longitudinal, clock.message_time()?)? {
             output.send("nooStop", &bytes)?;
         }
-        Ok((clock.monotonic() - started) * 1000.)
+        let received = clock.monotonic();
+        let elapsed = (received - started) * 1000.;
+        let shadow_input = build_shadow_input(
+            views,
+            decoded,
+            &stopping,
+            &self.carrot,
+            &self.signals,
+            self.longitudinal.target_acceleration,
+            self.longitudinal.should_stop,
+            received,
+        );
+        self.signal_shadow
+            .record_result(shadow_input, |name, fields| output.event(name, fields));
+        Ok(elapsed)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_shadow_input<'a>(
+    views: &Views<'_>,
+    decoded: &'a Decoded,
+    radar: &'a Radar,
+    carrot: &'a CarrotPlanner,
+    signals: &super::super::signals::RuntimeSignals,
+    target: f64,
+    should_stop: bool,
+    received: f64,
+) -> Result<ShadowInput<'a>, Error> {
+    let state = views.0;
+    let status = |name: &str| -> Result<TopicStatus, Error> {
+        let topic = state.topic(name)?;
+        Ok(TopicStatus {
+            valid: topic.valid,
+            alive: topic.alive,
+            receive_time: topic.receive_time,
+        })
+    };
+    Ok(ShadowInput {
+        model_mono_ns: state.topic("modelV2")?.log_mono_time,
+        received,
+        services: [
+            status("carState")?,
+            status("carControl")?,
+            status("radarState")?,
+            status("modelV2")?,
+        ],
+        can_valid: views.car()?.get_can_valid(),
+        long_active: views.control()?.get_long_active(),
+        car: &decoded.car,
+        model: &decoded.model,
+        radar,
+        carrot,
+        prepare_mode: signals.prepare_mode(),
+        yaw_deg_s: signals.yaw_deg_s(),
+        target,
+        should_stop,
+    })
 }

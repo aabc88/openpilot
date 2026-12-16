@@ -132,5 +132,6 @@ def test_catalog_menu_default_and_registration():
         if result:return result
   item=find(catalog)
   assert (item['min'],item['max'],item['default'])==(0,2,0)
-  assert (REPO/'openpilot/selfdrive/ssikssik_settings.json').read_text(encoding='utf-8').count('"SignalAssistMode"')==2
+  assert sum(1 for entry in catalog['params'] if entry.get('name') == policy.PARAM) == 1
+  assert json.dumps(catalog['menu']).count(f'"{policy.PARAM}"') == 1
   assert '{"SignalAssistMode", {PERSISTENT, INT, "0"}}' in (REPO/'openpilot/common/params_keys.h').read_text()

@@ -83,12 +83,17 @@ impl Controller {
             self.events.add(E::PandaCanFault, false);
         }
         let scc_time = cs.get_radar_input()?.get_receive_mono_time() as f64 * 1e-9;
+        let scc_confirmed = cs.get_stock_fca_fault_confirmed()
+            || cs.get_stock_scc_lead_unavailable()
+            || cs.get_stock_scc_lead_frozen();
         if self.vehicle_faults.update_scc_with_evidence(
             cs.get_stock_scc_fault(),
             scc_time,
             cs.get_can_valid() && !cs.get_can_timeout(),
             cs.get_stock_scc_no_lead_recovery(),
             cs.get_stock_scc_no_lead_interruption(),
+            scc_confirmed,
+            cs.get_stock_fca_fault(),
         ) {
             self.events.add(E::StockSccFault, false);
         }

@@ -58,7 +58,7 @@ DOUBLE_TAP_S = 0.3
 # An accepted App action may wait for interlocks, but must not start unexpectedly much later.
 AUTO_APP_WAIT_S = 10.0
 ATC_DASHED_CONFIRM_S = 0.2
-ATC_SOLID_HOLD_S = 1.0  # default hold outside a confirmed mainline exit
+ATC_SOLID_HOLD_S = 1.0  # EV4 default hold outside a confirmed mainline exit
 ATC_OEM_BSD_CLEAR_S = 0.3
 
 
@@ -2485,12 +2485,7 @@ class DesireHelper:
       freeway_pre_ready = self._previous_freeway_lane_crossed(atc_nav_lane, blinker_state)
     line_fresh = line_stamp > 0 and 0 <= atc_now - line_stamp < .35
     ev4_right_interior = self.ev4_lane_checks and atc_nav_count > 0 and atc_nav_lane < atc_nav_count
-    if not hasattr(self, "atc_solid_time"):
-      self.atc_solid_time = {'left': -1e9, 'right': -1e9}
     for name, s_ in (('left', self.left), ('right', self.right)):
-      # The stamp only moves when the reading changes: a long unchanged solid line is still solid.
-      if s_.lane_line_info_mod == 1:
-        self.atc_solid_time[name] = atc_now
       # On EV4 dusk/night roads where stock navi confirms another same-direction lane to the right (lane < count),
       # white dashed exit dividers frequently read as 20/25 even on LinkClass 5 expressways (000003f6 s66).
       city_dashed = (CITY_ATC_DASHED_LINES + (20, 25)) if (name == 'right' and ev4_right_interior) else CITY_ATC_DASHED_LINES
@@ -2532,12 +2527,13 @@ class DesireHelper:
       not getattr(carstate, 'cruiseCancelState', False) and str(getattr(carstate, 'gearShifter', '')) == 'drive' and
       not getattr(carstate, 'steerFaultTemporary', True) and not getattr(carstate, 'steerFaultPermanent', True) and
       line_fresh and side.bsd_hold_counter == 0 and not side.side_object_detected and
-      (not new_automatic_move or atc_side_bsd_clear) and not target_bsd and getattr(carstate, 'tbtRearInputsAvailable', False)
+      (not new_automatic_move or atc_side_bsd_clear) and not target_bsd and getattr(carstate, 'tbtRearInputsAvailable', False) and
+      target_front_clear(radarState, left=target_left)
     )
     # Hyundai type 0 is ordinary dashed, type 5 is DLM inner-dashed. Keep the
     # IC opening separate: white undecided (12) never qualifies as dashed.
     dashed_observed = (atc_inputs_clear and side.lane_line_info_raw in (10, 15, 30, 35) and
-                       side.lane_change_available and target_front_clear(radarState, left=target_left))
+                       side.lane_change_available)
     atc_dashed_clear = not hold_atc_lane and dashed_observed
     ramp_clear = (
       not hold_atc_lane and self.ev4_lane_checks and right_atc_lane_change and self.atc_type == "fork right" and atc_inputs_clear and
@@ -2550,7 +2546,7 @@ class DesireHelper:
       not self.next_lane_change and not self.atc_pre_lane_move and not self.ssikssik_lane_change_count and
       not physical_stalk_press and not lever and not atc_bsd_blocked and freeway_pre_ready and self.lane_change_delay == 0 and
       side.lane_line_info_raw == 12 and not carstate.rightBlindspotOem and not side.rear_far_blocked and
-      not side.rear_ttc_blocked and target_front_clear(radarState)
+      not side.rear_ttc_blocked
     )
     if not 0 <= atc_now - self.atc_dashed_time <= .15:
       self.atc_dashed_count = 0
@@ -2821,7 +2817,8 @@ class DesireHelper:
                                       (not side.side_object_detected) and (not bsd_active) and (not rear_far_active)
             # An unconfirmed lamp (possibly our own echo) is not the driver confirming the ATC change.
             atc_driver_confirm = atc_lane_change_requested and driver_enabled and self.atc_unverified_lamp != blinker_state
-            atc_geometry_release = atc_lane_change_only and auto_lane_change_trigger
+            # A new lane can trigger ATC, but must pass the current LaneLineCheck policy.
+            atc_geometry_release = atc_lane_change_only and auto_lane_change_trigger and side.lane_change_available_geom
             atc_line_release = ramp_ready or ((atc_driver_confirm or atc_geometry_release) and side_clear_without_line)
             if city_atc_auto and not city_dashed_ok:
               atc_line_release = False
@@ -2887,21 +2884,19 @@ class DesireHelper:
                     # 여기서는 시작 직전 안전성 체크
                     if side.lane_change_available or atc_line_release:
                       can_start = True
-              # The old line-edge/last-lane shortcuts must not bypass the new
-              # admission when ATC starts across a dashed boundary without torque.
-              # Raw 0 also occurs on cars without OEM lane-type input; retain
-              # their existing geometry-based admission rather than requiring
-              # Hyundai-only lane/BSD metadata from those cars.
-              if can_start and right_atc_lane_change and not torque_applied and (
-                side.lane_line_info_mod == 5 or side.lane_line_info_raw in (10, 30)
-              ):
-                can_start = atc_dashed_ready
               if can_start and new_automatic_move and not driver_enabled and not torque_applied:
                 can_start = atc_dashed_ready and self.lane_change_delay == 0
               if can_start and (atc_lane_change_only or self.atc_pre_lane_move) and not driver_enabled and not torque_applied:
                 oem_bsd = getattr(carstate, "leftBlindspotOem" if target_left else "rightBlindspotOem", False)
-                can_start = (not earlier_exit and not oem_bsd and
-                             (exit_ready or now - self.atc_solid_time.get(blinker_state, -1e9) >= ATC_SOLID_HOLD_S))
+                solid_hold_clear = (not self.ev4_lane_checks or exit_ready or
+                                    now - self.atc_solid_time.get(blinker_state, -1e9) >= ATC_SOLID_HOLD_S)
+                can_start = not earlier_exit and not oem_bsd and solid_hold_clear
+                # Raw 0 also occurs on cars without OEM lane-type input. Retain their geometry path.
+                if right_atc_lane_change and side.lane_line_info_raw != 0:
+                  can_start = can_start and (
+                    atc_dashed_ready if side.lane_line_info_mod in (0, 5) else
+                    (atc_inputs_clear and (side.lane_change_available or ramp_ready))
+                  )
               if can_start and self.ev4_lane_checks and not torque_applied:
                 # A fresh lever may replace the cancelled request, but still needs a safe target lane.
                 self.ev4_receding_at_start = driver_enabled and side.bsd_rear_receding and (

@@ -92,6 +92,26 @@ def test_web_settings_have_localized_labels_and_descriptions(params):
         assert all(label.strip() for label in options[lang]), item["name"]
 
 
+def test_localized_setting_summaries_and_related_controls(params):
+  by_name = {p["name"]: p for p in params}
+  for name, item in by_name.items():
+    for key in ("descr", "edescr", "cdescr"):
+      assert item[key].strip(), (name, key)
+    assert not any(word in item["descr"] for word in ("니다.", "세요.")), name
+    related = item.get("related", [])
+    assert isinstance(related, list) and len(related) == len(set(related)), name
+    assert all(target in by_name and target != name for target in related), name
+
+  atc = by_name["AutoTurnControl"]
+  distance = by_name["AutoTurnControlRightLaneChange"]
+  for key in ("descr", "edescr", "cdescr"):
+    assert [line.split(": ", 1)[0] for line in atc[key].splitlines()] == ["0", "1", "2", "3"]
+    assert all(value in distance[key] for value in ("500", "30"))
+  assert distance["name"] in atc["related"]
+  assert {"AutoBlinkerControl", "LaneChangeNeedTorque"} <= set(distance["related"])
+  assert all(term in distance["descr"] for term in ("0m", "500m", "30km/h", "안전 조건"))
+
+
 def test_tesla_switches_have_a_dedicated_browser_group(settings):
   _, by_name, _ = group_index(settings)
   categories = build_menu_categories(settings, by_name)
@@ -110,9 +130,30 @@ def test_tesla_switches_have_a_dedicated_browser_group(settings):
   assert '{"TeslaAutoSpeedLimit", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
 
+def _load_server_features(monkeypatch, *names):
+  import importlib.util
+  import sys
+  import types
+  # Load the real server feature modules independently of unrelated device/IPC routes.
+  package = "openpilot.selfdrive.ssikssik.server.features"
+  directory = Path(__file__).resolve().parents[1] / "features"
+  namespace = types.ModuleType(package)
+  namespace.__path__ = [str(directory)]
+  monkeypatch.setitem(sys.modules, package, namespace)
+
+  loaded = []
+  for name in names:
+    spec = importlib.util.spec_from_file_location(f"{package}.{name}", directory / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    loaded.append(module)
+  return loaded
+
+
 @pytest.mark.asyncio
 async def test_legacy_sound_catalog_exposes_and_saves_zero(tmp_path, monkeypatch):
-  from openpilot.selfdrive.ssikssik.server.features import params as params_api, settings as settings_api
+  _, params_api, settings_api = _load_server_features(monkeypatch, "system", "params", "settings")
   from openpilot.selfdrive.ssikssik.server.services import params as param_service, settings as settings_service
 
   names = ("SoundVolumeAdjust", "SoundVolumeAdjustEngage")
@@ -209,7 +250,7 @@ def test_ev4_limit_preview_is_scoped_to_the_vehicle():
 
 @pytest.mark.asyncio
 async def test_gap_preset_save_rejects_invalid_choice(monkeypatch, settings):
-  from openpilot.selfdrive.ssikssik.server.features import params as api
+  _, api = _load_server_features(monkeypatch, "system", "params")
   from openpilot.selfdrive.ssikssik.server.services import params as service
 
   monkeypatch.setattr(api, "get_settings_cached", lambda: (settings, *group_index(settings)))
@@ -345,8 +386,8 @@ def test_automatic_driving_mode_exposes_manual_normal_and_eco_choices(params):
   by_name = {p["name"]: p for p in params}
   automatic = by_name["MyDrivingModeAuto"]
   assert (automatic["min"], automatic["max"], automatic["default"]) == (0, 2, 0)
-  assert "1:일반↔안전" in automatic["descr"]
-  assert "2:에코↔안전" in automatic["descr"]
+  assert "1: 일반 ↔ 안전" in automatic["descr"]
+  assert "2: 에코 ↔ 안전" in automatic["descr"]
 
 
 def test_longitudinal_comfort_settings_use_driver_facing_language(params):
@@ -367,7 +408,7 @@ def test_longitudinal_comfort_settings_use_driver_facing_language(params):
 
   lane_change = by_name["DynamicTFollowLC"]
   assert lane_change["default"] == 100
-  assert "100은 추가 완화 없음" in lane_change["descr"]
+  assert "100: 추가 완화 없음" in lane_change["descr"]
 
   driving_mode = by_name["MyDrivingMode"]
   assert "ComfortBrake" not in driving_mode["descr"]
@@ -391,7 +432,7 @@ def test_longitudinal_pid_defaults_match_registry(params):
     assert by_name[name]["hidden_brands"] == ["hyundai", "toyota"]
     assert "Toyota/Lexus" in by_name[name]["edescr"]
     assert "현대·기아·제네시스" in by_name[name]["descr"]
-    assert "hidden and ignored" in by_name[name]["edescr"]
+    assert "hidden and ignored" in by_name[name]["edescr"].lower()
 
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   for name, default in (
@@ -717,7 +758,7 @@ def test_comma_pedal_toggle_is_default_off_and_under_device_hardware(settings, p
   by_name = {p["name"]: p for p in params}
   pedal = by_name["CommaPedalEnabled"]
   assert pedal["title"] == "Comma Pedal사용"
-  assert pedal["descr"].startswith("ACC 미 장착 차량에서 Comma Pedal 장치를 통한 종방향 제어를 허용합니다.")
+  assert pedal["descr"].startswith("ACC 미장착 차량(CC_ONLY_CAR)에서 Comma Pedal로 가감속을 제어함.")
   for key in ("descr", "edescr", "cdescr"):
     assert "CC_ONLY_CAR" in pedal[key] and "Cruise ready" in pedal[key]
     assert "HardwareC3xLite" not in pedal[key]
@@ -887,7 +928,7 @@ def test_vehicle_navi_can_control_exposes_route_filter_modes(settings, params):
   assert all(len(control["options"][locale]) == 4 for locale in ("ko", "en", "zh"))
   assert control["risk"] == "high"
   assert "calculated route" in control["edescr"]
-  assert "VehicleSpeedCameraControlMode" in control["edescr"]
+  assert "VehicleSpeedCameraControlMode" in control["related"]
 
   driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
   speed = next(group for group in driving["groups"] if group["id"] == "SPEED")
@@ -920,8 +961,8 @@ def test_vehicle_navi_school_zone_control_is_opt_in(settings, params):
   assert (control["min"], control["max"], control["default"]) == (0, 1, 0)
   assert control["control"] == "toggle"
   assert control["risk"] == "high"
-  assert "PV5에서는 아직 동작하지 않습니다" in control["descr"]
-  assert "not yet supported on the PV5" in control["edescr"]
+  assert "PV5 미지원" in control["descr"]
+  assert "Not yet supported on the PV5" in control["edescr"]
 
   driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
   speed = next(group for group in driving["groups"] if group["id"] == "SPEED")
@@ -1017,7 +1058,7 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   orientation = by_name["ClusterHudOrientation"]
   assert (orientation["min"], orientation["max"], orientation["default"]) == (0, 3, 0)
   assert orientation["control"] == "select"
-  assert orientation["descr"].endswith("0: 0도\n1: X\n2: 180도\n3: X")
+  assert orientation["descr"].endswith("0: 0도\n1: 미지원\n2: 180도\n3: 미지원")
   assert orientation["options"]["en"] == [
     "0 degrees",
     "Unsupported",

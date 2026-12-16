@@ -55,6 +55,7 @@ pub struct Planner {
     last_model_ns: u64,
     last_longitudinal_ns: u64,
     signals: signals::RuntimeSignals,
+    signal_shadow: crate::signal::shadow::SignalModelShadow,
 }
 
 impl Planner {
@@ -100,6 +101,7 @@ impl Planner {
                 last_model_ns: 0,
                 last_longitudinal_ns: 0,
                 signals: signals::RuntimeSignals::new_at(signal_mode, signal_constructed_at),
+                signal_shadow: crate::signal::shadow::SignalModelShadow::new(),
             },
             attached,
         ))

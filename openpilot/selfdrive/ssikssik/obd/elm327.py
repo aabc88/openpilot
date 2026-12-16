@@ -92,9 +92,10 @@ class Elm:
     if ecu != self.header:
       self.header = None
       for command in ('ATSH%03X' % ecu, 'ATCRA%03X' % (ecu + 8)):
-        # Allow the current command echo and ELM progress, never a negative or mismatched acknowledgement.
+        # Allow the current command echo, ELM progress, and a late hex data reply from the previous
+        # query in front of the OK (GV80 12-16: '410098188013 OK'); never a negative or mismatched ack.
         reply = self.link.cmd(command, 2.0)
-        if not re.fullmatch(rf'(?:{command}\s*)?(?:SEARCHING\.\.\.\s*)?OK', reply.strip().upper()):
+        if not re.fullmatch(rf'(?:{command}\s*)?(?:(?:[0-9A-F]+(?::[0-9A-F]*)?|SEARCHING\.\.\.)\s+)*OK', reply.strip().upper()):
           raise ConnectionError(f'진단 대상 설정 실패 {command} reply={reply[:80]!r}')
       self.header = ecu
     if req == CLEAR:
