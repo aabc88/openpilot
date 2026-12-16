@@ -369,12 +369,14 @@ std::optional<bool> send_panda_states(PubMaster *pm, const std::vector<Panda *> 
     }
 
     // Convert faults bitset to capnp list
-    std::bitset<sizeof(health.faults_pkt) * 8> fault_bits(health.faults_pkt);
+    constexpr size_t max_fault_ordinal = size_t(cereal::PandaState::FaultType::HEARTBEAT_LOOP_WATCHDOG);
+    constexpr uint32_t known_faults_mask = static_cast<uint32_t>((uint64_t{1} << (max_fault_ordinal + 1U)) - 1U);
+    std::bitset<sizeof(health.faults_pkt) * 8> fault_bits(health.faults_pkt & known_faults_mask);
     auto faults = ps.initFaults(fault_bits.count());
 
     size_t j = 0;
     for (size_t f = size_t(cereal::PandaState::FaultType::RELAY_MALFUNCTION);
-         f <= size_t(cereal::PandaState::FaultType::HEARTBEAT_LOOP_WATCHDOG); f++) {
+         f <= max_fault_ordinal; f++) {
       if (fault_bits.test(f)) {
         faults.set(j, cereal::PandaState::FaultType(f));
         j++;

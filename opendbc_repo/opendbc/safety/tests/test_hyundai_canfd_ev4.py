@@ -386,3 +386,98 @@ def test_hold_cannot_issue_acceleration_or_leave_a_grant_after_a_gas_tap():
   stream.tick(1)
   stream.tick()
   assert tx_scc()
+
+
+@pytest.mark.parametrize("always", [0, ALWAYS])
+def test_synthetic_regen_inhibits_cruise_and_revokes_always_lateral(always):
+  stream = Inputs(EV4 | always)
+  try:
+    for b in [0, 1, 0]:
+      stream.tick(b)
+    assert panda.get_controls_allowed() and tx_scc() and tx_angle() and tx_angle() and forwarded_active()
+
+    # Toggling synthetic regen immediately blocks TX and drops pending commands on RX.
+    panda.set_regen_braking_for_test(True)
+    assert not tx_scc() and not tx_angle()
+    assert stream.rx(0x175)
+    assert not panda.get_controls_allowed() and panda.get_regen_braking_prev()
+    assert not tx_scc() and not tx_angle() and not forwarded_active()
+
+    # While regen is active, physical RES/SET cycles cannot grant cruise or angle.
+    for b in [1, 0, 2, 0]:
+      stream.tick(b)
+      assert not panda.get_controls_allowed() and not tx_scc() and not tx_angle() and not forwarded_active()
+
+    # Clearing regen does not restore cruise; always-lateral resumes only if configured.
+    panda.set_regen_braking_for_test(False)
+    stream.tick()
+    assert not panda.get_controls_allowed() and not tx_scc()
+    assert tx_angle() == bool(always)
+
+    # A button press interrupted by regen cannot engage on release.
+    stream.tick(1)
+    panda.set_regen_braking_for_test(True)
+    assert stream.rx(0x175)
+    panda.set_regen_braking_for_test(False)
+    stream.tick()
+    assert not panda.get_controls_allowed() and not tx_scc()
+
+    # A fresh RES cycle re-engages once regen is clear.
+    stream.tick(1)
+    stream.tick()
+    assert panda.get_controls_allowed() and tx_scc() and tx_angle() and tx_angle() and forwarded_active()
+
+    # Unlike brake_pressed alone, regen also revokes active brake-continuation always-lateral.
+    if always:
+      stream.tick(brake=True, dt=10000)
+      assert not panda.get_controls_allowed() and not tx_scc() and tx_angle() and forwarded_active()
+      panda.set_regen_braking_for_test(True)
+      assert stream.rx(0x175, brake=True)
+      assert not tx_angle() and not forwarded_active()
+      panda.set_regen_braking_for_test(False)
+      stream.tick(brake=True)
+      assert not tx_angle() and not forwarded_active()
+  finally:
+    panda.set_regen_braking_for_test(False)
+
+
+@pytest.mark.usefixtures("brake_session")
+@pytest.mark.parametrize("stage", ["braking", "wait_host", "active"])
+def test_synthetic_regen_blocks_ev4_brake_resume(stage):
+  try:
+    stream = begin_brake()
+    if stage == "braking":
+      panda.set_regen_braking_for_test(True)
+      assert stream.rx(0x175, brake=True)
+      panda.set_regen_braking_for_test(False)
+      assert stream.rx(0x175, brake=True)
+      stream.tick()
+      panda.heartbeat_engaged = True
+      for _ in range(8):
+        stream.tick()
+        assert not panda.get_controls_allowed() and not tx_scc()
+    elif stage == "wait_host":
+      stream.tick()
+      assert not panda.get_controls_allowed() and not tx_scc()
+      panda.set_regen_braking_for_test(True)
+      panda.heartbeat_engaged = True
+      stream.tick()
+      assert not panda.get_controls_allowed() and not tx_scc() and not tx_angle()
+      panda.set_regen_braking_for_test(False)
+      for _ in range(4):
+        stream.tick()
+        assert not panda.get_controls_allowed() and not tx_scc()
+    else:
+      stream.tick()
+      panda.heartbeat_engaged = True
+      stream.tick()
+      assert panda.get_controls_allowed() and tx_scc() and tx_angle() and tx_angle() and forwarded_active()
+      panda.set_regen_braking_for_test(True)
+      stream.tick()
+      assert not panda.get_controls_allowed() and not tx_scc() and not tx_angle() and not forwarded_active()
+      panda.set_regen_braking_for_test(False)
+      for _ in range(4):
+        stream.tick()
+        assert not panda.get_controls_allowed() and not tx_scc()
+  finally:
+    panda.set_regen_braking_for_test(False)

@@ -67,6 +67,7 @@ pub fn points(value: radar_data::Reader<'_>) -> Result<Vec<RadarPoint>, Error> {
     Ok(value.get_points()?.iter().map(point).collect())
 }
 
+#[cfg(any(feature = "native-skip-miri", test))]
 pub(crate) fn selected_points(
     value: radar_data::Reader<'_>,
     radar: &Radar,

@@ -40,6 +40,7 @@ const YELLOW: u8 = 3;
 
 /// A route-adjusted green for a left turn also needs a current arrow.
 /// The auxiliary filter can retain both the colour and the arrow for 0.5 s.
+#[cfg(any(feature = "native-skip-miri", test))]
 pub(crate) fn held_light(light: u8, raw: u8, turn: i8, arrow: f32) -> bool {
     !matches!(raw, RED | GREEN | YELLOW)
         || (turn == -1 && light == GREEN && !(0.5..=1.).contains(&arrow))
@@ -54,12 +55,14 @@ fn idle(reason: &str) -> Decision {
 
 /// The log can observe confirmed stops even with control disabled. A mode
 /// change starts another confirmation window, including on the first hot frame.
+#[cfg(any(feature = "native-skip-miri", test))]
 #[derive(Debug, Default)]
 pub(crate) struct StopMonitor {
     stop: NooSignalStop,
     pub enabled: bool,
 }
 
+#[cfg(any(feature = "native-skip-miri", test))]
 impl StopMonitor {
     pub fn tick(
         &mut self,

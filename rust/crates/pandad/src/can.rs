@@ -147,3 +147,184 @@ impl Decoder {
 pub fn checksum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0, |sum, byte| sum ^ byte)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_one(bus_offset: u32, address: u32, source: u8, data: &[u8]) -> Vec<u8> {
+        let mut encoder = Encoder::new(bus_offset);
+        let mut wire = Vec::new();
+        encoder
+            .push(address, source, data, &mut |chunk| -> Result<(), ()> {
+                wire.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        encoder
+            .finish(&mut |chunk| -> Result<(), ()> {
+                wire.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        wire
+    }
+
+    #[test]
+    fn round_trip_all_valid_dlc_lengths_and_extended_address_boundary() {
+        for (index, &len) in DLC_LENGTHS.iter().enumerate() {
+            let address = if index % 2 == 0 {
+                0x100 + index as u32
+            } else {
+                0x18DA_0000 + index as u32
+            };
+            let source = 4 + (index as u8 % 4);
+            let data: Vec<u8> = (0..len)
+                .map(|byte| (byte as u8).wrapping_mul(7).wrapping_add(index as u8))
+                .collect();
+
+            let wire = encode_one(4, address, source, &data);
+            assert_eq!(wire.len(), HEADER_SIZE + len);
+            assert_eq!(checksum(&wire), 0);
+
+            let mut decoder = Decoder::new(4);
+            let mut frames = Vec::new();
+            assert!(decoder.push(&wire, &mut frames).unwrap());
+            assert!(decoder.remaining().is_empty());
+            assert_eq!(
+                frames,
+                vec![Frame {
+                    address,
+                    src: u64::from(source),
+                    data,
+                }]
+            );
+        }
+
+        let standard = encode_one(0, 0x7FF, 0, &[1, 2, 3, 4]);
+        let extended = encode_one(0, 0x800, 0, &[1, 2, 3, 4]);
+        assert_eq!(standard[1] & 4, 0);
+        assert_eq!(extended[1] & 4, 4);
+    }
+
+    #[test]
+    fn encoder_filters_bus_range_rejects_invalid_dlc_and_flushes_at_soft_limit() {
+        let mut encoder = Encoder::new(4);
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+
+        // Out-of-range buses for bus_offset=4 (< 4 or >= 8) are silently skipped.
+        encoder
+            .push(0x100, 3, &[1, 2, 3, 4], &mut |chunk| -> Result<(), ()> {
+                chunks.push(chunk.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        encoder
+            .push(0x100, 8, &[1, 2, 3, 4], &mut |chunk| -> Result<(), ()> {
+                chunks.push(chunk.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        encoder
+            .finish(&mut |chunk| -> Result<(), ()> {
+                chunks.push(chunk.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(chunks.is_empty());
+
+        // Unsupported payload lengths fail with EncodeError::Length.
+        for bad_len in [9, 15, 65] {
+            let payload = vec![0xAA; bad_len];
+            let err = encoder.push(0x200, 4, &payload, &mut |_| -> Result<(), ()> { Ok(()) });
+            assert!(matches!(err, Err(EncodeError::Length(len)) if len == bad_len));
+        }
+
+        // Five 64-byte frames (70 wire bytes each): auto-flushes on 4th (280 >= 256).
+        let full = [0x5A; 64];
+        for i in 0..5 {
+            encoder
+                .push(0x300 + i, 5, &full, &mut |chunk| -> Result<(), ()> {
+                    chunks.push(chunk.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            let expected_flushes = usize::from(i >= 3);
+            assert_eq!(chunks.len(), expected_flushes);
+        }
+        assert_eq!(chunks[0].len(), 4 * (HEADER_SIZE + 64));
+
+        encoder
+            .finish(&mut |chunk| -> Result<(), ()> {
+                chunks.push(chunk.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1].len(), HEADER_SIZE + 64);
+
+        // Empty finish is a no-op; transport error on non-empty finish propagates.
+        encoder
+            .finish(&mut |_| -> Result<(), &str> { Err("should not be called") })
+            .unwrap();
+        encoder
+            .push(0x305, 5, &[1], &mut |_| -> Result<(), &str> { Ok(()) })
+            .unwrap();
+        assert!(matches!(
+            encoder.finish(&mut |_| Err("write failed")),
+            Err(EncodeError::Write("write failed"))
+        ));
+    }
+
+    #[test]
+    fn decoder_handles_fragmentation_flag_offsets_bad_checksum_and_capacity() {
+        let payload = (0_u8..12).collect::<Vec<_>>();
+        let wire = encode_one(4, 0x1A0, 6, &payload);
+
+        // Byte-by-byte fragmented delivery retains partial bytes until complete.
+        let mut decoder = Decoder::new(4);
+        let mut frames = Vec::new();
+        for (i, byte) in wire.iter().enumerate() {
+            assert!(decoder.push(&[*byte], &mut frames).unwrap());
+            if i + 1 < wire.len() {
+                assert!(frames.is_empty());
+                assert_eq!(decoder.remaining().len(), i + 1);
+            }
+        }
+        assert!(decoder.remaining().is_empty());
+        assert_eq!(
+            frames,
+            vec![Frame {
+                address: 0x1A0,
+                src: 6,
+                data: payload.clone(),
+            }]
+        );
+
+        // Returned (bit 0 -> +0xc0) and rejected (bit 1 -> +0x80) source offsets.
+        for (flag_bits, expected_offset) in [(1_u8, 0xc0_u64), (2, 0x80), (3, 0x140)] {
+            let mut pkt = encode_one(4, 0x1A0, 5, &payload);
+            pkt[1] |= flag_bits;
+            pkt[5] = 0;
+            pkt[5] = checksum(&pkt);
+            frames.clear();
+            assert!(decoder.push(&pkt, &mut frames).unwrap());
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].src, 5 + expected_offset);
+        }
+
+        // Corrupt checksum clears buffered bytes and returns Ok(false), allowing recovery.
+        let mut corrupt = wire.clone();
+        corrupt[HEADER_SIZE] ^= 0x01;
+        frames.clear();
+        assert!(!decoder.push(&corrupt, &mut frames).unwrap());
+        assert!(frames.is_empty());
+        assert!(decoder.remaining().is_empty());
+        assert!(decoder.push(&wire, &mut frames).unwrap());
+        assert_eq!(frames.len(), 1);
+
+        // Oversized chunk exceeds RECEIVE_SIZE and fails with ReceiveCapacity.
+        let oversized = vec![0_u8; RECEIVE_SIZE + 1];
+        assert!(decoder.push(&oversized, &mut frames).is_err());
+    }
+}
