@@ -1,4 +1,6 @@
 use super::*;
+use openpilot_can::parser::Parser;
+
 #[derive(Default)]
 pub(super) struct Turn {
     anchor: Option<(i8, u8, u32, bool)>,
@@ -7,6 +9,9 @@ pub(super) struct Turn {
     carplay_key: Option<(u8, u32)>,
     stamp: u64,
     confirm_after: u64,
+    fork_distance_pending: bool,
+    turn_distance_unconfirmed: bool,
+    adasis: NaviTurn,
 }
 
 fn maneuver(icon: u8, dir: u8, carplay: bool, highway: bool) -> Option<i8> {
@@ -19,7 +24,7 @@ fn maneuver(icon: u8, dir: u8, carplay: bool, highway: bool) -> Option<i8> {
                 1
             }
         }
-        0x60 | 0x69 if !carplay => 10,
+        0x60 | 0x61 | 0x68 | 0x69 | 0x6b if !carplay => 10,
         0x44 | 0x45 | 0x66 if carplay => 10,
         0x43 | 0x63 => 2,
         0x51 => {
@@ -50,6 +55,7 @@ fn maneuver(icon: u8, dir: u8, carplay: bool, highway: bool) -> Option<i8> {
                 4
             }
         }
+        0x95 if carplay => 11,
         0x93 | 0x95 | 0xa1 | 0xa4 | 0x11 => 4,
         0x0d => match dir {
             0 => 3,
@@ -89,14 +95,37 @@ fn distance(raw: u32, scale: u8, decimal: u8) -> Option<u32> {
 }
 
 impl Turn {
-    pub(super) fn update(
+    pub(super) fn anchor(&self) -> Option<(i8, u8, u32, bool)> {
+        self.anchor
+    }
+
+    pub(super) fn anchor_odometer(&self) -> f64 {
+        self.odometer
+    }
+
+    fn reset_tbt(&mut self) {
+        self.anchor = None;
+        self.carplay_key = None;
+        self.fork_distance_pending = false;
+        self.turn_distance_unconfirmed = false;
+    }
+
+    /// Decode explicit 24-byte `0x2A3` TBT frames. Returns `true` while a
+    /// CarPlay icon transition is still pending distance confirmation.
+    pub(super) fn update_tbt(
         &mut self,
         inputs: &Inputs,
         link: u8,
         odom: f64,
         mut out: car_state::Builder<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         out.set_vehicle_navi_turn_info(-1);
+        out.set_vehicle_navi_turn_distance(0.);
+        out.set_vehicle_navi_turn_next_distance(0.);
+        out.set_vehicle_navi_turn_display_type(0);
+        out.set_vehicle_navi_turn_source(0);
+        out.set_vehicle_navi_stock_tbt_mono_time(0);
+        out.set_vehicle_navi_turn_distance_unconfirmed(false);
         let pt = &inputs.pt;
         if !inputs.captures.contains_key("navi_tbt")
             || !inputs.message_fresh(
@@ -111,12 +140,11 @@ impl Turn {
                 .get(&0x2a3)
                 .is_some_and(|d| d[3..8] == [0; 5] && d[22..24] == [0; 2])
         {
-            *self = Self::default();
-            return Ok(());
+            self.reset_tbt();
+            return Ok(false);
         }
         let v = inputs.values(Channel::Pt, "CANFD_NAVI_TBT_2A3")?;
         let icon = get(&v, "TBT_DISPLAY_TYPE")? as u8;
-        out.set_vehicle_navi_turn_display_type(icon);
         let raw = get(&v, "TBT_DISTANCE_TURN_POINT")? as u32;
         let scale = get(&v, "TBT_SCALE")? as u8;
         let carplay = get(&v, "TBT_SIDE_STREET")? == 65535.;
@@ -127,12 +155,23 @@ impl Turn {
             .unwrap_or_default();
         let key = (carplay && scale == 0 && raw <= 100 && !matches!(icon, 0 | 2 | 3 | 8 | 9))
             .then_some((icon, raw));
-        if self.carplay_key != key {
-            self.confirm_after = if key.is_some()
+        let fresh = stamp
+            .checked_sub(self.stamp)
+            .is_some_and(|dt| dt <= 2_000_000_000);
+        if key != self.carplay_key || !fresh {
+            let reused_distance = key.is_some()
                 && self.carplay_key.is_some_and(|(_, d)| d == raw)
                 && stamp > self.stamp
-                && stamp - self.stamp <= 2_000_000_000
-            {
+                && stamp - self.stamp <= 2_000_000_000;
+            self.fork_distance_pending = reused_distance && matches!(icon, 0x93 | 0x95);
+            self.turn_distance_unconfirmed = reused_distance
+                && raw <= 10
+                && stamp >= self.confirm_after
+                && self
+                    .carplay_key
+                    .is_some_and(|(prev_icon, _)| matches!(prev_icon, 0x41 | 0x43 | 0x46 | 0x47))
+                && matches!(icon, 0x43 | 0x46);
+            self.confirm_after = if reused_distance {
                 stamp + 150_000_000
             } else {
                 0
@@ -140,32 +179,56 @@ impl Turn {
             self.carplay_key = key;
         }
         self.stamp = stamp;
-        let dist = distance(raw, scale, get(&v, "TBT_DIST_DECIMAL")? as u8);
-        let turn = maneuver(
-            icon,
-            get(&v, "TBT_DIRECTION")? as u8,
-            carplay,
-            (1..=3).contains(&link),
-        );
-        let (Some(dist), Some(mut turn)) = (dist, turn) else {
-            self.anchor = None;
-            return Ok(());
+        let pending = key.is_some() && (self.fork_distance_pending || stamp < self.confirm_after);
+        // Explicit TBT owns even unknown/cancel/pending icons.
+        out.set_vehicle_navi_turn_source(1);
+
+        let dist = if matches!(icon, 0 | 2 | 3 | 8 | 9) {
+            None
+        } else {
+            distance(raw, scale, get(&v, "TBT_DIST_DECIMAL")? as u8)
         };
-        if key.is_some() && stamp < self.confirm_after {
+        let turn = if matches!(icon, 0 | 2 | 3 | 8 | 9) {
+            None
+        } else {
+            maneuver(
+                icon,
+                get(&v, "TBT_DIRECTION")? as u8,
+                carplay,
+                (1..=3).contains(&link),
+            )
+        };
+        let decoded = dist.zip(turn);
+        if pending || decoded.is_none() {
             self.anchor = None;
-            return Ok(());
+            out.set_vehicle_navi_turn_display_type(icon);
+            if pending && self.fork_distance_pending && decoded.is_some() {
+                out.set_vehicle_navi_turn_info(11);
+                out.set_vehicle_navi_turn_distance_unconfirmed(true);
+            }
+            return Ok(pending);
+        }
+        let (dist, mut turn) = decoded.unwrap();
+        out.set_vehicle_navi_turn_distance_unconfirmed(
+            self.carplay_key.is_some() && self.turn_distance_unconfirmed,
+        );
+        if !carplay {
+            out.set_vehicle_navi_stock_tbt_mono_time(stamp);
         }
         let prev = self.anchor.filter(|a| a.3 == carplay);
-        if !carplay
-            && icon == 0x43
-            && dist <= 60
-            && prev.is_some_and(|(info, i, d, _)| {
-                info == 10
-                    && ((matches!(i, 0x60 | 0x69) && d <= 35 && link == 6)
-                        || (i == icon && dist < d + 20))
-            })
-        {
-            turn = 10
+        if !carplay && icon == 0x43 && dist <= 60 {
+            if let Some((10, prev_icon, prev_dist, _)) = prev {
+                let entering = matches!(prev_icon, 0x60 | 0x61 | 0x68 | 0x69 | 0x6b)
+                    && prev_dist <= 35
+                    && link == 6;
+                let zero_exit = prev_icon == 0x61 && prev_dist <= 5 && link == 0 && dist == 0;
+                let exiting = prev_icon == 0x43
+                    && (prev_dist > 0 || dist == 0)
+                    && dist < prev_dist + 20;
+                if entering || zero_exit || exiting {
+                    turn = 10;
+                }
+            }
         }
         let next = (turn, icon, dist, carplay);
         if prev != Some(next) {
@@ -212,6 +275,636 @@ impl Turn {
             )
             .unwrap_or_default() as f32,
         );
-        Ok(())
+        out.set_vehicle_navi_turn_display_type(icon);
+        out.set_vehicle_navi_available(true);
+        Ok(false)
+    }
+
+    /// Selected-route ADASIS `0x099`/`0x09A`/`0x363` fallback and native
+    /// right-branch corroboration (`carstate.py:3179-3188`, `navi_turn.py`).
+    pub(super) fn update_adasis_fallback(
+        &mut self,
+        inputs: &Inputs,
+        hda_fresh: bool,
+        link: u8,
+        odom: f64,
+        mut out: car_state::Builder<'_>,
+    ) {
+        let (turn_source, turn_info, display_type, stock_tbt_mono_time, turn_distance) = {
+            let r = out.reborrow_as_reader();
+            (
+                r.get_vehicle_navi_turn_source(),
+                r.get_vehicle_navi_turn_info(),
+                r.get_vehicle_navi_turn_display_type(),
+                r.get_vehicle_navi_stock_tbt_mono_time(),
+                f64::from(r.get_vehicle_navi_turn_distance()),
+            )
+        };
+        let adasis_turn = self
+            .adasis
+            .update(&inputs.pt, odom, hda_fresh, link, turn_source == 1);
+        out.set_vehicle_navi_right_branch_confirmed(
+            turn_source == 1
+                && turn_info == 2
+                && display_type == 0x43
+                && stock_tbt_mono_time != 0
+                && self.adasis.confirms_right_branch(turn_distance, link),
+        );
+        if turn_source == 0 {
+            out.set_vehicle_navi_turn_source(2);
+            if let Some((side, dist)) = adasis_turn {
+                out.set_vehicle_navi_turn_info(side);
+                out.set_vehicle_navi_turn_distance(dist as f32);
+            }
+        }
+    }
+}
+
+struct AdasisPoint {
+    target: f64,
+    offset: f64,
+    side: u8,
+    angle: f64,
+    created: u64,
+    passed: Option<u64>,
+}
+
+/// Port of `navi_turn.py:NaviTurn` for EV4 wrapped protocol (`0x099`/`0x09A`/`0x363`).
+#[derive(Default)]
+struct NaviTurn {
+    seen_segment: u64,
+    seen_stub: u64,
+    path: Option<u8>,
+    route_time: u64,
+    reset_time: u64,
+    points: Vec<AdasisPoint>,
+    last_time: Option<u64>,
+    last_distance: Option<f64>,
+    explicit_tbt_seen: bool,
+}
+
+enum AdasisPacket {
+    Segment([u8; 8]),
+    Stub {
+        branch_type: u8,
+        sub_path_flags: u8,
+        path_index: u8,
+        road_attr: u8,
+        offset: f64,
+        angle: f64,
+    },
+}
+
+fn parser_signal(pt: &Parser, address: u32, name: &str) -> Option<f64> {
+    let message = pt.dbc.messages.get(&address)?;
+    let index = message.signals.iter().position(|s| s.name == name)?;
+    pt.states.get(&address)?.values.get(index).copied()
+}
+
+fn signal_index(pt: &Parser, address: u32, name: &str) -> Option<usize> {
+    pt.dbc
+        .messages
+        .get(&address)?
+        .signals
+        .iter()
+        .position(|s| s.name == name)
+}
+
+impl NaviTurn {
+    fn reset_unalignable(&mut self, now: u64) {
+        self.path = None;
+        self.points.clear();
+        self.reset_time = now;
+        self.seen_segment = now;
+        self.seen_stub = now;
+    }
+
+    fn update(
+        &mut self,
+        pt: &Parser,
+        distance: f64,
+        hda_fresh: bool,
+        link_class: u8,
+        tbt_present: bool,
+    ) -> Option<(i8, f64)> {
+        let now = pt.last_update;
+        self.explicit_tbt_seen |= tbt_present;
+        let tbt_present = self.explicit_tbt_seen;
+        if !distance.is_finite() {
+            self.path = None;
+            self.points.clear();
+            return None;
+        }
+        if self.last_time.is_some_and(|t| now < t)
+            || self.last_distance.is_some_and(|d| distance < d - 0.5)
+        {
+            self.reset_unalignable(now);
+            self.last_distance = Some(distance);
+        }
+        self.last_time = Some(now);
+        let distance = self.last_distance.map_or(distance, |d| d.max(distance));
+        self.last_distance = Some(distance);
+
+        let position_time = pt
+            .states
+            .get(&0x363)
+            .and_then(|s| s.timestamps.back().copied())
+            .unwrap_or(0);
+        let pos_offset = parser_signal(pt, 0x363, "POS_OFFSET").unwrap_or(8191.) as i32;
+        let pos_range_avg = parser_signal(pt, 0x363, "POS_RANGE_AVG_SPEED").unwrap_or(511.) as i32;
+        let live = hda_fresh
+            && position_time > 0
+            && now
+                .checked_sub(position_time)
+                .is_some_and(|age| age <= 1_000_000_000)
+            && pos_offset != 8191
+            && pos_range_avg < 510;
+        if !live {
+            self.points.clear();
+        }
+
+        let mut packets: Vec<(u64, bool, AdasisPacket)> = Vec::new();
+        // Segment (0x099) burst
+        if let (Some(state), Some(byte1_idx)) =
+            (pt.states.get(&0x099), signal_index(pt, 0x099, "BYTE_1"))
+        {
+            let count = state.all_values.get(byte1_idx).map_or(0, Vec::len);
+            if count > 0 {
+                if count > state.timestamps.len()
+                    || state.all_values.iter().any(|v| v.len() != count)
+                {
+                    self.reset_unalignable(now);
+                    return None;
+                }
+                let byte_indices: Option<[usize; 8]> = [
+                    "BYTE_1", "BYTE_2", "BYTE_3", "BYTE_4", "BYTE_5", "BYTE_6", "BYTE_7", "BYTE_8",
+                ]
+                .into_iter()
+                .map(|name| signal_index(pt, 0x099, name))
+                .collect::<Option<Vec<_>>>()
+                .and_then(|v| v.try_into().ok());
+                if let Some(indices) = byte_indices {
+                    let start = state.timestamps.len() - count;
+                    for i in 0..count {
+                        let ts = state.timestamps[start + i];
+                        if ts > 0
+                            && now.checked_sub(ts).is_some_and(|age| age <= 2_000_000_000)
+                            && ts > self.seen_segment
+                        {
+                            let mut bytes = [0u8; 8];
+                            for (b, idx) in bytes.iter_mut().zip(indices) {
+                                *b = state.all_values[idx][i] as u8;
+                            }
+                            packets.push((ts, false, AdasisPacket::Segment(bytes)));
+                        }
+                    }
+                }
+            }
+        }
+        // Stub (0x09A) burst
+        if let (Some(state), Some(off_idx)) =
+            (pt.states.get(&0x09a), signal_index(pt, 0x09a, "STUB_OFFSET"))
+        {
+            let count = state.all_values.get(off_idx).map_or(0, Vec::len);
+            if count > 0 {
+                if count > state.timestamps.len()
+                    || state.all_values.iter().any(|v| v.len() != count)
+                {
+                    self.reset_unalignable(now);
+                    return None;
+                }
+                if let (
+                    Some(path_idx),
+                    Some(spf_idx),
+                    Some(btype_idx),
+                    Some(attr_idx),
+                    Some(ang_idx),
+                ) = (
+                    signal_index(pt, 0x09a, "STUB_PATH_INDEX"),
+                    signal_index(pt, 0x09a, "STUB_SUB_PATH_FLAGS"),
+                    signal_index(pt, 0x09a, "STUB_BRANCH_TYPE"),
+                    signal_index(pt, 0x09a, "STUB_ROAD_ATTR"),
+                    signal_index(pt, 0x09a, "STUB_TURN_ANGLE"),
+                ) {
+                    let start = state.timestamps.len() - count;
+                    for i in 0..count {
+                        let ts = state.timestamps[start + i];
+                        if ts > 0
+                            && now.checked_sub(ts).is_some_and(|age| age <= 2_000_000_000)
+                            && ts > self.seen_stub
+                        {
+                            packets.push((
+                                ts,
+                                true,
+                                AdasisPacket::Stub {
+                                    branch_type: state.all_values[btype_idx][i] as u8,
+                                    sub_path_flags: state.all_values[spf_idx][i] as u8,
+                                    path_index: state.all_values[path_idx][i] as u8,
+                                    road_attr: state.all_values[attr_idx][i] as u8,
+                                    offset: state.all_values[off_idx][i],
+                                    angle: state.all_values[ang_idx][i],
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        packets.sort_by_key(|&(ts, is_stub, _)| (ts, is_stub));
+
+        for (ts, _, packet) in packets {
+            match packet {
+                AdasisPacket::Segment(data) => {
+                    self.seen_segment = self.seen_segment.max(ts);
+                    if data == [0xff; 8] {
+                        continue;
+                    }
+                    let raw = u64::from_le_bytes(data);
+                    let mut route = ((raw >> 22) & 3) as u8;
+                    let path = ((raw >> 13) & 63) as u8;
+                    if (raw & 8191) == 8191 {
+                        route = 3;
+                    }
+                    if route != 1 || matches!(path, 0 | 63) || Some(path) != self.path {
+                        self.points.clear();
+                        self.reset_time = ts;
+                    }
+                    self.path = (route == 1 && !matches!(path, 0 | 63)).then_some(path);
+                    self.route_time = ts;
+                }
+                AdasisPacket::Stub {
+                    branch_type,
+                    sub_path_flags,
+                    path_index,
+                    road_attr,
+                    offset,
+                    angle,
+                } => {
+                    self.seen_stub = self.seen_stub.max(ts);
+                    if !live || ts <= self.reset_time || self.path.is_none() {
+                        continue;
+                    }
+                    if branch_type != 0xa9 || sub_path_flags != 0 || Some(path_index) != self.path {
+                        continue;
+                    }
+                    if (road_attr & 8) == 0 {
+                        self.points.clear();
+                        self.path = None;
+                        self.reset_time = ts;
+                        continue;
+                    }
+                    if !(offset > 0. && offset <= 2000. && (45. ..=135.).contains(&angle.abs())) {
+                        continue;
+                    }
+                    let target = distance + offset;
+                    let side = if angle < 0. { 1 } else { 2 };
+                    if let Some(near) = self
+                        .points
+                        .iter_mut()
+                        .find(|p| (p.target - target).abs() < 15.)
+                    {
+                        if near.side != side {
+                            near.side = 0;
+                        }
+                        continue;
+                    }
+                    let mut point = AdasisPoint {
+                        target,
+                        offset,
+                        side,
+                        angle,
+                        created: ts,
+                        passed: None,
+                    };
+                    for other in &mut self.points {
+                        if (other.target - target).abs() < 60. && (other.angle + angle).abs() > 135.
+                        {
+                            other.side = 0;
+                            point.side = 0;
+                        }
+                    }
+                    self.points.push(point);
+                    self.points.sort_by(|a, b| a.target.total_cmp(&b.target));
+                    self.points.truncate(32);
+                }
+            }
+        }
+
+        if self.path.is_none()
+            || !now
+                .checked_sub(self.route_time)
+                .is_some_and(|age| age <= 600_000_000_000)
+        {
+            self.path = None;
+            self.points.clear();
+        }
+        if !live {
+            return None;
+        }
+        self.points.retain_mut(|p| {
+            let offset = p.target - distance;
+            if offset <= 0. && p.passed.is_none() {
+                p.passed = Some(now);
+            }
+            offset > -35. && p.passed.is_none_or(|t| now.saturating_sub(t) < 8_000_000_000)
+        });
+        if tbt_present
+            || !matches!(link_class, 0 | 5)
+            || self.points.is_empty()
+            || self.points[0].side == 0
+        {
+            return None;
+        }
+        let point = &self.points[0];
+        if now.saturating_sub(point.created) < 1_000_000_000 {
+            return None;
+        }
+        Some((point.side as i8, point.target - distance))
+    }
+
+    fn confirms_right_branch(&self, remaining: f64, link_class: u8) -> bool {
+        if !matches!(link_class, 0 | 5)
+            || self.points.is_empty()
+            || !(remaining > 0. && remaining <= 60.)
+        {
+            return false;
+        }
+        let (Some(last_time), Some(last_distance)) = (self.last_time, self.last_distance) else {
+            return false;
+        };
+        let point = &self.points[0];
+        point.side == 2
+            && (70. ..=110.).contains(&point.angle)
+            && point.passed.is_none()
+            && last_time.saturating_sub(point.created) >= 1_000_000_000
+            && (point.target - last_distance - remaining).abs() <= 5. + 0.01 * point.offset
+            && (self.points.len() == 1 || self.points[1].target - point.target >= 60.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brands::hyundai::{bus::CanBus, config::CarConfig, flags as f};
+    use capnp::message::Builder;
+    use openpilot_can::{Frame, Packet};
+    use std::path::Path;
+
+    fn ev4_inputs() -> Inputs {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let cfg = CarConfig {
+            candidate: "KIA_EV4".into(),
+            flags: f::CANFD,
+            ext_flags: 0,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.756,
+            steer_ratio: 16.,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        Inputs::new(&path, &cfg, 0).unwrap()
+    }
+
+    fn crc16_fd(address: u32, data: &[u8]) -> u16 {
+        let mut crc: u16 = 0;
+        for byte in data
+            .iter()
+            .skip(2)
+            .copied()
+            .chain(address.to_le_bytes().into_iter().take(2))
+        {
+            crc ^= u16::from(byte) << 8;
+            for _ in 0..8 {
+                crc = crc.wrapping_shl(1) ^ if crc & 0x8000 != 0 { 0x1021 } else { 0 };
+            }
+        }
+        crc ^ match data.len() {
+            8 => 0x5f29,
+            16 => 0x041d,
+            24 => 0x819d,
+            32 => 0x9f5b,
+            _ => 0,
+        }
+    }
+
+    fn tbt_frame(icon: u8, raw_dist: u16, scale: u8, carplay: bool) -> Frame {
+        let mut data = vec![0u8; 24];
+        data[8] = icon;
+        if carplay {
+            data[9] = 0xff;
+            data[10] = 0xff;
+        }
+        data[12..14].copy_from_slice(&raw_dist.to_le_bytes());
+        data[14] = scale & 0x0f;
+        data[17] = 0xf0; // next_scale invalid
+        data[20..22].copy_from_slice(&0xffffu16.to_le_bytes());
+        let crc = crc16_fd(0x2a3, &data);
+        data[0..2].copy_from_slice(&crc.to_le_bytes());
+        Frame {
+            address: 0x2a3,
+            bus: 0,
+            data,
+        }
+    }
+
+    fn pos_frame(offset: u16, range_avg: u16) -> Frame {
+        let mut data = vec![0u8; 16];
+        let payload = u64::from(offset & 0x1fff) | (u64::from(range_avg & 0x1ff) << 21);
+        data[8..16].copy_from_slice(&payload.to_le_bytes());
+        Frame {
+            address: 0x363,
+            bus: 0,
+            data,
+        }
+    }
+
+    fn seg_frame(offset: u16, path: u8, calc: u8) -> Frame {
+        let mut data = vec![0u8; 24];
+        let payload = u64::from(offset & 0x1fff)
+            | (u64::from(path & 0x3f) << 13)
+            | (u64::from(calc & 3) << 22);
+        data[8..16].copy_from_slice(&payload.to_le_bytes());
+        Frame {
+            address: 0x099,
+            bus: 0,
+            data,
+        }
+    }
+
+    fn stub_a9_frame(offset: u16, path: u8, route_bit: bool, angle_deg: f64) -> Frame {
+        let mut data = vec![0u8; 24];
+        let raw_angle = ((angle_deg / 1.40625).round() as i8) as u8;
+        let road_attr = if route_bit { 8u64 } else { 0u64 };
+        let payload = u64::from(offset & 0x1fff)
+            | (u64::from(path & 0x3f) << 13)
+            | (0xa9u64 << 24)
+            | (road_attr << 32)
+            | (u64::from(raw_angle) << 40);
+        data[8..16].copy_from_slice(&payload.to_le_bytes());
+        Frame {
+            address: 0x09a,
+            bus: 0,
+            data,
+        }
+    }
+
+    #[test]
+    fn explicit_tbt_sets_source_1_and_stock_mono_time_only_for_native() {
+        let mut inputs = ev4_inputs();
+        inputs
+            .captures
+            .insert("navi_tbt", (Channel::Pt, "CANFD_NAVI_TBT_2A3"));
+        let mut turn = Turn::default();
+
+        // Stock right turn (0x43) at 40m
+        inputs
+            .update(&[Packet {
+                mono_time: 1_000_000_000,
+                frames: vec![tbt_frame(0x43, 40, 0, false)],
+            }])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        assert!(!turn.update_tbt(&inputs, 5, 100., ret.reborrow()).unwrap());
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_turn_source(), 1);
+        assert_eq!(r.get_vehicle_navi_stock_tbt_mono_time(), 1_000_000_000);
+        assert_eq!(r.get_vehicle_navi_turn_info(), 2);
+        assert!(!r.get_vehicle_navi_turn_distance_unconfirmed());
+
+        // CarPlay 0x95 emits turn_info=11 and stock_tbt_mono_time=0
+        inputs
+            .update(&[Packet {
+                mono_time: 1_100_000_000,
+                frames: vec![tbt_frame(0x95, 200, 0, true)],
+            }])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        assert!(!turn.update_tbt(&inputs, 1, 100., ret.reborrow()).unwrap());
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_turn_source(), 1);
+        assert_eq!(r.get_vehicle_navi_stock_tbt_mono_time(), 0);
+        assert_eq!(r.get_vehicle_navi_turn_info(), 11);
+    }
+
+    #[test]
+    fn carplay_reused_final_distance_marks_unconfirmed() {
+        let mut inputs = ev4_inputs();
+        inputs
+            .captures
+            .insert("navi_tbt", (Channel::Pt, "CANFD_NAVI_TBT_2A3"));
+        let mut turn = Turn::default();
+        // Initial CarPlay straight (0x41) at 8m
+        inputs
+            .update(&[Packet {
+                mono_time: 1_000_000_000,
+                frames: vec![tbt_frame(0x41, 8, 0, true)],
+            }])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        turn.update_tbt(&inputs, 5, 0., msg.init_root::<car_state::Builder>())
+            .unwrap();
+
+        // Switches to right turn (0x43) reusing raw distance 8m -> pending during 150ms confirm
+        inputs
+            .update(&[Packet {
+                mono_time: 1_100_000_000,
+                frames: vec![tbt_frame(0x43, 8, 0, true)],
+            }])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        assert!(turn.update_tbt(&inputs, 5, 0., ret.reborrow()).unwrap());
+        assert_eq!(ret.into_reader().get_vehicle_navi_turn_source(), 1);
+
+        // After 150ms, still reusing 8m -> emits turn with unconfirmed=true
+        inputs
+            .update(&[Packet {
+                mono_time: 1_260_000_000,
+                frames: vec![tbt_frame(0x43, 8, 0, true)],
+            }])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        assert!(!turn.update_tbt(&inputs, 5, 0., ret.reborrow()).unwrap());
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_turn_info(), 2);
+        assert!(r.get_vehicle_navi_turn_distance_unconfirmed());
+    }
+
+    #[test]
+    fn adasis_stub_fallback_and_right_branch_confirmation() {
+        // Without explicit TBT: ADASIS 0x09A publishes after 1s disambiguation with source=2.
+        // Per navi_turn.py, a stub at the exact route-reset timestamp is discarded; stubs
+        // arriving strictly after the route segment are accepted.
+        let mut inputs = ev4_inputs();
+        let mut turn = Turn::default();
+        inputs
+            .update(&[
+                Packet {
+                    mono_time: 1_000_000_000,
+                    frames: vec![pos_frame(10, 0), seg_frame(0, 8, 1)],
+                },
+                Packet {
+                    mono_time: 1_010_000_000,
+                    frames: vec![stub_a9_frame(50, 8, true, 90.)],
+                },
+            ])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        turn.update_tbt(&inputs, 5, 0., ret.reborrow()).unwrap();
+        turn.update_adasis_fallback(&inputs, true, 5, 0., ret.reborrow());
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_turn_source(), 2);
+        assert_eq!(r.get_vehicle_navi_turn_info(), -1); // waiting 1s
+
+        inputs
+            .update(&[Packet {
+                mono_time: 2_100_000_000,
+                frames: vec![pos_frame(20, 0)],
+            }])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        turn.update_tbt(&inputs, 5, 10., ret.reborrow()).unwrap();
+        turn.update_adasis_fallback(&inputs, true, 5, 10., ret.reborrow());
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_turn_source(), 2);
+        assert_eq!(r.get_vehicle_navi_turn_info(), 2);
+        assert!((r.get_vehicle_navi_turn_distance() - 40.).abs() < 1e-3);
+        assert!(!r.get_vehicle_navi_right_branch_confirmed());
+
+        // Now enable explicit native 0x2A3 right turn (0x43) matching the 40m right stub:
+        // confirms right branch!
+        inputs
+            .captures
+            .insert("navi_tbt", (Channel::Pt, "CANFD_NAVI_TBT_2A3"));
+        inputs
+            .update(&[Packet {
+                mono_time: 2_200_000_000,
+                frames: vec![pos_frame(20, 0), tbt_frame(0x43, 40, 0, false)],
+            }])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        turn.update_tbt(&inputs, 5, 10., ret.reborrow()).unwrap();
+        turn.update_adasis_fallback(&inputs, true, 5, 10., ret.reborrow());
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_turn_source(), 1);
+        assert!(r.get_vehicle_navi_right_branch_confirmed());
     }
 }

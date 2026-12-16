@@ -26,14 +26,23 @@ impl Inputs {
     pub fn new(path: &Path, config: &CarConfig, now: u64) -> Result<Self, Error> {
         let dbc = Arc::new(Dbc::load(path)?);
         let fd = config.flags & f::CANFD != 0;
-        let mut pt = Parser::new(Arc::clone(&dbc), if fd { config.bus.ecan } else { 0 }, now);
+        let pt_dbc = if fd {
+            load_pt_dbc(path, &config.candidate, &dbc)?
+        } else {
+            Arc::clone(&dbc)
+        };
+        let mut pt = Parser::new(
+            Arc::clone(&pt_dbc),
+            if fd { config.bus.ecan } else { 0 },
+            now,
+        );
         let mut alt = if fd {
             Some(Parser::new(Arc::clone(&dbc), config.bus.acan, now))
         } else {
             None
         };
         if fd {
-            if super::vehicle_gps::supported(&dbc) {
+            if super::vehicle_gps::supported(&pt_dbc) {
                 pt.add(super::vehicle_gps::MESSAGE, Some(f64::NAN), false, now)?;
             }
             // PV5 and EV4 carry the same stock-navigation set (PV5 uses 0x099 for curves only).
@@ -65,8 +74,16 @@ impl Inputs {
             // installed rust/bin/radarcan-dbc) must not stop card. Readers already
             // treat an unregistered message as absent.
             for name in names {
-                if dbc.names.contains_key(*name) {
+                if pt_dbc.names.contains_key(*name) {
                     pt.add(name, Some(f64::NAN), false, now)?;
+                }
+            }
+            if matches!(config.candidate.as_str(), "KIA_PV5" | "KIA_EV4") {
+                // Validate route, turn and liveness frame sizes before they enter all_values.
+                for address in [0x09A, 0x099, 0x363, 0x364] {
+                    if let Some(state) = pt.states.get_mut(&address) {
+                        state.enforce_size = true;
+                    }
                 }
             }
             if config.candidate == "KIA_EV4" {
@@ -78,9 +95,11 @@ impl Inputs {
                     pt.add(name, Some(f64::NAN), true, now)?;
                 }
             }
-            if config.candidate == "KIA_PV5" {
+            if matches!(config.candidate.as_str(), "KIA_PV5" | "KIA_EV4") {
                 if let Some(parser) = &mut alt {
-                    parser.add("CANFD_NAVI_STATUS_380", Some(f64::NAN), false, now)?;
+                    if dbc.names.contains_key("CANFD_NAVI_STATUS_380") {
+                        parser.add("CANFD_NAVI_STATUS_380", Some(f64::NAN), false, now)?;
+                    }
                 }
             }
             if config.flags & f::ALT_BUTTONS == 0 {
@@ -334,6 +353,51 @@ impl Inputs {
     }
 }
 
+/// Overlay EV4/PV5 receive-only powertrain navigation DBCs when present alongside
+/// the main DBC, keeping camera/alt parsers on the base DBC.
+fn load_pt_dbc(path: &Path, candidate: &str, base: &Arc<Dbc>) -> Result<Arc<Dbc>, Error> {
+    if !matches!(candidate, "KIA_PV5" | "KIA_EV4") {
+        return Ok(Arc::clone(base));
+    }
+    let tbt_path = path.with_file_name("hyundai_canfd_navi_tbt_24.dbc");
+    let rx_path = path.with_file_name("kia_ev4_navi_rx.dbc");
+    let has_tbt = tbt_path.exists();
+    let has_rx = candidate == "KIA_EV4" && rx_path.exists();
+    if !has_tbt && !has_rx {
+        return Ok(Arc::clone(base));
+    }
+    let mut dbc = Dbc::load(path)?;
+    if has_tbt {
+        let overlay = Dbc::parse(&dbc.name, &std::fs::read_to_string(&tbt_path)?)?;
+        let replaced: std::collections::BTreeSet<u32> = overlay.messages.keys().copied().collect();
+        for (address, message) in overlay.messages {
+            if let Some(previous) = dbc.messages.get(&address) {
+                dbc.names.remove(&previous.name);
+            }
+            dbc.names.insert(message.name.clone(), address);
+            dbc.messages.insert(address, message);
+        }
+        dbc.definitions
+            .retain(|def| !replaced.contains(&def.address));
+        dbc.definitions.extend(overlay.definitions);
+    }
+    if has_rx {
+        let rx = Dbc::parse("kia_ev4_navi_rx", &std::fs::read_to_string(&rx_path)?)?;
+        for (address, extra) in rx.messages {
+            if let Some(target) = dbc.messages.get_mut(&address) {
+                if target.name == extra.name && target.size == extra.size {
+                    for signal in extra.signals {
+                        if !target.signals.iter().any(|s| s.name == signal.name) {
+                            target.signals.push(signal);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Arc::new(dbc))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,13 +432,67 @@ mod tests {
             .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
         for candidate in ["KIA_EV4", "KIA_PV5"] {
             let inputs = Inputs::new(&path, &canfd(candidate), 0).unwrap();
-            for address in [0x93, 0x94, 0x98, 0x99, 0x9a, 0x363, 0x364] {
+            for address in [0x93, 0x94, 0x98, 0x99, 0x9a, 0x2a3, 0x363, 0x364] {
                 assert!(
                     inputs.pt.states.contains_key(&address),
                     "{candidate} {address:#x}"
                 );
             }
+            for address in [0x9a, 0x99, 0x363, 0x364] {
+                assert!(inputs.pt.states[&address].enforce_size);
+            }
+            assert_eq!(inputs.pt.dbc.messages[&0x2a3].size, 24);
+            assert_eq!(inputs.cam.dbc.messages[&0x2a3].size, 32);
+            assert!(
+                inputs
+                    .alt
+                    .as_ref()
+                    .unwrap()
+                    .states
+                    .contains_key(&0x380),
+                "{candidate} missing CANFD_NAVI_STATUS_380 on alt"
+            );
+            let has_rx = inputs.pt.dbc.messages[&0x363]
+                .signals
+                .iter()
+                .any(|s| s.name == "POS_PATH_INDEX_RAW");
+            assert_eq!(has_rx, candidate == "KIA_EV4");
+            assert!(
+                !inputs.cam.dbc.messages[&0x363]
+                    .signals
+                    .iter()
+                    .any(|s| s.name == "POS_PATH_INDEX_RAW")
+            );
         }
+    }
+
+    #[test]
+    fn ev4_tbt_overlay_decodes_logged_24_byte_frame_with_canfd_checksum() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let mut inputs = Inputs::new(&path, &canfd("KIA_EV4"), 0).unwrap();
+        let data = vec![
+            0x7d, 0x39, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb2, 0x00, 0x00, 0x00, 0x38, 0x00,
+            0xf1, 0x30, 0x31, 0x16, 0x38, 0x00, 0x03, 0x00, 0x00, 0x00,
+        ];
+        inputs
+            .update(&[Packet {
+                mono_time: 1_000_000_000,
+                frames: vec![openpilot_can::Frame {
+                    address: 0x2a3,
+                    bus: 0,
+                    data,
+                }],
+            }])
+            .unwrap();
+        let v = inputs.values(Channel::Pt, "CANFD_NAVI_TBT_2A3").unwrap();
+        assert_eq!(v["TBT_DISPLAY_TYPE"], f64::from(0xb2));
+        assert_eq!(v["TBT_DISTANCE_TURN_POINT"], 56.);
+        assert_eq!(v["TBT_SCALE"], 1.);
+        assert_eq!(v["TBT_DIST_DECIMAL"], 3.);
+        assert_eq!(v["TBT_NEXT_DISTANCE"], 3.);
+        assert_eq!(v["TBT_NEXT_SCALE"], 1.);
+        assert_eq!(v["TBT_NEXT_DIST_DECIMAL"], 6.);
     }
 
     /// Devices run card with the installed rust/bin/radarcan-dbc, which can be

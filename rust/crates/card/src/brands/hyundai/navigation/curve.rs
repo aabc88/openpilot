@@ -11,19 +11,39 @@ use super::{
 };
 use openpilot_params::Params;
 
-pub const MAX_CURVES: usize = 64;
+pub const MAX_CURVES: usize = 128;
+pub const CURVE_MAX_STORED_SPEED: f64 = 150.0;
 pub const CURVE_MAX_DISTANCE: f64 = 8190.0;
-pub const CURVE_RADIUS_SCALE: f64 = 4.4;
+pub const CURVE_RADIUS_SCALE: f64 = 3.8;
 pub const CURVE_DISTANCE_FACTOR: f64 = 2.0;
 pub const CURVE_SHORT_SPOT_MAX_DISTANCE: f64 = 10.0;
 pub const CURVE_SHORT_SPOT_MAX_SPEED: f64 = 60.0;
 pub const CURVE_TARGET_LAT_ACCEL: f64 = 1.9;
+/// Matches `carstate.py` `VEHICLE_NAVI_CURVE_LOOKUP_BP` / `VEHICLE_NAVI_CURVE_LOOKUP_VALS`.
+pub const CURVE_LOOKUP_BP: [f64; 13] = [
+    0.0,
+    1.0 / 800.0,
+    1.0 / 670.0,
+    1.0 / 560.0,
+    1.0 / 440.0,
+    1.0 / 360.0,
+    1.0 / 265.0,
+    1.0 / 190.0,
+    1.0 / 135.0,
+    1.0 / 85.0,
+    1.0 / 55.0,
+    1.0 / 30.0,
+    1.0 / 25.0,
+];
+pub const CURVE_LOOKUP_VALS: [f64; 13] = [
+    300.0, 150.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 15.0, 5.0,
+];
 pub const STUB_EXIT_BRANCH_TYPE: u32 = 0x49;
 pub const STUB_MERGE_BRANCH_TYPE: u32 = 0x01;
 pub const JUNCTION_MAX_DISTANCE: f64 = 2500.0;
 pub const MAX_JUNCTIONS: usize = 16;
 pub const HDA_TIMEOUT_NS: i128 = 2_000_000_000;
-pub const ROUTE_TIMEOUT_NS: i128 = 2_000_000_000;
+pub const ROUTE_TIMEOUT_NS: i128 = 600_000_000_000;
 const MS_TO_KPH: f64 = 3.6;
 
 #[derive(Clone, Copy, Debug)]
@@ -179,7 +199,7 @@ fn value_i64(values: &Values, key: &str, default: i64) -> i64 {
     values.get(key).map_or(default, |v| v.trunc() as i64)
 }
 
-/// Decode Hyundai CAN-FD PROSHORT ptype=1 10-bit radius code: R ~= 4.4 * |v0 - 511| m.
+/// Decode Hyundai CAN-FD PROSHORT ptype=1 10-bit radius code: R ~= 3.8 * |v0 - 511| m.
 pub fn decode_curvature(raw: i64) -> Option<f64> {
     if !(0..1023).contains(&raw) || raw == 511 {
         return None;
@@ -194,10 +214,23 @@ pub fn decode_curvature(raw: i64) -> Option<f64> {
 }
 
 pub fn reference_speed(curvature: f64) -> f64 {
-    if curvature.abs() < 1e-7 {
+    let abs_curv = curvature.abs();
+    if abs_curv < 1e-7 {
         return 250.0;
     }
-    ((CURVE_TARGET_LAT_ACCEL / curvature.abs()).sqrt() * MS_TO_KPH).clamp(5.0, 250.0)
+    if abs_curv >= CURVE_LOOKUP_BP[CURVE_LOOKUP_BP.len() - 1] {
+        return CURVE_LOOKUP_VALS[CURVE_LOOKUP_VALS.len() - 1];
+    }
+    for i in 1..CURVE_LOOKUP_BP.len() {
+        if abs_curv <= CURVE_LOOKUP_BP[i] {
+            let t =
+                (abs_curv - CURVE_LOOKUP_BP[i - 1]) / (CURVE_LOOKUP_BP[i] - CURVE_LOOKUP_BP[i - 1]);
+            let speed =
+                CURVE_LOOKUP_VALS[i - 1] + t * (CURVE_LOOKUP_VALS[i] - CURVE_LOOKUP_VALS[i - 1]);
+            return speed.clamp(5.0, 250.0);
+        }
+    }
+    CURVE_LOOKUP_VALS[CURVE_LOOKUP_VALS.len() - 1].clamp(5.0, 250.0)
 }
 
 pub fn decode_curve(values: &Values) -> Option<DecodedCurve> {
@@ -273,6 +306,9 @@ pub fn decode_stub(values: &Values) -> Option<DecodedJunction> {
         _ => return None,
     };
     let path_index = u8::try_from(value_i64(values, "STUB_PATH_INDEX", 63)).ok()?;
+    if matches!(path_index, 0 | 63) {
+        return None;
+    }
     let turn_angle = values.get("STUB_TURN_ANGLE").copied().unwrap_or(0.0);
     let side = if turn_angle > 0.0 {
         2
@@ -358,6 +394,9 @@ impl CurveState {
     ) {
         let target = total_distance + curve.offset;
         let speed = reference_speed(curve.curvature);
+        if speed >= CURVE_MAX_STORED_SPEED {
+            return;
+        }
         let short_spot = !is_ramp && curve.span > 0.0 && curve.span < CURVE_SHORT_SPOT_MAX_DISTANCE;
         if short_spot && speed <= CURVE_SHORT_SPOT_MAX_SPEED {
             return;
@@ -384,7 +423,15 @@ impl CurveState {
             });
         }
         target_list.sort_by(|a, b| a.target.total_cmp(&b.target));
-        target_list.truncate(MAX_CURVES);
+        while target_list.len() > MAX_CURVES {
+            if let Some((drop_idx, _)) = target_list.iter().enumerate().max_by(|(_, a), (_, b)| {
+                a.speed
+                    .total_cmp(&b.speed)
+                    .then_with(|| a.target.total_cmp(&b.target))
+            }) {
+                target_list.remove(drop_idx);
+            }
+        }
     }
 
     pub fn add_junction(&mut self, total_distance: f64, mut junction: DecodedJunction) {
@@ -597,11 +644,12 @@ impl CurveState {
             _ => (0, 0, false),
         };
 
-        self.curves.retain(|c| c.target >= total_distance);
-        self.ramp_curves.retain(|c| c.target >= total_distance);
+        self.curves.retain(|c| c.target + c.span >= total_distance);
+        self.ramp_curves
+            .retain(|c| c.target + c.span >= total_distance);
         self.junctions.retain(|j| j.end >= total_distance);
 
-        let road_allowed = hda_fresh && matches!(link_class, 1 | 2);
+        let road_allowed = hda_fresh && matches!(link_class, 1 | 2 | 3);
         let mut out = CurveOutput {
             route_active: self.route_active,
             route_state: self.route_state,
@@ -642,7 +690,7 @@ impl CurveState {
                 .into_iter()
                 .filter(|(c, _)| c.speed < 250.0)
                 .map(|(c, is_ramp)| {
-                    let distance = c.target - total_distance;
+                    let distance = (c.target - total_distance).max(0.0);
                     let target_speed = self
                         .config
                         .lower_limit
@@ -710,10 +758,16 @@ mod tests {
         assert!(decode_curvature(1023).is_none());
         let left = decode_curvature(511 + 50).unwrap();
         let right = decode_curvature(511 - 50).unwrap();
-        assert!((left - 1.0 / 220.0).abs() < 1e-9);
-        assert!((right + 1.0 / 220.0).abs() < 1e-9);
+        assert!((left - 1.0 / 190.0).abs() < 1e-9);
+        assert!((right + 1.0 / 190.0).abs() < 1e-9);
         let spd = reference_speed(left);
-        assert!(spd > 70.0 && spd < 80.0);
+        assert!((spd - 70.0).abs() < 1e-9);
+        assert!((reference_speed(1.0 / 800.0) - 150.0).abs() < 1e-9);
+        assert!((reference_speed(1.0 / 25.0) - 5.0).abs() < 1e-9);
+        assert!((reference_speed(1.0 / 10.0) - 5.0).abs() < 1e-9);
+        assert!((reference_speed(0.0) - 250.0).abs() < 1e-9);
+        let mid = reference_speed(0.5 * (1.0 / 190.0 + 1.0 / 135.0));
+        assert!((mid - 65.0).abs() < 1e-9);
     }
 
     #[test]
@@ -811,5 +865,62 @@ mod tests {
         assert_eq!(out.junction_type, 1);
         assert_eq!(out.junction_side, 0);
         assert_eq!(out.junction_distance, 500.0);
+    }
+
+    #[test]
+    fn allows_jc_link_class_3_and_keeps_route_live_for_600_seconds() {
+        let mut state = CurveState::default();
+        state.apply_segment(
+            &Segment {
+                offset: 100,
+                route: 1,
+                path: 8,
+                road: 1,
+            },
+            1_000_000_000,
+        );
+        state.expire_route(301_000_000_000);
+        assert_eq!(state.route_state, 1);
+        assert!(state.route_active);
+
+        let jc_hda = map(&[("LinkClass", 3.0), ("Frwinfo", 2.0)]);
+        let out = state.update_outputs(
+            0.0,
+            Some(&jc_hda),
+            301_000_000_000,
+            301_000_000_000,
+            [false, false],
+        );
+        assert!(out.road_allowed);
+        assert_eq!(out.frw_info, 2);
+
+        state.expire_route(601_000_000_001);
+        assert_eq!(state.route_state, 3);
+        assert!(!state.route_active);
+    }
+
+    #[test]
+    fn skips_ultra_gentle_curves_above_max_stored_speed() {
+        let mut state = CurveState::default();
+        state.apply_segment(
+            &Segment {
+                offset: 100,
+                route: 1,
+                path: 8,
+                road: 1,
+            },
+            100,
+        );
+        let reset_ts = state.route_reset_timestamp;
+        // coded=220 => R = 836 m > 800 m => reference speed > 150 kph -> skipped
+        let gentle = map(&[
+            ("PROSHORT_PROFILE_TYPE", 1.0),
+            ("PROSHORT_OFFSET", 200.0),
+            ("PROSHORT_PATH_INDEX", 8.0),
+            ("PROSHORT_DISTANCE", 20.0),
+            ("PROSHORT_VALUE_0", 511.0 + 220.0),
+        ]);
+        state.consume_proshort(&gentle, 200, reset_ts, 0.0, false);
+        assert!(state.curves.is_empty());
     }
 }

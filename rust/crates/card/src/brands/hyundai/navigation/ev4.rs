@@ -16,6 +16,7 @@ pub(in crate::brands::hyundai) struct Guidance {
     roundabout_frames: u16,
     tunnel_notice: u16,
     tunnel_banned: bool,
+    motorway_frames: u16,
     pub(in crate::brands::hyundai) roundabout_hold: bool,
     pub(in crate::brands::hyundai) tunnel_hold: bool,
     turn: turn::Turn,
@@ -65,16 +66,19 @@ impl Guidance {
         Some(self.road_horizon[0].1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::brands::hyundai) fn update(
         &mut self,
         inputs: &Inputs,
         nav: &Input<'_>,
         odometer: f64,
         controlled_segment: bool,
+        route_reset: u64,
         mut out: car_state::Builder<'_>,
     ) -> Result<(), Error> {
         let now = nav.last_update;
-        if inputs.message_fresh(Channel::Cam, "ADRV_0x1ea", 32, now, 150_000_000) {
+        let latest = inputs.pt.last_update.max(inputs.cam.last_update).max(now);
+        if inputs.message_fresh(Channel::Cam, "ADRV_0x1ea", 32, latest, 150_000_000) {
             let packed = inputs.cam.signal("ADRV_0x1ea", "SET_ME_FF")? as u8;
             let (lane, count) = (packed >> 4, packed & 15);
             if lane > 0 && lane <= count && count < 15 {
@@ -82,7 +86,8 @@ impl Guidance {
                 out.set_vehicle_navi_lane_count(count);
             }
         }
-        if let Some(power) = drive_power(inputs, now)? {
+        out.set_vehicle_navi_mapped_lane_count(mainline_lane_count(inputs, latest)?);
+        if let Some(power) = drive_power(inputs, latest)? {
             out.set_ev_drive_power_estimate_valid(true);
             out.set_ev_drive_power_estimate_kw(power as f32);
         }
@@ -92,6 +97,7 @@ impl Guidance {
                     .checked_sub(nav.hda_timestamp)
                     .is_some_and(|v| v <= 2_000_000_000)
         });
+        let hda_fresh = hda.is_some();
         let link = hda
             .map(|v| get(v, "LinkClass"))
             .transpose()?
@@ -100,10 +106,23 @@ impl Guidance {
             .map(|v| get(v, "Frwinfo"))
             .transpose()?
             .unwrap_or_default() as u8;
-        out.set_vehicle_navi_curve_road_allowed((1..=3).contains(&link));
+        out.set_vehicle_navi_curve_road_allowed(hda_fresh && (1..=3).contains(&link));
         out.set_vehicle_navi_controlled_access_road(
-            hda.is_some() && (link == 1 || controlled_segment),
+            hda_fresh && (link == 1 || controlled_segment),
         );
+        out.set_vehicle_navi_mainline(hda_fresh && link == 1);
+        let motorway = nav.hda.is_some()
+            && nav.hda_timestamp > 0
+            && now
+                .checked_sub(nav.hda_timestamp)
+                .is_some_and(|v| v <= 1_000_000_000)
+            && link == 1;
+        self.motorway_frames = if motorway {
+            self.motorway_frames.saturating_add(1)
+        } else {
+            0
+        };
+        out.set_navi_motorway(self.motorway_frames >= 300);
         let sign = inputs
             .captured("ccnc_0x162")?
             .and_then(|v| v.get("SIGNS").copied())
@@ -128,10 +147,43 @@ impl Guidance {
                 && self.roundabout_frames > 0
                 && out.reborrow_as_reader().get_v_ego() < 60. / 3.6,
         );
-        self.turn.update(inputs, link, odometer, out.reborrow())?;
-        self.junctions
-            .update(inputs, nav, link, fork, odometer, out)
+        let tbt_pending = self
+            .turn
+            .update_tbt(inputs, link, odometer, out.reborrow())?;
+        self.junctions.update(
+            inputs,
+            nav,
+            link,
+            fork,
+            hda_fresh,
+            odometer,
+            route_reset,
+            tbt_pending,
+            self.turn.anchor(),
+            self.turn.anchor_odometer(),
+            out.reborrow(),
+        )?;
+        self.turn
+            .update_adasis_fallback(inputs, hda_fresh, link, odometer, out);
+        Ok(())
     }
+}
+
+/// Port of `canfd_signals.py:ev4_mainline_lane_count`.
+fn mainline_lane_count(inputs: &Inputs, now: u64) -> Result<u8, Error> {
+    if !inputs.message_fresh(Channel::Pt, "CANFD_HDA_INFO_364", 16, now, 450_000_000) {
+        return Ok(0);
+    }
+    let hda = inputs.values(Channel::Pt, "CANFD_HDA_INFO_364")?;
+    if get(&hda, "LinkClass")? != 1. {
+        return Ok(0);
+    }
+    if !inputs.message_fresh(Channel::Pt, "CANFD_NAVI_POSITION_363", 16, now, 450_000_000) {
+        return Ok(0);
+    }
+    let position = inputs.values(Channel::Pt, "CANFD_NAVI_POSITION_363")?;
+    let count = position.get("MAP_LANE_COUNT").copied().unwrap_or(0.) as u8;
+    Ok(if (1..=5).contains(&count) { count } else { 0 })
 }
 
 fn drive_power(inputs: &Inputs, now: u64) -> Result<Option<f64>, Error> {
@@ -161,7 +213,82 @@ fn drive_power(inputs: &Inputs, now: u64) -> Result<Option<f64>, Error> {
 
 #[cfg(test)]
 mod road_tests {
-    use super::{super::profile::Segment, Guidance};
+    use super::{mainline_lane_count, super::profile::Segment, Guidance, Input};
+    use crate::brands::hyundai::{
+        bus::CanBus,
+        config::CarConfig,
+        flags as f,
+        parser_inputs::Inputs,
+        wire::{values, Values},
+    };
+    use capnp::message::Builder;
+    use openpilot_can::{Frame, Packet};
+    use openpilot_cereal::car_capnp::car_state;
+    use std::path::Path;
+
+    fn ev4_inputs() -> Inputs {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let cfg = CarConfig {
+            candidate: "KIA_EV4".into(),
+            flags: f::CANFD,
+            ext_flags: 0,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.756,
+            steer_ratio: 16.,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        Inputs::new(&path, &cfg, 0).unwrap()
+    }
+
+    fn nav_input<'a>(hda: Option<&'a Values>, hda_ts: u64, now: u64) -> Input<'a> {
+        Input {
+            hda,
+            position: None,
+            segment: None,
+            curve_segment: None,
+            profile: None,
+            profile_4b8: None,
+            status: None,
+            proshort: None,
+            proshort_4b7: None,
+            ramp: None,
+            ramp_4b0: None,
+            stub: None,
+            profile_timestamp: 0,
+            profile_4b8_timestamp: 0,
+            position_timestamp: 0,
+            segment_timestamp: 0,
+            hda_timestamp: hda_ts,
+            status_timestamp: 0,
+            proshort_timestamp: 0,
+            proshort_4b7_timestamp: 0,
+            ramp_timestamp: 0,
+            ramp_4b0_timestamp: 0,
+            stub_timestamp: 0,
+            proshort_4b7_size: 0,
+            ramp_4b0_size: 0,
+            blinkers: [false, false],
+            last_update: now,
+            pt_timeout: false,
+            alt_timeout: false,
+            hda_size: 16,
+            status_size: 0,
+            metric: true,
+        }
+    }
 
     #[test]
     fn a_future_motorway_does_not_change_the_current_road_class() {
@@ -184,5 +311,115 @@ mod road_tests {
         segment.route = 2;
         nav.road_segment(112., &segment, false);
         assert_eq!(nav.road_class(112.), Some(1));
+    }
+
+    #[test]
+    fn mainline_map_lane_count_requires_fresh_hda_link1_and_position_in_1_to_5() {
+        for (map_byte, link, expected) in [
+            (0x50u8, 1u8, 4u8),
+            (0x54, 1, 5),
+            (0xc8, 1, 2),
+            (0x54, 2, 0),
+            (0xff, 1, 0),
+            (0x00, 1, 0),
+        ] {
+            let mut inputs = ev4_inputs();
+            let now = 1_000_000_000;
+            let mut pos = vec![0u8; 16];
+            pos[14] = map_byte;
+            pos[15] = 5;
+            let mut hda = vec![0u8; 16];
+            hda[8] = link;
+            inputs
+                .update(&[Packet {
+                    mono_time: now,
+                    frames: vec![
+                        Frame {
+                            address: 0x363,
+                            bus: 0,
+                            data: pos.clone(),
+                        },
+                        Frame {
+                            address: 0x364,
+                            bus: 0,
+                            data: hda.clone(),
+                        },
+                    ],
+                }])
+                .unwrap();
+            assert_eq!(
+                mainline_lane_count(&inputs, now).unwrap(),
+                expected,
+                "map_byte={map_byte:#x} link={link}"
+            );
+            // Stale 0x364 (>450ms) clears mapped lane count
+            inputs
+                .update(&[Packet {
+                    mono_time: now + 500_000_000,
+                    frames: vec![Frame {
+                        address: 0x363,
+                        bus: 0,
+                        data: pos,
+                    }],
+                }])
+                .unwrap();
+            assert_eq!(mainline_lane_count(&inputs, now + 500_000_000).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn mainline_and_motorway_follow_fresh_link_class_1_and_300_frame_confirm() {
+        let inputs = ev4_inputs();
+        let mut guidance = Guidance::default();
+        let hda1 = values(&[("LinkClass", 1.), ("Frwinfo", 0.)]);
+        let hda2 = values(&[("LinkClass", 2.), ("Frwinfo", 0.)]);
+
+        for i in 1..=300u64 {
+            let now = 1_000_000_000 + i * 10_000_000;
+            let mut msg = Builder::new_default();
+            let mut ret = msg.init_root::<car_state::Builder>();
+            guidance
+                .update(&inputs, &nav_input(Some(&hda1), now, now), 0., false, 0, ret.reborrow())
+                .unwrap();
+            let r = ret.into_reader();
+            assert!(r.get_vehicle_navi_mainline());
+            assert_eq!(r.get_navi_motorway(), i >= 300);
+        }
+
+        // Age > 1s drops navi_motorway immediately while <=2s keeps vehicle_navi_mainline
+        let stale_ts = 5_000_000_000;
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        guidance
+            .update(
+                &inputs,
+                &nav_input(Some(&hda1), stale_ts, stale_ts + 1_500_000_000),
+                0.,
+                false,
+                0,
+                ret.reborrow(),
+            )
+            .unwrap();
+        let r = ret.into_reader();
+        assert!(r.get_vehicle_navi_mainline());
+        assert!(!r.get_navi_motorway());
+
+        // LinkClass 2 clears both mainline and motorway
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        guidance
+            .update(
+                &inputs,
+                &nav_input(Some(&hda2), stale_ts + 1_600_000_000, stale_ts + 1_600_000_000),
+                0.,
+                false,
+                0,
+                ret.reborrow(),
+            )
+            .unwrap();
+        let r = ret.into_reader();
+        assert!(!r.get_vehicle_navi_mainline());
+        assert!(!r.get_navi_motorway());
+        assert!(r.get_vehicle_navi_curve_road_allowed());
     }
 }

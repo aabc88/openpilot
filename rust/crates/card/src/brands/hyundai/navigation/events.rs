@@ -46,7 +46,7 @@ impl Navigation {
         } else {
             0.
         };
-        let section = range > 0. && range < 511.;
+        let section = range > 0. && range <= 255.;
         self.update_route(input)?;
         let curve_reset = self
             .route_reset_timestamp
@@ -306,5 +306,68 @@ impl Navigation {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brands::hyundai::wire::{values, Values};
+
+    fn position_input<'a>(position: &'a Values, ts: u64) -> Input<'a> {
+        Input {
+            hda: None,
+            position: Some(position),
+            segment: None,
+            curve_segment: None,
+            profile: None,
+            profile_4b8: None,
+            status: None,
+            proshort: None,
+            proshort_4b7: None,
+            ramp: None,
+            ramp_4b0: None,
+            stub: None,
+            profile_timestamp: 0,
+            profile_4b8_timestamp: 0,
+            position_timestamp: ts,
+            segment_timestamp: 0,
+            hda_timestamp: 0,
+            status_timestamp: 0,
+            proshort_timestamp: 0,
+            proshort_4b7_timestamp: 0,
+            ramp_timestamp: 0,
+            ramp_4b0_timestamp: 0,
+            stub_timestamp: 0,
+            proshort_4b7_size: 0,
+            ramp_4b0_size: 0,
+            blinkers: [false, false],
+            last_update: ts,
+            pt_timeout: false,
+            alt_timeout: false,
+            hda_size: 0,
+            status_size: 0,
+            metric: true,
+        }
+    }
+
+    #[test]
+    fn ev4_position_boot_sentinel_510_does_not_trigger_speed_zone() {
+        for (raw_avg, expected) in [(0., false), (80., true), (255., true), (256., false), (510., false), (511., false)] {
+            let mut navigation = Navigation::with(false, true, 3., 1, false);
+            let pos = values(&[("POS_RANGE_AVG_SPEED", raw_avg)]);
+            let mut output = Output {
+                speed_limit: 80.,
+                ..Output::default()
+            };
+            navigation
+                .update_events(&position_input(&pos, 1_000_000_000), &mut output, false)
+                .expect("update");
+            assert_eq!(output.section_active, expected, "POS_RANGE_AVG_SPEED={raw_avg}");
+            assert_eq!(
+                navigation.speed_zone_active, expected,
+                "POS_RANGE_AVG_SPEED={raw_avg}"
+            );
+        }
     }
 }

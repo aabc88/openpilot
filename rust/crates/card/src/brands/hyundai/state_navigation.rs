@@ -256,14 +256,14 @@ pub fn update(
     } else {
         camera
     };
-    if canfd && state.navigation.ev4 {
+    let odometer = state.navigation.total_distance;
+    let controlled_segment = if canfd && state.navigation.ev4 {
         if state.navigation.params_counter == 0 {
             state.navigation.ev4_guidance.roundabout_hold =
                 state.settings.get_bool("RoundaboutLaneChangeHold")?;
             state.navigation.ev4_guidance.tunnel_hold =
                 state.settings.get_bool("TunnelLaneChangeHold")?;
         }
-        let odometer = state.navigation.total_distance;
         let recent = |stamp: u64, age: u64| {
             stamp > 0
                 && input
@@ -271,21 +271,16 @@ pub fn update(
                     .checked_sub(stamp)
                     .is_some_and(|v| v <= age)
         };
-        let controlled_segment = recent(input.position_timestamp, 1_000_000_000)
+        recent(input.position_timestamp, 1_000_000_000)
             && recent(state.navigation.segment_timestamp, 2_000_000_000)
             && state.navigation.route_state <= 1
             && matches!(
                 state.navigation.ev4_guidance.road_class(odometer),
                 Some(1 | 2)
-            );
-        state.navigation.ev4_guidance.update(
-            &state.inputs,
-            &input,
-            odometer,
-            controlled_segment,
-            ret.reborrow(),
-        )?;
-    }
+            )
+    } else {
+        false
+    };
     state.navigation.speed_limit(
         &mut output,
         &input,
@@ -323,12 +318,150 @@ pub fn update(
         ret.set_vehicle_navi_curve_route_state(output.curve.route_state);
         ret.set_vehicle_navi_curve_target_speed(float32(output.curve.target_speed)?);
         ret.set_vehicle_navi_curve_is_ramp(output.curve.is_ramp);
-        ret.set_vehicle_navi_curve_road_allowed(output.curve.road_allowed);
-        ret.set_vehicle_navi_junction_type(output.curve.junction_type);
-        ret.set_vehicle_navi_junction_side(output.curve.junction_side);
-        ret.set_vehicle_navi_junction_distance(float32(output.curve.junction_distance)?);
-        ret.set_vehicle_navi_junction_lane(output.curve.junction_lane);
-        ret.set_vehicle_navi_frw_info(output.curve.frw_info);
+        if state.navigation.ev4 {
+            let route_reset = state
+                .navigation
+                .route_reset_timestamp
+                .max(state.navigation.curve.route_reset_timestamp);
+            state.navigation.ev4_guidance.update(
+                &state.inputs,
+                &input,
+                odometer,
+                controlled_segment,
+                route_reset,
+                ret.reborrow(),
+            )?;
+        } else {
+            ret.set_vehicle_navi_curve_road_allowed(output.curve.road_allowed);
+            ret.set_vehicle_navi_junction_type(output.curve.junction_type);
+            ret.set_vehicle_navi_junction_side(output.curve.junction_side);
+            ret.set_vehicle_navi_junction_distance(float32(output.curve.junction_distance)?);
+            ret.set_vehicle_navi_junction_lane(output.curve.junction_lane);
+            ret.set_vehicle_navi_frw_info(output.curve.frw_info);
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brands::hyundai::{bus::CanBus, config::CarConfig, flags as f, state::CanSetup};
+    use capnp::message::Builder;
+    use openpilot_can::{Frame, Packet};
+    use openpilot_params::Params;
+    use std::path::Path;
+
+    #[test]
+    fn ev4_guidance_outputs_are_not_overwritten_by_curve_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let cfg = CarConfig {
+            candidate: "KIA_EV4".into(),
+            flags: f::CANFD | f::EV,
+            ext_flags: 0,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.756,
+            steer_ratio: 16.,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        let mut state = State::new(
+            cfg,
+            params,
+            CanSetup {
+                path: &path,
+                fingerprints: &[],
+                now_ns: 0,
+            },
+        )
+        .unwrap();
+        state
+            .inputs
+            .captures
+            .insert("hda_info_4a3", (Channel::Pt, "CANFD_HDA_INFO_364"));
+        state
+            .inputs
+            .captures
+            .insert("navi_segment_4b9", (Channel::Pt, "CANFD_NAVI_SEGMENT_099"));
+        state
+            .inputs
+            .captures
+            .insert("navi_proshort", (Channel::Pt, "CANFD_NAVI_PROSHORT_094"));
+        state
+            .inputs
+            .captures
+            .insert("navi_stub", (Channel::Pt, "CANFD_NAVI_STUB_09A"));
+
+        let now = 1_000_000_000u64;
+        // HDA LinkClass=3 (JC), Frwinfo=2
+        let mut hda = vec![0u8; 16];
+        hda[8] = 3 | (2 << 3);
+        // Segment route=1, path=8, road=1
+        let mut seg = vec![0u8; 24];
+        let seg_p: u64 = (8 << 13) | (1 << 22) | (1 << 24);
+        seg[8..16].copy_from_slice(&seg_p.to_le_bytes());
+        // Proshort taper kind=1 (exit), offset=200, length=100, lane=3 (raw=6)
+        let mut proshort = vec![0u8; 32];
+        let ps_p: u64 = 200 | (8 << 13) | (100 << 23) | (1 << 33) | (6 << 43) | (16 << 53);
+        proshort[8..16].copy_from_slice(&ps_p.to_le_bytes());
+        // Stub diverge (0x49), offset=250, path=8, angle=+22.5 deg (raw=16 -> side=2)
+        let mut stub = vec![0u8; 24];
+        let st_p: u64 = 250 | (8 << 13) | (0x49 << 24) | (16 << 40);
+        stub[8..16].copy_from_slice(&st_p.to_le_bytes());
+
+        state
+            .inputs
+            .update(&[Packet {
+                mono_time: now,
+                frames: vec![
+                    Frame {
+                        address: 0x364,
+                        bus: 0,
+                        data: hda,
+                    },
+                    Frame {
+                        address: 0x099,
+                        bus: 0,
+                        data: seg,
+                    },
+                    Frame {
+                        address: 0x094,
+                        bus: 0,
+                        data: proshort,
+                    },
+                    Frame {
+                        address: 0x09a,
+                        bus: 0,
+                        data: stub,
+                    },
+                ],
+            }])
+            .unwrap();
+
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        update(&mut state, ret.reborrow(), false, true, false).unwrap();
+        let r = ret.into_reader();
+        assert!(r.get_vehicle_navi_curve_road_allowed());
+        assert_eq!(r.get_vehicle_navi_frw_info(), 2);
+        assert_eq!(r.get_vehicle_navi_junction_type(), 1);
+        assert_eq!(r.get_vehicle_navi_junction_side(), 2);
+        assert!((r.get_vehicle_navi_junction_distance() - 200.).abs() < 1e-3);
+        assert_eq!(r.get_vehicle_navi_junction_lane(), 3);
+        assert_eq!(r.get_vehicle_navi_turn_source(), 2);
+    }
 }

@@ -140,11 +140,14 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
     ret.set_blinker_lever(lever);
     ret.set_left_blinker_stalk_count(left_count);
     ret.set_right_blinker_stalk_count(right_count);
-    let blink = state
-        .inputs
-        .captured("blinkers")?
-        .or(state.inputs.captured("blinkers_alt")?);
-    if let Some(data) = blink {
+    let blink = match state.inputs.captured("blinkers")? {
+        Some(data) => Some(("BLINKERS", data)),
+        None => state
+            .inputs
+            .captured("blinkers_alt")?
+            .map(|data| ("BLINKERS_ALT", data)),
+    };
+    if let Some((lamps_msg, data)) = blink {
         let lamps = [
             get(&data, "LEFT_LAMP")? != 0. || get(&data, "LEFT_LAMP_ALT")? != 0.,
             get(&data, "RIGHT_LAMP")? != 0. || get(&data, "RIGHT_LAMP_ALT")? != 0.,
@@ -159,6 +162,15 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         } else {
             0
         });
+        if state.config.candidate == "KIA_EV4" && stalk_sample.is_some() {
+            ret.set_city_signal_inputs_valid(city_signal_inputs_valid(
+                lever,
+                lamps,
+                state.inputs.pt.last_update,
+                state.inputs.stamp(Channel::Pt, "BLINKER_STALKS"),
+                state.inputs.stamp(Channel::Pt, lamps_msg),
+            ));
+        }
     }
     // carrot 51058773: an admitted front-corner BSD adds to either rear side.
     let front = super::canfd_signals::front_bsd(&state.inputs, latest)?;
@@ -233,6 +245,9 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
                 (reader.get_left_blindspot(), reader.get_right_blindspot());
             ret.set_left_blindspot(rear_left || left);
             ret.set_right_blindspot(rear_right || right);
+        }
+        if let Some(adrv) = state.inputs.captured("adrv_0x161")? {
+            apply_bca_blindspot(&adrv, ret.reborrow());
         }
         if state.config.candidate == "KIA_EV4" {
             let reader = ret.reborrow_as_reader();
@@ -351,9 +366,40 @@ fn paddle_pause(flags: u32, held: u8, stopped: bool) -> bool {
     flags & f::CAMERA_SCC != 0 && held > 0 && !stopped
 }
 
+fn city_signal_inputs_valid(
+    lever: u8,
+    lamps: [bool; 2],
+    now: u64,
+    stalk_ts: u64,
+    lamp_ts: u64,
+) -> bool {
+    lever == 0
+        && !(lamps[0] && lamps[1])
+        && [stalk_ts, lamp_ts]
+            .into_iter()
+            .all(|ts| ts > 0 && now.checked_sub(ts).is_some_and(|age| age < 150_000_000))
+}
+
+fn apply_bca_blindspot(adrv: &super::wire::Values, mut ret: car_state::Builder<'_>) {
+    let bca_left = adrv.get("BCA_LEFT").is_some_and(|v| *v > 0.);
+    let bca_right = adrv.get("BCA_RIGHT").is_some_and(|v| *v > 0.);
+    let reader = ret.reborrow_as_reader();
+    let left = reader.get_left_blindspot() || bca_left;
+    let right = reader.get_right_blindspot() || bca_right;
+    let tbt_available = reader.get_tbt_rear_inputs_available();
+    let tbt_blocked = reader.get_tbt_right_rear_blocked();
+    ret.set_left_blindspot(left);
+    ret.set_right_blindspot(right);
+    if tbt_available && bca_right {
+        ret.set_tbt_right_rear_blocked(tbt_blocked || bca_right);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brands::hyundai::wire::values;
+    use capnp::message::Builder;
 
     #[test]
     fn paddle_pause_is_only_for_moving_camera_scc_during_hold() {
@@ -362,5 +408,63 @@ mod tests {
             assert!(!paddle_pause(f::CAMERA_SCC, held, true));
             assert!(!paddle_pause(0, held, false));
         }
+    }
+
+    #[test]
+    fn ev4_city_signal_inputs_valid_checks_lever_hazards_and_freshness() {
+        let now = 1_000_000_000;
+        assert!(city_signal_inputs_valid(
+            0,
+            [false, false],
+            now,
+            now - 149_999_999,
+            now
+        ));
+        assert!(city_signal_inputs_valid(0, [true, false], now, now, now));
+        assert!(!city_signal_inputs_valid(1, [false, false], now, now, now));
+        assert!(!city_signal_inputs_valid(2, [false, false], now, now, now));
+        assert!(!city_signal_inputs_valid(0, [true, true], now, now, now));
+        assert!(!city_signal_inputs_valid(
+            0,
+            [false, false],
+            now,
+            now - 150_000_000,
+            now
+        ));
+        assert!(!city_signal_inputs_valid(0, [false, false], now, 0, now));
+        assert!(!city_signal_inputs_valid(
+            0,
+            [false, false],
+            now,
+            now,
+            now + 1
+        ));
+    }
+
+    #[test]
+    fn adrv_0x161_bca_ors_into_blindspot_and_tbt_right_rear_blocked() {
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        ret.set_tbt_rear_inputs_available(true);
+        ret.set_tbt_right_rear_blocked(false);
+        let adrv = values(&[("BCA_LEFT", 1.), ("BCA_RIGHT", 2.)]);
+        apply_bca_blindspot(&adrv, ret.reborrow());
+        let r = ret.reborrow_as_reader();
+        assert!(r.get_left_blindspot());
+        assert!(r.get_right_blindspot());
+        assert!(r.get_tbt_right_rear_blocked());
+
+        // When TBT rear inputs are unavailable, keep tbt_right_rear_blocked untouched
+        // (and when BCA_RIGHT == 0, don't block an already-clear TBT rear flag).
+        let mut msg2 = Builder::new_default();
+        let mut ret2 = msg2.init_root::<car_state::Builder>();
+        ret2.set_tbt_rear_inputs_available(true);
+        ret2.set_tbt_right_rear_blocked(false);
+        let left_only = values(&[("BCA_LEFT", 1.), ("BCA_RIGHT", 0.)]);
+        apply_bca_blindspot(&left_only, ret2.reborrow());
+        let r2 = ret2.into_reader();
+        assert!(r2.get_left_blindspot());
+        assert!(!r2.get_right_blindspot());
+        assert!(!r2.get_tbt_right_rear_blocked());
     }
 }
