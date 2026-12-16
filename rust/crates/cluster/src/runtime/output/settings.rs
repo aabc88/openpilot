@@ -21,6 +21,14 @@ pub(super) fn software(args: &RuntimeArgs, rate: OutputRate) -> Result<h264::Con
         gop: u32::try_from(args.usb_h264_gop).map_err(|error| Error::Invalid(error.to_string()))?,
         ffmpeg: args.usb_h264_ffmpeg.clone().into(),
         encoder: args.usb_h264_ffmpeg_encoder.clone(),
+        ffmpeg_threads: u32::try_from(args.usb_h264_ffmpeg_threads)
+            .ok()
+            .filter(|&threads| threads <= h264::Config::MAX_FFMPEG_THREADS)
+            .ok_or_else(|| {
+                Error::Invalid(
+                    "--usb-h264-ffmpeg-threads must be between 0 (automatic) and 16".into(),
+                )
+            })?,
         requested_chunk_size: args.usb_h264_chunk_size,
         wait_for_ack: args.ack.usb_h264_wait_ack || args.ack.usb_h264_soft_ack,
         soft_ack: args.ack.usb_h264_soft_ack,
@@ -82,4 +90,37 @@ pub(super) fn hardware(args: &RuntimeArgs, config: &h264::Config) -> Result<h264
         },
         device_path: args.usb_h264_device.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::software;
+    use crate::runtime_args::RuntimeArgs;
+    use std::path::Path;
+
+    #[test]
+    fn software_config_forwards_usb_h264_ffmpeg_threads() {
+        let args = RuntimeArgs::parse_from(
+            Path::new("."),
+            &[
+                "--usb-codec",
+                "h264",
+                "--usb-h264-backend",
+                "ffmpeg",
+                "--usb-h264-ffmpeg-threads",
+                "1",
+            ],
+        )
+        .unwrap();
+        let rate = args.output_rate(false, false).unwrap();
+        let config = software(&args, rate).unwrap();
+        assert_eq!(config.ffmpeg_threads, 1);
+        let argv = config.arguments("libx264", "h264");
+        assert!(argv
+            .windows(2)
+            .any(|pair| pair[0] == "-filter_threads" && pair[1] == "1"));
+        assert!(argv
+            .windows(2)
+            .any(|pair| pair[0] == "-threads:v" && pair[1] == "1"));
+    }
 }

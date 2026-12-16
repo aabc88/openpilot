@@ -82,6 +82,7 @@ arguments! {
     usb_h264_library: String = String::new() => "--usb-h264-library",
     usb_h264_ffmpeg: String = "ffmpeg".into() => "--usb-h264-ffmpeg",
     usb_h264_ffmpeg_encoder: String = "libx264".into() => "--usb-h264-ffmpeg-encoder",
+    usb_h264_ffmpeg_threads: i64 = 0 => "--usb-h264-ffmpeg-threads",
     usb_h264_device: String = "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1".into() => "--usb-h264-device",
     usb_h264_input_format: InputFormat = InputFormat::Nv12 => "--usb-h264-input-format",
     usb_h264_slice_max_bytes: i64 = 4096 => "--usb-h264-slice-max-bytes",
@@ -246,5 +247,71 @@ impl RuntimeArgs {
                     && self.usb_display_fps.is_none()
                     && self.usb_codec == Codec::H264),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ParseError, RuntimeArgs};
+    use std::path::Path;
+
+    #[test]
+    fn usb_h264_ffmpeg_threads_parses_bounds_and_allows_explicit_auto_override() {
+        let root = Path::new(".");
+        let default = RuntimeArgs::parse_from(root, &["--input", "random", "--output", "window"])
+            .unwrap();
+        assert_eq!(default.usb_h264_ffmpeg_threads, 0);
+
+        let limited = RuntimeArgs::parse_from(
+            root,
+            &[
+                "--input",
+                "random",
+                "--output",
+                "window",
+                "--usb-h264-ffmpeg-threads",
+                "1",
+            ],
+        )
+        .unwrap();
+        assert_eq!(limited.usb_h264_ffmpeg_threads, 1);
+
+        let max = RuntimeArgs::parse_from(
+            root,
+            &["--usb-h264-ffmpeg-threads", "16"],
+        )
+        .unwrap();
+        assert_eq!(max.usb_h264_ffmpeg_threads, 16);
+
+        let overridden = RuntimeArgs::parse_from(
+            root,
+            &[
+                "--usb-h264-ffmpeg-threads",
+                "1",
+                "--usb-h264-ffmpeg-threads",
+                "0",
+            ],
+        )
+        .unwrap();
+        assert_eq!(overridden.usb_h264_ffmpeg_threads, 0);
+
+        for invalid in ["-1", "17"] {
+            assert!(matches!(
+                RuntimeArgs::parse_from(root, &["--usb-h264-ffmpeg-threads", invalid]),
+                Err(ParseError::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            RuntimeArgs::parse_from(
+                root,
+                &[
+                    "--usb-h264-ffmpeg-threads",
+                    "-1",
+                    "--usb-h264-ffmpeg-threads",
+                    "1",
+                ],
+            ),
+            Err(ParseError::Invalid(_))
+        ));
     }
 }

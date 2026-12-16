@@ -135,11 +135,13 @@ fn decode_lines(commands: &[u32]) -> Result<Vec<Vec<[f64; 2]>>, Error> {
             return Err(Error::Format("invalid MVT line geometry"));
         }
         if kind == 1 {
-            if count != 1 || line.len() == 1 {
+            if count != 1 {
                 return Err(Error::Format("invalid LineString MoveTo"));
             }
-            if !line.is_empty() {
+            if line.len() >= 2 {
                 lines.push(std::mem::take(&mut line));
+            } else {
+                line.clear();
             }
         } else if line.is_empty() {
             return Err(Error::Format("LineTo before MoveTo"));
@@ -156,10 +158,7 @@ fn decode_lines(commands: &[u32]) -> Result<Vec<Vec<[f64; 2]>>, Error> {
             line.push([x as f64, y as f64]);
         }
     }
-    if line.len() == 1 {
-        return Err(Error::Format("LineString ends with MoveTo"));
-    }
-    if !line.is_empty() {
+    if line.len() >= 2 {
         lines.push(line);
     }
     Ok(lines)
@@ -296,12 +295,54 @@ mod tests {
         varint(u64::from(u32::MAX) + 1, &mut invalid);
         assert!(integers(&invalid, &mut Vec::new()).is_err());
         assert_eq!(unzigzag(u32::MAX), i64::from(i32::MIN));
-        assert!(decode_lines(&[9, 4, 6]).is_err());
-        assert!(decode_lines(&[9, 4, 6, 9, 4, 6, 10, 8, 0]).is_err());
+        assert!(decode_lines(&[9, 4, 6]).unwrap().is_empty());
+        assert_eq!(
+            decode_lines(&[9, 4, 6, 9, 4, 6, 10, 8, 0]).unwrap(),
+            vec![vec![[4., 6.], [8., 6.]]]
+        );
+        assert_eq!(
+            decode_lines(&[9, 4, 6, 10, 8, 0, 9, 2, 2]).unwrap(),
+            vec![vec![[2., 3.], [6., 3.]]]
+        );
         assert!(decode_lines(&[9, 4, 6, 18, 8, 0]).is_err());
+        assert!(decode_lines(&[17, 4, 6, 4, 6]).is_err());
+        assert!(decode_lines(&[10, 8, 0]).is_err());
         let lines = decode_lines(&[9, 4, 6, 10, 8, 0, 9, 1, 3, 10, 0, 6]).unwrap();
         assert_eq!(lines[0], [[2., 3.], [6., 3.]]);
         assert_eq!(lines[1], [[5., 1.], [5., 4.]]);
+    }
+
+    #[test]
+    fn decode_roads_skips_degenerate_single_point_linestring_without_discarding_tile() {
+        let mut layer = Vec::new();
+        bytes(1, b"road", &mut layer);
+        bytes(3, b"class", &mut layer);
+        for name in [b"street".as_slice(), b"trunk".as_slice()] {
+            let mut value = Vec::new();
+            bytes(1, name, &mut value);
+            bytes(4, &value, &mut layer);
+        }
+        // Feature 1: degenerate single-point MoveTo only.
+        let mut degenerate = Vec::new();
+        bytes(2, &[0, 0], &mut degenerate);
+        degenerate.extend_from_slice(&[3 << 3, 2]);
+        bytes(4, &[9, 4, 6], &mut degenerate);
+        bytes(2, &degenerate, &mut layer);
+
+        // Feature 2: leading MoveTo without LineTo, valid line, trailing MoveTo without LineTo.
+        let mut mixed = Vec::new();
+        bytes(2, &[0, 1], &mut mixed);
+        mixed.extend_from_slice(&[3 << 3, 2]);
+        bytes(4, &[9, 4, 6, 9, 4, 6, 10, 8, 0, 9, 2, 2], &mut mixed);
+        bytes(2, &mixed, &mut layer);
+
+        let mut tile = Vec::new();
+        bytes(3, &layer, &mut tile);
+        let roads = decode_roads(&tile).unwrap();
+        assert_eq!(roads.len(), 1);
+        assert_eq!(roads[0].kind, "highway");
+        assert_eq!(roads[0].detail, "trunk");
+        assert_eq!(roads[0].points, [[4., 6.], [8., 6.]]);
     }
 
     #[test]

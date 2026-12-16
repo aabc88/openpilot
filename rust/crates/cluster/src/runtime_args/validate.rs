@@ -108,6 +108,10 @@ impl RuntimeArgs {
                 self.usb_h264_ffmpeg.is_empty(),
                 "--usb-h264-ffmpeg must not be empty",
             ),
+            (
+                !(0..=16).contains(&self.usb_h264_ffmpeg_threads),
+                "--usb-h264-ffmpeg-threads must be between 0 (automatic) and 16",
+            ),
         ])
     }
     fn validate_runtime(&self) -> Result<(), ParseError> {

@@ -24,7 +24,7 @@ impl Mode {
     pub fn schedule(self, pc: bool) -> Scheduling {
         Scheduling {
             priority: (!pc && self != Self::CarrotVision).then_some(52),
-            core: (!pc).then_some(if self == Self::CarrotVision { 0 } else { 3 }),
+            core: (!pc).then_some(if self == Self::CarrotVision { 0 } else { 1 }),
         }
     }
 }
@@ -99,5 +99,44 @@ impl Quality {
             Self::Stream => value.bitrate = stream_bitrate,
         }
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, Scheduling};
+
+    #[test]
+    fn device_scheduling_pins_main_and_stream_to_core_1_and_carrot_vision_to_core_0() {
+        assert_eq!(
+            Mode::Main.schedule(false),
+            Scheduling {
+                priority: Some(52),
+                core: Some(1),
+            }
+        );
+        assert_eq!(
+            Mode::Stream.schedule(false),
+            Scheduling {
+                priority: Some(52),
+                core: Some(1),
+            }
+        );
+        assert_eq!(
+            Mode::CarrotVision.schedule(false),
+            Scheduling {
+                priority: None,
+                core: Some(0),
+            }
+        );
+        for mode in [Mode::Main, Mode::Stream, Mode::CarrotVision] {
+            assert_eq!(
+                mode.schedule(true),
+                Scheduling {
+                    priority: None,
+                    core: None,
+                }
+            );
+        }
     }
 }

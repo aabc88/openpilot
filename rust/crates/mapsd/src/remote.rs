@@ -40,13 +40,22 @@ fn read_body(
 
 pub struct Mapbox {
     token: String,
+    base_url: String,
     agent: ureq::Agent,
 }
 
 impl Mapbox {
     pub fn new(token: String) -> Self {
+        Self::with_base_url(
+            token,
+            "https://api.mapbox.com/v4/mapbox.mapbox-streets-v8".into(),
+        )
+    }
+
+    fn with_base_url(token: String, base_url: String) -> Self {
         Self {
             token: token.trim().to_owned(),
+            base_url,
             agent: agent(Duration::from_secs(8)),
         }
     }
@@ -74,7 +83,7 @@ impl Remote for Mapbox {
         Ok(None)
     }
     fn fetch(&mut self, z: u8, x: u64, y: u64) -> Result<Option<Vec<u8>>, Error> {
-        let url = format!("https://api.mapbox.com/v4/mapbox.mapbox-streets-v8/{z}/{x}/{y}.mvt");
+        let url = format!("{}/{z}/{x}/{y}.mvt", self.base_url);
         // The token is a query parameter: keep the URL out of errors and logs.
         let mut response = self
             .agent
@@ -84,8 +93,9 @@ impl Remote for Mapbox {
             .map_err(|_| Error::Remote("Mapbox tiles unavailable".into()))?;
         match response.status().as_u16() {
             200 => Ok(Some(decoded(read_body(&mut response, MAX_TILE_BYTES)?)?)),
-            // Streets v8 answers 404 for an empty tile (water, no features).
-            404 => Ok(None),
+            // Streets v8 answers 404 for an empty tile (water, no features);
+            // return empty MVT bytes so MapRenderer decodes [] and keeps complete = true.
+            404 => Ok(Some(Vec::new())),
             status => Err(Error::Remote(format!("Mapbox tiles answered {status}"))),
         }
     }
@@ -343,5 +353,51 @@ mod tests {
 
         // Non-gzip payloads pass through unchanged.
         assert_eq!(decoded(b"raw-mvt".to_vec()).unwrap(), b"raw-mvt");
+    }
+
+    #[test]
+    fn mapbox_404_returns_empty_tile_bytes_instead_of_none() {
+        use std::{io::Write, net::TcpListener, thread};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let responses: [(&str, &[u8]); 3] = [
+                ("404 Not Found", b""),
+                ("200 OK", b"raw-mvt"),
+                ("500 Internal Server Error", b""),
+            ];
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut mapbox = Mapbox::with_base_url("pk.test ".into(), format!("http://{addr}"));
+        assert_eq!(mapbox.fetch(15, 1, 2).unwrap(), Some(Vec::new()));
+        assert_eq!(mapbox.fetch(15, 1, 3).unwrap(), Some(b"raw-mvt".to_vec()));
+        assert!(matches!(
+            mapbox.fetch(15, 1, 4),
+            Err(Error::Remote(ref msg)) if msg.contains("500")
+        ));
+        server.join().unwrap();
     }
 }

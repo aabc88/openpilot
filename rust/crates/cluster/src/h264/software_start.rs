@@ -13,6 +13,7 @@ impl Software {
         factory: impl FnOnce() -> io::Result<S> + Send + 'static,
     ) -> io::Result<Self> {
         config.bytes()?;
+        config.validate_ffmpeg_threads()?;
         let (encoder, muxer) = config.resolve()?;
         let state = Arc::new(Mutex::new(Snapshot::default()));
         let (output, config) =
@@ -32,6 +33,7 @@ impl Software {
             worker::Worker::start(config, Arc::clone(&state), factory, |config, dimensions| {
                 configure(config, dimensions)?;
                 config.bytes()?;
+                config.validate_ffmpeg_threads()?;
                 resolved = Some(config.resolve()?);
                 Ok(())
             })?;

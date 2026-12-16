@@ -160,14 +160,14 @@ mod tests {
                 main,
                 Scheduling {
                     priority: Some(52),
-                    core: Some(3)
+                    core: Some(1)
                 }
             );
             assert_eq!(
                 stream,
                 Scheduling {
                     priority: Some(52),
-                    core: Some(3)
+                    core: Some(1)
                 }
             );
             assert_eq!(

@@ -62,13 +62,18 @@ impl Input {
         state.vehicle_navi_junction_badge = if state.external_nav_active {
             String::new()
         } else {
-            presentation::vehicle_navi_junction(
+            let badge = presentation::vehicle_navi_junction(
                 man.field("vehicleNaviJunctionType").uint().unwrap_or(0),
                 man.field("vehicleNaviJunctionSide").uint().unwrap_or(0),
                 man.field("vehicleNaviJunctionDistance")
                     .float()
                     .unwrap_or(0.0),
-            )
+            );
+            if badge.is_empty() {
+                self.vehicle_navi_fork_preview_badge()?
+            } else {
+                badge
+            }
         };
         let plan = self.subscriber.state.topic("longitudinalPlan")?;
         state.driving_mode = state
@@ -149,5 +154,250 @@ impl Input {
             });
         }
         Ok(Steering::default())
+    }
+
+    fn vehicle_navi_fork_preview_badge(&self) -> Result<String, Error> {
+        let car_topic = self.subscriber.state.topic("carState")?;
+        let man_topic = self.subscriber.state.topic("carrotMan")?;
+        if !car_topic.alive || !car_topic.valid || !man_topic.alive || !man_topic.valid {
+            return Ok(String::new());
+        }
+        let man = Data(man_topic.data()?);
+        let navi_topic = self.subscriber.state.topic("carrotNavi")?;
+        let navi_connected = navi_topic.alive
+            && navi_topic.valid
+            && Data(navi_topic.data()?).flag("connected", false);
+        if man.flag("externalRouteActive", false)
+            || presentation::external_connected(
+                &man.field("remote").text().unwrap_or_default(),
+                navi_connected,
+            )
+        {
+            return Ok(String::new());
+        }
+        let car = Data(car_topic.data()?);
+        if !car.flag("canValid", false) {
+            return Ok(String::new());
+        }
+        let preview = car.field("vehicleNaviForkPreview");
+        if !preview.present() {
+            return Ok(String::new());
+        }
+        Ok(format_vehicle_navi_fork_preview(
+            preview.field("side").uint().unwrap_or(0),
+            preview.field("distance").float().unwrap_or(0.0),
+            preview.flag("guidanceMatches", false),
+        ))
+    }
+}
+
+fn format_vehicle_navi_fork_preview(side: u64, distance: f64, guidance_matches: bool) -> String {
+    if !matches!(side, 1 | 2 | 3) || !distance.is_finite() || distance <= 0.0 || distance > 2000.0 {
+        return String::new();
+    }
+    let dist = if distance >= 1000.0 {
+        format!("{:.1}km", distance / 1000.0)
+    } else {
+        let meters = distance.round_ties_even().max(1.0);
+        format!("{meters:.0}m")
+    };
+    match (side, guidance_matches) {
+        (3, true) => format!("MAIN {dist}"),
+        (1 | 2, false) => format!("FORK {dist}"),
+        (1, true) => format!("<- NAV {dist}"),
+        (2, true) => format!("NAV -> {dist}"),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_vehicle_navi_fork_preview, ClusterUiState, Input};
+    use capnp::{message::Builder, serialize};
+    use openpilot_cereal::log_capnp::event;
+    use openpilot_messaging::state::Mirror;
+
+    #[derive(Clone, Copy)]
+    struct ForkPreviewCase {
+        can_valid: bool,
+        side: u8,
+        distance: f32,
+        guidance_matches: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ManCase<'a> {
+        remote: &'a str,
+        external_route_active: bool,
+        junction_type: u8,
+        junction_side: u8,
+        junction_distance: i32,
+    }
+
+    fn car_state_bytes(case: ForkPreviewCase) -> Vec<u8> {
+        let mut message = Builder::new_default();
+        let mut root = message.init_root::<event::Builder<'_>>();
+        root.set_valid(true);
+        let mut car = root.init_car_state();
+        car.set_can_valid(case.can_valid);
+        let mut preview = car.init_vehicle_navi_fork_preview();
+        preview.set_side(case.side);
+        preview.set_distance(case.distance);
+        preview.set_guidance_matches(case.guidance_matches);
+        serialize::write_message_to_words(&message)
+    }
+
+    fn carrot_man_bytes(case: ManCase<'_>) -> Vec<u8> {
+        let mut message = Builder::new_default();
+        let mut root = message.init_root::<event::Builder<'_>>();
+        root.set_valid(true);
+        let mut man = root.init_carrot_man();
+        man.set_remote(case.remote);
+        man.set_external_route_active(case.external_route_active);
+        man.set_vehicle_navi_junction_type(case.junction_type);
+        man.set_vehicle_navi_junction_side(case.junction_side);
+        man.set_vehicle_navi_junction_distance(case.junction_distance);
+        serialize::write_message_to_words(&message)
+    }
+
+    fn carrot_navi_bytes(connected: bool) -> Vec<u8> {
+        let mut message = Builder::new_default();
+        let mut root = message.init_root::<event::Builder<'_>>();
+        root.set_valid(true);
+        root.init_carrot_navi().set_connected(connected);
+        serialize::write_message_to_words(&message)
+    }
+
+    fn hud_badge(
+        car: ForkPreviewCase,
+        car_alive: bool,
+        man: ManCase<'_>,
+        navi_connected: bool,
+    ) -> String {
+        let mut input = Input::detached(0.0).unwrap();
+        let car_bytes = car_state_bytes(car);
+        let man_bytes = carrot_man_bytes(man);
+        let navi_bytes = carrot_navi_bytes(navi_connected);
+        input
+            .subscriber
+            .state
+            .mirror(&[
+                Mirror {
+                    name: "carState",
+                    event: Some(&car_bytes),
+                    valid: true,
+                    alive: car_alive,
+                    receive_time: 1.0,
+                    log_mono_time: 1_000_000_000,
+                },
+                Mirror {
+                    name: "carrotMan",
+                    event: Some(&man_bytes),
+                    valid: true,
+                    alive: true,
+                    receive_time: 1.0,
+                    log_mono_time: 1_000_000_000,
+                },
+                Mirror {
+                    name: "carrotNavi",
+                    event: Some(&navi_bytes),
+                    valid: true,
+                    alive: true,
+                    receive_time: 1.0,
+                    log_mono_time: 1_000_000_000,
+                },
+            ])
+            .unwrap();
+        let mut state = ClusterUiState::default();
+        input.hud(&mut state).unwrap();
+        state.vehicle_navi_junction_badge
+    }
+
+    #[test]
+    fn fork_preview_formats_main_fork_and_nav_badges() {
+        assert_eq!(format_vehicle_navi_fork_preview(2, 2000.0, false), "FORK 2.0km");
+        assert_eq!(format_vehicle_navi_fork_preview(2, 383.0, true), "NAV -> 383m");
+        assert_eq!(format_vehicle_navi_fork_preview(1, 383.0, true), "<- NAV 383m");
+        assert_eq!(format_vehicle_navi_fork_preview(3, 381.0, true), "MAIN 381m");
+        assert_eq!(format_vehicle_navi_fork_preview(3, 381.0, false), "");
+        assert_eq!(format_vehicle_navi_fork_preview(1, 0.2, false), "FORK 1m");
+        assert_eq!(format_vehicle_navi_fork_preview(2, 1000.0, false), "FORK 1.0km");
+        assert_eq!(format_vehicle_navi_fork_preview(2, 0.0, false), "");
+        assert_eq!(format_vehicle_navi_fork_preview(2, 2000.5, false), "");
+        assert_eq!(format_vehicle_navi_fork_preview(0, 500.0, true), "");
+    }
+
+    #[test]
+    fn hud_falls_back_to_fork_preview_and_respects_priority_and_gates() {
+        let empty_man = ManCase {
+            remote: "",
+            external_route_active: false,
+            junction_type: 0,
+            junction_side: 0,
+            junction_distance: 0,
+        };
+        let fork = ForkPreviewCase {
+            can_valid: true,
+            side: 2,
+            distance: 2000.0,
+            guidance_matches: false,
+        };
+        assert_eq!(hud_badge(fork, true, empty_man, false), "FORK 2.0km");
+
+        let mainline = ForkPreviewCase {
+            can_valid: true,
+            side: 3,
+            distance: 380.0,
+            guidance_matches: true,
+        };
+        assert_eq!(hud_badge(mainline, true, empty_man, false), "MAIN 380m");
+
+        // Explicit carrotMan junction badge stays ahead of fork preview fallback.
+        let merge_man = ManCase {
+            junction_type: 2,
+            junction_distance: 150,
+            ..empty_man
+        };
+        assert_eq!(hud_badge(mainline, true, merge_man, false), "MERGE 150m");
+
+        // External navigation, external route, invalid CAN, or stale carState suppress preview.
+        assert_eq!(hud_badge(fork, true, empty_man, true), "");
+        assert_eq!(
+            hud_badge(
+                fork,
+                true,
+                ManCase {
+                    remote: "external",
+                    ..empty_man
+                },
+                false,
+            ),
+            ""
+        );
+        assert_eq!(
+            hud_badge(
+                mainline,
+                true,
+                ManCase {
+                    external_route_active: true,
+                    ..empty_man
+                },
+                false,
+            ),
+            ""
+        );
+        assert_eq!(hud_badge(fork, false, empty_man, false), "");
+        assert_eq!(
+            hud_badge(
+                ForkPreviewCase {
+                    can_valid: false,
+                    ..fork
+                },
+                true,
+                empty_man,
+                false,
+            ),
+            ""
+        );
     }
 }

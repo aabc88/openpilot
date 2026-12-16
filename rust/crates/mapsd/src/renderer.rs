@@ -215,7 +215,9 @@ fn nearest_distance(point: [f64; 2], segments: impl Iterator<Item = ([f64; 2], [
 
 /// Decompressed MVT tiles at ZOOM, from wherever they are kept.
 pub trait TileSource {
-    /// Ok(None): no such tile (sea, outside the archive). Err: unavailable now.
+    /// Ok(Some(Vec::new())): valid empty tile (e.g. Mapbox 404 water/coastal tile).
+    /// Ok(None): outside archive coverage (marks render incomplete).
+    /// Err: unavailable now.
     fn tile(&mut self, z: u8, x: u64, y: u64) -> Result<Option<Vec<u8>>, Error>;
 }
 
@@ -275,6 +277,9 @@ impl MapRenderer {
                         } else {
                             0
                         };
+                        if road.points.len() < 2 {
+                            continue;
+                        }
                         let n = road.points.len() - 1;
                         let to = |p: [f64; 2]| {
                             let extent = f64::from(road.extent);
@@ -510,5 +515,26 @@ mod tests {
         let project = projector(origin, &position);
         let p = project(origin);
         assert!((p[0] - 128.).abs() < 1e-9 && (p[1] - 192.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn empty_tile_keeps_render_complete_while_missing_tile_marks_incomplete() {
+        struct Missing;
+        impl TileSource for Missing {
+            fn tile(&mut self, _: u8, _: u64, _: u64) -> Result<Option<Vec<u8>>, Error> {
+                Ok(None)
+            }
+        }
+
+        let position = Position {
+            latitude: 37.5,
+            longitude: 127.0,
+            bearing: 0.,
+        };
+        let mut empty_renderer = MapRenderer::default();
+        assert!(empty_renderer.render(&mut Empty, position, None).unwrap().complete);
+
+        let mut missing_renderer = MapRenderer::default();
+        assert!(!missing_renderer.render(&mut Missing, position, None).unwrap().complete);
     }
 }

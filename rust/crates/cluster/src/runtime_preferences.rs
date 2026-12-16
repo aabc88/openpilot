@@ -180,10 +180,13 @@ impl Reader {
                 .integer(config::CLUSTER_HUD_MIRROR_PARAM)
                 .unwrap_or(0)
                 .clamp(0, 3),
-            screen_mode: if (-1..=6).contains(&screen) {
+            screen_mode: if (config::CLUSTER_SCREEN_MODE_FULLSCREEN_3D
+                ..=config::CLUSTER_SCREEN_MODE_NAV_MODEL)
+                .contains(&screen)
+            {
                 screen
             } else {
-                0
+                config::CLUSTER_SCREEN_MODE_DEFAULT
             },
             camera_view_mode: if (0..=4).contains(&camera) { camera } else { 0 },
             panel_layout: i64::from(self.integer(config::CLUSTER_PANEL_LAYOUT_PARAM) == Some(1)),
@@ -225,5 +228,34 @@ impl Reader {
             }
         }
         config::CLUSTER_ENCODER_PARAM
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reader;
+    use crate::config::{
+        CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_FULLSCREEN_3D,
+        CLUSTER_SCREEN_MODE_NAV_MODEL, CLUSTER_SCREEN_MODE_PARAM,
+    };
+    use openpilot_params::Params;
+
+    #[test]
+    fn snapshot_accepts_nav_model_screen_mode_and_resets_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        let reader = Reader::new(Some(params.clone()));
+
+        for (raw, expected) in [
+            (b"-1".as_slice(), CLUSTER_SCREEN_MODE_FULLSCREEN_3D),
+            (b"0".as_slice(), CLUSTER_SCREEN_MODE_DEFAULT),
+            (b"6".as_slice(), 6),
+            (b"7".as_slice(), CLUSTER_SCREEN_MODE_NAV_MODEL),
+            (b"8".as_slice(), CLUSTER_SCREEN_MODE_DEFAULT),
+            (b"-2".as_slice(), CLUSTER_SCREEN_MODE_DEFAULT),
+        ] {
+            params.put(CLUSTER_SCREEN_MODE_PARAM, raw).unwrap();
+            assert_eq!(reader.snapshot().screen_mode, expected);
+        }
     }
 }

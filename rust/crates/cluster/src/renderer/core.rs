@@ -248,7 +248,14 @@ impl ClusterUiRenderer {
         self.trip_cache.invalidate();
     }
     pub fn set_screen_mode(&mut self, mode: i64) {
-        self.screen_mode = if (-1..=6).contains(&mode) { mode } else { 0 };
+        self.screen_mode = if (config::CLUSTER_SCREEN_MODE_FULLSCREEN_3D
+            ..=config::CLUSTER_SCREEN_MODE_NAV_MODEL)
+            .contains(&mode)
+        {
+            mode
+        } else {
+            config::CLUSTER_SCREEN_MODE_DEFAULT
+        };
         self.trip_cache.invalidate();
     }
     pub fn set_panel_layout(&mut self, mode: i64) {
@@ -378,5 +385,37 @@ impl Drop for ClusterUiRenderer {
         if let Err(error) = self.close() {
             eprintln!("cluster renderer close: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClusterUiRenderer, Options};
+    use crate::config::{
+        CLUSTER_SCREEN_MODE_DEFAULT, CLUSTER_SCREEN_MODE_FULLSCREEN_3D, CLUSTER_SCREEN_MODE_NAVI,
+        CLUSTER_SCREEN_MODE_NAV_MODEL,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn set_screen_mode_accepts_nav_model_and_rejects_out_of_range() {
+        let mut renderer = ClusterUiRenderer::new(
+            Path::new("."),
+            Options {
+                screen_mode: CLUSTER_SCREEN_MODE_NAV_MODEL,
+                ..Options::default()
+            },
+        );
+        assert_eq!(renderer.screen_mode, CLUSTER_SCREEN_MODE_NAV_MODEL);
+        renderer.set_screen_mode(CLUSTER_SCREEN_MODE_FULLSCREEN_3D);
+        assert_eq!(renderer.screen_mode, CLUSTER_SCREEN_MODE_FULLSCREEN_3D);
+        renderer.set_screen_mode(CLUSTER_SCREEN_MODE_NAVI);
+        assert_eq!(renderer.screen_mode, CLUSTER_SCREEN_MODE_NAVI);
+        renderer.set_screen_mode(CLUSTER_SCREEN_MODE_NAV_MODEL);
+        assert_eq!(renderer.screen_mode, CLUSTER_SCREEN_MODE_NAV_MODEL);
+        renderer.set_screen_mode(8);
+        assert_eq!(renderer.screen_mode, CLUSTER_SCREEN_MODE_DEFAULT);
+        renderer.set_screen_mode(-2);
+        assert_eq!(renderer.screen_mode, CLUSTER_SCREEN_MODE_DEFAULT);
     }
 }

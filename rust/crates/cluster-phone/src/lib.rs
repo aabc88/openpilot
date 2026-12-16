@@ -137,6 +137,23 @@ pub unsafe extern "C" fn carrot_hud_feed(handle: *mut Handle, data: *const u8, l
     })
 }
 
+fn navi_piece_end(size: usize, available: usize) -> Result<usize, String> {
+    4usize
+        .checked_add(size)
+        .filter(|&end| end <= available)
+        .ok_or_else(|| format!("navigation media piece of {size} bytes cut short"))
+}
+
+fn split_navi_piece(rest: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    let header: [u8; 4] = rest
+        .get(..4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| "navigation media header cut short".to_owned())?;
+    let size = u32::from_le_bytes(header) as usize;
+    let end = navi_piece_end(size, rest.len())?;
+    Ok((&rest[4..end], &rest[end..]))
+}
+
 /// Takes navigation media pieces (0x4001 payloads), each as a 4-byte
 /// little-endian length and then the piece. Returns the number of pieces,
 /// or -1 on error.
@@ -155,12 +172,9 @@ pub unsafe extern "C" fn carrot_hud_navi(handle: *mut Handle, data: *const u8, l
         let mut rest = unsafe { std::slice::from_raw_parts(data, len) };
         let mut pieces = 0;
         while rest.len() >= 4 {
-            let size = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
-            let Some(piece) = rest.get(4..4 + size) else {
-                return Err(format!("navigation media piece of {size} bytes cut short"));
-            };
+            let (piece, tail) = split_navi_piece(rest)?;
             handle.hud.feed_navi(piece).map_err(|error| error.to_string())?;
-            rest = &rest[4 + size..];
+            rest = tail;
             pieces += 1;
         }
         if handle.navi == 0 && pieces > 0 {
@@ -244,3 +258,38 @@ pub unsafe extern "C" fn carrot_hud_free(handle: *mut Handle) {
 mod h264;
 #[cfg(target_os = "android")]
 pub mod jni;
+
+#[cfg(test)]
+mod tests {
+    use super::{navi_piece_end, split_navi_piece};
+
+    #[test]
+    fn navi_piece_end_rejects_checked_add_overflow_and_truncation() {
+        assert!(navi_piece_end(usize::MAX, 4).is_err());
+        assert!(navi_piece_end(usize::MAX - 3, 4).is_err());
+        assert!(navi_piece_end(5, 8).is_err());
+        assert_eq!(navi_piece_end(0, 4).unwrap(), 4);
+        assert_eq!(navi_piece_end(4, 8).unwrap(), 8);
+    }
+
+    #[test]
+    fn split_navi_piece_handles_valid_streams_and_rejects_overflow_lengths() {
+        // 0xFFFF_FFFC would wrap 4 + size to 0 on 32-bit targets without checked_add.
+        assert!(split_navi_piece(&[0xFC, 0xFF, 0xFF, 0xFF, 1, 2, 3]).is_err());
+        assert!(split_navi_piece(&u32::MAX.to_le_bytes()).is_err());
+        assert!(split_navi_piece(&[5, 0, 0, 0, 1, 2]).is_err());
+
+        let stream = [
+            3, 0, 0, 0, b'a', b'b', b'c',
+            0, 0, 0, 0,
+            2, 0, 0, 0, b'd', b'e',
+        ];
+        let (first, rest) = split_navi_piece(&stream).unwrap();
+        assert_eq!(first, b"abc");
+        let (second, rest) = split_navi_piece(rest).unwrap();
+        assert_eq!(second, b"");
+        let (third, rest) = split_navi_piece(rest).unwrap();
+        assert_eq!(third, b"de");
+        assert!(rest.is_empty());
+    }
+}

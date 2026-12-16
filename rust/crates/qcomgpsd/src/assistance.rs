@@ -121,19 +121,37 @@ pub fn run(config: &Config, stop: &AtomicBool) -> Result<(), Error> {
     }
     Ok(())
 }
-/// Load XTRA data over AT (Quectel GNSS app note: upload to UFS, set the
-/// reference time, apply, delete). carrot/openpilot's `mmcli` injection fails
-/// on every start since its own modem daemon masks ModemManager; the modem's
-/// XTRA data then stays expired. Failures stay non-fatal like the source.
-pub fn inject(config: &Config, stop: &AtomicBool) -> Result<(), Error> {
+trait AtSession {
+    fn command(&self, command: &str, stop: &AtomicBool) -> Result<String, Error>;
+    fn command_ok(&self, command: &str, stop: &AtomicBool) -> Result<String, Error>;
+    fn upload(&self, name: &str, data: &[u8], stop: &AtomicBool) -> Result<(), Error>;
+}
+
+impl AtSession for crate::at::AtPort {
+    fn command(&self, command: &str, stop: &AtomicBool) -> Result<String, Error> {
+        Self::command(self, command, stop)
+    }
+    fn command_ok(&self, command: &str, stop: &AtomicBool) -> Result<String, Error> {
+        Self::command_ok(self, command, stop)
+    }
+    fn upload(&self, name: &str, data: &[u8], stop: &AtomicBool) -> Result<(), Error> {
+        Self::upload(self, name, data, stop)
+    }
+}
+
+fn inject_with(
+    at: &impl AtSession,
+    data: &[u8],
+    mut clock_valid: impl FnMut() -> Result<bool, Error>,
+    retry_delay: Duration,
+    stop: &AtomicBool,
+) -> Result<bool, Error> {
     const NAME: &str = "xtra3grc.bin";
-    let data = fs::read(&config.assistance)?;
     for _ in 0..5 {
-        let at = &config.at;
         let _ = at.command(&format!("AT+QFDEL=\"UFS:{NAME}\""), stop);
-        let result = at.upload(NAME, &data, stop).and_then(|()| {
-            if openpilot_timed::clock::valid(&openpilot_timed::clock::SystemClock, &config.systemd)? {
-                at.command(
+        let result = at.upload(NAME, data, stop).and_then(|()| {
+            if clock_valid()? {
+                at.command_ok(
                     &format!(
                         "AT+QGPSXTRATIME=0,\"{}\",1,1,5",
                         chrono::Utc::now().format("%Y/%m/%d,%H:%M:%S")
@@ -141,22 +159,220 @@ pub fn inject(config: &Config, stop: &AtomicBool) -> Result<(), Error> {
                     stop,
                 )?;
             }
-            at.command(&format!("AT+QGPSXTRADATA=\"UFS:{NAME}\""), stop)
+            at.command_ok(&format!("AT+QGPSXTRADATA=\"UFS:{NAME}\""), stop)
         });
         let _ = at.command(&format!("AT+QFDEL=\"UFS:{NAME}\""), stop);
         match result {
-            Ok(_) => {
-                Factory::for_runtime()?.logger().emit(
-                    openpilot_logging::log_site!(),
-                    Record::text(Level::Info, "successfully loaded assistance data".into()),
-                )?;
-                return Ok(());
-            }
+            Ok(_) => return Ok(true),
             Err(Error::Stopped) => return Err(Error::Stopped),
             Err(error) => println!("inject_assistance failed ({error}), trying again"),
         }
-        pause(Duration::from_millis(200), stop)?;
+        pause(retry_delay, stop)?;
     }
-    println!("inject_assistance failed after retry");
+    Ok(false)
+}
+
+/// Load XTRA data over AT (Quectel GNSS app note: upload to UFS, set the
+/// reference time, apply, delete). carrot/openpilot's `mmcli` injection fails
+/// on every start since its own modem daemon masks ModemManager; the modem's
+/// XTRA data then stays expired. Failures stay non-fatal like the source.
+pub fn inject(config: &Config, stop: &AtomicBool) -> Result<(), Error> {
+    let data = fs::read(&config.assistance)?;
+    if inject_with(
+        &config.at,
+        &data,
+        || {
+            Ok(openpilot_timed::clock::valid(
+                &openpilot_timed::clock::SystemClock,
+                &config.systemd,
+            )?)
+        },
+        Duration::from_millis(200),
+        stop,
+    )? {
+        Factory::for_runtime()?.logger().emit(
+            openpilot_logging::log_site!(),
+            Record::text(Level::Info, "successfully loaded assistance data".into()),
+        )?;
+    } else {
+        println!("inject_assistance failed after retry");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::at::AtPort;
+    use std::{
+        collections::VecDeque,
+        os::unix::net::UnixStream,
+        sync::Mutex,
+        thread,
+    };
+
+    struct PipeResponder {
+        time_replies: Mutex<VecDeque<String>>,
+        data_replies: Mutex<VecDeque<String>>,
+        uploads: Mutex<usize>,
+        time_calls: Mutex<usize>,
+        data_calls: Mutex<usize>,
+        deletes: Mutex<usize>,
+    }
+
+    impl PipeResponder {
+        fn new(time_replies: &[&str], data_replies: &[&str]) -> Self {
+            Self {
+                time_replies: Mutex::new(
+                    time_replies.iter().map(|s| (*s).to_owned()).collect(),
+                ),
+                data_replies: Mutex::new(
+                    data_replies.iter().map(|s| (*s).to_owned()).collect(),
+                ),
+                uploads: Mutex::new(0),
+                time_calls: Mutex::new(0),
+                data_calls: Mutex::new(0),
+                deletes: Mutex::new(0),
+            }
+        }
+
+        fn exchange_pipe(
+            command: &str,
+            response: String,
+            stop: &AtomicBool,
+        ) -> Result<crate::at::Reply, Error> {
+            let (mut client, mut server) = UnixStream::pair()?;
+            let expected = format!("{command}\r");
+            let responder = thread::spawn(move || {
+                let mut received = Vec::new();
+                let mut byte = [0u8; 1];
+                while server.read(&mut byte).unwrap() == 1 {
+                    received.push(byte[0]);
+                    if byte[0] == b'\r' {
+                        break;
+                    }
+                }
+                assert_eq!(String::from_utf8_lossy(&received), expected);
+                server.write_all(response.as_bytes()).unwrap();
+                server.flush().unwrap();
+            });
+            let reply = AtPort::exchange_io(&mut client, command, stop);
+            responder.join().expect("AT responder thread panicked");
+            reply
+        }
+
+        fn reply_for(&self, command: &str) -> String {
+            if command.starts_with("AT+QFDEL=") {
+                let mut deletes = self.deletes.lock().unwrap();
+                *deletes += 1;
+                if *deletes == 1 {
+                    "+CME ERROR: 405\r\n".into()
+                } else {
+                    "OK\r\n".into()
+                }
+            } else if command.starts_with("AT+QGPSXTRATIME=") {
+                *self.time_calls.lock().unwrap() += 1;
+                self.time_replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| "OK\r\n".into())
+            } else if command.starts_with("AT+QGPSXTRADATA=") {
+                *self.data_calls.lock().unwrap() += 1;
+                self.data_replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| "ERROR\r\n".into())
+            } else {
+                panic!("unexpected AT command: {command}");
+            }
+        }
+    }
+
+    impl AtSession for PipeResponder {
+        fn command(&self, command: &str, stop: &AtomicBool) -> Result<String, Error> {
+            let response = self.reply_for(command);
+            Self::exchange_pipe(command, response, stop).map(|reply| reply.body)
+        }
+
+        fn command_ok(&self, command: &str, stop: &AtomicBool) -> Result<String, Error> {
+            let response = self.reply_for(command);
+            let reply = Self::exchange_pipe(command, response, stop)?;
+            AtPort::require_ok(command, reply)
+        }
+
+        fn upload(&self, name: &str, data: &[u8], stop: &AtomicBool) -> Result<(), Error> {
+            *self.uploads.lock().unwrap() += 1;
+            let (mut client, mut server) = UnixStream::pair()?;
+            let expected_cmd = format!("AT+QFUPL=\"UFS:{name}\",{},60\r", data.len());
+            let expected_payload = data.to_vec();
+            let responder = thread::spawn(move || {
+                let mut cmd_buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while server.read(&mut byte).unwrap() == 1 {
+                    cmd_buf.push(byte[0]);
+                    if byte[0] == b'\r' {
+                        break;
+                    }
+                }
+                assert_eq!(String::from_utf8_lossy(&cmd_buf), expected_cmd);
+                server.write_all(b"\r\nCONNECT\r\n").unwrap();
+                server.flush().unwrap();
+                let mut payload = vec![0u8; expected_payload.len()];
+                server.read_exact(&mut payload).unwrap();
+                assert_eq!(payload, expected_payload);
+                server
+                    .write_all(
+                        format!("\r\n+QFUPL: {},0\r\n\r\nOK\r\n", expected_payload.len())
+                            .as_bytes(),
+                    )
+                    .unwrap();
+                server.flush().unwrap();
+            });
+            let result = AtPort::upload_io(&mut client, name, data, stop);
+            responder.join().expect("upload responder thread panicked");
+            result
+        }
+    }
+
+    #[test]
+    fn inject_retries_on_error_and_cme_error_until_ok() -> Result<(), Error> {
+        let stop = AtomicBool::new(false);
+        let at = PipeResponder::new(
+            &["OK\r\n", "OK\r\n", "OK\r\n"],
+            &["ERROR\r\n", "+CME ERROR: 501\r\n", "OK\r\n"],
+        );
+        let loaded = inject_with(&at, b"xtra-payload", || Ok(true), Duration::ZERO, &stop)?;
+        assert!(loaded);
+        assert_eq!(*at.uploads.lock().unwrap(), 3);
+        assert_eq!(*at.time_calls.lock().unwrap(), 3);
+        assert_eq!(*at.data_calls.lock().unwrap(), 3);
+        assert_eq!(*at.deletes.lock().unwrap(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn inject_retries_when_xtratime_fails_without_applying_xtradata() -> Result<(), Error> {
+        let stop = AtomicBool::new(false);
+        let at = PipeResponder::new(&["+CME ERROR: 505\r\n", "OK\r\n"], &["OK\r\n"]);
+        let loaded = inject_with(&at, b"xtra-payload", || Ok(true), Duration::ZERO, &stop)?;
+        assert!(loaded);
+        assert_eq!(*at.uploads.lock().unwrap(), 2);
+        assert_eq!(*at.time_calls.lock().unwrap(), 2);
+        assert_eq!(*at.data_calls.lock().unwrap(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn inject_exhausts_five_attempts_on_persistent_error() -> Result<(), Error> {
+        let stop = AtomicBool::new(false);
+        let at = PipeResponder::new(&[], &["+CME ERROR: 501\r\n"; 5]);
+        let loaded = inject_with(&at, b"xtra-payload", || Ok(false), Duration::ZERO, &stop)?;
+        assert!(!loaded);
+        assert_eq!(*at.uploads.lock().unwrap(), 5);
+        assert_eq!(*at.data_calls.lock().unwrap(), 5);
+        assert_eq!(*at.deletes.lock().unwrap(), 10);
+        Ok(())
+    }
 }

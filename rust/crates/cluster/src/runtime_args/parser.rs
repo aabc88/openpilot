@@ -104,6 +104,13 @@ pub(super) fn parse<S: AsRef<str>>(root: &Path, argv: &[S]) -> Result<RuntimeArg
             {
                 return Err(ParseError::Invalid(format!("argument --camera-view-mode: invalid choice: {value} (choose from 0, 1, 2, 3, 4)")));
             }
+            if option == "--usb-h264-ffmpeg-threads"
+                && !(0..=16).contains(&parsed.usb_h264_ffmpeg_threads)
+            {
+                return Err(ParseError::Invalid(format!(
+                    "argument --usb-h264-ffmpeg-threads: invalid choice: {value} (choose from 0..=16)"
+                )));
+            }
             if option == "--fps" {
                 parsed.rate_presence.fps_from_cli = true;
             }
