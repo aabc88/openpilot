@@ -4,6 +4,7 @@ import math
 import os
 import queue
 import re
+import select
 import time
 import signal
 import sys
@@ -152,19 +153,56 @@ def font_fallback(font: rl.Font, text: str | bytes | None = None) -> rl.Font:
       text = text.decode("utf-8", errors="replace")
     if not isinstance(text, str) or not text:
       return font
-    candidates = [font] + [gui_app.font(w) for w in (FontWeight.KOREAN, FontWeight.UNIFONT) if gui_app.has_font(w)]
+    tex = getattr(font, "texture", None)
+    tex_id = getattr(tex, "id", None)
+    font_id = int(tex_id) if tex_id is not None else id(font)
+    ascii_cache = getattr(gui_app, "_font_ascii_printable", None)
+    if ascii_cache is not None and text.isascii() and text.isprintable() and ascii_cache.get(font_id):
+      return font
+    ko_font = gui_app.font(FontWeight.KOREAN) if gui_app.has_font(FontWeight.KOREAN) else None
+    uni_font = gui_app.font(FontWeight.UNIFONT) if gui_app.has_font(FontWeight.UNIFONT) else None
+    if ko_font is None and uni_font is None:
+      return font
+    cache = getattr(gui_app, "_font_fallback_cache", None)
+    if cache is None:
+      try:
+        cache = {}
+        gui_app._font_fallback_cache = cache
+      except AttributeError:
+        cache = None
+    cache_key = (font_id, id(ko_font) if ko_font is not None else 0, id(uni_font) if uni_font is not None else 0, text)
+    if cache is not None:
+      cached = cache.get(cache_key)
+      if cached is not None:
+        return cached
+    candidates = [font]
+    if ko_font is not None and ko_font is not font:
+      candidates.append(ko_font)
+    if uni_font is not None and uni_font is not font and uni_font is not ko_font:
+      candidates.append(uni_font)
+    result = font
     for candidate in candidates:
       if gui_app.font_supports_text(candidate, text):
-        return candidate
-    from openpilot.system.ui.lib.emoji import find_emoji
-    # Labels draw emoji separately. Keep their text fragments in the same font
-    # used to measure the whole label, including after wrapping or elision.
-    for start, end, _ in reversed(find_emoji(text)):
-      text = text[:start] + text[end:]
-    for candidate in candidates:
-      if gui_app.font_supports_text(candidate, text):
-        return candidate
-    return font
+        result = candidate
+        break
+    else:
+      from openpilot.system.ui.lib.emoji import find_emoji
+      # Labels draw emoji separately. Keep their text fragments in the same font
+      # used to measure the whole label, including after wrapping or elision.
+      emojis = find_emoji(text)
+      if emojis:
+        stripped = text
+        for start, end, _ in reversed(emojis):
+          stripped = stripped[:start] + stripped[end:]
+        for candidate in candidates:
+          if gui_app.font_supports_text(candidate, stripped):
+            result = candidate
+            break
+    if cache is not None and len(text) <= 256:
+      if len(cache) >= 512:
+        cache.pop(next(iter(cache)))
+      cache[cache_key] = result
+    return result
 
   if not gui_app.has_font(FontWeight.DISPLAY):
     return font
@@ -173,7 +211,7 @@ def font_fallback(font: rl.Font, text: str | bytes | None = None) -> rl.Font:
   if isinstance(text, bytes):
     text = text.decode("utf-8", errors="replace")
   # Non-ASCII punctuation, Latin accents and emoji do not require a font change.
-  if isinstance(text, str) and _KOREAN_TEXT_RE.search(text):
+  if isinstance(text, str) and not text.isascii() and _KOREAN_TEXT_RE.search(text):
     return gui_app.font(FontWeight.DISPLAY)
   return font
 
@@ -232,14 +270,34 @@ class MouseState:
 
   def _run_thread(self):
     touch_fd = self._open_touch_device()
+    was_idle = False
     try:
       while not self._exit_event.is_set():
-        rl.poll_input_events()
         if touch_fd is not None:
+          if not any(self._slot_active):
+            try:
+              readable, _, _ = select.select([touch_fd], [], [], 0.05)
+            except (OSError, ValueError):
+              self._exit_event.wait(0.05)
+              readable = []
+            was_idle = True
+            if self._exit_event.is_set():
+              break
+            rl.poll_input_events()
+            if readable:
+              self._read_touch_events(touch_fd)
+            continue
+
+          if was_idle:
+            self._rk = Ratekeeper(MOUSE_THREAD_RATE, print_delay_threshold=None)
+            was_idle = False
+          rl.poll_input_events()
           self._read_touch_events(touch_fd)
+          self._rk.keep_time()
         else:
+          rl.poll_input_events()
           self._handle_mouse_event()
-        self._rk.keep_time()
+          self._rk.keep_time()
     finally:
       if touch_fd is not None:
         os.close(touch_fd)
@@ -335,6 +393,8 @@ class GuiApplication:
 
     self._fonts: dict[FontWeight, rl.Font] = {}
     self._font_coverage: dict[int, frozenset[int]] = {}
+    self._font_ascii_printable: dict[int, bool] = {}
+    self._font_fallback_cache: dict[tuple[int, int, int, str], rl.Font] = {}
     self._width = width if width is not None else GuiApplication._default_width()
     self._height = height if height is not None else GuiApplication._default_height()
 
@@ -883,6 +943,10 @@ class GuiApplication:
       rl.unload_font(font)
     self._fonts = {}
     self._font_coverage.clear()
+    if hasattr(self, "_font_ascii_printable"):
+      self._font_ascii_printable.clear()
+    if hasattr(self, "_font_fallback_cache"):
+      self._font_fallback_cache.clear()
 
     if self._render_texture is not None:
       rl.unload_render_texture(self._render_texture)
@@ -1026,14 +1090,27 @@ class GuiApplication:
 
   def font_supports_text(self, font: rl.Font, text: str) -> bool:
     texture_id = int(font.texture.id)
-    if texture_id not in self._font_coverage:
+    coverage = self._font_coverage.get(texture_id)
+    ascii_cache = getattr(self, "_font_ascii_printable", None)
+    if coverage is None:
       # Raylib retains a missing codepoint with empty metrics in some atlases.
       # Checking glyph.value alone would mistake that blank for a real glyph.
-      self._font_coverage[texture_id] = frozenset(
-        int(font.glyphs[i].value) for i in range(font.glyphCount)
-        if font.glyphs[i].advanceX > 0 or (font.recs[i].width > 0 and font.recs[i].height > 0)
+      glyphs = font.glyphs
+      recs = font.recs
+      coverage = frozenset(
+        int(glyphs[i].value) for i in range(font.glyphCount)
+        if glyphs[i].advanceX > 0 or (recs[i].width > 0 and recs[i].height > 0)
       )
-    coverage = self._font_coverage[texture_id]
+      self._font_coverage[texture_id] = coverage
+      if ascii_cache is not None:
+        ascii_cache[texture_id] = all(cp in coverage for cp in range(32, 127))
+    if ascii_cache is not None and text.isascii() and text.isprintable():
+      ascii_ok = ascii_cache.get(texture_id)
+      if ascii_ok is None:
+        ascii_ok = all(cp in coverage for cp in range(32, 127))
+        ascii_cache[texture_id] = ascii_ok
+      if ascii_ok:
+        return True
     return all(c in "\n\r\t" or ord(c) in coverage for c in text)
 
   @property
@@ -1060,6 +1137,8 @@ class GuiApplication:
         rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_TRILINEAR)
 
       self._fonts[fw] = font
+      if self._font_texture_valid(font):
+        self.font_supports_text(font, "")
 
   def _resolve_font_path(self, fnt_path: Path) -> Path:
     if fnt_path.exists():

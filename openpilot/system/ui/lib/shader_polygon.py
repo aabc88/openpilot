@@ -127,6 +127,8 @@ class ShaderState:
     self.color_count_ptr = rl.ffi.new("int[]", [0])
     self.gradient_colors_ptr = rl.ffi.new("float[]", MAX_GRADIENT_COLORS * 4)
     self.gradient_stops_ptr = rl.ffi.new("float[]", MAX_GRADIENT_COLORS)
+    self.grad_start_ptr = rl.ffi.new("float[]", [0.0, 0.0])
+    self.grad_end_ptr = rl.ffi.new("float[]", [0.0, 0.0])
 
   def initialize(self):
     if self.initialized:
@@ -187,10 +189,13 @@ def _configure_shader_color(state: ShaderState, color: Optional[rl.Color],  # no
       previous['gradientColorCount'] = len(colors)
 
     # Map normalized start/end to screen pixels
-    for name, point in (('gradientStart', gradient.start), ('gradientEnd', gradient.end)):
+    for name, point, ptr in (('gradientStart', gradient.start, state.grad_start_ptr),
+                             ('gradientEnd', gradient.end, state.grad_end_ptr)):
       value = (origin_rect.x + point[0] * origin_rect.width, origin_rect.y + point[1] * origin_rect.height)
       if previous.get(name) != value:
-        rl.set_shader_value(state.shader, state.locations[name], rl.Vector2(*value), UNIFORM_VEC2)
+        ptr[0] = value[0]
+        ptr[1] = value[1]
+        rl.set_shader_value(state.shader, state.locations[name], ptr, UNIFORM_VEC2)
         previous[name] = value
   else:
     color = color or rl.WHITE
@@ -229,12 +234,29 @@ def draw_polygon(origin_rect: rl.Rectangle, points: np.ndarray,
     return
   assert (color is not None) != (gradient is not None), "Either color or gradient must be provided"
 
+  if color is not None:
+    draw_polygon_solid(points, color)
+    return
+
+  colors = gradient.colors
+  if not colors:
+    draw_polygon_solid(points, rl.WHITE)
+    return
+  first = colors[0]
+  first_rgba = (first.r, first.g, first.b, first.a)
+  if all((c.r, c.g, c.b, c.a) == first_rgba for c in colors[1:]):
+    draw_polygon_solid(points, first)
+    return
+
   # Initialize shader on-demand
   state = ShaderState.get_instance()
   state.initialize()
 
   # Ensure (N,2) float32 contiguous array
-  pts = np.ascontiguousarray(points, dtype=np.float32)
+  if isinstance(points, np.ndarray) and points.dtype == np.float32 and points.flags.c_contiguous:
+    pts = points
+  else:
+    pts = np.ascontiguousarray(points, dtype=np.float32)
   assert pts.ndim == 2 and pts.shape[1] == 2, "points must be (N,2)"
 
   # Configure gradient shader
@@ -251,7 +273,10 @@ def draw_polygon_solid(points: np.ndarray, color: rl.Color):
   if len(points) < 3:
     return
 
-  pts = np.ascontiguousarray(points, dtype=np.float32)
+  if isinstance(points, np.ndarray) and points.dtype == np.float32 and points.flags.c_contiguous:
+    pts = points
+  else:
+    pts = np.ascontiguousarray(points, dtype=np.float32)
   assert pts.ndim == 2 and pts.shape[1] == 2, "points must be (N,2)"
   _draw_ribbon(pts, color)
 

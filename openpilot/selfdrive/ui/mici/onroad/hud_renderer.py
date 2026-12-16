@@ -6,6 +6,7 @@ from openpilot.selfdrive.ssikssik.deceleration_source import external_navigation
 from openpilot.selfdrive.ui.mici.onroad.blind_spot_indicators import COMPACT_TOP
 from openpilot.selfdrive.ui.mici.onroad.wayon_hud import WayonHud
 from openpilot.selfdrive.ui.onroad.jetlink_badge import JETLINK_COLORS, draw_jetlink_badge
+from openpilot.selfdrive.ui.signal_status import draw_signal_pause, signal_detection_paused
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -16,11 +17,30 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.cereal import log
 
 EventName = log.OnroadEvent.EventName
+# Keep tuple (not set) for cereal _DynamicEnum equality: hashes differ from int constants.
+_PRE_LANE_CHANGE_LEFT = EventName.preLaneChangeLeft
+_PRE_LANE_CHANGE_RIGHT = EventName.preLaneChangeRight
+_LANE_CHANGE_ACTIVE_EVENTS = (
+  EventName.laneChange,
+  EventName.autoOvertake,
+  EventName.autoOvertakeReturn,
+  EventName.keepRightLane,
+)
 
 # Constants
 SET_SPEED_NA = 255
 VNAVI_COLOR = rl.Color(199, 125, 255, 230)
 NAVI_COLOR = rl.Color(244, 172, 54, 230)
+_OBD_RED = rl.Color(255, 70, 70, 255)
+_OBD_UNIT_COLOR = rl.Color(170, 170, 170, 235)
+_OBD_UNIT_SIDE_COLOR = rl.Color(170, 170, 170, 140)
+_OBD_LABEL_BG = rl.Color(0, 0, 0, 170)
+_OBD_TIRE_COLORS = {"psi": rl.WHITE, "low": _OBD_RED, "tire_temp": rl.WHITE}
+_TL_RED = rl.Color(255, 70, 70, 245)
+_TL_GREEN = rl.Color(0, 220, 80, 245)
+_TL_BORDER = rl.Color(255, 255, 255, 220)
+_TL_ARROW_GREEN = rl.Color(0, 255, 100, 240)
+_TL_UTURN_YELLOW = rl.Color(255, 220, 80, 240)
 
 # OBD side column (ObdBleDongle -> obdData). Pure helper so the rules are testable on a host.
 OBD_TIRE_STALE_NS = 30 * 10**9  # tiresMonoTime older than this shows "--"
@@ -60,9 +80,25 @@ def obd_side_rows(tires, tires_mono_ns, now_ns, batt_temp, pack_voltage=math.nan
   gives no tire rows at all. tiresMonoTime and now_ns are both CLOCK_MONOTONIC.
   """
   fresh = len(tires) == 4 and tires_mono_ns > 0 and 0 <= now_ns - tires_mono_ns <= OBD_TIRE_STALE_NS
-  psi = [(t.pressurePsi, name) for t, name in zip(tires, OBD_TIRE_NAMES) if fresh and math.isfinite(t.pressurePsi)]
-  temp = [t.temperatureC for t in tires if fresh and math.isfinite(t.temperatureC)]
-  lowest = min(psi, default=None)
+  psi_sum = 0.0
+  psi_count = 0
+  lowest_psi = math.inf
+  lowest_name = ""
+  temp_sum = 0.0
+  temp_count = 0
+  if fresh:
+    for t, name in zip(tires, OBD_TIRE_NAMES, strict=True):
+      p = t.pressurePsi
+      if math.isfinite(p):
+        psi_sum += p
+        psi_count += 1
+        if p < lowest_psi:
+          lowest_psi = p
+          lowest_name = name
+      c = t.temperatureC
+      if math.isfinite(c):
+        temp_sum += c
+        temp_count += 1
   rows = []
   if math.isfinite(pack_voltage) and pack_voltage > 0:
     rows.append((f"{round(pack_voltage)}", "V", "pack voltage", "volt", OBD_BATT_RGB))
@@ -76,12 +112,13 @@ def obd_side_rows(tires, tires_mono_ns, now_ns, batt_temp, pack_voltage=math.nan
                  flow_rgb))
   if math.isfinite(batt_temp):
     rows.append((f"{round(batt_temp)}", "°C", "battery temperature", "batt_temp", OBD_BATT_RGB))
-  if lowest is not None and lowest[0] < OBD_TIRE_LOW_PSI:
-    rows.append((f"{lowest[0]:.1f}", lowest[1], "tire pressure", "low", None))  # position in the unit slot: "29.8RR"
-  elif psi:
-    rows.append((f"{sum(p for p, _ in psi) / len(psi):.1f}", "psi", "tire pressure", "psi", None))
-  if temp:
-    rows.append((f"{round(sum(temp) / len(temp))}", "°C", "tire temperature", "tire_temp", None))
+  if psi_count > 0:
+    if lowest_psi < OBD_TIRE_LOW_PSI:
+      rows.append((f"{lowest_psi:.1f}", lowest_name, "tire pressure", "low", None))  # position in the unit slot: "29.8RR"
+    else:
+      rows.append((f"{psi_sum / psi_count:.1f}", "psi", "tire pressure", "psi", None))
+  if temp_count > 0:
+    rows.append((f"{round(temp_sum / temp_count)}", "°C", "tire temperature", "tire_temp", None))
   return rows
 
 
@@ -100,21 +137,31 @@ class TurnIntent(Widget):
     self._txt_turn_intent_right: rl.Texture = gui_app.texture('icons_mici/turn_intent_left.png', 50, 20, flip_x=True)
 
   def _render(self, _):
-    if self._turn_intent_alpha_filter.x > 1e-2:
+    alpha = self._turn_intent_alpha_filter.x
+    if alpha > 1e-2:
       turn_intent_texture = self._txt_turn_intent_right if self._turn_intent_direction == 1 else self._txt_turn_intent_left
       src_rect = rl.Rectangle(0, 0, turn_intent_texture.width, turn_intent_texture.height)
       dest_rect = rl.Rectangle(self._rect.x + self._rect.width / 2, self._rect.y + self._rect.height / 2,
                                turn_intent_texture.width, turn_intent_texture.height)
 
       origin = (turn_intent_texture.width / 2, self._rect.height / 2)
-      color = rl.Color(255, 255, 255, int(255 * self._turn_intent_alpha_filter.x))
+      color = rl.Color(255, 255, 255, int(255 * alpha))
       rl.draw_texture_pro(turn_intent_texture, src_rect, dest_rect, origin, self._turn_intent_rotation_filter.x, color)
 
   def _update_state(self) -> None:
-    sm = ui_state.sm
+    left = False
+    right = False
+    active = False
+    for e in ui_state.sm['onroadEvents']:
+      name = e.name
+      if name == _PRE_LANE_CHANGE_LEFT:
+        left = True
+        break
+      if name == _PRE_LANE_CHANGE_RIGHT:
+        right = True
+      elif not active and name in _LANE_CHANGE_ACTIVE_EVENTS:
+        active = True
 
-    left = any(e.name == EventName.preLaneChangeLeft for e in sm['onroadEvents'])
-    right = any(e.name == EventName.preLaneChangeRight for e in sm['onroadEvents'])
     if left or right:
       # pre lane change
       if not self._pre:
@@ -124,7 +171,7 @@ class TurnIntent(Widget):
       self._turn_intent_direction = -1 if left else 1
       self._turn_intent_alpha_filter.update(1)
       self._turn_intent_rotation_filter.update(0)
-    elif any(e.name in (EventName.laneChange, EventName.autoOvertake, EventName.autoOvertakeReturn, EventName.keepRightLane) for e in sm['onroadEvents']):
+    elif active:
       # fade out and rotate away
       self._pre = False
       self._turn_intent_alpha_filter.update(0)
@@ -160,9 +207,8 @@ def _navigation_status(sm) -> tuple[str, int] | None:
     )
   except Exception:
     ssikssik_navi_connected = False
-  external_navi_connected = external_navigation_connected(
-    getattr(ssikssik_man, "remote", "") if ssikssik_man_fresh else "", ssikssik_navi_connected,
-  )
+  remote = "" if (ssikssik_navi_connected or not ssikssik_man_fresh) else getattr(ssikssik_man, "remote", "")
+  external_navi_connected = external_navigation_connected(remote, ssikssik_navi_connected)
   return navigation_status_presentation(vehicle_navi_available, external_navi_connected)
 
 
@@ -170,6 +216,9 @@ class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
     self._traffic_light_info = None
+    self._traffic_light_next_read: float = 0.0
+    self._traffic_light_cached = None
+    self._traffic_light_cached_ts: float = 0.0
     self.is_cruise_set: bool = False
     self.set_speed: float = SET_SPEED_NA
     self._set_speed_changed_time: float = 0
@@ -212,12 +261,11 @@ class HudRenderer(Widget):
       self.set_speed = SET_SPEED_NA
       return
 
-    controls_state = sm['controlsState']
     car_state = sm['carState']
 
     v_cruise_cluster = car_state.vCruiseCluster
     set_speed = (
-      controls_state.deprecated.vCruise if v_cruise_cluster == 0.0 else v_cruise_cluster
+      sm['controlsState'].deprecated.vCruise if v_cruise_cluster == 0.0 else v_cruise_cluster
     )
     engaged = sm['selfdriveState'].enabled
     if (set_speed != self.set_speed and engaged) or (engaged and not self._engaged):
@@ -238,12 +286,14 @@ class HudRenderer(Widget):
     self._status_timer_visible = visible
 
   def _draw_egpu_badge(self, rect: rl.Rectangle) -> None:
-    if (getattr(ui_state, 'jetlink_badge', None) and not ui_state.usbgpu_active and
-        not getattr(ui_state, 'usbgpu_recovery_badge', None)):
+    jetlink_badge = getattr(ui_state, 'jetlink_badge', None)
+    recovery_badge = getattr(ui_state, 'usbgpu_recovery_badge', None)
+    if jetlink_badge and not ui_state.usbgpu_active and not recovery_badge:
       return  # Corner badges are drawn after the HUD and ordinary alerts.
+    delivery_badge = getattr(ui_state, 'usbgpu_delivery_badge', None)
     # Keep runtime state visible while the shared USB hub re-enumerates; a
     # transient missing sysfs sample must not hide loading or failure details.
-    if not (getattr(ui_state, 'jetlink_badge', None) or getattr(ui_state, 'usbgpu_delivery_badge', None) or
+    if not (jetlink_badge or delivery_badge or
             ui_state.usbgpu_present or ui_state.usbgpu_active or
             ui_state.usbgpu_loading or ui_state.usbgpu_startup_failed):
       return
@@ -252,12 +302,11 @@ class HudRenderer(Widget):
                                ui_state.usbgpu_active, ui_state.usbgpu_startup_failed,
                                ui_state.usbgpu_compile_pending)
     text = "eGPU REBOOT" if state == "compile_pending" else "eGPU ERROR" if state == "error" else "eGPU"
-    if (getattr(ui_state, "usbgpu_delivery_badge", None) and
-        not (ui_state.usbgpu_active or ui_state.usbgpu_loading or ui_state.usbgpu_startup_failed)):
-      text, state = ui_state.usbgpu_delivery_badge
-    if getattr(ui_state, 'usbgpu_recovery_badge', None) and not ui_state.usbgpu_active:
-      text, state = ui_state.usbgpu_recovery_badge
-    font = gui_app.font(FontWeight.DISPLAY) if not text.isascii() else self._font_semi_bold
+    if delivery_badge and not (ui_state.usbgpu_active or ui_state.usbgpu_loading or ui_state.usbgpu_startup_failed):
+      text, state = delivery_badge
+    if recovery_badge and not ui_state.usbgpu_active:
+      text, state = recovery_badge
+    font = (getattr(self, "_font_display", None) or gui_app.font(FontWeight.DISPLAY)) if not text.isascii() else self._font_semi_bold
     font_size = 22
     text_size = measure_text_cached(font, text, font_size)
     if text_size.x > 108:
@@ -271,14 +320,15 @@ class HudRenderer(Widget):
       badge_w,
       text_size.y + pad_y * 2,
     )
-    color = {
-      "active": rl.Color(0, 255, 0, 230),
-      "loading": rl.Color(255, 255, 0, 230),
-      "error": rl.Color(255, 0, 0, 230),
-      "compile_pending": rl.Color(255, 165, 0, 230),
-      "not_compiled": rl.Color(255, 165, 0, 230),
-      "ready": rl.Color(255, 255, 255, 210),
+    r, g, b, a = {
+      "active": (0, 255, 0, 230),
+      "loading": (255, 255, 0, 230),
+      "error": (255, 0, 0, 230),
+      "compile_pending": (255, 165, 0, 230),
+      "not_compiled": (255, 165, 0, 230),
+      "ready": (255, 255, 255, 210),
     }[state]
+    color = rl.Color(r, g, b, a)
     rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(0, 0, 0, 150))
     rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 2, color)
     rl.draw_text_ex(
@@ -332,101 +382,115 @@ class HudRenderer(Widget):
                          obd.availDischargePower if ev else math.nan, obd.availChargePower if ev else math.nan)
     if not rows:
       return
-    red = rl.Color(255, 70, 70, 255)
-    tire_colors = {"psi": rl.WHITE, "low": red, "tire_temp": rl.WHITE}
     # OBD readings are drawn last. Keep them above the compact icon throughout its fade.
     if self.lane_position_visible and self._wayon_hud.corner_badge_opacity() < 1.:
       badge_height = max(badge_height, int(rect.height) - COMPACT_TOP + 4)
     first, pitch, font_size = obd_side_layout(rect.height, badge_height, len(rows))
     first += rect.y
     font, right = self._font_display, rect.x + rect.width - 2
-    lefts = []
+    side_size = round(font_size * 16 / 23)
+    show_labels = time.monotonic() < self._side_labels_until
+    min_left = math.inf
     for i, (value, unit, _, kind, rgb) in enumerate(rows):
       side = kind == "limit"  # the BMS limit: smaller and translucent, a side value under the power row
-      size = round(font_size * 16 / 23) if side else font_size
-      color = rl.Color(*rgb, 140 if side else 255) if rgb is not None else tire_colors[kind]
+      size = side_size if side else font_size
+      color = rl.Color(*rgb, 140 if side else 255) if rgb is not None else _OBD_TIRE_COLORS[kind]
       value_size, unit_size = measure_text_cached(font, value, size), measure_text_cached(font, unit, 8)
       top = first + pitch * i - value_size.y / 2
       baseline = top + value_size.y * 0.88  # KaiGenGothicKR ascent / (ascent + descent): units sit on the digits' baseline
       value_right = right - unit_size.x - 1
-      lefts.append(value_right - value_size.x)
+      if show_labels:
+        left = value_right - value_size.x
+        if left < min_left:
+          min_left = left
       draw_text_ui_style(value, value_right, top, size, color, font=font, border_width=1.0, shadow_offset=2.0,
                          align="right_top", y_offset=0.0)
       draw_text_ui_style(unit, right, baseline - unit_size.y * 0.88, 8,
-                         red if kind == "low" else rl.Color(170, 170, 170, 140 if side else 235), font=font, border_width=0.0,
-                         shadow_offset=1.0, align="right_top", y_offset=0.0)
-    if time.monotonic() < self._side_labels_until:
-      label_right = min(lefts) - 8
+                         _OBD_RED if kind == "low" else (_OBD_UNIT_SIDE_COLOR if side else _OBD_UNIT_COLOR),
+                         font=font, border_width=0.0, shadow_offset=1.0, align="right_top", y_offset=0.0)
+    if show_labels:
+      label_right = min_left - 8
       label_w = max(measure_text_cached(font, label, font_size).x for _, _, label, _, _ in rows)
       rl.draw_rectangle_rounded(rl.Rectangle(label_right - label_w - 8, first - pitch / 2, label_w + 14, pitch * len(rows)),
-                                0.15, 8, rl.Color(0, 0, 0, 170))
+                                0.15, 8, _OBD_LABEL_BG)
       for i, (_, _, label, kind, rgb) in enumerate(rows):
-        draw_text_ui_style(label, label_right, first + pitch * i, font_size, rl.Color(*rgb, 255) if rgb is not None else tire_colors[kind],
+        draw_text_ui_style(label, label_right, first + pitch * i, font_size,
+                           rl.Color(*rgb, 255) if rgb is not None else _OBD_TIRE_COLORS[kind],
                            font=font, border_width=1.0, shadow_offset=2.0, align="right_center", y_offset=0.0)
 
   def _get_traffic_light_info(self):
-    from openpilot.selfdrive.ui.signal_status import signal_detection_paused
-    if signal_detection_paused(ui_state.sm):
+    try:
+      paused = signal_detection_paused(ui_state.sm)
+    except NameError:
+      from openpilot.selfdrive.ui.signal_status import signal_detection_paused as _signal_detection_paused
+      paused = _signal_detection_paused(ui_state.sm)
+    if paused:
       return {"lamp": "paused", "remain": 0}
     # debug demo
-    if self._debug_traffic_light:
-      demo_list = [
-        {"lamp": "red", "remain": 13, "ts": time.monotonic()},
-        {"lamp": "green", "remain": 8, "ts": time.monotonic()},
-        {"lamp": "left", "remain": 7, "ts": time.monotonic()},
-        {"lamp": "right", "remain": 5, "ts": time.monotonic()},
-        {"lamp": "uturn", "remain": 4, "ts": time.monotonic()},
-      ]
-      idx = int(time.monotonic() // 2) % len(demo_list)
-      return demo_list[idx]
+    if getattr(self, "_debug_traffic_light", False):
+      now = time.monotonic()
+      demo_list = (
+        ("red", 13),
+        ("green", 8),
+        ("left", 7),
+        ("right", 5),
+        ("uturn", 4),
+      )
+      lamp, remain = demo_list[int(now // 2) % len(demo_list)]
+      return {"lamp": lamp, "remain": remain, "ts": now}
 
-    try:
-      raw = ui_state.params_memory.get("TrafficLight", encoding="utf-8")
-      if not raw:
-        return None
+    now = time.monotonic()
+    if now >= getattr(self, "_traffic_light_next_read", 0.0):
+      self._traffic_light_next_read = now + 0.25
+      cached = None
+      cached_ts = 0.0
+      try:
+        raw = ui_state.params_memory.get("TrafficLight")
+        if isinstance(raw, (bytes, bytearray)):
+          raw = raw.decode("utf-8", errors="ignore")
+        if raw:
+          d = json.loads(raw)
+          lamp = str(d.get("lamp", "")).strip()
+          remain = int(d.get("remain", 0))
+          ts = float(d.get("ts", 0.0))
+          if lamp in ("red", "green", "left", "right", "uturn") and remain > 0:
+            cached = {"lamp": lamp, "remain": remain}
+            cached_ts = ts
+      except Exception:
+        cached = None
+        cached_ts = 0.0
+      self._traffic_light_cached = cached
+      self._traffic_light_cached_ts = cached_ts
 
-      d = json.loads(raw)
-      lamp = str(d.get("lamp", "")).strip()
-      remain = int(d.get("remain", 0))
-      ts = float(d.get("ts", 0.0))
-
-      if lamp not in ("red", "green", "left", "right", "uturn"):
-        return None
-
-      if remain <= 0:
-        return None
-
-      # 1초마다 들어온다고 했으니, 2.5초 정도 지나면 stale로 보고 숨김
-      if ts > 0.0 and (time.monotonic() - ts) > 2.5:
-        return None
-
-      return {
-        "lamp": lamp,
-        "remain": remain,
-      }
-    except Exception:
+    cached = getattr(self, "_traffic_light_cached", None)
+    if cached is None:
       return None
+    cached_ts = getattr(self, "_traffic_light_cached_ts", 0.0)
+    # 1초마다 들어온다고 했으니, 2.5초 정도 지나면 stale로 보고 숨김
+    if cached_ts > 0.0 and (now - cached_ts) > 2.5:
+      return None
+    return cached
 
   def _draw_traffic_light_lamp(self, lamp: str, cx: int, cy: int, size: int) -> None:
     if lamp == "red":
-      rl.draw_circle(cx, cy, size, rl.Color(255, 70, 70, 245))
-      rl.draw_circle_lines(cx, cy, size, rl.Color(255, 255, 255, 220))
+      rl.draw_circle(cx, cy, size, _TL_RED)
+      rl.draw_circle_lines(cx, cy, size, _TL_BORDER)
       return
 
     if lamp == "green":
-      rl.draw_circle(cx, cy, size, rl.Color(0, 220, 80, 245))
-      rl.draw_circle_lines(cx, cy, size, rl.Color(255, 255, 255, 220))
+      rl.draw_circle(cx, cy, size, _TL_GREEN)
+      rl.draw_circle_lines(cx, cy, size, _TL_BORDER)
       return
 
     if lamp == "left":
       txt = "<-"
-      color = rl.Color(0, 255, 100, 240)
+      color = _TL_ARROW_GREEN
     elif lamp == "right":
       txt = "->"
-      color = rl.Color(0, 255, 100, 240)
+      color = _TL_ARROW_GREEN
     elif lamp == "uturn":
       txt = "U"
-      color = rl.Color(255, 220, 80, 240)
+      color = _TL_UTURN_YELLOW
     else:
       return
 
@@ -439,8 +503,11 @@ class HudRenderer(Widget):
       return False
 
     if info["lamp"] == "paused":
-      from openpilot.selfdrive.ui.signal_status import draw_signal_pause
-      draw_signal_pause(pos_x + 24, pos_y, 24)
+      try:
+        draw_signal_pause(pos_x + 24, pos_y, 24)
+      except NameError:
+        from openpilot.selfdrive.ui.signal_status import draw_signal_pause as _draw_signal_pause
+        _draw_signal_pause(pos_x + 24, pos_y, 24)
       return True
 
     lamp = info["lamp"]
@@ -460,6 +527,7 @@ class HudRenderer(Widget):
     text_x = lamp_cx + lamp_size + gap
     text_y = int(pos_y - remain_size.y / 2)
 
-    draw_text_ui_style(remain, text_x, text_y, remain_font, rl.Color(255, 255, 255, 235), font=self._font_display, border_width=1.0, shadow_offset=8.0, align="left_top", y_offset=0.0)
+    draw_text_ui_style(remain, text_x, text_y, remain_font, rl.Color(255, 255, 255, 235),
+                       font=self._font_display, border_width=1.0, shadow_offset=8.0, align="left_top", y_offset=0.0)
 
     return True

@@ -108,6 +108,7 @@ class DoorWake:
     # Existing files are a baseline. A first file created after UI startup is
     # a new observation, including the first door opening after a reboot.
     self.last_open = self._read() or False
+    self._need_baseline = False
 
   def _read(self) -> bool | None:
     try:
@@ -119,10 +120,17 @@ class DoorWake:
       return None
     return raw == b'1'
 
-  def poll(self, *, offroad: bool) -> bool:
+  def poll(self, offroad: bool, now: float | None = None) -> bool:
+    if not offroad:
+      self._need_baseline = True
+      return False
+    if getattr(self, '_need_baseline', False):
+      self.last_open = self._read() or False
+      self._need_baseline = False
+      return False
     opened = self._read()
     if opened is None:
       return False
-    wake = offroad and self.last_open is False and opened
+    wake = self.last_open is False and opened
     self.last_open = opened
     return wake

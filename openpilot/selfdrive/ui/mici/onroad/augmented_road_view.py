@@ -154,6 +154,7 @@ class AugmentedRoadView(CameraView):
     self._last_rect_dims = (0.0, 0.0, 0.0, 0.0)  # x, y, width, height of the last projected viewport
     self._last_stream_type = stream_type
     self._cached_matrix: np.ndarray | None = None
+    self._cached_matrix_key: tuple | None = None
     self._content_rect = rl.Rectangle()
     self._last_click_time = 0.0
     self._suppress_camera_for_cluster = False
@@ -163,7 +164,7 @@ class AugmentedRoadView(CameraView):
 
     self._model_renderer = ModelRenderer()
     self._hud_renderer = HudRenderer()
-    self._overlay_state = OverlayState()
+    self._overlay_state = OverlayState(include_hud=False)
     self._model_renderer._overlay_state = self._overlay_state
     self._alert_renderer = AlertRenderer()
     self._clock_face = None  # NewUi 2, created on first use
@@ -255,14 +256,15 @@ class AugmentedRoadView(CameraView):
       self.rect.height,
     )
 
-    # Enable scissor mode to clip all rendering within content rectangle boundaries
-    # This creates a rendering viewport that prevents graphics from drawing outside the border
-    rl.begin_scissor_mode(
-      int(self._content_rect.x),
-      int(self._content_rect.y),
-      int(self._content_rect.width),
-      int(self._content_rect.height)
-    )
+    # Enable scissor mode to clip all rendering within content rectangle boundaries.
+    # Skip the redundant scissor flush when the content rectangle covers the full screen.
+    sx, sy = int(self._content_rect.x), int(self._content_rect.y)
+    sw, sh = int(self._content_rect.width), int(self._content_rect.height)
+    screen_w = getattr(gui_app, "width", 0)
+    screen_h = getattr(gui_app, "height", 0)
+    use_scissor = not (screen_w > 0 and screen_h > 0 and sx <= 0 and sy <= 0 and sx + sw >= screen_w and sy + sh >= screen_h)
+    if use_scissor:
+      rl.begin_scissor_mode(sx, sy, sw, sh)
 
     road_view_mode = self._road_view_mode()
     if (not clock_ui and not self._suppress_camera_for_cluster and road_view_mode in (0, 2) and
@@ -327,7 +329,8 @@ class AugmentedRoadView(CameraView):
     extras_ms += (time.monotonic() - _t) * 1000.0
 
     # End clipping region
-    rl.end_scissor_mode()
+    if use_scissor:
+      rl.end_scissor_mode()
 
     _t = time.monotonic()
     badge_height = self._hud_renderer.draw_corner_badges(self.rect, alert_to_render)
@@ -463,17 +466,24 @@ class AugmentedRoadView(CameraView):
 
   def _calc_frame_matrix(self, rect: rl.Rectangle) -> np.ndarray:
     # Get camera configuration
-    # TODO: cache with vEgo?
     calib_time = ui_state.sm.recv_frame['liveCalibration']
     current_dims = (self._content_rect.x, self._content_rect.y, self._content_rect.width, self._content_rect.height)
     device_camera = self.device_camera or DEFAULT_DEVICE_CAMERA
     is_wide_camera = self.stream_type == WIDE_CAM
-    intrinsic = device_camera.ecam.intrinsics if is_wide_camera else device_camera.fcam.intrinsics
     calibration = self.view_from_wide_calib if is_wide_camera else self.view_from_calib
     if is_wide_camera:
       zoom = 0.7 * 1.5
     else:
-      zoom = np.interp(ui_state.sm['carState'].vEgo, [10, 30], [0.8, 1.0])
+      v_ego = float(ui_state.sm['carState'].vEgo)
+      t = 0.0 if v_ego <= 10.0 else (1.0 if v_ego >= 30.0 else (v_ego - 10.0) / 20.0)
+      zoom = 0.8 + 0.2 * t
+
+    cache_key = (calib_time, current_dims, self.stream_type, round(zoom, 4), id(device_camera), id(calibration))
+    cached_matrix = getattr(self, '_cached_matrix', None)
+    if cached_matrix is not None and getattr(self, '_cached_matrix_key', None) == cache_key:
+      return cached_matrix
+
+    intrinsic = device_camera.ecam.intrinsics if is_wide_camera else device_camera.fcam.intrinsics
 
     # Calculate transforms for vanishing point
     inf_point = np.array([1000.0, 0.0, 0.0])
@@ -483,7 +493,7 @@ class AugmentedRoadView(CameraView):
     # Calculate center points and dimensions
     x, y = self._content_rect.x, self._content_rect.y
     w, h = self._content_rect.width, self._content_rect.height
-    cx, cy = intrinsic[0, 2], intrinsic[1, 2]
+    cx, cy = float(intrinsic[0, 2]), float(intrinsic[1, 2])
 
     # Calculate max allowed offsets with margins
     margin = 5
@@ -492,15 +502,17 @@ class AugmentedRoadView(CameraView):
 
     # Calculate and clamp offsets to prevent out-of-bounds issues
     try:
-      if abs(kep[2]) > 1e-6:
-        x_offset = np.clip((kep[0] / kep[2] - cx) * zoom, -max_x_offset, max_x_offset)
-        y_offset = np.clip((kep[1] / kep[2] - cy) * zoom + CAM_Y_OFFSET, -max_y_offset, max_y_offset)
+      kep2 = float(kep[2])
+      if abs(kep2) > 1e-6:
+        x_offset = min(max((float(kep[0]) / kep2 - cx) * zoom, -max_x_offset), max_x_offset)
+        y_offset = min(max((float(kep[1]) / kep2 - cy) * zoom + CAM_Y_OFFSET, -max_y_offset), max_y_offset)
       else:
-        x_offset, y_offset = 0, 0
+        x_offset, y_offset = 0.0, 0.0
     except (ZeroDivisionError, OverflowError):
-      x_offset, y_offset = 0, 0
+      x_offset, y_offset = 0.0, 0.0
 
     # Cache the computed transformation matrix to avoid recalculations
+    self._cached_matrix_key = cache_key
     self._last_calib_time = calib_time
     self._last_rect_dims = current_dims
     self._last_stream_type = self.stream_type

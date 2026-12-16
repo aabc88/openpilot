@@ -22,6 +22,9 @@ class MainState(IntEnum):
 
 
 class MainLayout(Widget):
+  _next_cluster_hud_check: float = 0.0
+  _cached_cluster_hud_connected: bool = False
+
   def __init__(self):
     super().__init__()
 
@@ -52,6 +55,8 @@ class MainLayout(Widget):
       gui_app.is_recording(),
       lambda: read_screen_record(ui_state.params),
     )
+    self._next_cluster_hud_check = 0.0
+    self._cached_cluster_hud_connected = False
 
   def _sync_screen_record_state(self, requested: bool) -> bool:
     recording = gui_app.is_recording()
@@ -103,11 +108,16 @@ class MainLayout(Widget):
   def _render(self, _):
     self._handle_onroad_transition()
     if ui_state.started:
-      cluster_hud_connected = ui_state.params.get_bool("ClusterHudConnected")
+      now = time.monotonic()
+      if now >= self._next_cluster_hud_check:
+        self._cached_cluster_hud_connected = ui_state.params.get_bool("ClusterHudConnected")
+        self._next_cluster_hud_check = now + 0.5
       self._layouts[MainState.ONROAD].set_cluster_hud_connected(
-        cluster_hud_connected,
+        self._cached_cluster_hud_connected,
         ui_state.show_camera_with_cluster,
       )
+    else:
+      self._next_cluster_hud_check = 0.0
     self._render_main_content()
     if self._current_mode in (MainState.HOME, MainState.ONROAD):
       draw_b1_badge(self._content_rect if self._sidebar.is_visible else self._rect)
@@ -133,6 +143,7 @@ class MainLayout(Widget):
   def _handle_onroad_transition(self):
     if ui_state.started != self._prev_onroad:
       self._prev_onroad = ui_state.started
+      self._next_cluster_hud_check = 0.0
 
       self._set_mode_for_state()
 

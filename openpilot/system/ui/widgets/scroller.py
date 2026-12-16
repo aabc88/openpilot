@@ -364,8 +364,11 @@ class _Scroller(Widget):
       item.render()
 
   def _render(self, _):
-    rl.begin_scissor_mode(int(self._rect.x), int(self._rect.y),
-                          int(self._rect.width), int(self._rect.height))
+    sx, sy = int(self._rect.x), int(self._rect.y)
+    sw, sh = int(self._rect.width), int(self._rect.height)
+    needs_scissor = not (sx <= 0 and sy <= 0 and sx + sw >= gui_app.width and sy + sh >= gui_app.height)
+    if needs_scissor:
+      rl.begin_scissor_mode(sx, sy, sw, sh)
 
     for item in reversed(self._visible_items):
       if item in self._move_lift:
@@ -380,7 +383,8 @@ class _Scroller(Widget):
     for item in self._move_lift:
       self._render_item(item)
 
-    rl.end_scissor_mode()
+    if needs_scissor:
+      rl.end_scissor_mode()
 
     # Draw edge shadows on top of scroller content
     if self._edge_shadows:

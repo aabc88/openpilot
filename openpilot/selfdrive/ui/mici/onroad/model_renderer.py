@@ -12,7 +12,7 @@ from openpilot.selfdrive.ui.mici.onroad.lead_bar import LeadBar, LeadBarTarget, 
 from openpilot.selfdrive.car.radar_display_alignment import for_fingerprint
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
-from openpilot.system.ui.lib.shader_polygon import draw_polygon, Gradient
+from openpilot.system.ui.lib.shader_polygon import draw_polygon, draw_polygon_solid, Gradient
 from openpilot.system.ui.lib import native_geometry
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.lib.overlay_cache import OverlayLayer, DisplayClock
@@ -110,12 +110,16 @@ class ModelRenderer(Widget):
       self._longitudinal_control = cp.openpilotLongitudinalControl
 
   def set_transform(self, transform: np.ndarray):
-    self._car_space_transform = transform.astype(np.float32)
+    mat = np.asarray(transform, dtype=np.float32)
+    if np.array_equal(mat, self._car_space_transform):
+      return
+    self._car_space_transform = mat.copy()
     self._transform_dirty = True
 
   def _render(self, rect: rl.Rectangle):
     state = self._overlay_state
-    self._overlay.draw(rect, self._paint, state.key if state else None,
+    key = getattr(state, "model_key", state.key) if state else None
+    self._overlay.draw(rect, self._paint, key,
                        enabled=state is not None and state.enabled, urgent=state is not None and state.urgent)
     # Animate the small marker every display frame, outside the cached road layer.
     self._draw_lead_bar(rect)
@@ -240,7 +244,7 @@ class ModelRenderer(Widget):
 
   def _update_model(self, lead, path_x_array):
     """Update model visualization data based on model message"""
-    max_distance = np.clip(path_x_array[-1], MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE)
+    max_distance = min(max(float(path_x_array[-1]), MIN_DRAW_DISTANCE), MAX_DRAW_DISTANCE)
     max_idx = self._get_path_length_idx(self._lane_lines[0].raw_points[:, 0], max_distance)
 
     # Update lane lines using raw points
@@ -258,8 +262,8 @@ class ModelRenderer(Widget):
 
     # Update path using raw points
     if lead and lead.status:
-      lead_d = lead.dRel * 2.0
-      max_distance = np.clip(lead_d - min(lead_d * 0.35, 10.0), 0.0, max_distance)
+      lead_d = float(lead.dRel) * 2.0
+      max_distance = min(max(lead_d - min(lead_d * 0.35, 10.0), 0.0), max_distance)
 
     soon_acceleration = self._acceleration_x[len(self._acceleration_x) // 4] if len(self._acceleration_x) > 0 else 0
     self._display_clock.update_filter(self._acceleration_x_filter, soon_acceleration)
@@ -325,12 +329,12 @@ class ModelRenderer(Widget):
     # C4 keeps a neutral, continuous outline; Navdy still uses lane types.
     for i, lane_line in enumerate(self._lane_lines):
       if lane_line.projected_points.size:
-        alpha = int(np.clip(self._lane_line_probs[i], 0.0, 0.7) * 255)
-        draw_polygon(self._rect, lane_line.projected_points, rl.Color(255, 255, 255, alpha))
+        alpha = int(min(max(float(self._lane_line_probs[i]), 0.0), 0.7) * 255)
+        draw_polygon_solid(lane_line.projected_points, rl.Color(255, 255, 255, alpha))
     for i, road_edge in enumerate(self._road_edges):
       if road_edge.projected_points.size:
-        alpha = int(np.clip(1.0 - self._road_edge_stds[i], 0.0, 0.7) * 255)
-        draw_polygon(self._rect, road_edge.projected_points, rl.Color(255, 255, 255, alpha))
+        alpha = int(min(max(1.0 - float(self._road_edge_stds[i]), 0.0), 0.7) * 255)
+        draw_polygon_solid(road_edge.projected_points, rl.Color(255, 255, 255, alpha))
 
   def _draw_path(self, sm):
     """Draw path with dynamic coloring based on mode and throttle state."""
@@ -348,25 +352,24 @@ class ModelRenderer(Widget):
     if self._experimental_mode:
       # Draw with acceleration coloring
       if ui_state.status == UIStatus.DISENGAGED:
-        draw_polygon(self._rect, self._path.projected_points, rl.Color(0, 0, 0, 90))
+        draw_polygon_solid(self._path.projected_points, rl.Color(0, 0, 0, 90))
       elif len(self._exp_gradient.colors) > 1:
         draw_polygon(self._rect, self._path.projected_points, gradient=self._exp_gradient)
       else:
-        draw_polygon(self._rect, self._path.projected_points, rl.Color(255, 255, 255, 30))
+        draw_polygon_solid(self._path.projected_points, rl.Color(255, 255, 255, 30))
     else:
-      # Blend throttle/no throttle colors based on transition
-      blend_factor = round(self._blend_filter.x * 100) / 100
-      blended_colors = self._blend_colors(NO_THROTTLE_COLORS, THROTTLE_COLORS, blend_factor)
-      gradient = Gradient(
-        start=(0.0, 1.0),  # Bottom of path
-        end=(0.0, 0.0),  # Top of path
-        colors=blended_colors,
-        stops=[0.0, 0.5, 1.0],
-      )
-
       if ui_state.status == UIStatus.DISENGAGED:
-        draw_polygon(self._rect, self._path.projected_points, rl.Color(0, 0, 0, 90))
+        draw_polygon_solid(self._path.projected_points, rl.Color(0, 0, 0, 90))
       else:
+        # Blend throttle/no throttle colors based on transition
+        blend_factor = round(self._blend_filter.x * 100) / 100
+        blended_colors = self._blend_colors(NO_THROTTLE_COLORS, THROTTLE_COLORS, blend_factor)
+        gradient = Gradient(
+          start=(0.0, 1.0),  # Bottom of path
+          end=(0.0, 0.0),  # Top of path
+          colors=blended_colors,
+          stops=[0.0, 0.5, 1.0],
+        )
         draw_polygon(self._rect, self._path.projected_points, gradient=gradient)
 
   @staticmethod
@@ -379,13 +382,17 @@ class ModelRenderer(Widget):
 
   def _map_to_screen(self, in_x, in_y, in_z):
     """Project a point in car space to screen space"""
-    input_pt = np.array([in_x, in_y, in_z])
-    pt = self._car_space_transform @ input_pt
+    m = self._car_space_transform
+    ix = float(in_x)
+    iy = float(in_y)
+    iz = float(in_z)
+    pz = m.item(2, 0) * ix + m.item(2, 1) * iy + m.item(2, 2) * iz
 
-    if abs(pt[2]) < 1e-6:
+    if abs(pz) < 1e-6:
       return None
 
-    x, y = pt[0] / pt[2], pt[1] / pt[2]
+    x = (m.item(0, 0) * ix + m.item(0, 1) * iy + m.item(0, 2) * iz) / pz
+    y = (m.item(1, 0) * ix + m.item(1, 1) * iy + m.item(1, 2) * iz) / pz
 
     clip = self._clip_region
     if not (clip.x <= x <= clip.x + clip.width and clip.y <= y <= clip.y + clip.height):

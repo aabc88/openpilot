@@ -11,6 +11,7 @@ from openpilot.selfdrive.ui.offroad_presentation import ScreenFade, SurfaceFade,
 from openpilot.selfdrive.ui.mici.layouts.settings.settings import SettingsLayout
 from openpilot.selfdrive.ui.mici.layouts.offroad_alerts import MiciOffroadAlerts
 from openpilot.selfdrive.ui.mici.onroad.augmented_road_view import AugmentedRoadView
+from openpilot.selfdrive.ui.ssikssik_param_cache import TimedSnapshotCache, read_screen_record
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.widgets.ssikssik_web_dialog import SsikssikWebDialog
 from openpilot.selfdrive.ui.mici.layouts.onboarding import OnboardingWindow
@@ -24,6 +25,10 @@ ONROAD_DELAY = 2.5  # seconds
 
 
 class MiciMainLayout(Scroller):
+  _next_onroad_param_check: float = 0.0
+  _cached_show_plot_mode: int = 0
+  _cached_cluster_hud_connected: bool = False
+
   def __init__(self):
     super().__init__(snap_items=True, spacing=0, pad=0, scroll_indicator=False, edge_shadows=False)
 
@@ -82,19 +87,27 @@ class MiciMainLayout(Scroller):
 
     # ssikssik_man
     self._last_ssikssik_cmd_idx = -1
+    self._screen_record_param = TimedSnapshotCache(
+      gui_app.is_recording(),
+      lambda: read_screen_record(ui_state.params),
+    )
+    self._next_onroad_param_check = 0.0
+    self._cached_show_plot_mode = 0
+    self._cached_cluster_hud_connected = False
 
-  @staticmethod
-  def _sync_screen_record_state(requested: bool) -> bool:
+  def _sync_screen_record_state(self, requested: bool) -> bool:
     recording = gui_app.is_recording()
     if requested != recording:
       ui_state.params.put_bool_nonblocking("ScreenRecord", recording)
+      self._screen_record_param.store_pending(recording, time.monotonic())
     return recording
 
   def _handle_ssikssik_record_cmd(self, sm) -> bool:
-    screen_record = ui_state.params.get_bool("ScreenRecord")
+    screen_record = self._screen_record_param.refresh(time.monotonic())
     if screen_record:
-      gui_app.start_recording()
-    else:
+      if not gui_app.is_recording():
+        gui_app.start_recording()
+    elif gui_app.is_recording():
       gui_app.stop_recording()
     recording = self._sync_screen_record_state(screen_record)
 
@@ -114,7 +127,8 @@ class MiciMainLayout(Scroller):
     self._last_ssikssik_cmd_idx = cmd_idx
 
     if not ui_state.started:
-      gui_app.stop_recording()
+      if gui_app.is_recording():
+        gui_app.stop_recording()
       return self._sync_screen_record_state(screen_record)
 
 
@@ -123,9 +137,11 @@ class MiciMainLayout(Scroller):
 
     arg = arg.upper()
     if arg == "START":
-      gui_app.start_recording()
+      if not gui_app.is_recording():
+        gui_app.start_recording()
     elif arg == "STOP":
-      gui_app.stop_recording()
+      if gui_app.is_recording():
+        gui_app.stop_recording()
     elif arg == "TOGGLE":
       gui_app.toggle_recording()
 
@@ -241,6 +257,7 @@ class MiciMainLayout(Scroller):
 
     if ui_state.started != self._prev_onroad:
       self._prev_onroad = ui_state.started
+      self._next_onroad_param_check = 0.0
 
       # onroad: after delay, pop nav stack and scroll to onroad
       # offroad: immediately scroll to home, but don't pop nav stack (can stay in settings)
@@ -271,8 +288,12 @@ class MiciMainLayout(Scroller):
       self._onroad_time_delay = None
 
     if ui_state.started:
-      show_plot_mode = ui_state.params.get_int("ShowPlotMode")
-      cluster_hud_connected = ui_state.params.get_bool("ClusterHudConnected")
+      if now >= self._next_onroad_param_check:
+        self._cached_show_plot_mode = ui_state.params.get_int("ShowPlotMode")
+        self._cached_cluster_hud_connected = ui_state.params.get_bool("ClusterHudConnected")
+        self._next_onroad_param_check = now + 0.5
+      show_plot_mode = self._cached_show_plot_mode
+      cluster_hud_connected = self._cached_cluster_hud_connected
       self._onroad_layout.set_cluster_hud_connected(
         cluster_hud_connected,
         ui_state.show_camera_with_cluster,
@@ -285,6 +306,8 @@ class MiciMainLayout(Scroller):
         else:
           self._in_plot_mode = False
           self._scroll_to(self._onroad_layout)
+    else:
+      self._next_onroad_param_check = 0.0
 
     # When car leaves standstill, pop nav stack and scroll to onroad
     CS = ui_state.sm["carState"]

@@ -4,8 +4,33 @@ import math
 
 import pyray as rl
 
-from openpilot.selfdrive.ui.lead_info import INFO_NEUTRAL, SPEED_TAU, LeadInfo, lead_info_color, lead_info_text
+from openpilot.selfdrive.ui.lead_info import (
+  INFO_AMBER, INFO_FULL_KPH, INFO_GREEN, INFO_GREEN_SOFT, INFO_NEUTRAL, INFO_NEUTRAL_KPH, INFO_RED,
+  SPEED_TAU, LeadInfo, lead_info_color, lead_info_text,
+)
 from openpilot.system.ui.lib.text_measure import measure_text_cached
+
+_DEFAULT_LEAD_INFO_COLOR = lead_info_color
+
+
+def _info_color_fast(v_rel_kph: float) -> tuple[int, int, int]:
+  if not math.isfinite(v_rel_kph) or abs(v_rel_kph) <= INFO_NEUTRAL_KPH:
+    return INFO_NEUTRAL
+  t = min(1.0, (abs(v_rel_kph) - INFO_NEUTRAL_KPH) / (INFO_FULL_KPH - INFO_NEUTRAL_KPH))
+  if v_rel_kph > 0:
+    a, b, f = INFO_GREEN_SOFT, INFO_GREEN, t
+  elif t < 0.5:
+    a, b, f = INFO_NEUTRAL, INFO_AMBER, t * 2.0
+  else:
+    a, b, f = INFO_AMBER, INFO_RED, t * 2.0 - 1.0
+  return (round(a[0] + (b[0] - a[0]) * f), round(a[1] + (b[1] - a[1]) * f), round(a[2] + (b[2] - a[2]) * f))
+
+
+def _font_id(font):
+  tex = getattr(font, "texture", None)
+  if tex is None:
+    return id(font)
+  return (getattr(tex, "id", id(font)), getattr(font, "baseSize", 0), getattr(font, "glyphCount", 0), getattr(font, "glyphPadding", 0))
 
 
 @dataclass(frozen=True)
@@ -36,6 +61,9 @@ class LeadBar:
 
   def __init__(self):
     self._font = None
+    self._info_measure_key = None
+    self._info_speed_size = None
+    self._info_distance_size = None
     self.reset()
 
   def reset(self):
@@ -55,21 +83,22 @@ class LeadBar:
       dt = 0.0
     self._previous = now
 
-    if target is not None and (target.width <= 0 or not all(math.isfinite(value) for value in (target.x, target.y, target.width))):
+    if target is not None and (target.width <= 0 or not (math.isfinite(target.x) and math.isfinite(target.y) and math.isfinite(target.width))):
       target = None
     if target is not None:
       # Do not slide the old marker across the screen onto a different radar car.
       replaced = (self._target is not None and self._target.radar and target.radar and
                   self._target.track_id >= 0 and target.track_id >= 0 and self._target.track_id != target.track_id)
-      geometry = (target.x, target.y, max(24.0, min(140.0, target.width)))
+      nx, ny, nw = target.x, target.y, max(24.0, min(140.0, target.width))
       if self._geometry is None or replaced:
-        self._geometry = geometry
+        self._geometry = (nx, ny, nw)
         self.alpha = 0.0
         self._v_rel_shown = None
         dt = 0.0
       else:
         blend = 1.0 - math.exp(-dt / self.POSITION_TAU)
-        self._geometry = tuple(old + blend * (new - old) for old, new in zip(self._geometry, geometry, strict=True))
+        ox, oy, ow = self._geometry
+        self._geometry = (ox + blend * (nx - ox), oy + blend * (ny - oy), ow + blend * (nw - ow))
       self._target = target
       self.alpha = min(1.0, self.alpha + dt / self.FADE_IN)
     else:
@@ -108,9 +137,15 @@ class LeadBar:
       return
     if self._font is None:
       self._font = _label_font()
+    font = self._font
     speed_text, distance_text = lead_info_text(info, self._v_rel_shown)
-    speed = measure_text_cached(self._font, speed_text, self.SPEED_SIZE)
-    distance = measure_text_cached(self._font, distance_text, self.DISTANCE_SIZE)
+    measure_key = (speed_text, distance_text, _font_id(font))
+    if measure_key != self._info_measure_key:
+      self._info_measure_key = measure_key
+      self._info_speed_size = measure_text_cached(font, speed_text, self.SPEED_SIZE)
+      self._info_distance_size = measure_text_cached(font, distance_text, self.DISTANCE_SIZE)
+    speed = self._info_speed_size
+    distance = self._info_distance_size
     pad = 4.0
     box_w = max(speed.x, distance.x) + pad * 2
     box_h = speed.y + distance.y + pad * 2 - 2
@@ -124,9 +159,10 @@ class LeadBar:
       left = min(max(left, bx), bx + bw - box_w)
       top = min(max(top, by), by + bh - box_h)
     a = self.alpha
-    rl.draw_rectangle_rounded(rl.Rectangle(left, top, box_w, box_h), 0.3, 6, rl.Color(0, 0, 0, round(150 * a)))
-    color = lead_info_color(self._v_rel_shown * 3.6)
-    rl.draw_text_ex(self._font, speed_text, rl.Vector2(left + pad, top + pad - 1), self.SPEED_SIZE, 0,
+    rl.draw_rectangle_rounded(rl.Rectangle(left, top, box_w, box_h), 0.3, 3, rl.Color(0, 0, 0, round(150 * a)))
+    v_rel_kph = self._v_rel_shown * 3.6
+    color = _info_color_fast(v_rel_kph) if lead_info_color is _DEFAULT_LEAD_INFO_COLOR else lead_info_color(v_rel_kph)
+    rl.draw_text_ex(font, speed_text, rl.Vector2(left + pad, top + pad - 1), self.SPEED_SIZE, 0,
                     rl.Color(*color, round(255 * a)))
-    rl.draw_text_ex(self._font, distance_text, rl.Vector2(left + pad, top + pad - 3 + speed.y), self.DISTANCE_SIZE, 0,
+    rl.draw_text_ex(font, distance_text, rl.Vector2(left + pad, top + pad - 3 + speed.y), self.DISTANCE_SIZE, 0,
                     rl.Color(*INFO_NEUTRAL, round(235 * a)))

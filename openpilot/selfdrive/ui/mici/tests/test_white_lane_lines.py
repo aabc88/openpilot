@@ -19,7 +19,7 @@ def lane_renderer(mici_model, monkeypatch):
   state = SimpleNamespace(status=module.UIStatus.ENGAGED, lat_active=True)
   monkeypatch.setattr(module, 'ui_state', state)
   calls = []
-  monkeypatch.setattr(module, 'draw_polygon', lambda _rect, points, color: calls.append((points, (color.r, color.g, color.b, color.a))))
+  monkeypatch.setattr(module, 'draw_polygon_solid', lambda points, color: calls.append((points, (color.r, color.g, color.b, color.a))))
   return module, renderer, state, calls
 
 

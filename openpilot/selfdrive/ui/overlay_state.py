@@ -4,19 +4,37 @@ from openpilot.selfdrive.ssikssik.signal_display import signal_display_status
 
 
 class OverlayState:
-  def __init__(self):
+  def __init__(self, *, include_hud: bool = True):
     self.key = None
+    self.model_key = None
     self.enabled = False
     self.urgent = False
+    self._include_hud = include_hud
 
-  def update(self, ui, camera, stream, mode):
+  def update(self, ui, camera, stream, mode, *, include_hud: bool | None = None):
     sm = ui.sm
     cs, ss, lp = sm['carState'], sm['selfdriveState'], sm['longitudinalPlan']
-    cm, radar = sm['carrotMan'], sm['radarState']
     # Warnings, BSD and touch processing never wait for a layer's next turn.
     self.enabled = ui.started
     self.urgent = (ss.alertSize.raw != 0 or ss.alertHudVisual.raw != 0 or cs.leftBlindspot or cs.rightBlindspot or
                    sm['modelV2'].meta.laneChangeState.raw != 0 or bool(gui_app.mouse_events))
+    show_radar_info = getattr(ui, 'show_radar_info', 0)
+    # Only include discrete transitions that require an immediate out-of-turn
+    # OverlayLayer repaint; 20 Hz modelV2/radarState ticks and continuous vEgo
+    # zoom updates refresh on the layer's normal alternating turn.
+    self.model_key = (
+      ui.started_frame, ui.status, getattr(ui, 'lat_active', False),
+      show_radar_info, bool(getattr(ui, 'is_metric', True)) if show_radar_info > 0 else False,
+      stream, ss.experimentalMode, lp.allowThrottle,
+      sm.recv_frame['liveCalibration'], sm.recv_frame.get('carParams', 0),
+      sm.valid['modelV2'], sm.alive['modelV2'],
+      sm.valid['radarState'], sm.alive['radarState'],
+    )
+    use_hud = self._include_hud if include_hud is None else include_hud
+    if not use_hud:
+      self.key = self.model_key
+      return
+    cm, radar = sm['carrotMan'], sm['radarState']
     self.key = (
       ui.started_frame, ui.status, camera, camera.is_connected(), stream, mode,
       ss.enabled, ss.experimentalMode, cs.vCruiseCluster, cs.gearShifter.raw,

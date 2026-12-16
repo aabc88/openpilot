@@ -1,6 +1,7 @@
 """Opt-in visualization transport. Never read by the planner or control helpers."""
 import json
 import math
+import os
 from pathlib import Path
 import time
 
@@ -20,8 +21,11 @@ def display_requested(path=DISPLAY_FLAG):
   override = flag_override(path)
   if override is not None:
     return override
+  if not os.path.exists(path):
+    return False
   try:
-    return Path(path).read_text().strip() == '1'
+    with open(path, 'rb') as f:
+      return f.read().strip() == b'1'
   except OSError:
     return False
 
@@ -228,20 +232,44 @@ class SignalStatusReader:
     self.color = 0
     self.color_time = -math.inf
     self.capture_time = -math.inf
+    self._stat_sig = None
+    self._record_bytes = None
+    self._record = None
+
+  def _clear(self, *, clear_file=False):
+    self.key, self.color, self.color_time, self.capture_time = None, 0, -math.inf, -math.inf
+    if clear_file:
+      self._stat_sig = self._record_bytes = self._record = None
 
   def read(self, now=None):
     now = time.monotonic() if now is None else now
     if not display_requested():
-      self.key, self.color, self.color_time, self.capture_time = None, 0, -math.inf, -math.inf
+      self._clear(clear_file=True)
       return 0, False, False
     if now >= self.next_read:
       self.next_read = now + .05
       try:
-        with self.path.open('rb') as f:
-          raw = f.read(MAX_BYTES+1)
-        if len(raw) > MAX_BYTES:
-          raise ValueError('oversize')
-        record = json.loads(raw)
+        st = os.stat(self.path)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if sig == self._stat_sig and self._record is not None:
+          record = self._record
+        else:
+          if st.st_size > MAX_BYTES:
+            self._stat_sig = self._record_bytes = self._record = None
+            raise ValueError('oversize')
+          with self.path.open('rb') as f:
+            raw = f.read(MAX_BYTES + 1)
+          if len(raw) > MAX_BYTES:
+            self._stat_sig = self._record_bytes = self._record = None
+            raise ValueError('oversize')
+          if raw == self._record_bytes and self._record is not None:
+            record = self._record
+          else:
+            self._stat_sig = self._record_bytes = self._record = None
+            record = json.loads(raw)
+            self._record_bytes = raw
+            self._record = record
+          self._stat_sig = sig
         stamp = record['timestamp']
         camera = (record['frame_id'], now, *SIZE, False)
         if not valid_record(record, now, camera, hold=True):
@@ -251,15 +279,17 @@ class SignalStatusReader:
           self.color, self.color_time = 0, -math.inf
         if key != self.key:
           colors = {t['state'] for t in visible_tracks(record, now, camera, hold=True)}
-          color = int('red' in colors) + 2*int('green' in colors)
+          color = int('red' in colors) + 2 * int('green' in colors)
           if color:
             self.color, self.color_time = color, stamp
           self.key, self.capture_time = key, stamp
-      except (OSError, ValueError, TypeError, KeyError, OverflowError):
-        self.key, self.color, self.color_time, self.capture_time = None, 0, -math.inf, -math.inf
-    color = self.color if 0 <= now-self.color_time <= DISPLAY_HOLD else 0
-    held = bool(color and (now-self.color_time > MAX_AGE or self.color_time != self.capture_time))
-    return color, held, 0 <= now-self.capture_time <= DISPLAY_HOLD
+      except OSError:
+        self._clear(clear_file=True)
+      except (ValueError, TypeError, KeyError, OverflowError):
+        self._clear()
+    color = self.color if 0 <= now - self.color_time <= DISPLAY_HOLD else 0
+    held = bool(color and (now - self.color_time > MAX_AGE or self.color_time != self.capture_time))
+    return color, held, 0 <= now - self.capture_time <= DISPLAY_HOLD
 
 
 _status_reader = SignalStatusReader()

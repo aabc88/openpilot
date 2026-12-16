@@ -17,6 +17,8 @@ _FIELDS = {
 }
 _raylib = None
 _renderer = None
+_font_addr_cache: dict[int, tuple[object, int]] = {}
+_MAX_FONT_ADDR_CACHE = 64
 
 
 def active() -> bool:
@@ -24,6 +26,7 @@ def active() -> bool:
 
 
 def clear():
+  _font_addr_cache.clear()
   if _renderer is not None:
     _renderer.clear()
 
@@ -39,6 +42,7 @@ def _backend(rl):
     return None
   if _raylib is not rl:
     _raylib, _renderer = rl, None
+    _font_addr_cache.clear()
     try:
       # Includes pointer-bearing Font/GlyphInfo/Image layout on both x86/ARM.
       actual = {name: (rl.ffi.sizeof(name), tuple(rl.ffi.offsetof(name, f) for f in fields)) for name, fields in _FIELDS.items()}
@@ -58,12 +62,24 @@ def _rgba(color):
   return (color.r, color.g, color.b, color.a) if hasattr(color, 'r') else color
 
 
+def _font_address(rl, font) -> int:
+  key = id(font)
+  cached = _font_addr_cache.get(key)
+  if cached is not None and cached[0] is font:
+    return cached[1]
+  address = int(rl.ffi.cast('uintptr_t', rl.ffi.addressof(font)))
+  if len(_font_addr_cache) >= _MAX_FONT_ADDR_CACHE:
+    _font_addr_cache.pop(next(iter(_font_addr_cache)))
+  _font_addr_cache[key] = (font, address)
+  return address
+
+
 def try_text(rl, font, text: bytes, x: float, y: float, size: float, border: float, shadow: float,
              color, border_color, shadow_color) -> bool:
   renderer = _backend(rl)
   if renderer is None:
     return False
-  address = int(rl.ffi.cast('uintptr_t', rl.ffi.addressof(font)))
+  address = _font_address(rl, font)
   renderer.draw(address, text, x, y, size, _OFFSETS, border, shadow,
                 _rgba(color), _rgba(border_color), _rgba(shadow_color), _CACHE)
   return True
@@ -75,6 +91,6 @@ def try_plain_text(rl, font, text, position, size, spacing, color) -> bool:
     return False
   encoded = text.encode('utf8') if isinstance(text, str) else text
   x, y = (position.x, position.y) if hasattr(position, 'x') else position
-  address = int(rl.ffi.cast('uintptr_t', rl.ffi.addressof(font)))
+  address = _font_address(rl, font)
   renderer.draw_plain(address, encoded, x, y, size, spacing, _rgba(color), _CACHE)
   return True

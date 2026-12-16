@@ -44,32 +44,50 @@ def gui_label(
 
   # Elide text to fit within the rectangle
   if elide_right and text_size.x > rect.width:
-    _ellipsis = "..."
-    left, right = 0, len(text)
-    while left < right:
-      mid = (left + right) // 2
-      candidate = text[:mid] + _ellipsis
-      candidate_size = measure_text_cached(font, candidate, font_size)
-      if candidate_size.x <= rect.width:
-        left = mid + 1
-      else:
-        right = mid
-    display_text = text[: left - 1] + _ellipsis if left > 0 else _ellipsis
-    text_size = measure_text_cached(font, display_text, font_size)
+    tex = getattr(font, "texture", None)
+    tex_id = getattr(tex, "id", None)
+    font_id = int(tex_id) if tex_id is not None else id(font)
+    elide_cache = getattr(gui_label, "_elide_cache", None)
+    if elide_cache is None:
+      elide_cache = {}
+      gui_label._elide_cache = elide_cache
+    elide_key = (font_id, text, font_size, int(rect.width))
+    cached = elide_cache.get(elide_key)
+    if cached is not None:
+      display_text, text_size = cached
+    else:
+      _ellipsis = "..."
+      left, right = 0, len(text)
+      while left < right:
+        mid = (left + right) // 2
+        candidate = text[:mid] + _ellipsis
+        candidate_size = measure_text_cached(font, candidate, font_size)
+        if candidate_size.x <= rect.width:
+          left = mid + 1
+        else:
+          right = mid
+      display_text = text[: left - 1] + _ellipsis if left > 0 else _ellipsis
+      text_size = measure_text_cached(font, display_text, font_size)
+      if len(text) <= 256:
+        if len(elide_cache) >= 256:
+          elide_cache.pop(next(iter(elide_cache)))
+        elide_cache[elide_key] = (display_text, text_size)
 
   # Calculate horizontal position based on alignment
-  text_x = rect.x + {
-    TextAlignment.LEFT: 0,
-    TextAlignment.CENTER: (rect.width - text_size.x) / 2,
-    TextAlignment.RIGHT: rect.width - text_size.x,
-  }.get(alignment, 0)
+  if alignment == TextAlignment.CENTER:
+    text_x = rect.x + (rect.width - text_size.x) / 2
+  elif alignment == TextAlignment.RIGHT:
+    text_x = rect.x + rect.width - text_size.x
+  else:
+    text_x = rect.x
 
   # Calculate vertical position based on alignment
-  text_y = rect.y + {
-    TextAlignmentVertical.TOP: 0,
-    TextAlignmentVertical.MIDDLE: (rect.height - text_size.y) / 2,
-    TextAlignmentVertical.BOTTOM: rect.height - text_size.y,
-  }.get(alignment_vertical, 0)
+  if alignment_vertical == TextAlignmentVertical.MIDDLE:
+    text_y = rect.y + (rect.height - text_size.y) / 2
+  elif alignment_vertical == TextAlignmentVertical.BOTTOM:
+    text_y = rect.y + rect.height - text_size.y
+  else:
+    text_y = rect.y
 
   # Draw the text in the specified rectangle
   # TODO: add wrapping and proper centering for multiline text
@@ -391,11 +409,12 @@ class UnifiedLabel(Widget):
 
   def _update_text_cache(self, available_width: int):
     """Update cached text processing data."""
-    text = self.text
+    text = self._text if type(self._text) is str else self.text
     font = font_fallback(gui_app.font(self._font_weight), text)
 
     # Check if cache is still valid
-    if (self._font == font and self._cached_text == text and
+    if ((self._font is font or self._font == font) and
+        self._cached_text == text and
         self._cached_width == available_width and
         self._cached_wrapped_lines):
       return
@@ -417,7 +436,8 @@ class UnifiedLabel(Widget):
       self._cached_wrapped_lines = text.split('\n') if text else [""]
 
     # Elide lines if needed (for width constraint)
-    self._cached_wrapped_lines = [self._elide_line(line, content_width) for line in self._cached_wrapped_lines]
+    if self._elide:
+      self._cached_wrapped_lines = [self._elide_line(line, content_width) for line in self._cached_wrapped_lines]
 
     if self._scroll:
       self._cached_wrapped_lines = self._cached_wrapped_lines[:1]  # Only first line for scrolling

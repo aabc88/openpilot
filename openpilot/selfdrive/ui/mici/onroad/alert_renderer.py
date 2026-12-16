@@ -155,31 +155,42 @@ class AlertRenderer(Widget):
   def _timer_display(self, alert: Alert | None) -> TimerDisplay | None:
     sm = ui_state.sm
     now = time.monotonic()
+    started_frame = ui_state.started_frame
+    valid = sm.valid
+    alive = sm.alive
+    recv_frame = sm.recv_frame
+    recv_time = sm.recv_time
 
-    def fresh_messages(names, max_age):
-      return all(sm.valid[name] and sm.alive[name] and sm.recv_frame[name] >= ui_state.started_frame and
-                 0 <= now - sm.recv_time[name] <= max_age for name in names)
+    cs_ok = valid['carState'] and alive['carState'] and recv_frame['carState'] >= started_frame
+    ss_ok = valid['selfdriveState'] and alive['selfdriveState'] and recv_frame['selfdriveState'] >= started_frame
+    cs_age = (now - recv_time['carState']) if cs_ok else -1.0
+    ss_age = (now - recv_time['selfdriveState']) if ss_ok else -1.0
+    fresh = cs_ok and ss_ok and 0 <= cs_age <= 1. and 0 <= ss_age <= 1.
 
-    fresh = fresh_messages(('carState', 'selfdriveState'), 1.)
     cs = sm['carState']
-    ss = sm['selfdriveState']
-    cc = sm['carControl']
-    gear = car.CarState.GearShifter
-    # GM can clear the stock standstill flag. Read the current commanded stop
-    # for display only; never change that flag or the vehicle's steering limit.
-    commanded_hold = (
-      fresh_messages(('carState', 'selfdriveState', 'carControl'), .25) and
-      cs.standstill and abs(cs.vEgo) <= .1 and not cs.gasPressed and not cs.brakePressed and
-      cs.gearShifter in (gear.drive, gear.sport, gear.low, gear.eco, gear.manumatic) and
-      ss.enabled and ss.active and cc.enabled and cc.longActive and
-      cc.actuators.longControlState == car.CarControl.Actuators.LongControlState.stopping and
-      math.isfinite(cc.actuators.accel) and cc.actuators.accel < 0.
-    )
+    standstill = cs.standstill
+    commanded_hold = False
+    if standstill and cs_ok and ss_ok and 0 <= cs_age <= .25 and 0 <= ss_age <= .25:
+      if (valid['carControl'] and alive['carControl'] and recv_frame['carControl'] >= started_frame and
+          0 <= now - recv_time['carControl'] <= .25 and
+          abs(cs.vEgo) <= .1 and not cs.gasPressed and not cs.brakePressed):
+        gear = car.CarState.GearShifter
+        if cs.gearShifter in (gear.drive, gear.sport, gear.low, gear.eco, gear.manumatic):
+          ss = sm['selfdriveState']
+          cc = sm['carControl']
+          # GM can clear the stock standstill flag. Read the current commanded stop
+          # for display only; never change that flag or the vehicle's steering limit.
+          commanded_hold = (
+            ss.enabled and ss.active and cc.enabled and cc.longActive and
+            cc.actuators.longControlState == car.CarControl.Actuators.LongControlState.stopping and
+            math.isfinite(cc.actuators.accel) and cc.actuators.accel < 0.
+          )
+    brake_hold = cs.brakeHoldActive or cs.softHoldActive == 2 or commanded_hold
     return self._status_timers.update(
-      now=now, started=ui_state.started, session=ui_state.started_frame, fresh=fresh,
-      standstill=cs.standstill, parking_brake=cs.parkingBrake,
-      hold_active=cs.brakeHoldActive or cs.softHoldActive == 2 or cs.cruiseState.standstill or commanded_hold,
-      hold_without_alert=cs.brakeHoldActive or cs.softHoldActive == 2 or commanded_hold,
+      now=now, started=ui_state.started, session=started_frame, fresh=fresh,
+      standstill=standstill, parking_brake=cs.parkingBrake,
+      hold_active=brake_hold or cs.cruiseState.standstill,
+      hold_without_alert=brake_hold,
       alert_type=alert.alert_type if alert is not None else None,
       critical=alert is not None and alert.status == AlertStatus.critical,
     )
@@ -303,6 +314,16 @@ class AlertRenderer(Widget):
     alert, timer = self._pending_presentation if self._pending_presentation is not None else self._presentation()
     self._pending_presentation = None
     has_indicator = alert is not None or timer is not None
+    if not has_indicator and self._alpha_filter.x <= 0.01 and self._prev_alert is None:
+      target_y = self._rect.y - 50
+      if self._alpha_filter.x != 0.0:
+        self._alpha_filter.x = 0.0
+      if self._alert_y_filter.x != target_y:
+        self._alert_y_filter.x = target_y
+        vel = getattr(self._alert_y_filter, 'velocity', None)
+        if vel is not None:
+          vel.x = 0.0
+      return False
 
     # Animate fade and slide in/out
     self._alert_y_filter.update(self._rect.y if has_indicator else self._rect.y - 50)

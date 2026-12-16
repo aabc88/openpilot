@@ -124,8 +124,10 @@ class CameraView(Widget):
     self._texture1_loc: int = rl.get_shader_location(self.shader, "texture1") if not TICI else -1
     self._engaged_loc = rl.get_shader_location(self.shader, "engaged")
     self._engaged_val = rl.ffi.new("int[1]", [1])
+    self._last_engaged: int | None = None
     self._enhance_driver_loc = rl.get_shader_location(self.shader, "enhance_driver")
     self._enhance_driver_val = rl.ffi.new("int[1]", [1 if stream_type == VisionStreamType.VISION_STREAM_DRIVER else 0])
+    self._last_enhance_driver: int | None = None
 
     self.frame: VisionBuf | None = None
     self.texture_y: rl.Texture | None = None
@@ -134,6 +136,7 @@ class CameraView(Widget):
     # EGL resources
     self.egl_images: dict[int, EGLImage] = {}
     self.egl_texture: rl.Texture | None = None
+    self._bound_egl_idx: int | None = None
 
     self._placeholder_color: rl.Color | None = None
 
@@ -192,11 +195,14 @@ class CameraView(Widget):
     if TICI and self.egl_texture:
       rl.unload_texture(self.egl_texture)
       self.egl_texture = None
+    self._bound_egl_idx = None
 
     # Clean up shader
     if self.shader and self.shader.id:
       rl.unload_shader(self.shader)
       self.shader.id = 0
+    self._last_engaged = None
+    self._last_enhance_driver = None
 
     self.frame = None
     self.available_streams.clear()
@@ -293,8 +299,11 @@ class CameraView(Widget):
     self.egl_texture.width = self.frame.width
     self.egl_texture.height = self.frame.height
 
-    # Bind the EGL image to our texture
-    bind_egl_image_to_texture(self.egl_texture.id, egl_image)
+    # Bind the EGL image to our texture when the frame updates or buffer slot changes
+    if self._texture_needs_update or getattr(self, '_bound_egl_idx', None) != idx:
+      bind_egl_image_to_texture(self.egl_texture.id, egl_image)
+      self._bound_egl_idx = idx
+      self._texture_needs_update = False
 
     # Render with shader
     rl.begin_shader_mode(self.shader)
@@ -324,9 +333,15 @@ class CameraView(Widget):
     rl.end_shader_mode()
 
   def _update_texture_color_filtering(self):
-    self._engaged_val[0] = 1 if ui_state.status != UIStatus.DISENGAGED else 0
-    rl.set_shader_value(self.shader, self._engaged_loc, self._engaged_val, rl.ShaderUniformDataType.SHADER_UNIFORM_INT)
-    rl.set_shader_value(self.shader, self._enhance_driver_loc, self._enhance_driver_val, rl.ShaderUniformDataType.SHADER_UNIFORM_INT)
+    engaged = 1 if ui_state.status != UIStatus.DISENGAGED else 0
+    if engaged != getattr(self, '_last_engaged', None):
+      self._engaged_val[0] = engaged
+      rl.set_shader_value(self.shader, self._engaged_loc, self._engaged_val, rl.ShaderUniformDataType.SHADER_UNIFORM_INT)
+      self._last_engaged = engaged
+    enhance = int(self._enhance_driver_val[0])
+    if enhance != getattr(self, '_last_enhance_driver', None):
+      rl.set_shader_value(self.shader, self._enhance_driver_loc, self._enhance_driver_val, rl.ShaderUniformDataType.SHADER_UNIFORM_INT)
+      self._last_enhance_driver = enhance
 
   def _ensure_connection(self) -> bool:
     if not self.client.is_connected():
@@ -408,6 +423,7 @@ class CameraView(Widget):
       for data in self.egl_images.values():
         destroy_egl_image(data)
       self.egl_images = {}
+    self._bound_egl_idx = None
 
 
 if __name__ == "__main__":
