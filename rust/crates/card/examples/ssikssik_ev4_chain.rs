@@ -2,7 +2,7 @@
 //! File-only EV4 replay. No sockets, hardware, transmitters or production parameter store.
 //! Use one ordered sequence of trusted zstd rlog segments per invocation. Report differences from historical
 //! decisions separately from violations of the bounds on the recomputed output.
-//! --require-match rejects missing/duplicate clocks, substituted commands,
+//! --require-match rejects incomplete/mixed routes, missing/duplicate clocks, substituted commands,
 //! mismatched validity, upstream commands and all CAN batch differences.
 //! Append --require-direct to --require-match for recordings made after
 //! sendcanApplyMonoTime was introduced. Older recordings use carOutput only.
@@ -18,6 +18,8 @@
 //! Always fails closed. The unmodified replay remains the primary report.
 #[path = "ev4_chain/audit.rs"]
 mod audit;
+#[path = "ev4_chain/route.rs"]
+mod route;
 #[path = "ev4_chain/steering.rs"]
 mod steering;
 #[path = "ev4_chain/window.rs"]
@@ -40,6 +42,16 @@ use openpilot_params::Params;
 use std::{error::Error, fs::File, io::Read, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+// Startup can legitimately report an invalid bus. Both publications must
+// preserve the validity of the exact carState used in that cycle.
+fn check_can_valid(name: &str, ev: event::Reader<'_>, cs: car_state::Reader<'_>) -> Result<()> {
+    if ev.get_valid() != cs.get_can_valid() {
+        let ns = ev.get_log_mono_time();
+        return Err(format!("{name} validity differs from canValid at {ns}").into());
+    }
+    Ok(())
+}
 
 fn angle(data: &[u8]) -> Result<(i16, u8, u8)> {
     if data.len() != 24 {
@@ -668,6 +680,7 @@ fn replay(
     let mut events = vec![];
     let mut last = None;
     let mut prior_end = None;
+    let mut route = route::Route::default();
     for (index, segment) in std::iter::once(first).chain(rest).enumerate() {
         let mut data = vec![];
         let read = zstd::Decoder::new(File::open(segment)?)?
@@ -685,6 +698,9 @@ fn replay(
             return Err("oversized segment".into());
         }
         let mut stream = data.as_slice();
+        if stream.is_empty() {
+            return Err(format!("empty segment {index}").into());
+        }
 
         let mut params = vec![];
         let mut settings = std::collections::BTreeMap::new();
@@ -712,6 +728,12 @@ fn replay(
                     result => result?,
                 };
             let ev = msg.get_root::<event::Reader>()?;
+            let wire = &start[..start.len() - stream.len()];
+            if strict {
+                route
+                    .observe(ev, wire, stream.is_empty(), index == rest.len())
+                    .map_err(|e| format!("segment {index}: {e}"))?;
+            }
             let dynamic_value::Reader::Struct(d) = ev.into() else {
                 unreachable!()
             };
@@ -807,7 +829,7 @@ fn replay(
                 events.push((
                     ev.get_log_mono_time(),
                     name,
-                    start[..start.len() - stream.len()].to_vec(),
+                    wire.to_vec(),
                     stream_order.observe(name, ev.get_log_mono_time()),
                 ));
             }
@@ -1051,10 +1073,14 @@ fn replay(
                 "carState" => {
                     let m =
                         serialize::read_message_from_flat_slice(&mut bytes, ReaderOptions::new())?;
-                    let event::CarState(cs) = m.get_root::<event::Reader>()?.which()? else {
+                    let state_event = m.get_root::<event::Reader>()?;
+                    let event::CarState(cs) = state_event.which()? else {
                         unreachable!()
                     };
                     let cs = cs?;
+                    if strict || diagnose {
+                        check_can_valid("carState", state_event, cs)?;
+                    }
                     let r = cs.get_radar_input()?;
                     let end = r.get_last_can_mono_time();
                     if first_state && r.get_first_can_mono_time() != 0 {
@@ -1402,6 +1428,9 @@ fn replay(
                         };
                     }
                     read_event!(cs, CarState);
+                    if strict || diagnose {
+                        check_can_valid("sendcan", root, cs)?;
+                    }
                     read_event!(original, CarControl);
                     read_event!(recomputed, CarControl);
                     read_event!(m, ModelV2);
@@ -1642,6 +1671,30 @@ fn replay(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn publication_validity_follows_the_latched_bus_state() {
+        for valid in [false, true] {
+            for bus in [false, true] {
+                let mut state = capnp::message::Builder::new_default();
+                let mut root = state.init_root::<event::Builder>();
+                root.set_valid(valid);
+                root.init_car_state().set_can_valid(bus);
+                let ev = state.get_root_as_reader::<event::Reader>().unwrap();
+                let event::CarState(cs) = ev.which().unwrap() else {
+                    unreachable!();
+                };
+                let cs = cs.unwrap();
+                assert_eq!(check_can_valid("carState", ev, cs).is_ok(), valid == bus);
+                let mut send = capnp::message::Builder::new_default();
+                let mut root = send.init_root::<event::Builder>();
+                root.set_valid(valid);
+                root.init_sendcan(0);
+                let ev = send.get_root_as_reader::<event::Reader>().unwrap();
+                assert_eq!(check_can_valid("sendcan", ev, cs).is_ok(), valid == bus);
+            }
+        }
+    }
+
     #[test]
     fn apply_receipt_survives_a_segment_split_between_poll_and_send() {
         use capnp::message::Builder;
