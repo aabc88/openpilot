@@ -141,7 +141,7 @@ def control_receipts(rows, counts):
   return paired
 
 
-def coverage(rows):
+def coverage(rows, *, on_apply=None):
   counts = Counter(control_states=0, ev4_inputs=0, outputs=0, matched=0, valid=0, active=0, positive=0, negative=0, active_scc=0,
                    scc=0, nonzero_scc=0, car_params=0, active_commands=0, stamped=0)
   rows = sorted(rows, key=lambda row: row[0])
@@ -182,6 +182,8 @@ def coverage(rows):
           active, accel = inputs["carControl", cmd][1]
           if ok and valid and states[0][1] and sends[0][1] and all(inputs[key][0] for key in keys) and math.isfinite(accel):
             counts["valid"] += 1
+            if on_apply is not None:
+              on_apply(stamp, ns, apply, cmd, model, states[0][0], sends[0][0])
             if cmd in paired:
               counts["paired_applies"] += 1
               if active:
