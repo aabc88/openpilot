@@ -559,3 +559,67 @@ fn single_imu_loss_during_override_requires_fresh_enable_after_cancel() {
         tick(1004, &[E::ButtonEnable], DriveState::Enabled);
     }
 }
+
+#[test]
+fn sleep_warning_emits_only_when_updated_without_active_alert() {
+    use log_capnp::driver_monitoring_state::{AlertLevel, MonitoringPolicy};
+
+    let sleep_packet = |now: f64, disabled: bool, level: AlertLevel, warning: bool| {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut root = msg.init_root::<log_capnp::event::Builder>();
+        root.set_valid(true);
+        root.set_log_mono_time((now * 1e9) as u64);
+        let mut dm = root.init_driver_monitoring_state();
+        dm.set_dm2_disabled(disabled);
+        dm.set_active_policy(MonitoringPolicy::Vision);
+        dm.set_alert_level(level);
+        dm.init_vision_policy_state()
+            .init_always_on_sleep()
+            .set_warning(warning);
+        capnp::serialize::write_message_to_words(&msg)
+    };
+
+    let (mut c, mut effects, mut state) = fixture();
+
+    // Fresh updated packet with warning=true and AlertLevel::None emits E::SleepWarning.
+    state
+        .update(1.0, &[sleep_packet(1.0, false, AlertLevel::None, true)])
+        .unwrap();
+    c.driver_monitoring(&state, &mut effects).unwrap();
+    assert!(c.events.names().contains(&E::SleepWarning));
+
+    // Same warning latched on a tick with no new driverMonitoringState (!updated) is suppressed.
+    c.events.clear();
+    effects.now = 1.01;
+    state.update(1.01, &[]).unwrap();
+    assert!(!state.topic("driverMonitoringState").unwrap().updated);
+    c.driver_monitoring(&state, &mut effects).unwrap();
+    assert!(!c.events.names().contains(&E::SleepWarning));
+
+    // Active distraction alert suppresses E::SleepWarning even when updated and warning=true.
+    for (i, level) in [AlertLevel::One, AlertLevel::Two, AlertLevel::Three]
+        .into_iter()
+        .enumerate()
+    {
+        c.events.clear();
+        let now = 1.05 + i as f64 * 0.05;
+        effects.now = now;
+        state
+            .update(now, &[sleep_packet(now, false, level, true)])
+            .unwrap();
+        c.driver_monitoring(&state, &mut effects).unwrap();
+        assert!(
+            !c.events.names().contains(&E::SleepWarning),
+            "level {level:?} must suppress SleepWarning"
+        );
+    }
+
+    // Disabled DM suppresses E::SleepWarning.
+    c.events.clear();
+    effects.now = 1.25;
+    state
+        .update(1.25, &[sleep_packet(1.25, true, AlertLevel::None, true)])
+        .unwrap();
+    c.driver_monitoring(&state, &mut effects).unwrap();
+    assert!(!c.events.names().contains(&E::SleepWarning));
+}

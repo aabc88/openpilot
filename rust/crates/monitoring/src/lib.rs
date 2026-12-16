@@ -14,6 +14,81 @@ use serde::Serialize;
 use stat::RunningStatFilter;
 
 pub const DT_DMON: f64 = 0.05;
+pub const EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT: u32 = 15;
+pub(crate) const SLEEP_ALERT_1_CNT_COOLDOWN: u32 = 400;
+const ALWAYS_ON_SLEEP_MAX_WARNINGS: u32 = 3;
+const ALWAYS_ON_SLEEP_MIN_FRAMES: u32 = 201;
+const ALWAYS_ON_SLEEP_ALERT_COOLDOWN: u32 = 1200;
+const ALWAYS_ON_SLEEP_POSE_WINDOW: usize = 101;
+const ALWAYS_ON_SLEEP_PHONE_THRESH: f64 = 0.1;
+const SLEEP_THRESH: f64 = 0.5;
+
+#[derive(Debug, Serialize)]
+pub struct AlwaysOnSleepFilter {
+    #[serde(skip)]
+    pose_samples: [[f64; 3]; ALWAYS_ON_SLEEP_POSE_WINDOW],
+    pub frames: u32,
+    pub warning: bool,
+    pub warning_cooldown: u32,
+    pub warning_count: u32,
+}
+impl Default for AlwaysOnSleepFilter {
+    fn default() -> Self {
+        Self {
+            pose_samples: [[0.; 3]; ALWAYS_ON_SLEEP_POSE_WINDOW],
+            frames: 0,
+            warning: false,
+            warning_cooldown: 0,
+            warning_count: 0,
+        }
+    }
+}
+impl AlwaysOnSleepFilter {
+    pub fn reset(&mut self) {
+        self.frames = 0;
+        self.warning = false;
+    }
+    pub fn update(&mut self, face_orientation: [f64; 3], sleep_prob: f64, phone_prob: f64) {
+        self.pose_samples[(self.frames as usize) % ALWAYS_ON_SLEEP_POSE_WINDOW] = face_orientation;
+        self.frames += 1;
+        let count = (self.frames as usize).min(ALWAYS_ON_SLEEP_POSE_WINDOW);
+        let mut max_ptp = 0.0_f64;
+        for axis in 0..3 {
+            let mut lo = self.pose_samples[0][axis];
+            let mut hi = lo;
+            for sample in &self.pose_samples[1..count] {
+                let value = sample[axis];
+                if value < lo {
+                    lo = value;
+                }
+                if value > hi {
+                    hi = value;
+                }
+            }
+            let ptp = hi - lo;
+            if ptp > max_ptp {
+                max_ptp = ptp;
+            }
+        }
+        if sleep_prob <= SLEEP_THRESH
+            || phone_prob > ALWAYS_ON_SLEEP_PHONE_THRESH
+            || max_ptp > 15.0_f64.to_radians()
+        {
+            self.frames = 0;
+        }
+    }
+    pub fn update_warning(&mut self, enabled: bool) {
+        self.warning_cooldown = self.warning_cooldown.saturating_sub(1);
+        self.warning = enabled
+            && self.warning_count < ALWAYS_ON_SLEEP_MAX_WARNINGS
+            && self.warning_cooldown == 0
+            && self.frames >= ALWAYS_ON_SLEEP_MIN_FRAMES;
+        if self.warning {
+            self.warning_count += 1;
+            self.warning_cooldown = ALWAYS_ON_SLEEP_ALERT_COOLDOWN;
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("driver monitoring input array is too short: {0}")]
@@ -83,6 +158,10 @@ pub struct DriverMonitoring {
     pub step_change: f64,
     pub active_policy: Policy,
     pub driver_interacting: bool,
+    pub op_engaged_prev: bool,
+    pub sleep_alert_1_cnt: u32,
+    pub sleep_alert_1_cnt_cooldown: u32,
+    pub always_on_sleep_filter: AlwaysOnSleepFilter,
     pub is_model_uncertain: bool,
     pub hi_stds: u32,
     pub model_std_max: f64,
@@ -133,6 +212,10 @@ impl DriverMonitoring {
             step_change: DT_DMON / 13.,
             active_policy: Policy::Vision,
             driver_interacting: false,
+            op_engaged_prev: false,
+            sleep_alert_1_cnt: 0,
+            sleep_alert_1_cnt_cooldown: 0,
+            always_on_sleep_filter: AlwaysOnSleepFilter::default(),
             is_model_uncertain: false,
             hi_stds: 0,
             model_std_max: 0.,
@@ -145,6 +228,9 @@ impl DriverMonitoring {
             last_vision_awareness: 1.,
             last_wheeltouch_awareness: 1.,
         }
+    }
+    pub fn lockout_until_restart(&self) -> bool {
+        self.sleep_alert_1_cnt >= EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT
     }
     pub fn run_step(&mut self, input: &Input) -> Result<(), InputError> {
         let demo_input;
@@ -209,3 +295,6 @@ impl DriverMonitoring {
         self.active_policy = target;
     }
 }
+
+#[cfg(test)]
+mod tests;

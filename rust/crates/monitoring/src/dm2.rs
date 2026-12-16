@@ -286,6 +286,7 @@ impl DriverMonitoring2 {
         lowspeed: bool,
         wrong_gear: bool,
     ) {
+        self.monitor.always_on_sleep_filter.reset();
         self.monitor.face_detected = false;
         self.monitor.driver_distracted = false;
         self.monitor.is_model_uncertain = true;
@@ -319,7 +320,7 @@ impl DriverMonitoring2 {
             return false;
         }
         self.parked_reset_done = true;
-        self.monitor.too_distracted = false;
+        self.monitor.too_distracted = self.monitor.lockout_until_restart();
         self.monitor.alert_3_cnt = 0;
         self.monitor.cnt_since_alert_3 = 0;
         self.monitor.no_response_cnt = 0;

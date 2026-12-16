@@ -13,6 +13,10 @@ pub fn face_orientation(
 }
 impl DriverMonitoring {
     pub(crate) fn update_states(&mut self, input: &Input) -> Result<(), InputError> {
+        if input.enabled != self.op_engaged_prev {
+            self.always_on_sleep_filter.reset();
+        }
+        self.op_engaged_prev = input.enabled;
         let driver = &input.driver;
         if input.car_speed > 11. && (driver.left.face_prob > 0.7 || driver.right.face_prob > 0.7) {
             self.wheelpos_offsetter.push(driver.wheel_on_right_prob);
@@ -38,12 +42,14 @@ impl DriverMonitoring {
             data.face_orientation_std.as_deref(),
             data.face_position_std.as_deref(),
         ) else {
+            self.always_on_sleep_filter.reset();
             return Ok(());
         };
         if [orientation, position, orientation_std, position_std]
             .iter()
             .any(|values| values.is_empty())
         {
+            self.always_on_sleep_filter.reset();
             return Ok(());
         }
         for (name, values, minimum) in [
@@ -127,10 +133,31 @@ impl DriverMonitoring {
         } else {
             Policy::Wheeltouch
         });
-        if self.face_detected && !self.pose.low_std && !self.driver_distracted {
-            self.hi_stds += 1;
-        } else if self.face_detected && self.pose.low_std {
-            self.hi_stds = 0;
+        let lowspeed = input.car_speed < 2.8;
+        if self.face_detected {
+            if self.pose.low_std {
+                self.hi_stds = 0;
+                if !lowspeed {
+                    self.always_on_sleep_filter.update(
+                        [
+                            orientation[0],
+                            orientation[1],
+                            orientation.get(2).copied().unwrap_or(0.),
+                        ],
+                        data.sleep_prob,
+                        data.phone_prob,
+                    );
+                } else {
+                    self.always_on_sleep_filter.reset();
+                }
+            } else {
+                if !self.driver_distracted {
+                    self.hi_stds += 1;
+                }
+                self.always_on_sleep_filter.reset();
+            }
+        } else {
+            self.always_on_sleep_filter.reset();
         }
         Ok(())
     }
@@ -177,6 +204,6 @@ impl DriverMonitoring {
         self.distracted_types.eye = (self.blink.left + self.blink.right) * 0.5 > 0.865;
         self.distracted_types.phone =
             self.phone_prob > if self.experimental_phone { 0.98 } else { 0.5 };
-        self.distracted_types.sleep = self.sleep_prob > 0.75;
+        self.distracted_types.sleep = self.sleep_prob > 0.5;
     }
 }

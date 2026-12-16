@@ -1,13 +1,20 @@
 use crate::scalar::{max, min};
-use crate::{AlertLevel, DriverMonitoring, Input, Policy};
+use crate::{
+    AlertLevel, DriverMonitoring, Input, Policy, EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT,
+    SLEEP_ALERT_1_CNT_COOLDOWN,
+};
 impl DriverMonitoring {
     pub(crate) fn update_events(&mut self, input: &Input) {
+        self.always_on_sleep_filter
+            .update_warning(self.active_policy == Policy::Vision);
+        self.sleep_alert_1_cnt_cooldown = self.sleep_alert_1_cnt_cooldown.saturating_sub(1);
+        let alert_level_prev = self.alert_level;
         self.alert_level = AlertLevel::None;
         self.driver_interacting = input.steering_pressed || input.gas_pressed;
         if self.alert_3_cnt >= 2 || self.no_response_cnt >= 1 {
             self.too_distracted = true;
         }
-        if self.too_distracted {
+        if self.too_distracted && self.sleep_alert_1_cnt < EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT {
             self.lockout_time += 1;
             if self.lockout_time > 36000 {
                 self.too_distracted = false;
@@ -74,6 +81,17 @@ impl DriverMonitoring {
             self.alert_level = AlertLevel::Two;
         } else if self.awareness <= self.threshold_alert_1 {
             self.alert_level = AlertLevel::One;
+            if alert_level_prev == AlertLevel::None
+                && self.active_policy == Policy::Vision
+                && certainly_distracted
+                && self.distracted_types.sleep
+                && self.sleep_alert_1_cnt_cooldown == 0
+            {
+                self.sleep_alert_1_cnt =
+                    (self.sleep_alert_1_cnt + 1).min(EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT);
+                self.sleep_alert_1_cnt_cooldown = SLEEP_ALERT_1_CNT_COOLDOWN;
+                self.too_distracted |= self.lockout_until_restart();
+            }
         }
     }
 }

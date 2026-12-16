@@ -38,6 +38,7 @@ pub struct Controller {
     bluetooth: CommandReader,
     next_mode_check: f64,
     last_camera_ok: bool,
+    paused_camera_gap: bool,
     last_driver_stamp: u64,
     response_pending: bool,
     strict: bool,
@@ -191,6 +192,7 @@ impl Controller {
             last_fresh: f64::NEG_INFINITY,
             next_mode_check: now + 0.5,
             last_camera_ok: false,
+            paused_camera_gap: false,
             last_driver_stamp: 0,
             response_pending: false,
             strict: true,
@@ -246,6 +248,8 @@ impl Controller {
                 self.cancel = CancelPressSequence::default();
                 self.automatic = AutomaticCancelFilter::default();
                 self.camera = CameraAvailability::default();
+                self.last_camera_ok = false;
+                self.paused_camera_gap = false;
                 self.touch = SteeringTouchEvidence::default();
             }
             self.enabled = enabled;
@@ -306,7 +310,7 @@ impl Controller {
         };
         if self.enabled && self.cancel.update(time, &physical) {
             self.enabled = false;
-            params.put_bool("DriverMonitoringSessionDisabled", true)?;
+            params.put_bool("DriverMonitoringEnabled", false)?;
         }
         let buttons: Vec<_> = physical
             .into_iter()
@@ -374,8 +378,13 @@ impl Controller {
                 && !sd.get_enabled()
                 && !sd.get_active();
         }
-        let camera_ok = if paused || (!self.enabled && !self.demo) {
+        let camera_ok = if !self.enabled && !self.demo {
+            self.last_camera_ok = false;
+            self.paused_camera_gap = false;
             false
+        } else if self.enabled && paused {
+            self.paused_camera_gap = true;
+            self.last_camera_ok
         } else {
             let topic = state.topic("driverStateV2")?;
             let stamp = topic.log_mono_time;
@@ -385,8 +394,9 @@ impl Controller {
                 self.demo,
                 now,
             )?;
-            if !usable || (topic.updated && stamp <= self.last_driver_stamp) {
+            let ok = if !usable || (topic.updated && stamp <= self.last_driver_stamp) {
                 // A repeated or reordered inference must not advance the policy.
+                self.paused_camera_gap = false;
                 self.camera.update(now, false)
             } else if !topic.updated {
                 // Polling without a new sample cannot finish camera recovery.
@@ -394,41 +404,51 @@ impl Controller {
             } else {
                 // A stalled dispatcher can miss the entire camera timeout.
                 // Start a fresh health interval even if the new frame is current.
-                if stamp - self.last_driver_stamp >= 500_000_000 {
+                if !self.paused_camera_gap && stamp - self.last_driver_stamp >= 500_000_000 {
                     self.camera = CameraAvailability::default();
                 }
+                self.paused_camera_gap = false;
                 self.last_driver_stamp = stamp;
                 self.camera.update(now, true)
-            }
+            };
+            self.last_camera_ok = ok;
+            ok
         };
-        self.last_camera_ok = camera_ok;
         if self.enabled && !paused {
             let (strict, clear) = self.road_context(state, now)?;
-            self.monitoring
-                .configure_context(now, camera_ok, strict, clear);
-            if valid {
+            let (held, edge, touch_stamp) = if state.topic("carState")?.seen {
                 let cs = read!(state, "carState", CarState);
                 let touch = cs.get_steering_touch()?;
+                let stamp = touch.get_sample_mono_time();
                 let (held, edge) = self.touch.update(
                     now,
                     touch.get_available(),
                     touch.get_valid(),
-                    touch.get_sample_mono_time(),
+                    stamp,
                     touch.get_touched(),
                     valid,
                 );
-                if edge {
-                    self.inputs.last_response = Some(
-                        self.inputs
-                            .last_response
-                            .unwrap_or(f64::NEG_INFINITY)
-                            .max(touch.get_sample_mono_time() as f64 / 1e9),
-                    );
-                }
+                (held, edge, stamp)
+            } else {
+                let (held, edge) = self.touch.update(now, false, false, 0, false, false);
+                (held, edge, 0)
+            };
+            if edge {
+                self.inputs.last_response = Some(
+                    self.inputs
+                        .last_response
+                        .unwrap_or(f64::NEG_INFINITY)
+                        .max(touch_stamp as f64 / 1e9),
+                );
+            }
+            self.monitoring
+                .configure_context(now, camera_ok, strict, clear);
+            if valid {
                 if let Some(time) = self.inputs.last_response {
                     self.monitoring.record_interaction(time);
                 }
                 if !camera_ok {
+                    let cs = read!(state, "carState", CarState);
                     let sd = read!(state, "selfdriveState", SelfdriveState);
                     let response = held || response || edge;
                     self.monitoring.run_without_camera(
@@ -753,5 +773,313 @@ mod tests {
         dm = new_controller();
         assert!(step(&mut dm, 393, 0., 1., 0., 500).0);
         assert!(step(&mut dm, 394, 0., 1., 0., 0).0);
+    }
+
+    fn decode_dm(bytes: &[u8]) -> (bool, bool) {
+        let reader = capnp::serialize::read_message(bytes, Default::default()).unwrap();
+        let root = reader.get_root::<event::Reader>().unwrap();
+        let event::DriverMonitoringState(data) = root.which().unwrap() else {
+            panic!("unexpected topic");
+        };
+        let data = data.unwrap();
+        (data.get_dm2_disabled(), data.get_camera_unavailable())
+    }
+
+    fn driver_packet(stamp: u64, frame: u32) -> Vec<u8> {
+        packet(stamp, |r| {
+            let mut d = r.init_driver_state_v2();
+            d.set_frame_id(frame);
+            let mut left = d.init_left_driver_data();
+            left.set_face_prob(1.);
+            left.set_left_eye_prob(1.);
+            left.set_right_eye_prob(1.);
+            left.reborrow().init_face_orientation(3);
+            left.reborrow().init_face_orientation_std(3);
+            left.reborrow().init_face_position(2);
+            left.init_face_position_std(2);
+        })
+    }
+
+    fn base_packets(stamp: u64, speed: f32, soft_hold: i16, can_valid: bool) -> Vec<Vec<u8>> {
+        vec![
+            packet(stamp, |r| {
+                let mut car = r.init_car_state();
+                car.set_can_valid(can_valid);
+                car.set_v_ego(speed);
+                car.set_v_ego_raw(speed);
+                car.set_standstill(speed == 0.);
+                car.set_soft_hold_active(soft_hold);
+                car.set_gear_shifter(GearShifter::Drive);
+            }),
+            packet(stamp, |r| {
+                let mut sd = r.init_selfdrive_state();
+                sd.set_enabled(true);
+                sd.set_active(true);
+            }),
+            packet(stamp, |r| {
+                r.init_live_calibration().init_rpy_calib(3);
+            }),
+            packet(stamp, |r| {
+                r.init_model_v2()
+                    .init_meta()
+                    .init_disengage_predictions()
+                    .init_brake_disengage_probs(1);
+            }),
+        ]
+    }
+
+    #[test]
+    fn stationary_pause_departure_preserves_camera_continuity_without_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put_bool("DriverMonitoringEnabled", true).unwrap();
+        let mut dm = Controller::new(&params).unwrap();
+        dm.bluetooth = CommandReader::new(dir.path(), "attention", 0.);
+        let mut state = State::new(
+            TOPICS,
+            Options {
+                simulation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Establish healthy camera (2.0s = 40 frames of 50ms).
+        for frame in 0..=40u32 {
+            let stamp = 10_000_000_000 + u64::from(frame) * 50_000_000;
+            let now = stamp as f64 / 1e9;
+            let mut msgs = base_packets(stamp, 20., 0, true);
+            msgs.push(driver_packet(stamp, frame));
+            state.update(now, &msgs).unwrap();
+            let (disabled, cam_unavail) =
+                decode_dm(&dm.prepare_at(&state, now).unwrap().unwrap().bytes);
+            assert!(!disabled);
+            assert_eq!(cam_unavail, frame < 40);
+        }
+
+        // Enter stationary soft-hold pause for 1.0s (>= 0.5s) while camera keeps publishing.
+        for frame in 41..=60u32 {
+            let stamp = 10_000_000_000 + u64::from(frame) * 50_000_000;
+            let now = stamp as f64 / 1e9;
+            let mut msgs = base_packets(stamp, 0., 1, true);
+            msgs.push(driver_packet(stamp, frame));
+            state.update(now, &msgs).unwrap();
+            let (disabled, cam_unavail) =
+                decode_dm(&dm.prepare_at(&state, now).unwrap().unwrap().bytes);
+            assert!(disabled);
+            assert!(!cam_unavail);
+        }
+
+        // Case 1: Depart on a tick WITHOUT a new driverStateV2 update -> no 1-frame glitch.
+        let depart1_stamp = 10_000_000_000 + 61 * 50_000_000;
+        let depart1_now = depart1_stamp as f64 / 1e9;
+        state
+            .update(depart1_now, &base_packets(depart1_stamp, 5., 0, true))
+            .unwrap();
+        let (disabled, cam_unavail) =
+            decode_dm(&dm.prepare_at(&state, depart1_now).unwrap().unwrap().bytes);
+        assert!(!disabled);
+        assert!(!cam_unavail);
+
+        // Case 2: Next tick arrives WITH a fresh driverStateV2 update -> no 2s fallback.
+        let depart2_stamp = 10_000_000_000 + 62 * 50_000_000;
+        let depart2_now = depart2_stamp as f64 / 1e9;
+        let mut msgs = base_packets(depart2_stamp, 10., 0, true);
+        msgs.push(driver_packet(depart2_stamp, 62));
+        state.update(depart2_now, &msgs).unwrap();
+        let (disabled, cam_unavail) =
+            decode_dm(&dm.prepare_at(&state, depart2_now).unwrap().unwrap().bytes);
+        assert!(!disabled);
+        assert!(!cam_unavail);
+
+        // Pause again for 1.0s, then depart immediately with a fresh driverStateV2 frame.
+        for frame in 63..=82u32 {
+            let stamp = 10_000_000_000 + u64::from(frame) * 50_000_000;
+            let now = stamp as f64 / 1e9;
+            let mut msgs = base_packets(stamp, 0., 1, true);
+            msgs.push(driver_packet(stamp, frame));
+            state.update(now, &msgs).unwrap();
+            let (disabled, cam_unavail) =
+                decode_dm(&dm.prepare_at(&state, now).unwrap().unwrap().bytes);
+            assert!(disabled);
+            assert!(!cam_unavail);
+        }
+        let depart3_stamp = 10_000_000_000 + 83 * 50_000_000;
+        let depart3_now = depart3_stamp as f64 / 1e9;
+        let mut msgs = base_packets(depart3_stamp, 10., 0, true);
+        msgs.push(driver_packet(depart3_stamp, 83));
+        state.update(depart3_now, &msgs).unwrap();
+        let (disabled, cam_unavail) =
+            decode_dm(&dm.prepare_at(&state, depart3_now).unwrap().unwrap().bytes);
+        assert!(!disabled);
+        assert!(!cam_unavail);
+    }
+
+    #[test]
+    fn reenable_after_demo_mode_resets_last_camera_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put_bool("DriverMonitoringEnabled", false).unwrap();
+        params.put_bool("IsDriverViewEnabled", true).unwrap();
+        let mut dm = Controller::new(&params).unwrap();
+        dm.bluetooth = CommandReader::new(dir.path(), "attention", 0.);
+        let mut state = State::new(
+            TOPICS,
+            Options {
+                simulation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Warm up camera to healthy while in disabled + demo (Driver View) mode.
+        for frame in 0..=40u32 {
+            let stamp = 10_000_000_000 + u64::from(frame) * 50_000_000;
+            let now = stamp as f64 / 1e9;
+            let mut msgs = base_packets(stamp, 0., 0, true);
+            msgs.push(driver_packet(stamp, frame));
+            state.update(now, &msgs).unwrap();
+            let (disabled, cam_unavail) =
+                decode_dm(&dm.prepare_at(&state, now).unwrap().unwrap().bytes);
+            assert!(disabled);
+            assert_eq!(cam_unavail, frame < 40);
+        }
+        assert!(dm.last_camera_ok);
+
+        // Transition demo -> enabled at a refresh boundary.
+        params.put_bool("DriverMonitoringEnabled", true).unwrap();
+        params.put_bool("IsDriverViewEnabled", false).unwrap();
+        dm.frame = 80;
+        dm.refresh(&params).unwrap();
+        assert!(dm.enabled);
+        assert!(!dm.demo);
+        assert!(!dm.last_camera_ok);
+
+        // A tick without a new driverStateV2 update must NOT inherit demo's last_camera_ok=true.
+        let stamp = 10_000_000_000 + 41 * 50_000_000;
+        let now = stamp as f64 / 1e9;
+        state.update(now, &base_packets(stamp, 20., 0, true)).unwrap();
+        let (disabled, cam_unavail) =
+            decode_dm(&dm.prepare_at(&state, now).unwrap().unwrap().bytes);
+        assert!(!disabled);
+        assert!(cam_unavail);
+    }
+
+    #[test]
+    fn triple_cancel_persists_driver_monitoring_enabled_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put_bool("DriverMonitoringEnabled", true).unwrap();
+        let mut dm = Controller::new(&params).unwrap();
+        dm.bluetooth = CommandReader::new(dir.path(), "attention", 0.);
+        dm.filter_automatic = false;
+
+        let cancel_packet = |stamp: u64, pressed: bool| {
+            packet(stamp, |r| {
+                let mut car = r.init_car_state();
+                car.set_can_valid(true);
+                let mut btn = car.init_button_events(1).get(0);
+                btn.set_type(car_state::button_event::Type::Cancel);
+                btn.set_pressed(pressed);
+            })
+        };
+
+        for i in 0..3u64 {
+            let t_press = 10_000_000_000 + i * 200_000_000;
+            let t_release = t_press + 50_000_000;
+            dm.car_packet(&cancel_packet(t_press, true), t_press as f64 / 1e9, &params)
+                .unwrap();
+            dm.car_packet(
+                &cancel_packet(t_release, false),
+                t_release as f64 / 1e9,
+                &params,
+            )
+            .unwrap();
+        }
+
+        assert!(!dm.enabled);
+        assert!(!params.get_bool("DriverMonitoringEnabled").unwrap());
+        assert!(!params.get_bool("DriverMonitoringSessionDisabled").unwrap());
+
+        // Persists across restart and can be re-enabled through DriverMonitoringEnabled.
+        let restarted = Controller::new(&params).unwrap();
+        assert!(!restarted.enabled);
+
+        params.put_bool("DriverMonitoringEnabled", true).unwrap();
+        dm.frame = 40;
+        dm.refresh(&params).unwrap();
+        assert!(dm.enabled);
+    }
+
+    #[test]
+    fn steering_touch_invalid_frame_dropout_does_not_fire_false_edge_on_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put_bool("DriverMonitoringEnabled", true).unwrap();
+        let mut dm = Controller::new(&params).unwrap();
+        dm.bluetooth = CommandReader::new(dir.path(), "attention", 0.);
+        let mut state = State::new(
+            TOPICS,
+            Options {
+                simulation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let touch_packets = |stamp: u64, can_valid: bool, touched: bool| {
+            vec![
+                packet(stamp, |r| {
+                    let mut car = r.init_car_state();
+                    car.set_can_valid(can_valid);
+                    car.set_v_ego(20.);
+                    car.set_gear_shifter(GearShifter::Drive);
+                    let mut touch = car.init_steering_touch();
+                    touch.set_available(true);
+                    touch.set_valid(true);
+                    touch.set_sample_mono_time(stamp);
+                    touch.set_touched(touched);
+                }),
+                packet(stamp, |r| r.init_selfdrive_state().set_enabled(true)),
+                packet(stamp, |r| {
+                    r.init_live_calibration().init_rpy_calib(3);
+                }),
+                packet(stamp, |r| {
+                    r.init_model_v2()
+                        .init_meta()
+                        .init_disengage_predictions()
+                        .init_brake_disengage_probs(1);
+                }),
+            ]
+        };
+
+        // Frame 0: valid carState, steering not touched -> touch.previous = Some(false).
+        let t0 = 10_000_000_000u64;
+        state.update(t0 as f64 / 1e9, &touch_packets(t0, true, false)).unwrap();
+        dm.prepare_at(&state, t0 as f64 / 1e9).unwrap();
+        assert_eq!(dm.inputs.last_response, None);
+
+        // Frame 1: invalid carState dropout (can_valid = false) -> must clear touch.previous.
+        let t1 = 10_050_000_000u64;
+        state.update(t1 as f64 / 1e9, &touch_packets(t1, false, false)).unwrap();
+        dm.prepare_at(&state, t1 as f64 / 1e9).unwrap();
+        assert_eq!(dm.inputs.last_response, None);
+
+        // Frame 2: reconnect valid while already touched -> must NOT trigger a false edge.
+        let t2 = 10_100_000_000u64;
+        state.update(t2 as f64 / 1e9, &touch_packets(t2, true, true)).unwrap();
+        dm.prepare_at(&state, t2 as f64 / 1e9).unwrap();
+        assert_eq!(dm.inputs.last_response, None);
+
+        // Frame 3 -> 4: valid release followed by valid touch DOES fire a genuine edge.
+        let t3 = 10_150_000_000u64;
+        state.update(t3 as f64 / 1e9, &touch_packets(t3, true, false)).unwrap();
+        dm.prepare_at(&state, t3 as f64 / 1e9).unwrap();
+        assert_eq!(dm.inputs.last_response, None);
+
+        let t4 = 10_200_000_000u64;
+        state.update(t4 as f64 / 1e9, &touch_packets(t4, true, true)).unwrap();
+        dm.prepare_at(&state, t4 as f64 / 1e9).unwrap();
+        assert_eq!(dm.inputs.last_response, Some(t4 as f64 / 1e9));
     }
 }
