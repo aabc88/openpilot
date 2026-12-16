@@ -13,26 +13,59 @@ use std::{
     time::Duration,
 };
 
+const CONFIGURE_COMMON: &[&str] = &[
+    "AT+CGDCONT=0,\"IP\",\"\"",
+    "AT+QNVW=5280,0,\"0102000000000000\"",
+    "AT+QNVFW=\"/nv/item_files/ims/IMS_enable\",00",
+    "AT+QNVFW=\"/nv/item_files/modem/mmode/ue_usage_setting\",01",
+];
+
+const CONFIGURE_TIZI: &[&str] = &[
+    "AT+CGDCONT=0,\"IP\",\"\"",
+    "AT+QNVW=5280,0,\"0102000000000000\"",
+    "AT+QNVFW=\"/nv/item_files/ims/IMS_enable\",00",
+    "AT+QNVFW=\"/nv/item_files/modem/mmode/ue_usage_setting\",01",
+    "AT+QSIMDET=1,0",
+    "AT+QSIMSTAT=1",
+];
+
+pub fn configure_commands(device_type: &str, modem_version: &str) -> &'static [&'static str] {
+    if !modem_version.starts_with("EC20") && !modem_version.starts_with("EG25") {
+        return &[];
+    }
+    if device_type == "tizi" {
+        CONFIGURE_TIZI
+    } else {
+        CONFIGURE_COMMON
+    }
+}
+
 pub struct Modem {
     pub config: Config,
     pub snapshot: Snapshot,
     pub session: ppp::Session,
+    device_type: String,
     sim_change: bool,
     apn: String,
     roaming_allowed: bool,
     last_iccid_check: f64,
 }
 impl Modem {
-    pub fn new(config: Config) -> Self {
-        Self {
+    pub fn new(config: Config) -> Result<Self, Error> {
+        let device_type = config.resolve_device_type()?;
+        Ok(Self {
             config,
             snapshot: Snapshot::default(),
             session: ppp::Session::default(),
+            device_type,
             sim_change: false,
             apn: String::new(),
             roaming_allowed: true,
             last_iccid_check: 0.0,
-        }
+        })
+    }
+    pub fn device_type(&self) -> &str {
+        &self.device_type
     }
     pub fn publish(&mut self) -> Result<(), Error> {
         self.snapshot.seconds_since_boot = monotonic();
@@ -71,18 +104,8 @@ impl Modem {
         if identity.imei.is_empty() {
             return Ok(State::Initializing);
         }
-        if identity.modem_version.starts_with("EC20") || identity.modem_version.starts_with("EG25")
-        {
-            for command in [
-                "AT+CGDCONT=0,\"IP\",\"\"",
-                "AT+QSIMDET=1,0",
-                "AT+QSIMSTAT=1",
-                "AT+QNVW=5280,0,\"0102000000000000\"",
-                "AT+QNVFW=\"/nv/item_files/ims/IMS_enable\",00",
-                "AT+QNVFW=\"/nv/item_files/modem/mmode/ue_usage_setting\",01",
-            ] {
-                at::command(&self.config, command);
-            }
+        for command in configure_commands(&self.device_type, &identity.modem_version) {
+            at::command(&self.config, command);
         }
         self.snapshot = identity;
         self.apn = self.config.param("GsmApn")?;
@@ -198,6 +221,10 @@ impl Modem {
         }
     }
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), Error> {
+        if self.device_type == "tici" {
+            eprintln!("modem: C3 uses ModemManager/QMI");
+            return Ok(());
+        }
         self.snapshot.state = State::Initializing;
         self.publish()?;
         if self.config.modem_manager.is_file() {
@@ -231,6 +258,9 @@ impl Modem {
         Ok(())
     }
     pub fn stop(&mut self) -> Result<(), Error> {
+        if self.device_type == "tici" {
+            return Ok(());
+        }
         self.session.kill(&self.config)?;
         ppp::cleanup(&self.config)?;
         match fs::remove_file(&self.config.state) {
@@ -246,5 +276,83 @@ impl Modem {
             ppp::run(&self.config, &["systemctl", "start", "ModemManager"])?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{configure_commands, Modem, CONFIGURE_COMMON, CONFIGURE_TIZI};
+    use crate::{config::Config, Error};
+    use std::{fs, sync::atomic::AtomicBool};
+
+    #[test]
+    fn sim_hot_swap_commands_are_tizi_only() {
+        for device_type in ["tici", "tizi", "mici"] {
+            for version in ["EC20-test", "EG25-test", "other-modem"] {
+                let commands = configure_commands(device_type, version);
+                if version == "other-modem" {
+                    assert!(
+                        commands.is_empty(),
+                        "device={device_type} version={version}"
+                    );
+                } else if device_type == "tizi" {
+                    assert_eq!(
+                        commands, CONFIGURE_TIZI,
+                        "device={device_type} version={version}"
+                    );
+                    assert!(commands.contains(&"AT+QSIMDET=1,0"));
+                    assert!(commands.contains(&"AT+QSIMSTAT=1"));
+                    assert_eq!(&commands[..4], CONFIGURE_COMMON);
+                    assert_eq!(&commands[4..], &["AT+QSIMDET=1,0", "AT+QSIMSTAT=1"]);
+                } else {
+                    assert_eq!(
+                        commands, CONFIGURE_COMMON,
+                        "device={device_type} version={version}"
+                    );
+                    assert!(!commands.contains(&"AT+QSIMDET=1,0"));
+                    assert!(!commands.contains(&"AT+QSIMSTAT=1"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_run_and_stop_do_not_take_c3_tici_modem() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().join("model");
+        fs::write(&model_path, "comma tici\0").unwrap();
+        let modem_manager = dir.path().join("ModemManager.service");
+        fs::write(&modem_manager, b"").unwrap();
+        let state_path = dir.path().join("modem-state");
+        let missing_bin = dir.path().join("must-not-execute");
+
+        let config = Config {
+            state: state_path.clone(),
+            modem_manager,
+            sudo: missing_bin.clone(),
+            ip: missing_bin.clone(),
+            launcher: missing_bin,
+            device_model: model_path,
+            device_type: None,
+            ..Config::default()
+        };
+
+        let mut modem = Modem::new(config).unwrap();
+        assert_eq!(modem.device_type(), "tici");
+
+        let stop = AtomicBool::new(false);
+        modem.run(&stop).unwrap();
+        assert!(!state_path.exists());
+
+        fs::write(&state_path, b"keep").unwrap();
+        modem.stop().unwrap();
+        assert_eq!(fs::read(&state_path).unwrap(), b"keep");
+
+        let missing_model = Config {
+            device_model: dir.path().join("nonexistent-model"),
+            device_type: None,
+            ..Config::default()
+        };
+        assert!(matches!(Modem::new(missing_model), Err(Error::Io(_))));
     }
 }

@@ -25,7 +25,7 @@ fn run() -> Result<(), Error> {
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
-    let mut modem = Modem::new(config);
+    let mut modem = Modem::new(config)?;
     modem.run(&stop)?;
     modem.stop()
 }
