@@ -2,7 +2,7 @@ use crate::{
     api_url,
     compatibility::strip,
     http::{auth, Body, Client, Request},
-    session_payload, Error, Fields, Response, SessionMode,
+    session_payload_for, Error, Fields, Response, SessionMode,
 };
 use std::{io::Cursor, time::Instant};
 
@@ -62,10 +62,7 @@ pub fn create_session_with_purpose(
         SessionMode::Async => Client::total(),
         SessionMode::Sync => Client::socket(12),
     };
-    let mut payload = session_payload(metadata, purpose)?;
-    if let Some(tag) = crate::archive::tag_for(base) {
-        payload.insert("archiveTag".into(), crate::Value::Text(tag));
-    }
+    let payload = session_payload_for(metadata, purpose, base)?;
     let response = json_request(&client, &api_url(base, &["session"])?, "", &payload)?;
     let (_, body) = response.mapping_with_mode(matches!(mode, SessionMode::Sync))?;
     if !(200..300).contains(&response.status)

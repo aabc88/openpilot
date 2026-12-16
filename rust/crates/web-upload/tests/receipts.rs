@@ -303,3 +303,36 @@ fn file_requires_boolean_success_even_if_the_size_matches() {
         assert_eq!(calls.len(), 2);
     }
 }
+
+#[test]
+fn session_request_strips_caller_archive_tag_on_non_default_url() {
+    let mut metadata = Fields::new();
+    metadata.insert("dongleId".into(), Value::Text("0123456789abcdef".into()));
+    metadata.insert(
+        "archiveTag".into(),
+        Value::Text("supplied-by-caller".into()),
+    );
+    let reply = (200, "", r#"{"ok":true,"token":"short-lived-session"}"#);
+
+    let (token, calls) = exchange(vec![reply], |url| {
+        create_session(url, &metadata, SessionMode::Async)
+    });
+    assert_eq!(token.unwrap(), "short-lived-session");
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.starts_with("POST /api/v1/session "));
+    let body: serde_json::Value = serde_json::from_slice(&calls[0].1).unwrap();
+    assert_eq!(body["deviceId"], "0123456789abcdef");
+    assert_eq!(body["purpose"], "dashcam");
+    assert!(body.get("archiveTag").is_none());
+
+    let (token, calls) = exchange(vec![reply], |url| {
+        create_session_with_purpose(url, &metadata, "tmux", SessionMode::Sync)
+    });
+    assert_eq!(token.unwrap(), "short-lived-session");
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.starts_with("POST /api/v1/session "));
+    let body: serde_json::Value = serde_json::from_slice(&calls[0].1).unwrap();
+    assert_eq!(body["deviceId"], "0123456789abcdef");
+    assert_eq!(body["purpose"], "tmux");
+    assert!(body.get("archiveTag").is_none());
+}

@@ -11,7 +11,6 @@ use std::{
 
 const CONFIG: &str = "/data/ssikssik-private-archive";
 const BOOT: &str = "/proc/cmdline";
-const NAS: &str = "https://logs.ssikssik.synology.me";
 const SWITCH: &str = "automatic";
 
 fn missing() -> io::Error {
@@ -120,8 +119,8 @@ pub fn set_automatic(enabled: bool) -> io::Result<bool> {
     control(Path::new(CONFIG), Path::new(BOOT), Some(enabled))
 }
 
-fn session_tag(base: &str, config: &Path, boot: &Path) -> Option<String> {
-    if base != NAS {
+pub(crate) fn session_tag(base: &str, config: &Path, boot: &Path) -> Option<String> {
+    if base != crate::DEFAULT_WEB_UPLOAD_URL {
         return None;
     }
     let digest = owner(&directory(config).ok()?, boot).ok()?;
@@ -160,10 +159,18 @@ mod tests {
                 if enabled { "1\n" } else { "0\n" }
             );
             assert_eq!(
-                session_tag(NAS, config, &boot).as_deref(),
+                session_tag(crate::DEFAULT_WEB_UPLOAD_URL, config, &boot).as_deref(),
                 Some("private-79ea8a91af2613d20cf393dd")
             );
             assert_eq!(session_tag("https://other.invalid", config, &boot), None);
+            assert_eq!(
+                session_tag("https://lunabox.myqnapcloud.com:18443", config, &boot),
+                None
+            );
+            assert_eq!(
+                session_tag("https://logs.ssikssik.synology.me/", config, &boot),
+                None
+            );
         }
         for line in [
             "",
@@ -173,7 +180,7 @@ mod tests {
             fs::write(&boot, line)?;
             assert!(control(config, &boot, None).is_err());
             assert!(control(config, &boot, Some(true)).is_err());
-            assert_eq!(session_tag(NAS, config, &boot), None);
+            assert_eq!(session_tag(crate::DEFAULT_WEB_UPLOAD_URL, config, &boot), None);
             assert_eq!(fs::read(&switch)?, b"0\n");
         }
         Ok(())
@@ -197,7 +204,7 @@ mod tests {
         fs::remove_file(&switch)?;
         fs::hard_link(&marker, config.join("alias"))?;
         assert!(control(config, &boot, Some(false)).is_err());
-        assert!(session_tag(NAS, config, &boot).is_none());
+        assert!(session_tag(crate::DEFAULT_WEB_UPLOAD_URL, config, &boot).is_none());
         Ok(())
     }
 }
