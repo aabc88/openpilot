@@ -16,11 +16,17 @@ pub mod route;
 mod traffic;
 pub(crate) mod turn_signal;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_pre_lane_distance() -> i32 {
+    2000
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub keep_right_time: i32,
     pub pre_lane: bool,
+    #[serde(default = "default_pre_lane_distance")]
+    pub pre_lane_distance: i32,
     pub separate: bool,
     pub stock_pre_lane: bool,
     pub kick_model: bool,
@@ -35,6 +41,29 @@ pub struct Settings {
     pub slow_time: i32,
     pub cooldown: i32,
     pub junction_assist: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            keep_right_time: 0,
+            pre_lane: false,
+            pre_lane_distance: default_pre_lane_distance(),
+            separate: false,
+            stock_pre_lane: false,
+            kick_model: false,
+            city_signal: None,
+            pass: false,
+            return_after_pass: false,
+            min_speed: 0,
+            drop: 0,
+            max_drop: 0,
+            fast_diff: 0,
+            slow_time: 0,
+            cooldown: 0,
+            junction_assist: false,
+        }
+    }
 }
 fn default_track_id() -> i32 {
     -1
@@ -154,8 +183,17 @@ fn pulse_duration(config: &Config) -> f64 {
     ((config.delay_tenths * 0.1 + 0.5) / DT).floor().max(10.) * DT
 }
 
-fn window(lanes: u8) -> f64 {
-    (2000. + 500. * f64::from(lanes.saturating_sub(1))).min(3500.)
+fn window_for(lanes: u8, base_distance: f64) -> f64 {
+    let base = base_distance.max(2000.);
+    (base + 500. * f64::from(lanes.saturating_sub(1))).min(base.max(3500.))
+}
+
+fn pre_lane_distance_m(cfg: &Settings, enabled: bool) -> f64 {
+    if enabled {
+        f64::from(cfg.pre_lane_distance.clamp(0, 3500))
+    } else {
+        0.
+    }
 }
 // Match the EV4 cutoff for both queued and newly detected passes.
 fn pass_speed_ok(speed: f64, cruise: f64, configured_drop: i32) -> bool {
@@ -779,6 +817,8 @@ impl Policy {
             } else {
                 cfg.pre_lane
             };
+        let pre_dist = pre_lane_distance_m(cfg, pre);
+        let route_prep_limit = pre_dist.max(2000.);
         for s in 0..2 {
             self.city_dashed_since[s] = if fresh_line(i) && matches!(lines[s], 10 | 15) {
                 Some(
@@ -791,7 +831,7 @@ impl Policy {
             };
             let active = fork == s as u8 + 1
                 && (if kind.ends_with(" prepare") {
-                    pre && r.controlled && d > 0. && d <= 2000.
+                    pre && pre_dist > 0. && r.controlled && d > 0. && d <= pre_dist
                 } else {
                     s == 1 || pre
                 });
@@ -857,10 +897,11 @@ impl Policy {
             && !self.hold_route_lane(i, state)
             && r.controlled
             && pre
+            && pre_dist > 0.
             && fork != 0
             && lanes_needed > 0
             && d > 0.
-            && d <= 2000.
+            && d <= pre_dist
             && (known || {
                 let side = sides[usize::from(fork - 1)];
                 side.lane_exist_count.counter > 0 || side.lane_change_available_geom
@@ -883,7 +924,7 @@ impl Policy {
         let route_blocks = !(matches!(
             kind,
             "" | "none" | "straight" | "none prepare" | "straight prepare"
-        ) || kind.ends_with(" prepare") && d > 2000.);
+        ) || kind.ends_with(" prepare") && d > route_prep_limit);
         let merge = self
             .merge
             .update(i, r, sides, config, busy, turning, state, route_blocks);
@@ -1004,8 +1045,9 @@ impl Policy {
         let entering = !r.known() || r.lane <= 2;
         let bus = (entering && restricted == Some(true))
             || (restricted != Some(false) && (now < self.blue_until || (entering && r.bus_zone)));
-        let exit_reserved =
-            fork == 2 && d > 0. && d <= window(remaining.saturating_add(1)) + i.car.v_ego * 10.;
+        let exit_reserved = fork == 2
+            && d > 0.
+            && d <= window_for(remaining.saturating_add(1), route_prep_limit) + i.car.v_ego * 10.;
         let allowed = !exit_reserved
             && !bus
             && (!r.known() || r.lane > 1)
@@ -1125,10 +1167,11 @@ impl Policy {
         let lines = [i.car.left_lane_line, i.car.right_lane_line];
         let kind = i.navigation.atc_type.as_str();
         let d = i.navigation.x_dist_to_turn;
+        let route_prep_limit = pre_lane_distance_m(cfg, cfg.pre_lane).max(2000.);
         let route_blocks = !(matches!(
             kind,
             "" | "none" | "straight" | "none prepare" | "straight prepare"
-        ) || kind.ends_with(" prepare") && d > 2000.);
+        ) || kind.ends_with(" prepare") && d > route_prep_limit);
         self.position.update_for(i, r, sides, false);
         if cfg.pass {
             self.approach[0].update(now, r.rear[0]);
@@ -1194,7 +1237,8 @@ impl Policy {
                     && r.controlled
                     && right_exit
                     && d > 0.
-                    && d <= window(remaining.saturating_add(1)) + i.car.v_ego.max(0.) * 10.;
+                    && d <= window_for(remaining.saturating_add(1), route_prep_limit)
+                        + i.car.v_ego.max(0.) * 10.;
 
                 if self.return_pending || self.pass == 2 {
                     if !cfg.return_after_pass {
@@ -2649,5 +2693,28 @@ mod tests {
         );
         assert!(!p.keep_right_active());
         assert_eq!(p.keep_right.cooldown(), 60.);
+    }
+
+    #[test]
+    fn pre_lane_distance_extends_prepare_and_exit_reservation_when_enabled() {
+        assert_eq!(Settings::default().pre_lane_distance, 2000);
+        let parsed: Settings = serde_json::from_str(r#"{"pre_lane":true}"#).unwrap();
+        assert_eq!(parsed.pre_lane_distance, 2000);
+
+        let mut cfg = Settings {
+            pre_lane: true,
+            pre_lane_distance: 3000,
+            ..Settings::default()
+        };
+        assert_eq!(pre_lane_distance_m(&cfg, true), 3000.);
+        assert_eq!(pre_lane_distance_m(&cfg, false), 0.);
+        assert_eq!(window_for(1, pre_lane_distance_m(&cfg, true)), 3000.);
+        assert_eq!(window_for(2, pre_lane_distance_m(&cfg, true)), 3500.);
+        assert_eq!(window_for(3, pre_lane_distance_m(&cfg, true)), 3500.);
+        assert_eq!(window_for(1, 0.), 2000.);
+
+        cfg.pre_lane_distance = 0;
+        assert_eq!(pre_lane_distance_m(&cfg, true), 0.);
+        assert_eq!(window_for(1, pre_lane_distance_m(&cfg, true)), 2000.);
     }
 }

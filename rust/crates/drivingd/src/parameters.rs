@@ -51,14 +51,46 @@ pub fn integer(params: &Params, key: &str) -> Result<i32, Error> {
 }
 
 pub fn use_wide(params: &Params) -> Result<bool, Error> {
-    let bytes = params
-        .get("UseWideCamera")?
-        .filter(|bytes| !bytes.is_empty());
-    Ok(bytes.as_deref().unwrap_or(b"1") == b"1")
+    bool_or_default(params, "UseWideCamera", true)
+}
+
+fn bool_or_default(params: &Params, key: &str, default: bool) -> Result<bool, Error> {
+    let bytes = params.get(key)?.filter(|bytes| !bytes.is_empty());
+    Ok(match bytes {
+        Some(value) => value == b"1",
+        None => default,
+    })
+}
+
+fn float_or_default(params: &Params, key: &str, default: f64) -> Result<f64, Error> {
+    if terminated(params, key)?.is_none() {
+        return Ok(default);
+    }
+    float(params, key)
+}
+
+fn clamped_int_or_default(
+    params: &Params,
+    key: &str,
+    default: i32,
+    min: i32,
+    max: i32,
+) -> Result<i32, Error> {
+    if terminated(params, key)?.is_none() {
+        return Ok(default.clamp(min, max));
+    }
+    match integer(params, key) {
+        Ok(value) => Ok(value.clamp(min, max)),
+        Err(Error::Contract(_)) => Ok(default.clamp(min, max)),
+        Err(error) => Err(error),
+    }
 }
 
 /// Match common/stopping_params.py without writing to Params on the frame thread.
 pub fn stopping_speed(params: &Params) -> Result<f64, Error> {
+    if terminated(params, "VEgoStopping")?.is_none() {
+        return Ok(0.5);
+    }
     match float(params, "VEgoStopping") {
         Ok(raw) if raw.is_finite() => Ok(raw.max(10.) * 0.01),
         Ok(_) | Err(Error::Contract("invalid float parameter")) => Ok(0.5),
@@ -68,9 +100,9 @@ pub fn stopping_speed(params: &Params) -> Result<f64, Error> {
 
 pub fn settings(params: &Params) -> Result<Settings, Error> {
     Ok(Settings {
-        custom_lateral_delay: float(params, "SteerActuatorDelay")? * 0.01,
-        lateral_smooth: float(params, "LatSmoothSec")? * 0.01,
-        longitudinal_delay: float(params, "LongActuatorDelay")? * 0.01,
+        custom_lateral_delay: float_or_default(params, "SteerActuatorDelay", 30.0)? * 0.01,
+        lateral_smooth: float_or_default(params, "LatSmoothSec", 13.0)? * 0.01,
+        longitudinal_delay: float_or_default(params, "LongActuatorDelay", 20.0)? * 0.01,
         v_ego_stopping: stopping_speed(params)?,
         camera_yaw_trim: float(params, "CameraYawTrimDeg")? * 0.01,
         jetlink_join_driving: integer(params, "JetlinkJoinDriving")? == 1,
@@ -94,19 +126,26 @@ pub fn desire_config(params: &Params, ev4: bool) -> Result<Config, Error> {
                 None
             },
             pre_lane: ev4 && params.get_bool("AtcPreLaneChange")?,
+            pre_lane_distance: clamped_int_or_default(
+                params,
+                "AtcPreLaneChangeDistance",
+                2000,
+                0,
+                3500,
+            )?,
             // Python shares AtcPreLaneChange across navigation sources.
             separate: false,
-            keep_right_time: integer(params, "KeepRightLaneTime")?.clamp(0, 120),
+            keep_right_time: clamped_int_or_default(params, "KeepRightLaneTime", 30, 0, 120)?,
             stock_pre_lane: false,
-            return_after_pass: params.get_bool("AutoOvertakeReturnEnabled")?,
-            pass: params.get_bool("AutoOvertakeEnabled")?,
-            min_speed: integer(params, "AutoOvertakeMinSpeed")?.clamp(40, 110),
-            drop: integer(params, "AutoOvertakeSpeedDropPct")?.clamp(5, 30),
-            max_drop: integer(params, "AutoOvertakeMaxDropPct")?.clamp(0, 70),
-            fast_diff: integer(params, "AutoOvertakeFastSpeedDiff")?.clamp(0, 50),
-            slow_time: integer(params, "AutoOvertakeSlowTime")?.clamp(3, 30),
-            cooldown: integer(params, "AutoOvertakeCooldown")?.clamp(5, 120),
-            junction_assist: params.get_bool("VehicleNaviJunctionAssist")?,
+            return_after_pass: bool_or_default(params, "AutoOvertakeReturnEnabled", true)?,
+            pass: bool_or_default(params, "AutoOvertakeEnabled", true)?,
+            min_speed: clamped_int_or_default(params, "AutoOvertakeMinSpeed", 60, 40, 110)?,
+            drop: clamped_int_or_default(params, "AutoOvertakeSpeedDropPct", 10, 5, 30)?,
+            max_drop: clamped_int_or_default(params, "AutoOvertakeMaxDropPct", 30, 0, 70)?,
+            fast_diff: clamped_int_or_default(params, "AutoOvertakeFastSpeedDiff", 20, 0, 50)?,
+            slow_time: clamped_int_or_default(params, "AutoOvertakeSlowTime", 10, 3, 30)?,
+            cooldown: clamped_int_or_default(params, "AutoOvertakeCooldown", 30, 5, 120)?,
+            junction_assist: bool_or_default(params, "VehicleNaviJunctionAssist", false)?,
         },
         need_torque: integer(params, "LaneChangeNeedTorque")?,
         bsd: integer(params, "LaneChangeBsd")?,
@@ -195,5 +234,62 @@ mod tests {
         assert!(ev4.ev4.kick_model);
         assert_eq!(ev4.ev4.city_signal, Some(true));
         assert!(ev4.ev4.pre_lane);
+        assert_eq!(ev4.ev4.pre_lane_distance, 2000);
+    }
+
+    #[test]
+    fn unset_and_corrupt_params_fall_back_to_params_keys_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let params = Params::open(tmp.path(), "defaults").unwrap();
+
+        let s = settings(&params).unwrap();
+        assert!((s.custom_lateral_delay - 0.30).abs() < 1e-9);
+        assert!((s.lateral_smooth - 0.13).abs() < 1e-9);
+        assert!((s.longitudinal_delay - 0.20).abs() < 1e-9);
+        assert!((s.v_ego_stopping - 0.50).abs() < 1e-9);
+
+        for ev4 in [false, true] {
+            let cfg = desire_config(&params, ev4).unwrap();
+            assert!(cfg.ev4.pass);
+            assert!(cfg.ev4.return_after_pass);
+            assert_eq!(cfg.ev4.min_speed, 60);
+            assert_eq!(cfg.ev4.drop, 10);
+            assert_eq!(cfg.ev4.max_drop, 30);
+            assert_eq!(cfg.ev4.fast_diff, 20);
+            assert_eq!(cfg.ev4.slow_time, 10);
+            assert_eq!(cfg.ev4.cooldown, 30);
+            assert_eq!(cfg.ev4.keep_right_time, 30);
+            assert_eq!(cfg.ev4.pre_lane_distance, 2000);
+            assert!(!cfg.ev4.junction_assist);
+        }
+
+        // Corrupt integer strings fall back to Python defaults rather than aborting reload.
+        for key in [
+            "AutoOvertakeMinSpeed",
+            "AutoOvertakeSpeedDropPct",
+            "AutoOvertakeMaxDropPct",
+            "AutoOvertakeFastSpeedDiff",
+            "AutoOvertakeSlowTime",
+            "AutoOvertakeCooldown",
+            "KeepRightLaneTime",
+            "AtcPreLaneChangeDistance",
+        ] {
+            params.put(key, b"corrupt").unwrap();
+        }
+        let recovered = desire_config(&params, true).unwrap();
+        assert_eq!(recovered.ev4.min_speed, 60);
+        assert_eq!(recovered.ev4.drop, 10);
+        assert_eq!(recovered.ev4.max_drop, 30);
+        assert_eq!(recovered.ev4.fast_diff, 20);
+        assert_eq!(recovered.ev4.slow_time, 10);
+        assert_eq!(recovered.ev4.cooldown, 30);
+        assert_eq!(recovered.ev4.keep_right_time, 30);
+        assert_eq!(recovered.ev4.pre_lane_distance, 2000);
+
+        // Explicit custom distance clamps to 0..=3500.
+        params.put("AtcPreLaneChangeDistance", b"4200").unwrap();
+        assert_eq!(desire_config(&params, true).unwrap().ev4.pre_lane_distance, 3500);
+        params.put("AtcPreLaneChangeDistance", b"-50").unwrap();
+        assert_eq!(desire_config(&params, true).unwrap().ev4.pre_lane_distance, 0);
     }
 }
