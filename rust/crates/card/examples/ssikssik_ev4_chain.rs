@@ -12,8 +12,12 @@
 //! before db903b2817. No legacy option is allowed with --require-match.
 //! --diagnose-window accepts one partial stamped recording. Prefix counter
 //! synchronization is diagnostic only and cannot be used with --require-match.
+//! --diagnose-steering isolates clock sensitivity on unstamped EV4 recordings.
+//! Always fails closed. The unmodified replay remains the primary report.
 #[path = "ev4_chain/audit.rs"]
 mod audit;
+#[path = "ev4_chain/steering.rs"]
+mod steering;
 #[path = "ev4_chain/window.rs"]
 mod window;
 use audit::{CanAudit, Clocks, Differences};
@@ -149,6 +153,7 @@ struct Stats {
     can_timeout: Differences,
     last_apply_unstamped: bool,
     missing_apply_receipts: usize,
+    missing_clamp_receipts: usize,
     orphan_apply_receipts: usize,
     missing_control: usize,
     recorded_control: bool,
@@ -247,6 +252,7 @@ impl Stats {
             || self.can_audit.ticks != self.applied
             || self.last_apply_unstamped
             || self.missing_apply_receipts > 0
+            || self.missing_clamp_receipts > 0
             || self.orphan_apply_receipts > 0
             || self.missing_control > 0
             || self.stamped_ticks != self.applied
@@ -424,6 +430,33 @@ impl ApplyReceipt {
     }
 }
 
+// The model and longitudinal plan are stored outside ev4Inputs, but
+// both were selected before the same evaluation.
+fn control_clock(evaluation: u64, clamp: u64, published: u64, plans: [u64; 2]) -> Result<()> {
+    if evaluation == 0
+        || evaluation > published
+        || (clamp != 0 && !(evaluation..=published).contains(&clamp))
+        || plans.iter().any(|&stamp| stamp > evaluation)
+    {
+        return Err("invalid EV4 input clock".into());
+    }
+    Ok(())
+}
+
+// Lateral activation alone does not imply that the EV4 slew limiter ran.
+// A replay using the default evaluation clock cannot certify a missing stamp.
+fn replay_used_clamp(bytes: &[u8]) -> Result<bool> {
+    let msg = serialize::read_message(bytes, ReaderOptions::new())?;
+    let event::ControlsState(cs) = msg.get_root::<event::Reader>()?.which()? else {
+        return Err("expected replayed controlsState".into());
+    };
+    let cs = cs?;
+    if !cs.has_ev4_inputs() {
+        return Err("missing replayed EV4 inputs".into());
+    }
+    Ok(cs.get_ev4_inputs()?.get_clamp() != 0)
+}
+
 fn apply_clock(stamp: Option<u64>, state: u64, send: u64) -> Result<u64> {
     match stamp {
         None => Ok(state),
@@ -434,8 +467,67 @@ fn apply_clock(stamp: Option<u64>, state: u64, send: u64) -> Result<u64> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--diagnose-steering") {
+        if args[1..]
+            .iter()
+            .any(|a| a.to_string_lossy().starts_with("--"))
+        {
+            return Err("steering diagnosis requires unmodified legacy inputs".into());
+        }
+        let mut trace = steering::Trace::default();
+        let baseline = replay(&args[1..], Some(&mut trace), None)?;
+        let diagnostic = trace.analyze()?;
+        if baseline.missing != 0
+            || baseline.steering_extra != 0
+            || baseline.active_diff != 0
+            || baseline.stale != 0
+        {
+            return Err("incomplete legacy steering comparison".into());
+        }
+        let mut shifted = steering::Trace::default();
+        let alternate = replay(&args[1..], Some(&mut shifted), Some(&diagnostic))?;
+        let comparison = trace.compare(&shifted)?;
+        #[derive(serde::Serialize)]
+        struct Diagnosis {
+            diagnostic_only: bool,
+            baseline: Stats,
+            timing_assumptions: steering::Report,
+            fitted_command_angle_diff: usize,
+            fitted_authority_diff: usize,
+            fitted_can_different_ticks: usize,
+            fitted_angle_diff: usize,
+            fitted_torque_diff: usize,
+            new_differences: [usize; 2],
+        }
+        println!(
+            "{}",
+            serde_json::to_string(&Diagnosis {
+                diagnostic_only: true,
+                baseline,
+                timing_assumptions: diagnostic,
+                fitted_command_angle_diff: alternate.control_audit.command_angle.different,
+                fitted_authority_diff: alternate.control_audit.authority.different,
+                fitted_can_different_ticks: alternate.can_audit.different_ticks,
+                fitted_angle_diff: alternate.angle_diff,
+                fitted_torque_diff: alternate.torque_diff,
+                new_differences: comparison,
+            })?
+        );
+        return Err("unstamped steering diagnosis only, not a strict match".into());
+    }
+    replay(&args, None, None).map(|_| ())
+}
+
+fn replay(
+    args: &[std::ffi::OsString],
+    mut trace: Option<&mut steering::Trace>,
+    shift: Option<&steering::Report>,
+) -> Result<Stats> {
     let strict = args.first().is_some_and(|a| a == "--require-match");
     let args = &args[usize::from(strict)..];
+    if args.iter().any(|a| a == "--diagnose-steering") {
+        return Err("steering diagnosis must be the only option".into());
+    }
     let diagnose = args.first().is_some_and(|a| a == "--diagnose-window");
     let args = &args[usize::from(diagnose)..];
     let recorded_control = args.first().is_some_and(|a| a == "--recorded-control");
@@ -804,7 +896,11 @@ fn main() -> Result<()> {
                     };
                     let cs = cs?;
                     let times = if cs.has_ev4_inputs() {
-                        if before_high_speed_curve || before_ev4_transition || model_delay_us != 0 {
+                        if trace.is_some()
+                            || before_high_speed_curve
+                            || before_ev4_transition
+                            || model_delay_us != 0
+                        {
                             return Err("legacy override with stamped inputs".into());
                         }
                         let t = cs.get_ev4_inputs()?;
@@ -819,12 +915,20 @@ fn main() -> Result<()> {
                         let now = t.get_evaluation();
                         if strict || diagnose {
                             clocks.publish("EV4 evaluation", now)?;
+                            if t.get_clamp() != 0 {
+                                clocks.publish("EV4 clamp", t.get_clamp())?;
+                            }
                         }
-                        if now == 0
-                            || now > ns
-                            || t.get_clamp() > ns
-                            || sensor.iter().chain(&other).any(|&s| s > now)
-                        {
+                        control_clock(
+                            now,
+                            t.get_clamp(),
+                            ns,
+                            [
+                                cs.get_lateral_plan_mono_time(),
+                                cs.get_longitudinal_plan_mono_time(),
+                            ],
+                        )?;
+                        if sensor.iter().chain(&other).any(|&s| s > now) {
                             return Err("invalid EV4 input clock".into());
                         }
                         Some((sensor, other, now, t.get_clamp()))
@@ -985,6 +1089,10 @@ fn main() -> Result<()> {
                         stats.unanchored += 1;
                         continue;
                     };
+                    let reference = original?;
+                    if times.is_some_and(|t| t.3 != 0) && !reference.get_lat_active() {
+                        return Err("EV4 clamp timestamp while lateral control inactive".into());
+                    }
                     if ns - stamp > 100_000_000 || mt > stamp || lt > stamp {
                         return Err("invalid controller timestamps".into());
                     }
@@ -1015,10 +1123,7 @@ fn main() -> Result<()> {
                     if let Some(b) = plan_queue.take(lt)? {
                         batch.insert("longitudinalPlan", b);
                     }
-                    let resolved = if let Some((sensor, _, now, _)) = times {
-                        if mt > now || lt > now {
-                            return Err("plan after input clock".into());
-                        }
+                    let resolved = if let Some((sensor, _, _, _)) = times {
                         Some(sensor)
                     } else {
                         sensors.resolve(stamp, poll, observed, &controls.config, tuning)?
@@ -1119,18 +1224,28 @@ fn main() -> Result<()> {
                     if before_ev4_transition {
                         input.transition.current = false;
                     }
+                    if shift.is_some_and(|s| s.probe_clamp(ns)) {
+                        // Clamp is evaluated before controlsState is constructed.
+                        let earliest = [poll, mt, lt, sensors.used[0], sensors.used[1]]
+                            .into_iter()
+                            .max()
+                            .unwrap_or(0);
+                        input.clamp_time = Some(steering::clamp_time(stamp, earliest, stats.steps));
+                    }
                     let command = controls.control(&input, &mut p)?;
                     if !command.errors.is_empty() {
                         return Err("control error".into());
                     }
                     let published =
                         publication::publish(controls, &input, &command, &mut p, || ns)?;
+                    if times.is_some_and(|t| t.3 == 0) && replay_used_clamp(&published[0])? {
+                        stats.missing_clamp_receipts += 1;
+                    }
                     let packet = serialize::read_message(&published[1][..], ReaderOptions::new())?;
                     let event::CarControl(cc) = packet.get_root::<event::Reader>()?.which()? else {
                         unreachable!()
                     };
                     let cc = cc?;
-                    let reference = original?;
                     if let Some(w) = &mut stats.diagnostic_window {
                         w.command(cc, reference)?;
                     }
@@ -1262,7 +1377,10 @@ fn main() -> Result<()> {
                     stats.apply_stamps += usize::from(apply_time.is_some());
                     stats.missing_apply_receipts += usize::from(apply_time.is_none());
                     stats.last_apply_unstamped = apply_time.is_none();
-                    let applied_ns = apply_clock(apply_time, cs_ns, ns)?;
+                    let applied_ns = match shift {
+                        Some(s) => s.probe_apply(stats.applied, cs_ns, ns)?,
+                        None => apply_clock(apply_time, cs_ns, ns)?,
+                    };
                     let output = vehicle.apply(ApplyInput {
                         control: applied,
                         now_ns: applied_ns,
@@ -1275,6 +1393,12 @@ fn main() -> Result<()> {
                         impact_reboot: false,
                         vision: None,
                     })?;
+                    if let Some(trace) = trace.as_deref_mut() {
+                        if !legacy || apply_time.is_some() {
+                            return Err("expected unstamped card input".into());
+                        }
+                        trace.apply(&vehicle, applied, m, cs_ns, ns, applied_ns)?;
+                    }
                     vehicle.take_logs();
                     let act = output
                         .actuators
@@ -1371,6 +1495,9 @@ fn main() -> Result<()> {
                         let Some(frame) = frame else { continue };
                         let reference_active = reference.get_lat_active();
                         let (r, m, t) = angle(frame.get_dat()?)?;
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.frame(control_ns, raw, r, torque, t)?;
+                        }
                         stats.compared += 1;
                         if raw.abs_diff(r) > stats.max_angle_delta_tenths {
                             stats.angle_peak_tick = stats.applied;
@@ -1428,13 +1555,16 @@ fn main() -> Result<()> {
     stats.accel_missing = stats.recorded_accel - stats.accel_compared;
     stats.accel_extra = stats.accel_frames - stats.accel_compared;
     stats.steering_extra = stats.steering - stats.compared;
-    println!("{}", serde_json::to_string(&stats)?);
+    if trace.is_none() {
+        println!("{}", serde_json::to_string(&stats)?);
+    }
     if let Some(w) = &stats.diagnostic_window {
         if !w.agrees()
             || stats.paddle_violations != 0
             || stats.violations != 0
             || stats.unanchored != 0
             || stats.missing_control != 0
+            || stats.missing_clamp_receipts != 0
             || stats.input_stamps != stats.steps
             || stats.apply_stamps != stats.applied
             || stats.stamped_ticks != stats.applied
@@ -1458,7 +1588,7 @@ fn main() -> Result<()> {
     if strict {
         stats.require_match()?;
     }
-    Ok(())
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -1490,6 +1620,36 @@ mod tests {
             .init_root::<openpilot_cereal::car_capnp::car_output::Builder>()
             .into_reader();
         assert!(ApplyReceipt::from_next(output).unwrap().stamp.is_none());
+    }
+
+    #[test]
+    fn selected_plans_precede_evaluation_and_slew_precedes_publication() {
+        for clamp in [0, 20, 23, 25] {
+            assert!(control_clock(20, clamp, 25, [19, 20]).is_ok());
+        }
+        for clamp in [19, 26] {
+            assert!(control_clock(20, clamp, 25, [19, 20]).is_err());
+        }
+        for plans in [[21, 20], [19, 21]] {
+            assert!(control_clock(20, 22, 25, plans).is_err());
+        }
+    }
+
+    #[test]
+    fn replay_distinguishes_skipped_slew_from_a_substituted_clock() {
+        for clamp in [0, 20] {
+            let mut msg = capnp::message::Builder::new_default();
+            msg.init_root::<event::Builder>().init_controls_state();
+            assert!(replay_used_clamp(&serialize::write_message_to_words(&msg)).is_err());
+            let mut cs = msg.init_root::<event::Builder>().init_controls_state();
+            let mut inputs = cs.reborrow().init_ev4_inputs();
+            inputs.set_evaluation(20);
+            inputs.set_clamp(clamp);
+            assert_eq!(
+                replay_used_clamp(&serialize::write_message_to_words(&msg)).unwrap(),
+                clamp != 0
+            );
+        }
     }
 
     #[test]
@@ -1526,6 +1686,8 @@ mod tests {
             |s| s.last_apply_unstamped = true,
             |s| s.missing_control = 1,
             |s| s.orphan_apply_receipts = 1,
+            |s| s.missing_clamp_receipts = 1,
+            |s| s.missing_apply_receipts = 1,
             |s| s.can_audit.different_ticks = 1,
             |s| s.control_audit.command_accel.record(1, 0.1),
             |s| s.input_stamps = 0,

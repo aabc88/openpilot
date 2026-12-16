@@ -453,13 +453,16 @@ impl<'a> DrivingRuntime<'a> {
         main: &Image,
         extra: &Image,
         transforms: [[f32; 9]; 2],
-    ) -> Result<Vec<u8>, Error> {
+        bytes: &mut [u8],
+    ) -> Result<(), Error> {
+        if bytes.len() != openpilot_jetlink::contract::WARPED_BYTES {
+            return Err(Error::Contract("Jetlink warped buffer size"));
+        }
         if let Some(spring) = &mut self.spring {
             spring.bind(&mut self.backend, main, extra, transforms)?;
             self.backend.execute("warp")?;
-            let mut bytes = vec![0; openpilot_jetlink::contract::WARPED_BYTES];
-            self.backend.read("warped", &mut bytes)?;
-            return Ok(bytes);
+            self.backend.read("warped", bytes)?;
+            return Ok(());
         }
         let bundle = self
             .bundle
@@ -489,9 +492,8 @@ impl<'a> DrivingRuntime<'a> {
         }
         self.internal_dirty = true;
         self.backend.execute("prepare")?;
-        let mut bytes = vec![0; openpilot_jetlink::contract::WARPED_BYTES];
-        self.backend.read("warped", &mut bytes)?;
-        Ok(bytes)
+        self.backend.read("warped", bytes)?;
+        Ok(())
     }
 
     pub fn raw_predictions(&self) -> &[u8] {

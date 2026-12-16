@@ -20,12 +20,14 @@ use std::{
 struct Model {
     client: ProxyClient,
     adapter: Adapter,
+    // Moves with the session between frame and RPC threads. Never refilled
+    // while the worker can still read the previous pair.
+    warped: Vec<u8>,
 }
 enum Work {
     Connect(PathBuf),
     Infer {
         model: Box<Model>,
-        warped: Vec<u8>,
         packed: Vec<f32>,
         frame: u32,
         source_sof: u64,
@@ -429,7 +431,7 @@ impl Runtime {
     pub fn selected_sha(&self) -> &str {
         &self.selected_sha
     }
-    pub fn begin(&mut self, input: FrameInput, warp: impl FnOnce() -> Result<Vec<u8>, Error>) {
+    pub fn begin(&mut self, input: FrameInput, warp: impl FnOnce(&mut [u8]) -> Result<(), Error>) {
         let FrameInput {
             mut controls,
             drop_ratio,
@@ -519,22 +521,20 @@ impl Runtime {
         // cleared the phone's history every few frames whenever its answers
         // took longer than a frame period, and the published path shook.
         let _ = prepare_only;
-        let prepared = warp().and_then(|warped| {
-            let packed = model.adapter.prepare_session(
-                &warped,
+        let prepared = warp(&mut model.warped).and_then(|()| {
+            model.adapter.prepare_session(
+                &model.warped,
                 desire,
                 traffic,
                 action,
                 &navigation,
                 model.client.session.packed_count(),
-            )?;
-            Ok((warped, packed))
+            )
         });
         match prepared {
-            Ok((warped, packed)) => {
+            Ok(packed) => {
                 match self.send(Work::Infer {
                     model,
-                    warped,
                     packed,
                     frame,
                     source_sof,
@@ -624,11 +624,14 @@ fn execute(work: Work) -> Result<Complete, Error> {
         Work::Connect(path) => {
             let client = ProxyClient::connect(&path)?;
             let adapter = Adapter::for_spec(&client.session.spec)?;
-            Ok(Complete::Connected(Box::new(Model { client, adapter })))
+            Ok(Complete::Connected(Box::new(Model {
+                client,
+                adapter,
+                warped: vec![0; contract::WARPED_BYTES],
+            })))
         }
         Work::Infer {
             mut model,
-            warped,
             packed,
             frame,
             source_sof,
@@ -640,7 +643,7 @@ fn execute(work: Work) -> Result<Complete, Error> {
             model.client.set_source_sof(source_sof);
             let values = model.client.infer(
                 frame,
-                &warped,
+                &model.warped,
                 &packed,
                 deadline,
                 model.adapter.reset_next(),

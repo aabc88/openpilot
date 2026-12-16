@@ -12,7 +12,7 @@ def batch(accel=0.2, active=True, apply=70):
     (1, "carParams", True, None),
     (10, "modelV2", True, None),
     (20, "radarState", True, None),
-    (30, "carControl", True, (active, accel)),
+    (30, "carControl", True, (active, accel, False)),
     (40, "carOutput", True, (30, 10, 20, 5)),
     (50, "carState", True, None),
     (80, "sendcan", True, 0),
@@ -137,7 +137,7 @@ def test_serialized_active_command_and_scc():
       if kind == "carParams":
         item.carFingerprint = "KIA_EV4"
       elif kind == "carControl":
-        item.longActive, item.actuators.accel = value
+        item.longActive, item.actuators.accel, item.latActive = value
       elif kind == "carOutput":
         item.carControlMonoTime, item.modelMonoTime, item.radarStateMonoTime, item.previousApplyMonoTime = value
     return event.to_bytes()
@@ -200,5 +200,49 @@ def test_repeated_inputs_are_allowed_but_evaluation_must_advance():
   rows = stamped_batch()
   _, kind, _, (evaluation, clamp, refs) = rows[-1]
   for time, count in [(evaluation - 1, 1), (evaluation, 1), (evaluation + 1, 2)]:
-    result = coverage([*rows, (91, kind, True, (time, clamp, refs)), (92, "carControl", True, (True, 0.2))])
+    result = coverage([*rows, (91, kind, True, (time, clamp, refs)), (92, "carControl", True, (True, 0.2, False))])
     assert result["paired_commands"] == count
+
+
+@pytest.mark.parametrize("lateral,clamp,paired,uncertain,invalid", [
+  (True, 0, 0, 1, 0), (False, 0, 1, 0, 0), (True, 25, 1, 0, 0), (True, 29, 1, 0, 0),
+  (True, 24, 0, 0, 1), (True, 30, 0, 0, 1), (False, 25, 0, 0, 1),
+])
+def test_slew_timing_must_belong_to_the_current_evaluation(lateral, clamp, paired, uncertain, invalid):
+  rows = stamped_batch()
+  rows[3] = (30, "carControl", True, (True, 0.2, lateral))
+  _, _, _, (evaluation, _, refs) = rows[-1]
+  rows[-1] = (29, "controlsState", True, (evaluation, clamp, refs))
+  stats = coverage(rows)
+  assert stats["paired_applies"] == paired
+  assert stats.get("unconfirmed_clamp", 0) == uncertain
+  assert stats.get("invalid_control_clock", 0) == invalid
+
+
+def test_terminal_send_and_missing_adjacent_apply_are_distinct():
+  assert coverage(batch())["terminal_sends_without_receipt"] == 0
+  assert coverage(batch()[:-1])["terminal_sends_without_receipt"] == 1
+  assert coverage(batch(apply=0))["missing_apply_receipts"] == 1
+  rows = batch()
+  rows[-1] = (100_000_041, *rows[-1][1:])
+  assert coverage(rows)["matched"] == 0
+
+
+def test_card_may_reuse_but_not_rewind_a_selected_input():
+  rows = [*batch(), (100, "carState", True, None), (120, "sendcan", True, None),
+          (130, "carOutput", True, (30, 10, 20, 110))]
+  assert coverage(rows)["matched"] == 2
+  rows[7] = (90, "carOutput", True, (30, 9, 20, 70))
+  stats = coverage([*rows, (9, "modelV2", True, None)])
+  assert stats["reversed_card_inputs"] == 1
+  assert stats["matched"] == 1
+
+
+def test_duplicate_slew_time_cannot_certify_two_active_commands():
+  rows = stamped_batch()
+  rows[3] = (30, "carControl", True, (True, 0.2, True))
+  _, _, _, (_, _, refs) = rows.pop()
+  rows.extend([(29, "controlsState", True, (25, 29, refs)),
+               (35, "controlsState", True, (28, 29, refs)), (36, "carControl", True, (True, 0.1, True))])
+  result = coverage(rows)
+  assert result["paired_commands"] == result["invalid_control_clock"] == 1

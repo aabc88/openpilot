@@ -240,7 +240,6 @@ impl<D: Driver> Model<D> {
     }
 
     fn reset_mutable(&mut self) -> Result<(), Error> {
-        let zeroes = [0u8; 16384];
         for (allocation, &buffer) in self.bundle.graph.allocations.iter().zip(&self.allocations) {
             if let Some(offset) = allocation.weight_offset {
                 self.device.write(
@@ -250,13 +249,7 @@ impl<D: Driver> Model<D> {
                 )?;
                 continue;
             }
-            for offset in (0..allocation.bytes).step_by(zeroes.len()) {
-                self.device.write(
-                    buffer,
-                    offset,
-                    &zeroes[..(allocation.bytes - offset).min(zeroes.len())],
-                )?;
-            }
+            self.device.clear(buffer, allocation.bytes)?;
         }
         Ok(())
     }

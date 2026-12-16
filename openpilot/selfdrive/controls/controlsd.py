@@ -281,6 +281,7 @@ class Controls:
     entry_weight = 0.
     model_curvature = model_v2.action.desiredCurvature
     now, fresh = 0., False
+    self.path_clamp_ns = 0
     if self.early_route_turn is not None or self.narrow_curve is not None or self.high_speed_curve is not None:
       now = time.monotonic()
       fresh = all(self.sm.valid[k] and 0 <= now - self.sm.recv_time[k] < 0.25
@@ -310,6 +311,11 @@ class Controls:
                        or CS.leftBlinker or CS.rightBlinker
                        or getattr(self.sm['carrotMan'], 'atc_active', False))
       clamp_kappa = self.clamp_steer_corrector.update(model_v2, CS.vEgo, lane_changing)
+      # Snapshot only this cycle's slew clock. A bypass must not reuse the previous correction.
+      if self.CP.carFingerprint == "KIA_EV4":
+        clamp_time = self.clamp_steer_corrector._prev_time
+        if clamp_time is not None and clamp_time >= now:
+          self.path_clamp_ns = round(clamp_time * 1e9)
       avoidance = None
       lane_avoidance = lat_plan.laneAvoidance
       if (lane_avoidance.applyEnabled and self.sm.valid['lateralPlan'] and not lane_changing
@@ -594,7 +600,7 @@ class Controls:
         setattr(inputs, name, self.sm.logMonoTime[name])
       inputs.evaluation = self.path_evaluation_ns
       if CC.latActive:
-        inputs.clamp = round((self.clamp_steer_corrector._prev_time or 0.) * 1e9)
+        inputs.clamp = self.path_clamp_ns
     cs.desiredCurvature = self.desired_curvature
     cs.desiredCurvatureTarget = self.desired_curvature_target
     cs.longControlState = self.LoC.long_control_state

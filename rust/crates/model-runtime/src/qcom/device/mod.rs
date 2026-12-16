@@ -171,20 +171,34 @@ impl<D: Driver> Device<D> {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), Error> {
+        self.write_range(buffer, offset, bytes.len())?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self, buffer: usize, size: usize) -> Result<(), Error> {
+        self.write_range(buffer, 0, size)?.fill(0);
+        Ok(())
+    }
+
+    fn write_range(
+        &mut self,
+        buffer: usize,
+        offset: usize,
+        size: usize,
+    ) -> Result<&mut [u8], Error> {
         self.active()?;
         let memory = self
             .allocations
             .get_mut(buffer)
             .ok_or(Error::Contract("QCOM buffer index"))?;
         let end = offset
-            .checked_add(bytes.len())
+            .checked_add(size)
             .ok_or(Error::Limit("QCOM buffer range"))?;
         memory
             .bytes_mut()
             .get_mut(offset..end)
-            .ok_or(Error::Contract("QCOM buffer range"))?
-            .copy_from_slice(bytes);
-        Ok(())
+            .ok_or(Error::Contract("QCOM buffer range"))
     }
 
     pub(super) fn execute(&mut self, commands: &[u32]) -> Result<(), Error> {

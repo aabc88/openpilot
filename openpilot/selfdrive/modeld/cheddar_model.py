@@ -70,6 +70,7 @@ def copy_camera_frame(destination, buffer, width, height):
 
 
 class CheddarModelState:
+  _reset_pending = False
   vision_input_names = ('img', 'big_img')
   usbgpu = False
   signal_shadow = None  # The optional observer's CD210 feature contract is incompatible.
@@ -145,17 +146,33 @@ class CheddarModelState:
             return response
     raise TimeoutError('internal model worker timed out')
 
+  def _start_reset(self):
+    # Single writer, one outstanding byte. The worker clears both GPU history
+    # banks and the shared frame file before replying. Only reset() consumes Z.
+    if not self._reset_pending:
+      if self.process.stdin.write(b'z') != 1:
+        raise OSError('incomplete internal reset request')
+      self._reset_pending = True
+
+  def prepare_standby_reset(self):
+    if self.worker_info.get('backend') == 'rust-springbock':
+      self._start_reset()
+
   def reset(self):
     try:
-      self.process.stdin.write(b'z')
+      self._start_reset()
       if self._receive(1) != b'Z\n':
         raise RuntimeError('invalid internal reset response')
+      self._reset_pending = False
       self.prev_desire[:] = 0
     except BaseException:
       self.close()
       raise
 
   def run(self, bufs, transforms, inputs, prepare_only):
+    # Also fence direct callers that resume without a JetLink demotion.
+    if self._reset_pending:
+      self.reset()
     try:
       for name in self.vision_input_names:
         copy_camera_frame(self.views[name], bufs[name], *self.camera_size)

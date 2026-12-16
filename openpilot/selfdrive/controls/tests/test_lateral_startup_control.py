@@ -324,3 +324,19 @@ def test_gv80_nnff_neutral_and_small_commands(speed):
   assert run(0.) == pytest.approx(0., abs=1e-6)
   assert run(-0.02) > 0 > run(0.02)
   assert run(-1.5) > 0 > run(1.5)
+
+
+def test_ev4_records_the_current_slew_clock_only(monkeypatch):
+  control, step = control_fixture()
+  control.CP = control.CP.as_builder()
+  control.CP.carFingerprint = "KIA_EV4"
+  control.sm.valid["carrotMan"] = True
+  control.sm.recv_time = dict.fromkeys(control.sm, 10.)
+  control.high_speed_curve = NS(update=lambda *args: 0.)
+  monkeypatch.setattr("openpilot.selfdrive.controls.lib.drive_helpers.time", NS(monotonic=lambda: 10.001))
+  assert step()[0].latActive
+  assert control.path_evaluation_ns == 10_000_000_000
+  assert control.path_clamp_ns == 10_001_000_000
+  control.sm["carState"].steerFaultTemporary = True
+  assert not step()[0].latActive
+  assert control.path_clamp_ns == 0

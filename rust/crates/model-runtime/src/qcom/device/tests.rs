@@ -204,3 +204,18 @@ fn execution_error_preserves_cleanup_failure_and_closes_only_once() {
         1
     );
 }
+
+#[test]
+fn reset_clears_only_the_requested_range_across_chunk_boundaries() {
+    let (mut gpu, _) = device(None);
+    let size = 2 * 16384 + 3;
+    let buffer = gpu.allocate(size).unwrap();
+    gpu.write(buffer, 0, &vec![7; size]).unwrap();
+    assert!(gpu.clear(buffer, size + 1).is_err());
+    assert!(gpu.clear(buffer + 1, size).is_err());
+    assert_eq!(gpu.read(buffer, 0, 1).unwrap()[0], 7);
+    gpu.clear(buffer, size - 1).unwrap();
+    let bytes = gpu.read(buffer, 0, size).unwrap();
+    assert!(bytes[..size - 1].iter().all(|&v| v == 0));
+    assert_eq!(bytes[size - 1], 7);
+}

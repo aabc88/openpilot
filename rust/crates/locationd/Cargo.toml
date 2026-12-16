@@ -31,6 +31,9 @@ serde = { version = "1", features = ["derive"] }
 [build-dependencies]
 cxx-build = "1.0"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["thread"] }
+
 [dev-dependencies]
 serde_json = { version = "1", features = ["float_roundtrip"] }
 

@@ -152,7 +152,9 @@ class ModelState:
     self.usbgpu = usbgpu
 
     self.frame_skip = ModelConstants.MODEL_RUN_FREQ // ModelConstants.MODEL_CONTEXT_FREQ
+    from openpilot.selfdrive.modeld.internal_model_warmup import prepare_queue_reset
     self.input_queues, self.npy = make_input_queues(self.input_shapes, self.frame_skip, device=self.QUEUE_DEV)
+    self._reset_queues = prepare_queue_reset(self.input_queues)
     self.full_frames: dict[str, Tensor] = {}
     self._blob_cache: dict[int, Tensor] = {}
     from openpilot.common.internal_model_catalog import effective_id, onnx_path
@@ -174,9 +176,7 @@ class ModelState:
     self.prev_desire[:] = 0
     for array in self.npy.values():
       array[:] = 0
-    for name, tensor in self.input_queues.items():
-      if name.endswith('_q'):
-        tensor._buffer().copyin(memoryview(bytearray(tensor.numel() * tensor.dtype.itemsize)))
+    self._reset_queues()
 
   def run(self, bufs: dict[str, VisionBuf], transforms: dict[str, np.ndarray],
           inputs: dict[str, np.ndarray], prepare_only: bool) -> dict[str, np.ndarray] | None:

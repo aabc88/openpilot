@@ -58,3 +58,22 @@ def test_warmup_executes_full_inference_then_discards_synthetic_history(failure,
     warm_internal_model(model, {'img': image, 'big_img': image})
   assert len(calls) == (1 if failure else 3)
   assert resets == [True] and model.history == 0 and model.signal_shadow is original_shadow
+
+
+def test_reset_reuses_zero_source_but_tracks_current_device_buffer():
+  from openpilot.selfdrive.modeld.internal_model_warmup import prepare_queue_reset
+  copies = []
+  current = SimpleNamespace(copyin=copies.append)
+
+  def queue(n):
+    return SimpleNamespace(numel=lambda: n, dtype=np.dtype('float32'), _buffer=lambda: current)
+
+  reset = prepare_queue_reset({'feat_q': queue(34), 'desire_q': queue(3), 'packed_npy_inputs': object()})
+  reset()
+  assert copies == [bytes(136), bytes(12)]
+  assert copies[0].obj is copies[1].obj
+  again = []
+  current = SimpleNamespace(copyin=again.append)
+  reset()
+  assert again[0] is copies[0] and again[1] is copies[1]
+  prepare_queue_reset({})()
