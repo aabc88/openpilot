@@ -37,6 +37,24 @@ def test_one_bit_does_not_launch_chain(tmp_path, manifest, monkeypatch):
     main()
 
 
+def test_direct_clock_check_requires_strict_replay(manifest, monkeypatch):
+  args = ["replay", "chain", "package", str(manifest), "--require-direct"]
+  monkeypatch.setattr(sys, "argv", args)
+  calls = []
+
+  def run(argv, check):
+    calls.append(argv)
+    return subprocess.CompletedProcess(argv, 1)
+
+  monkeypatch.setattr(subprocess, "run", run)
+  with pytest.raises(SystemExit) as exc:
+    main()
+  assert exc.value.code == 2 and not calls
+  args.append("--require-match")
+  assert main() == 1
+  assert calls[0][1:3] == ["--require-match", "--require-direct"]
+
+
 def test_manifest_validation(tmp_path, manifest):
   line = manifest.read_text().splitlines()[0]
   for i, invalid in enumerate(("", "broken", line + "\n" + line, line.replace("2/rlog", str(tmp_path / "2/rlog")))):

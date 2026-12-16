@@ -281,3 +281,29 @@ def test_direct_terminal_receipt_does_not_invent_an_actuator_snapshot():
   assert result["paired_applies"] == result["terminal_apply_receipts"] == 1
   assert not pairs
   assert coverage([*rows, rows[6]])["ambiguous_batch"] == 1
+
+
+@pytest.mark.parametrize("missing", [0, 1, None])
+def test_following_output_cannot_hide_a_missing_direct_stamp(missing):
+  rows = stamped_batch()
+  rows[6] = (80, "sendcan", True, (0, 0 if missing == 0 else 70))
+  rows.extend([(100, "carState", True, None), (120, "sendcan", True, (None, 0 if missing == 1 else 110)),
+               (130, "carOutput", True, (30, 10, 20, 110)), (140, "carState", True, None),
+               (160, "sendcan", True, (None, 150))])
+  stats = coverage(rows)
+  assert stats["paired_applies"] == stats["valid"] == 3
+  assert stats["paired_direct_applies"] == 3 - int(missing is not None)
+  assert stats["following_only_applies"] == int(missing is not None)
+  assert stats["cross_checked_applies"] == 2 - int(missing is not None)
+  assert stats["terminal_apply_receipts"] == 1
+
+
+@pytest.mark.parametrize("delay", [100_000_000, 100_000_001, 500_000_001])
+def test_late_output_is_not_eof(delay):
+  rows = batch()
+  rows[6] = (80, "sendcan", True, (0, 70))
+  rows[7] = (40 + delay, *rows[7][1:])
+  stats = coverage(rows)
+  assert stats["terminal_apply_receipts"] == 0
+  assert stats["late_apply_receipts"] == stats["invalid_clock"] == int(delay > 100_000_000)
+  assert stats["cross_checked_applies"] == stats["valid"] == int(delay <= 100_000_000)

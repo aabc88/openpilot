@@ -46,7 +46,19 @@ python -m rust.tools.ssikssik_ev4_receipts 0/rlog.zst 1/rlog.zst
 - 나머지 2개는 압축 스트림이 도중에 끊겼다. 완전한 carOutput 6,884개 중 3개는 참조 입력이 없고 2개는 다음 carOutput이 없었다. 6,879개에서 유효한 입력과 적용을 연결했다. 종방향 활성 명령은 0건이었다. SCC_CONTROL 3,442건 모두 aReqValue가 0이었다. 한 파일에는 carParams도 없었다.
 - carParams가 있는 파일은 별도 사본에서 끝의 불완전 메시지와 앞부분의 참조 입력이 없는 제어 판단 16쌍을 제외해 진단했다. Rust 재계산 가속 명령 4,960개, 비교 가능한 가속 프레임 2,428개의 원시 값과 제한 값 차이는 0건이었다. 19회는 대응 주기를 구성하지 못했고 가속 프레임 60개는 비교되지 않았다. 마지막 적용 시각도 없어 원래 엄격 검사는 실패했다. 정책을 변경하거나 결측을 일치로 처리하지 않았다.
 
-실제 가속과 감속을 확인하려면 시작 전부터 마지막 적용 직후까지 연속된 기록에 유효한 활성 명령, 양수·음수 가속 요청, 입력 시각과 다음 적용 시각이 함께 있어야 한다. 최초 수집 해시와 대조 후 기존 `ssikssik_verified_replay --require-match`로 판정한다.
+### 새 송신 시각 검사 후속 검증
+
+새 기록은 시작 전부터 마지막 송신까지 이어지는 원본과 최초 수집한 SHA-256 목록으로 검사한다. 양수·음수 가속 요청과 페달 전환이 모두 포함됐는지도 별도로 확인한다. [검사 도구](tools/ssikssik_verified_replay.py)에 전달하는 경로는 호스트의 실제 경로로 바꾼다.
+
+```sh
+python -m rust.tools.ssikssik_verified_replay --require-match --require-direct "$CHAIN" "$PACKAGE" "$MANIFEST"
+```
+
+- `--require-match`는 구형 기록의 다음 출력 시각을 지원한다. 직접 기록된 시각이 하나라도 있는 재생에서 일부 적용만 다음 출력에 의존하면 거부한다. `--require-direct`를 추가하면 모든 직접 기록이 누락돼도 거부한다.
+- Rust 결과의 `direct_apply_stamps`는 재생한 적용 중 송신에 시각이 있는 건수다. `terminal_direct_apply`는 다음 출력 없이 끝난 마지막 직접 기록이다. 다음 출력이 뒤늦게 발견되면 종료로 보지 않는다. 두 carOutput의 간격이 100ms를 초과하면 `late_apply_receipts`에 기록하고 엄격 검사를 중단한다.
+- Python 단일 파일 검사에서 유효 적용은 교차 확인(`cross_checked_applies`), 다음 출력만 확인(`following_only_applies`), 마지막 직접 기록(`terminal_apply_receipts`)으로 나뉜다. 입력과 연결된 `paired_applies` 중 직접 기록 건수는 `paired_direct_applies`다. 파일 경계에 걸친 판정은 연속 재생으로 확인한다.
+
+보관된 별도 부분 기록을 ARM64에서 재생했다. 적용 시각 1,207건은 다음 출력으로 확인했고 초기 상태 복원 이후 207주기 CAN 1,138건이 일치했다. 기존 시각을 송신에 복사한 시험 사본에서 한 건을 지우자 수정 전 재생 보고서는 삭제 전과 동일했다. 수정 후 직접 기록 1,206건으로 누락을 감지했다. 송신에서 끝낸 사본은 1,204건 모두 확인했다. 다음 출력과 1ns 차이가 난 사본, 출력 간격 100ms+1ns 및 500ms+1ns인 사본을 거부했다. 정확히 100ms에서는 시간 검사만 통과했다. 모든 부분 기록은 최종 일치 판정에서 제외했다.
 
 ## ARM64 동시 실행
 

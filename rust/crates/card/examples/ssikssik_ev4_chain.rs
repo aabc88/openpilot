@@ -4,6 +4,8 @@
 //! decisions separately from violations of the bounds on the recomputed output.
 //! --require-match rejects missing/duplicate clocks, substituted commands,
 //! mismatched validity, upstream commands and all CAN batch differences.
+//! Append --require-direct to --require-match for recordings made after
+//! sendcanApplyMonoTime was introduced. Older recordings use carOutput only.
 //! --recorded-control only substitutes the input to Hyundai::apply, so we can
 //! distinguish controller differences from timing and vehicle interface effects.
 //! Legacy only: --model-delay-us=N accounts for the gap from model creation
@@ -163,6 +165,9 @@ struct Stats {
     model_delay_us: u64,
     input_stamps: usize,
     apply_stamps: usize,
+    direct_apply_stamps: usize,
+    terminal_direct_apply: bool,
+    late_apply_receipts: usize,
     model_deferred_at_card: usize,
     warmup: usize,
     steps: usize,
@@ -246,7 +251,27 @@ struct Stats {
 }
 
 impl Stats {
-    fn require_match(&self) -> Result<()> {
+    fn check_apply_sources(&self, require_direct: bool) -> Result<()> {
+        if self.late_apply_receipts != 0 {
+            return Err("late carOutput after direct EV4 apply".into());
+        }
+        if (require_direct || self.direct_apply_stamps != 0)
+            && self.direct_apply_stamps != self.applied
+        {
+            return Err("missing direct sendcan apply clock".into());
+        }
+        Ok(())
+    }
+
+    // Absence from the bounded lookahead is only EOF if no later poll
+    // arrives, including across segment boundaries.
+    fn observe_poll(&mut self) {
+        self.late_apply_receipts += usize::from(self.terminal_direct_apply);
+        self.terminal_direct_apply = false;
+    }
+
+    fn require_match(&self, require_direct: bool) -> Result<()> {
+        self.check_apply_sources(require_direct)?;
         if self.diagnostic_window.is_some()
             || self.applied == 0
             || self.can_audit.ticks != self.applied
@@ -538,6 +563,11 @@ fn replay(
 ) -> Result<Stats> {
     let strict = args.first().is_some_and(|a| a == "--require-match");
     let args = &args[usize::from(strict)..];
+    let require_direct = args.first().is_some_and(|a| a == "--require-direct");
+    if require_direct && !strict {
+        return Err("--require-direct requires --require-match".into());
+    }
+    let args = &args[usize::from(require_direct)..];
     if args.iter().any(|a| a == "--diagnose-steering") {
         return Err("steering diagnosis must be the only option".into());
     }
@@ -976,6 +1006,7 @@ fn replay(
                     }
                     stats.orphan_apply_receipts +=
                         usize::from(!previous_send && o.get_previous_apply_mono_time() != 0);
+                    stats.observe_poll();
                     previous_send = false;
                     stats.last_apply_unstamped = false;
                     let legacy = command == 0 && model_time == 0 && radar_time == 0;
@@ -1387,7 +1418,10 @@ fn replay(
                     let cc = recomputed;
                     let reference = original;
                     let applied = if recorded_control { reference } else { cc };
-                    let apply_time = apply_stamp(root.get_sendcan_apply_mono_time(), receipt)?;
+                    let direct = root.get_sendcan_apply_mono_time();
+                    let apply_time = apply_stamp(direct, receipt)?;
+                    stats.direct_apply_stamps += usize::from(direct != 0);
+                    stats.terminal_direct_apply = direct != 0 && receipt.is_none();
                     stats.apply_stamps += usize::from(apply_time.is_some());
                     stats.missing_apply_receipts += usize::from(apply_time.is_none());
                     stats.last_apply_unstamped = apply_time.is_none();
@@ -1573,6 +1607,7 @@ fn replay(
         println!("{}", serde_json::to_string(&stats)?);
     }
     if let Some(w) = &stats.diagnostic_window {
+        stats.check_apply_sources(false)?;
         if !w.agrees()
             || stats.paddle_violations != 0
             || stats.violations != 0
@@ -1600,7 +1635,7 @@ fn replay(
         return Err("invalid output or no comparable steering data".into());
     }
     if strict {
-        stats.require_match()?;
+        stats.require_match(require_direct)?;
     }
     Ok(stats)
 }
@@ -1679,6 +1714,28 @@ mod tests {
 
     use super::*;
     #[test]
+    fn next_output_must_not_hide_missing_direct_clocks_or_late_polls() {
+        let mut stats = Stats {
+            applied: 2,
+            apply_stamps: 2,
+            ..Stats::default()
+        };
+        // An entirely old recording can still be inspected in its own mode.
+        assert!(stats.check_apply_sources(false).is_ok());
+        assert!(stats.check_apply_sources(true).is_err());
+        stats.direct_apply_stamps = 1;
+        assert!(stats.check_apply_sources(false).is_err());
+        stats.direct_apply_stamps = 2;
+        stats.terminal_direct_apply = true;
+        assert!(stats.check_apply_sources(true).is_ok());
+        stats.observe_poll();
+        stats.observe_poll();
+        assert_eq!(stats.late_apply_receipts, 1);
+        assert!(!stats.terminal_direct_apply);
+        assert!(stats.check_apply_sources(false).is_err());
+    }
+
+    #[test]
     fn strict_matching_rejects_unstamped_missing_extra_and_mismatched_fields() {
         let valid = || {
             let mut stats = Stats {
@@ -1693,7 +1750,11 @@ mod tests {
             stats.can_audit.ticks = 1;
             stats
         };
-        assert!(valid().require_match().is_ok());
+        assert!(valid().require_match(false).is_ok());
+        assert!(valid().require_match(true).is_err());
+        let mut new = valid();
+        new.direct_apply_stamps = 1;
+        assert!(new.require_match(true).is_ok());
         let faults: &[fn(&mut Stats)] = &[
             |s| s.diagnostic_window = Some(window::Window::default()),
             |s| s.stamped_ticks = 0,
@@ -1715,7 +1776,7 @@ mod tests {
         for fault in faults {
             let mut stats = valid();
             fault(&mut stats);
-            assert!(stats.require_match().is_err());
+            assert!(stats.require_match(false).is_err());
         }
     }
 

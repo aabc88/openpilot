@@ -161,6 +161,8 @@ def coverage(rows, *, on_apply=None):
   paired = control_receipts(rows, counts)
   counts.update(clamp_stamps=0, unconfirmed_clamp=0, missing_apply_receipts=0, invalid_control_clock=0, invalid_clock=0)
   counts.update(paired_applies=0, paired_active=0, paired_positive=0, paired_negative=0, paired_active_scc=0)
+  counts.update(cross_checked_applies=0, following_only_applies=0, terminal_apply_receipts=0, paired_direct_applies=0,
+                late_apply_receipts=0)
   inputs = {}
   prior = None
   last_inputs = (0, 0, 0)
@@ -174,6 +176,8 @@ def coverage(rows, *, on_apply=None):
       counts["ambiguous_batch"] += 1
       return
     send, send_valid, scc, direct = sends[0]
+    if direct and after is not None and after - stamp > 100_000_000:
+      counts["late_apply_receipts"] += 1
     if after is not None and direct and following != direct:
       counts["conflicting_apply_receipts"] += 1
       counts["invalid_clock"] += 1
@@ -197,10 +201,13 @@ def coverage(rows, *, on_apply=None):
     counts["valid"] += 1
     if after is None:
       counts["terminal_apply_receipts"] += 1
-    elif on_apply is not None:
-      on_apply(stamp, after, apply, cmd, model, states[0][0], send)
+    else:
+      counts["cross_checked_applies" if direct else "following_only_applies"] += 1
+      if on_apply is not None:
+        on_apply(stamp, after, apply, cmd, model, states[0][0], send)
     if cmd in paired:
       counts["paired_applies"] += 1
+      counts["paired_direct_applies"] += int(bool(direct))
       if active:
         counts["paired_active"] += 1
         counts["paired_positive"] += int(accel > 0)

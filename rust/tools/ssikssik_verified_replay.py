@@ -48,14 +48,19 @@ def main():
   parser.add_argument("manifest", type=Path)
   mode = parser.add_mutually_exclusive_group()
   mode.add_argument("--require-match", action="store_true")
+  parser.add_argument("--require-direct", action="store_true", help="require sendcanApplyMonoTime on every apply with --require-match")
   mode.add_argument("--recorded-control", action="store_true")
   mode.add_argument("--model-delay-us", type=int)
   args = parser.parse_args()
   if Path("/TICI").exists():
     parser.error("offline host only")
+  if args.require_direct and not args.require_match:
+    parser.error("--require-direct requires --require-match")
   options = []
   if args.require_match:
     options.append("--require-match")
+    if args.require_direct:
+      options.append("--require-direct")
   elif args.recorded_control:
     options.append("--recorded-control")
   elif args.model_delay_us is not None:
