@@ -72,6 +72,11 @@ impl Controller {
         } else if config.sec_oc_required && !config.sec_oc_key_available {
             startup_event = Some(EventName::StartupNoSecOcKey);
         }
+        let jetlink_swaps = effects
+            .boolean("SsikssikJetlinkUSB")?
+            .then(crate::jetlink_events::SwapEvents::new);
+        let route_notice = (config.car_fingerprint == "KIA_EV4")
+            .then(crate::ev4_route_notice::Ev4RouteNotice::default);
         let mut events = Events::new(Catalog::load(mode.device_type == "mici")?);
         if !config.recognized() {
             events.add(EventName::CarUnrecognized, true);
@@ -82,6 +87,9 @@ impl Controller {
         Ok(Self {
             car_events: CarSpecificEvents::new(config.car.clone()),
             ev4_cruise: super::ev4_cruise::Ev4CruiseGate::new(&config),
+            jetlink_swaps,
+            route_notice,
+            route_notice_distance: None,
             config,
             mode,
             pose_calibrator: PoseCalibrator::default(),

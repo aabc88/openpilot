@@ -116,6 +116,7 @@ impl Runtime {
             metric: self.controller.is_metric,
             experimental: self.controller.experimental_mode,
             personality: self.controller.personality.clone(),
+            route_notice_distance: self.controller.route_notice_distance,
         }));
         self.controller.runtime_settings = Some(Arc::clone(&settings));
         let thread_stop = Arc::new(AtomicBool::new(false));
@@ -124,6 +125,7 @@ impl Runtime {
                 Arc::clone(&self.params),
                 self.factory.clone(),
                 self.controller.config.car.openpilot_longitudinal_control,
+                self.controller.route_notice.is_some(),
             ),
             settings,
             Arc::clone(&thread_stop),

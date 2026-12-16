@@ -18,7 +18,17 @@ impl Controller {
         effects: &mut impl Effects,
     ) -> Result<(), Error> {
         self.events.clear();
-        if effects.jetlink_fault_active() {
+        if let Some(swaps) = &mut self.jetlink_swaps {
+            if let Some(event) = crate::jetlink_events::jetlink_event(
+                swaps,
+                state,
+                self.enabled,
+                effects.timestamp()?,
+                &self.config.car_fingerprint,
+            )? {
+                self.events.add(event, false);
+            }
+        } else if effects.jetlink_fault_active() {
             self.events.add(E::CommIssue, false);
         }
         let views = Views { state };

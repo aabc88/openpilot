@@ -16,6 +16,11 @@ use openpilot_msgq::VisionStream;
 #[derive(Default)]
 struct Params {
     disengage_on_accelerator: bool,
+    jetlink_usb: bool,
+    jetlink_fault: bool,
+    vehicle_navi_route_drive: bool,
+    atc_pre_lane_change: bool,
+    atc_pre_lane_change_distance: Option<i32>,
     now: f64,
     timestamp_ns: Option<u64>,
     usb_gpu_reads: usize,
@@ -29,14 +34,23 @@ impl AlertParams for Params {
     fn text(&mut self, _: &str) -> Result<Option<String>, callbacks::Error> {
         Ok(None)
     }
-    fn integer(&mut self, _: &str) -> Result<i32, callbacks::Error> {
+    fn integer(&mut self, name: &str) -> Result<i32, callbacks::Error> {
+        if name == "AtcPreLaneChangeDistance" {
+            return Ok(self.atc_pre_lane_change_distance.unwrap_or(0));
+        }
         Ok(2)
     }
     fn boolean(&mut self, name: &str) -> Result<bool, callbacks::Error> {
         if matches!(name, "UsbGpuLoading" | "UsbGpuActive") {
             self.usb_gpu_reads += 1;
         }
-        Ok(name == "DisengageOnAccelerator" && self.disengage_on_accelerator)
+        Ok(match name {
+            "DisengageOnAccelerator" => self.disengage_on_accelerator,
+            "SsikssikJetlinkUSB" => self.jetlink_usb,
+            "VehicleNaviRouteDrive" => self.vehicle_navi_route_drive,
+            "AtcPreLaneChange" => self.atc_pre_lane_change,
+            _ => false,
+        })
     }
 }
 impl CarSpecificParams for Params {
@@ -50,6 +64,9 @@ impl CarSpecificParams for Params {
     }
 }
 impl Effects for Params {
+    fn jetlink_fault_active(&mut self) -> bool {
+        self.jetlink_fault
+    }
     fn impact_update(
         &mut self,
         impact: &mut openpilot_impact_dashcam::ImpactDashcam,
@@ -1333,4 +1350,313 @@ fn controller_step_disables_to_zero_authority_on_fault_and_never_auto_reengages_
         step_drive(true, false, false).0,
         (false, false, OpenpilotState::Disabled, true)
     );
+}
+
+#[test]
+fn jetlink_usb_on_uses_swap_machine_without_fault_file_override_and_off_uses_fault_file() {
+    use openpilot_messaging::state::Mirror;
+
+    let build_controller = |fingerprint: &str, jetlink_usb: bool| -> (Controller, Params) {
+        let mut cp = capnp::message::Builder::new_default();
+        cp.init_root::<car_params::Builder<'_>>()
+            .set_car_fingerprint(fingerprint);
+        let config = Config::read(cp.get_root_as_reader().unwrap()).unwrap();
+        let mode = Mode {
+            replay: false,
+            simulation: false,
+            testing_closet: false,
+            device_type: "mici".into(),
+            nvme_present: false,
+            branch: "dev-md".into(),
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../openpilot/selfdrive/ui/translations");
+        let language =
+            openpilot_ui_framework::multilang::Multilang::new(&root, Some("en")).unwrap();
+        let mut effects = Params {
+            jetlink_usb,
+            now: 1.0,
+            timestamp_ns: Some(1_000_000_000),
+            ..Params::default()
+        };
+        let mut c = Controller::new(config, (mode, language), &mut effects).unwrap();
+        c.initialized = false;
+        c.startup_event = None;
+        c.events.clear();
+        (c, effects)
+    };
+
+    let build_jetlink_state = |jetlink_state: &str, jetlink_big: bool| -> State {
+        let mut state = State::new(
+            &["modelV2", "carControl", "controlsState", "alertDebug"],
+            Options::default(),
+        )
+        .unwrap();
+        let mut model_msg = capnp::message::Builder::new_default();
+        {
+            let mut root = model_msg.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(true);
+            root.set_log_mono_time(950_000_000);
+            let mut model = root.init_model_v2();
+            model.set_jetlink_state(jetlink_state);
+            model.set_jetlink_big(jetlink_big);
+            model.set_timestamp_eof(900_000_000);
+            model.set_frame_drop_perc(0.0);
+        }
+        let model_bytes = capnp::serialize::write_message_to_words(&model_msg);
+        let mut cc_msg = capnp::message::Builder::new_default();
+        {
+            let mut root = cc_msg.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(true);
+            root.set_log_mono_time(950_000_000);
+            root.init_car_control();
+        }
+        let cc_bytes = capnp::serialize::write_message_to_words(&cc_msg);
+        state
+            .mirror(&[
+                Mirror {
+                    name: "modelV2",
+                    event: Some(&model_bytes),
+                    valid: true,
+                    alive: true,
+                    receive_time: 0.95,
+                    log_mono_time: 950_000_000,
+                },
+                Mirror {
+                    name: "carControl",
+                    event: Some(&cc_bytes),
+                    valid: true,
+                    alive: true,
+                    receive_time: 0.95,
+                    log_mono_time: 950_000_000,
+                },
+            ])
+            .unwrap();
+        state
+    };
+
+    let car = CarFrame::initial().unwrap();
+
+    // 1. SsikssikJetlinkUSB enabled on KIA_EV4: handback emits JetlinkFallback even if
+    //    /dev/shm/carrot-jetlink-fault is active (else-if prevents CommIssue override).
+    let (mut c, mut effects) = build_controller("KIA_EV4", true);
+    assert!(c.jetlink_swaps.is_some());
+    c.enabled = true;
+    c.jetlink_swaps.as_mut().unwrap().running = true;
+    effects.jetlink_fault = true;
+    let state = build_jetlink_state("retrying", false);
+    c.update_events(car.state().unwrap(), &state, false, &mut effects)
+        .unwrap();
+    assert!(c.events.names().contains(&E::JetlinkFallback));
+    assert!(!c.events.names().contains(&E::CommIssue));
+
+    // 2. SsikssikJetlinkUSB enabled on non-EV4: handback emits CommIssue.
+    let (mut other, mut other_effects) = build_controller("HYUNDAI_IONIQ_5", true);
+    other.enabled = true;
+    other.jetlink_swaps.as_mut().unwrap().running = true;
+    other
+        .update_events(car.state().unwrap(), &state, false, &mut other_effects)
+        .unwrap();
+    assert!(other.events.names().contains(&E::CommIssue));
+    assert!(!other.events.names().contains(&E::JetlinkFallback));
+
+    // 3. SsikssikJetlinkUSB disabled: jetlink_swaps is None and jetlink_fault_active emits CommIssue.
+    let (mut disabled, mut disabled_effects) = build_controller("KIA_EV4", false);
+    assert!(disabled.jetlink_swaps.is_none());
+    disabled_effects.jetlink_fault = false;
+    disabled
+        .update_events(car.state().unwrap(), &state, false, &mut disabled_effects)
+        .unwrap();
+    assert!(!disabled.events.names().contains(&E::CommIssue));
+    disabled_effects.jetlink_fault = true;
+    disabled
+        .update_events(car.state().unwrap(), &state, false, &mut disabled_effects)
+        .unwrap();
+    assert!(disabled.events.names().contains(&E::CommIssue));
+}
+
+#[test]
+fn ev4_route_notice_controller_params_cycle_runtime_settings_and_freshness_gating() {
+    use crate::runtime::settings::Settings;
+    use std::sync::{Arc, Mutex};
+
+    let make_controller = |fingerprint: &str| -> (Controller, Params) {
+        let mut cp = capnp::message::Builder::new_default();
+        cp.init_root::<car_params::Builder<'_>>()
+            .set_car_fingerprint(fingerprint);
+        let config = Config::read(cp.get_root_as_reader().unwrap()).unwrap();
+        let mode = Mode {
+            replay: false,
+            simulation: false,
+            testing_closet: false,
+            device_type: "mici".into(),
+            nvme_present: false,
+            branch: "dev-md".into(),
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../openpilot/selfdrive/ui/translations");
+        let language =
+            openpilot_ui_framework::multilang::Multilang::new(&root, Some("en")).unwrap();
+        let mut effects = Params {
+            now: 1.0,
+            ..Params::default()
+        };
+        let mut c = Controller::new(config, (mode, language), &mut effects).unwrap();
+        c.events.clear();
+        (c, effects)
+    };
+
+    // Non-EV4 never instantiates route_notice and params_cycle leaves distance None.
+    let (mut non_ev4, mut non_ev4_effects) = make_controller("HYUNDAI_IONIQ_5");
+    assert!(non_ev4.route_notice.is_none());
+    non_ev4_effects.vehicle_navi_route_drive = true;
+    non_ev4_effects.atc_pre_lane_change_distance = Some(2000);
+    non_ev4.params_cycle(&mut non_ev4_effects).unwrap();
+    assert_eq!(non_ev4.route_notice_distance, None);
+
+    // EV4 instantiates route_notice and params_cycle maps/clamps distance accurately.
+    let (mut c, mut effects) = make_controller("KIA_EV4");
+    assert!(c.route_notice.is_some());
+    assert_eq!(c.route_notice_distance, None);
+
+    effects.vehicle_navi_route_drive = false;
+    effects.atc_pre_lane_change = false;
+    effects.atc_pre_lane_change_distance = Some(2000);
+    c.params_cycle(&mut effects).unwrap();
+    assert_eq!(c.route_notice_distance, None);
+
+    effects.vehicle_navi_route_drive = true;
+    effects.atc_pre_lane_change = true;
+    c.params_cycle(&mut effects).unwrap();
+    assert_eq!(c.route_notice_distance, Some(0));
+
+    effects.atc_pre_lane_change = false;
+    effects.atc_pre_lane_change_distance = Some(-50);
+    c.params_cycle(&mut effects).unwrap();
+    assert_eq!(c.route_notice_distance, Some(0));
+
+    effects.atc_pre_lane_change_distance = Some(5000);
+    c.params_cycle(&mut effects).unwrap();
+    assert_eq!(c.route_notice_distance, Some(3500));
+
+    effects.atc_pre_lane_change_distance = Some(2000);
+    c.params_cycle(&mut effects).unwrap();
+    assert_eq!(c.route_notice_distance, Some(2000));
+
+    // Shared runtime_settings overrides route_notice_distance when lane_events refreshes it.
+    let shared = Arc::new(Mutex::new(Settings {
+        metric: true,
+        experimental: false,
+        personality: Personality::standard(),
+        route_notice_distance: Some(2000),
+    }));
+    c.route_notice_distance = None;
+    c.runtime_settings = Some(Arc::clone(&shared));
+
+    let make_car = || -> CarFrame {
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut cs = msg.init_root::<car_state::Builder<'_>>();
+            cs.set_can_valid(true);
+            cs.set_vehicle_navi_mainline(true);
+            cs.set_vehicle_navi_turn_source(1);
+            cs.set_vehicle_navi_turn_info(4);
+            cs.set_vehicle_navi_turn_distance(1987.0);
+            cs.set_vehicle_navi_current_lane(3);
+            cs.set_vehicle_navi_lane_count(5);
+            cs.set_vehicle_navi_mapped_lane_count(5);
+        }
+        CarFrame::read(capnp::serialize::write_message_to_words(&msg)).unwrap()
+    };
+
+    let make_packets = |now: f64, carrot_valid: bool| -> Vec<Vec<u8>> {
+        let mut m = capnp::message::Builder::new_default();
+        {
+            let mut root = m.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(true);
+            root.set_log_mono_time((now * 1e9) as u64);
+            root.init_model_v2();
+        }
+        let mut cm = capnp::message::Builder::new_default();
+        {
+            let mut root = cm.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(carrot_valid);
+            root.set_log_mono_time((now * 1e9) as u64);
+            let mut nav = root.init_carrot_man();
+            nav.set_external_route_active(false);
+            nav.set_vehicle_navi_atc_active(true);
+            nav.set_atc_type("fork right prepare");
+            nav.set_x_turn_info(4);
+            nav.set_x_dist_to_turn(1987);
+        }
+        vec![
+            capnp::serialize::write_message_to_words(&m),
+            capnp::serialize::write_message_to_words(&cm),
+        ]
+    };
+
+    let car = make_car();
+    let new_state = || {
+        State::new(
+            &["modelV2", "carrotMan"],
+            Options {
+                ignore_frequency: vec!["modelV2".into(), "carrotMan".into()],
+                ..Options::default()
+            },
+        )
+        .unwrap()
+    };
+
+    // 1. Disabled controller never emits CheckExitLane.
+    let mut state = new_state();
+    c.enabled = false;
+    for i in 0..20 {
+        let now = 1.0 + i as f64 * 0.05;
+        effects.now = now;
+        state.update(now, &make_packets(now, true)).unwrap();
+        c.events.clear();
+        c.lane_events(car.state().unwrap(), &state, &mut effects)
+            .unwrap();
+        assert!(!c.events.names().contains(&E::CheckExitLane));
+    }
+    assert_eq!(c.route_notice_distance, Some(2000));
+
+    // 2. Stale carrotMan (age > 0.25s) and invalid carrotMan suppress CheckExitLane.
+    for (stale, carrot_valid) in [(true, true), (false, false)] {
+        let (mut ctrl, mut eff) = make_controller("KIA_EV4");
+        ctrl.enabled = true;
+        ctrl.route_notice_distance = Some(2000);
+        let mut st = new_state();
+        for i in 0..20 {
+            let t = 2.0 + i as f64 * 0.05;
+            st.update(t, &make_packets(t, carrot_valid)).unwrap();
+            eff.now = if stale { t + 0.30 } else { t };
+            ctrl.events.clear();
+            ctrl.lane_events(car.state().unwrap(), &st, &mut eff)
+                .unwrap();
+            assert!(
+                !ctrl.events.names().contains(&E::CheckExitLane),
+                "stale={stale} carrot_valid={carrot_valid}"
+            );
+        }
+    }
+
+    // 3. Enabled + fresh + valid carrotMan + SharedSettings distance emits CheckExitLane once after >=0.5s.
+    let (mut ctrl, mut eff) = make_controller("KIA_EV4");
+    ctrl.enabled = true;
+    ctrl.runtime_settings = Some(Arc::clone(&shared));
+    let mut st = new_state();
+    let mut fired = 0usize;
+    for i in 0..25 {
+        let now = 5.0 + i as f64 * 0.05;
+        eff.now = now;
+        st.update(now, &make_packets(now, true)).unwrap();
+        ctrl.events.clear();
+        ctrl.lane_events(car.state().unwrap(), &st, &mut eff)
+            .unwrap();
+        if ctrl.events.names().contains(&E::CheckExitLane) {
+            fired += 1;
+        }
+    }
+    assert_eq!(fired, 1);
 }

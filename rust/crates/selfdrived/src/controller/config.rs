@@ -15,6 +15,7 @@ pub struct SafetyConfig {
 #[derive(Clone, Serialize)]
 pub struct Config {
     pub car: CarParams,
+    pub car_fingerprint: String,
     pub flags: u32,
     pub front_radar_delay: f64,
     pub alpha_longitudinal_available: bool,
@@ -29,6 +30,7 @@ impl Config {
     pub fn read(cp: car_params::Reader<'_>) -> Result<Self, Error> {
         Ok(Self {
             car: CarParams::read(cp)?,
+            car_fingerprint: cp.get_car_fingerprint()?.to_str()?.to_owned(),
             flags: cp.get_flags(),
             front_radar_delay: if cp.get_brand()?.to_str()? == "volkswagen"
                 && cp.get_flags() & 16 != 0

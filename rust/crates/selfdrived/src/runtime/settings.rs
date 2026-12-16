@@ -22,6 +22,7 @@ pub struct Settings {
     pub metric: bool,
     pub experimental: bool,
     pub personality: Personality,
+    pub route_notice_distance: Option<i32>,
 }
 pub type SharedSettings = Arc<Mutex<Settings>>;
 impl Controller {
@@ -34,18 +35,21 @@ impl Controller {
             self.is_metric = settings.metric;
             self.experimental_mode = settings.experimental;
             self.personality = settings.personality;
+            if self.route_notice.is_some() {
+                self.route_notice_distance = settings.route_notice_distance;
+            }
         }
         Ok(())
     }
 }
 
 pub fn worker(
-    input: (Arc<Params>, Factory, bool),
+    input: (Arc<Params>, Factory, bool, bool),
     settings: SharedSettings,
     stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<Result<(), Error>> {
     thread::spawn(move || {
-        let (params, factory, longitudinal) = input;
+        let (params, factory, longitudinal, route_notice_enabled) = input;
         let mut logger = factory.logger();
         let mut effects = NativeEffects {
             params: &params,
@@ -64,6 +68,13 @@ pub fn worker(
                 .lock()
                 .map_err(|_| Error::SettingsPoisoned)?
                 .personality = personality;
+            if route_notice_enabled {
+                let distance = Controller::read_route_notice_distance(&mut effects)?;
+                settings
+                    .lock()
+                    .map_err(|_| Error::SettingsPoisoned)?
+                    .route_notice_distance = distance;
+            }
             thread::sleep(Duration::from_millis(100));
         }
         Ok(())

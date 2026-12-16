@@ -226,6 +226,25 @@ impl Controller {
                 self.atc_type_previous = kind.to_owned();
             }
         }
+        self.refresh_runtime_settings()?;
+        if let Some(notice) = &mut self.route_notice {
+            let distance = self.route_notice_distance;
+            let now = effects.monotonic();
+            let carrot = state.topic("carrotMan")?;
+            let valid = distance.is_some()
+                && self.enabled
+                && state.all_checks(&["carrotMan"])?
+                && (0.0..=0.25).contains(&(now - carrot.receive_time));
+            if let Some(event) = notice.update(
+                cs,
+                views.carrot()?,
+                valid,
+                f64::from(distance.unwrap_or(0)),
+                now,
+            )? {
+                self.events.add(event, false);
+            }
+        }
         let meta = views.model()?.get_meta()?;
         match meta.get_lane_change_state()? {
             LCS::PreLaneChange => {

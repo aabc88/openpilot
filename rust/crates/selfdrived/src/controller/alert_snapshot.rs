@@ -145,7 +145,7 @@ impl Controller {
         let personality = self.personality.wire()?;
         let mut alerts = self
             .events
-            .create_alerts(
+            .create_alerts_with_presentation(
                 &self.state_machine.current_alert_types,
                 |callback| {
                     let snapshot = self.alert_snapshot(callback, cs, state)?;
@@ -163,6 +163,25 @@ impl Controller {
                         }
                         .resolve(callback)?,
                     )
+                },
+                |event, event_name, category| {
+                    if self.mode.device_type != "mici" {
+                        return (std::collections::BTreeMap::new(), false);
+                    }
+                    let fields = crate::alert_presentation::format_fields(event_name, category);
+                    let values = crate::alert_presentation::format_values(
+                        &self.config,
+                        state,
+                        self.is_metric,
+                        &fields,
+                    );
+                    let angle_offset_invalid = event
+                        == log_capnp::onroad_event::EventName::ParamsdTemporaryError
+                        && category == EventType::NoEntry
+                        && Views { state }
+                            .parameters()
+                            .is_ok_and(|params| !params.get_angle_offset_valid());
+                    (values, angle_offset_invalid)
                 },
                 |text| self.language.tr(text).to_owned(),
             )
@@ -182,5 +201,426 @@ impl Controller {
         self.alerts.add_many(state.frame(), alerts);
         self.alerts.process_alerts(state.frame(), &clear);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        callbacks::{self, AlertParams},
+        car_specific::CarSpecificParams,
+        controller::{
+            car_frame::CarFrame,
+            config::{Config, Mode},
+            effects::{Effects, Personality},
+        },
+        state::EventType,
+    };
+    use openpilot_cereal::{
+        car_capnp::car_params,
+        log_capnp::onroad_event::EventName as E,
+    };
+    use openpilot_logging::Fields;
+    use openpilot_messaging::state::Options;
+    use openpilot_msgq::VisionStream;
+
+    #[derive(Default)]
+    struct TestEffects {
+        can_parser_result: Option<String>,
+        camera_scc_hint: bool,
+        metric: bool,
+    }
+
+    impl AlertParams for TestEffects {
+        fn text(&mut self, key: &str) -> Result<Option<String>, callbacks::Error> {
+            Ok(if key == "CanParserResult" {
+                self.can_parser_result.clone()
+            } else {
+                None
+            })
+        }
+        fn integer(&mut self, _: &str) -> Result<i32, callbacks::Error> {
+            Ok(0)
+        }
+        fn boolean(&mut self, key: &str) -> Result<bool, callbacks::Error> {
+            Ok(match key {
+                "IsMetric" => self.metric,
+                "HyundaiCameraSccHint" => self.camera_scc_hint,
+                _ => false,
+            })
+        }
+    }
+
+    impl CarSpecificParams for TestEffects {
+        type Error = callbacks::Error;
+        fn get_bool(&mut self, _: &str) -> Result<bool, Self::Error> {
+            Ok(false)
+        }
+        fn put_bool(&mut self, _: &str, _: bool) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    impl Effects for TestEffects {
+        fn presence(&mut self, _: &str) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn wide_camera(&mut self) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn personality(&mut self) -> Result<Personality, Error> {
+            Ok(Personality::standard())
+        }
+        fn remove(&mut self, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+        fn offroad(&mut self, _: &str, _: Option<&str>) -> Result<(), Error> {
+            Ok(())
+        }
+        fn event(&mut self, _: &str, _: Fields) -> Result<(), Error> {
+            Ok(())
+        }
+        fn monotonic(&mut self) -> f64 {
+            1.0
+        }
+        fn timestamp(&mut self) -> Result<u64, Error> {
+            Ok(1_000_000_000)
+        }
+        fn available_streams(&mut self) -> Result<Vec<VisionStream>, Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn controller(device: &str, metric: bool) -> (Controller, TestEffects) {
+        let mut cp = capnp::message::Builder::new_default();
+        {
+            let mut b = cp.init_root::<car_params::Builder<'_>>();
+            b.set_brand("hyundai");
+            b.set_car_fingerprint("KIA_EV4");
+            b.set_min_steer_speed(10.0);
+            b.set_min_enable_speed(5.0);
+        }
+        let config = Config::read(cp.get_root_as_reader().unwrap()).unwrap();
+        let mode = Mode {
+            replay: false,
+            simulation: false,
+            testing_closet: false,
+            device_type: device.into(),
+            nvme_present: false,
+            branch: "dev-md".into(),
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../openpilot/selfdrive/ui/translations");
+        let language =
+            openpilot_ui_framework::multilang::Multilang::new(&root, Some("en")).unwrap();
+        let mut effects = TestEffects {
+            metric,
+            ..TestEffects::default()
+        };
+        let mut c = Controller::new(config, (mode, language), &mut effects).unwrap();
+        c.events.clear();
+        (c, effects)
+    }
+
+    fn build_state(
+        angle_offset_valid: bool,
+        steer_ratio_valid: bool,
+        bad_services: &[&str],
+    ) -> State {
+        let names = [
+            "liveCalibration",
+            "liveParameters",
+            "deviceState",
+            "carControl",
+            "modelV2",
+            "audioFeedback",
+            "roadCameraState",
+            "wideRoadCameraState",
+            "radarState",
+        ];
+        let mut state = State::new(
+            &names,
+            Options {
+                ignore_frequency: names.iter().map(|s| (*s).to_owned()).collect(),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let ok = |s: &str| !bad_services.contains(&s);
+        let mut batch = Vec::new();
+        {
+            let mut m = capnp::message::Builder::new_default();
+            let mut root = m.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(ok("liveCalibration"));
+            let mut cal = root.init_live_calibration();
+            cal.set_cal_perc(42);
+            let mut rpy = cal.init_rpy_calib(3);
+            rpy.set(0, 0.0);
+            rpy.set(1, 0.02);
+            rpy.set(2, -0.03);
+            batch.push(capnp::serialize::write_message_to_words(&m));
+        }
+        {
+            let mut m = capnp::message::Builder::new_default();
+            let mut root = m.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(ok("liveParameters"));
+            let mut lp = root.init_live_parameters();
+            lp.set_angle_offset_valid(angle_offset_valid);
+            lp.set_angle_offset_deg(2.5);
+            lp.set_steer_ratio_valid(steer_ratio_valid);
+            lp.set_steer_ratio(15.0);
+            lp.set_stiffness_factor_valid(true);
+            lp.set_stiffness_factor(1.0);
+            batch.push(capnp::serialize::write_message_to_words(&m));
+        }
+        {
+            let mut m = capnp::message::Builder::new_default();
+            let mut root = m.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(ok("deviceState"));
+            let mut dev = root.init_device_state();
+            dev.set_memory_usage_percent(95);
+            dev.reborrow().init_cpu_temp_c(1).set(0, 81.0);
+            dev.reborrow().init_gpu_temp_c(1).set(0, 74.0);
+            dev.set_memory_temp_c(68.0);
+            batch.push(capnp::serialize::write_message_to_words(&m));
+        }
+        {
+            let mut m = capnp::message::Builder::new_default();
+            let mut root = m.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(ok("carControl"));
+            let mut act = root.init_car_control().init_actuators();
+            act.set_accel(-2.0);
+            act.set_torque(0.25);
+            batch.push(capnp::serialize::write_message_to_words(&m));
+        }
+        {
+            let mut m = capnp::message::Builder::new_default();
+            let mut root = m.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(ok("modelV2"));
+            root.init_model_v2().set_frame_drop_perc(14.6);
+            batch.push(capnp::serialize::write_message_to_words(&m));
+        }
+        {
+            let mut m = capnp::message::Builder::new_default();
+            let mut root = m.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(ok("audioFeedback"));
+            root.init_audio_feedback().set_block_num(99);
+            batch.push(capnp::serialize::write_message_to_words(&m));
+        }
+        for cam in ["roadCameraState", "wideRoadCameraState", "radarState"] {
+            let mut m = capnp::message::Builder::new_default();
+            let mut root = m.init_root::<log_capnp::event::Builder<'_>>();
+            root.set_valid(ok(cam));
+            match cam {
+                "roadCameraState" => {
+                    root.init_road_camera_state();
+                }
+                "wideRoadCameraState" => {
+                    root.init_wide_road_camera_state();
+                }
+                _ => {
+                    root.init_radar_state();
+                }
+            }
+            batch.push(capnp::serialize::write_message_to_words(&m));
+        }
+        state.update(1.0, &batch).unwrap();
+        state
+    }
+
+    #[test]
+    fn update_alerts_applies_mici_placeholders_special_rules_and_leaves_tici_english() {
+        let car = CarFrame::initial().unwrap();
+        let cs = car.state().unwrap();
+
+        // 1. Dynamic speed placeholder + 3-service cap on mici vs 4 on tici.
+        let state = build_state(
+            false,
+            true,
+            &[
+                "modelV2",
+                "roadCameraState",
+                "wideRoadCameraState",
+                "radarState",
+            ],
+        );
+        for (device, expected_t1, expected_t2) in [
+            ("mici", "조향 보조 꺼짐", "최소 속도 36 km/h"),
+            ("tici", "Steer Assist Unavailable Below 36 km/h", ""),
+        ] {
+            let (mut c, mut effects) = controller(device, true);
+            c.state_machine.current_alert_types = vec![EventType::Warning];
+            c.events.add(E::BelowSteerSpeed, false);
+            c.update_alerts(cs, &state, &mut effects).unwrap();
+            assert_eq!(c.alerts.current().alert_text_1, expected_t1, "device={device}");
+            assert_eq!(
+                c.alerts.current().alert_text_2.as_deref(),
+                Some(expected_t2),
+                "device={device}"
+            );
+        }
+
+        // CommIssue NoEntry caps service names to 3 on mici vs 4 on tici.
+        for (device, expected_t1, expected_t2) in [
+            (
+                "mici",
+                "modelV2, roadCameraState, wideRoadCameraState",
+                "내부 서비스 통신 오류",
+            ),
+            (
+                "tici",
+                "Communication Issue Between Processes",
+                "modelV2, roadCameraState, wideRoadCameraState, radarState",
+            ),
+        ] {
+            let (mut c, mut effects) = controller(device, true);
+            c.state_machine.current_alert_types = vec![EventType::NoEntry];
+            c.events.add(E::CommIssue, false);
+            c.update_alerts(cs, &state, &mut effects).unwrap();
+            assert_eq!(c.alerts.current().alert_text_1, expected_t1, "device={device}");
+            assert_eq!(
+                c.alerts.current().alert_text_2.as_deref(),
+                Some(expected_t2),
+                "device={device}"
+            );
+        }
+
+        // 2. paramsdTemporaryError/noEntry gates angle-offset override on !angleOffsetValid.
+        {
+            let (mut c, mut effects) = controller("mici", true);
+            c.state_machine.current_alert_types = vec![EventType::NoEntry];
+            c.events.add(E::ParamsdTemporaryError, false);
+            c.update_alerts(cs, &state, &mut effects).unwrap();
+            assert_eq!(c.alerts.current().alert_text_1, "조향 정렬 비정상");
+            assert_eq!(
+                c.alerts.current().alert_text_2.as_deref(),
+                Some("조향 정렬 (Offset: 2.5°)")
+            );
+        }
+        {
+            let ratio_state = build_state(true, false, &[]);
+            let (mut c, mut effects) = controller("mici", true);
+            c.state_machine.current_alert_types = vec![EventType::NoEntry];
+            c.events.add(E::ParamsdTemporaryError, false);
+            c.update_alerts(cs, &ratio_state, &mut effects).unwrap();
+            assert_eq!(
+                c.alerts.current().alert_text_1,
+                "Steering rack geometry may be off (Ratio: 15.0)"
+            );
+            assert_eq!(
+                c.alerts.current().alert_text_2.as_deref(),
+                Some("조향비 불일치")
+            );
+        }
+
+        // 3. canError/permanent: CameraSCC preserved; non-empty bus diagnosis preserved.
+        for (camera_scc_hint, parser_result, expected_t1, expected_t2) in [
+            (
+                true,
+                None,
+                "CAN Error: Enable CameraSCC",
+                "SCC detected on camera bus",
+            ),
+            (
+                false,
+                Some("bus0 timeout".to_owned()),
+                "차량 식별 불가",
+                "bus0 timeout",
+            ),
+            (false, None, "차량 식별 불가", ""),
+        ] {
+            let (mut c, mut effects) = controller("mici", true);
+            effects.camera_scc_hint = camera_scc_hint;
+            effects.can_parser_result = parser_result;
+            c.state_machine.current_alert_types = vec![EventType::Permanent];
+            for _ in 0..101 {
+                c.events.clear();
+                c.events.add(E::CanError, false);
+            }
+            c.update_alerts(cs, &state, &mut effects).unwrap();
+            assert_eq!(c.alerts.current().alert_text_1, expected_t1);
+            assert_eq!(
+                c.alerts.current().alert_text_2.as_deref(),
+                Some(expected_t2)
+            );
+        }
+
+        // 4. critical SoftDisable retains immediate-takeover wording on mici.
+        for (soft_timer, expected_t1) in [(100, "운전자 개입 요구됨"), (10, "즉시 제어하세요")] {
+            let (mut c, mut effects) = controller("mici", true);
+            c.state_machine.current_alert_types = vec![EventType::SoftDisable];
+            c.state_machine.soft_disable_timer = soft_timer;
+            c.events.add(E::CalibrationIncomplete, false);
+            c.update_alerts(cs, &state, &mut effects).unwrap();
+            assert_eq!(c.alerts.current().alert_text_1, expected_t1);
+            assert_eq!(
+                c.alerts.current().alert_text_2.as_deref(),
+                Some("캘리브레이션 미완료")
+            );
+        }
+
+        // 5. Remaining dynamic placeholders through update_alerts on mici.
+        for (event, category, expected_t1, expected_t2) in [
+            (
+                E::AudioFeedback,
+                EventType::Permanent,
+                "음성 피드백 녹음 중",
+                "5초 남음. 다시 누르면 바로 저장됩니다.",
+            ),
+            (
+                E::Overheat,
+                EventType::Permanent,
+                "기기 냉각중",
+                "81 °C",
+            ),
+            (
+                E::LowMemory,
+                EventType::Permanent,
+                "메모리 부족",
+                "95% 사용됨",
+            ),
+            (
+                E::ModeldLagging,
+                EventType::Permanent,
+                "시스템 불안정",
+                "14.6% 프레임 하락됨",
+            ),
+            (
+                E::JoystickDebug,
+                EventType::Warning,
+                "원격 제어 모드",
+                "가속: -50%, 조향: 25%",
+            ),
+            (
+                E::CameraMalfunction,
+                EventType::Permanent,
+                "카메라 오류",
+                "roadCamera, wideRoadCamera",
+            ),
+            (
+                E::CalibrationIncomplete,
+                EventType::Permanent,
+                "캘리브레이션 진행 중 42%",
+                "24 km/h 이상으로 주행하세요",
+            ),
+            (
+                E::CalibrationInvalid,
+                EventType::Permanent,
+                "캘리브레이션 필요",
+                "기기의 각도를 조정해주세요\n(1.1°, -1.7°)",
+            ),
+        ] {
+            let (mut c, mut effects) = controller("mici", true);
+            c.state_machine.current_alert_types = vec![category];
+            c.events.add(event, false);
+            c.update_alerts(cs, &state, &mut effects).unwrap();
+            assert_eq!(c.alerts.current().alert_text_1, expected_t1, "event={event:?}");
+            assert_eq!(
+                c.alerts.current().alert_text_2.as_deref(),
+                Some(expected_t2),
+                "event={event:?}"
+            );
+        }
     }
 }

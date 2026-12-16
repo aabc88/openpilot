@@ -69,6 +69,12 @@ pub struct Controller {
     pub(crate) car_events: CarSpecificEvents,
     #[serde(skip)]
     ev4_cruise: Option<ev4_cruise::Ev4CruiseGate>,
+    #[serde(skip)]
+    pub(crate) jetlink_swaps: Option<crate::jetlink_events::SwapEvents>,
+    #[serde(skip)]
+    pub(crate) route_notice: Option<crate::ev4_route_notice::Ev4RouteNotice>,
+    #[serde(skip)]
+    pub(crate) route_notice_distance: Option<i32>,
     pub(crate) pose_calibrator: PoseCalibrator,
     pub(crate) calibrated_pose: Option<Pose>,
     pub(crate) excessive_actuation_check: ExcessiveActuationCheck,
@@ -151,11 +157,28 @@ impl Controller {
     pub fn previous_bytes(&self) -> &[u8] {
         &self.previous.bytes
     }
+    pub(crate) fn read_route_notice_distance(
+        effects: &mut impl Effects,
+    ) -> Result<Option<i32>, Error> {
+        if !effects.boolean("VehicleNaviRouteDrive")? {
+            Ok(None)
+        } else if effects.boolean("AtcPreLaneChange")? {
+            Ok(Some(0))
+        } else {
+            Ok(Some(
+                effects.integer("AtcPreLaneChangeDistance")?.clamp(0, 3500),
+            ))
+        }
+    }
+
     pub fn params_cycle(&mut self, effects: &mut impl Effects) -> Result<(), Error> {
         self.is_metric = effects.boolean("IsMetric")?;
         self.experimental_mode =
             effects.boolean("ExperimentalMode")? && self.config.car.openpilot_longitudinal_control;
         self.personality = effects.personality()?;
+        if self.route_notice.is_some() {
+            self.route_notice_distance = Self::read_route_notice_distance(effects)?;
+        }
         Ok(())
     }
 

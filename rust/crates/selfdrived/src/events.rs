@@ -61,6 +61,7 @@ struct CatalogData {
 }
 
 pub struct Catalog {
+    mici: bool,
     definitions: BTreeMap<u16, EventDefinition>,
 }
 
@@ -69,11 +70,16 @@ impl Catalog {
         let data: CatalogData = serde_json::from_str(include_str!("../data/alerts.json"))?;
         let definitions = if mici { data.mici } else { data.tici };
         Ok(Self {
+            mici,
             definitions: definitions
                 .into_iter()
                 .map(|entry| (entry.event.into(), entry))
                 .collect(),
         })
+    }
+
+    pub fn is_mici(&self) -> bool {
+        self.mici
     }
 
     pub fn get(&self, event: EventName) -> Option<&EventDefinition> {
@@ -196,7 +202,22 @@ impl Events {
     pub fn create_alerts<E>(
         &self,
         categories: &[EventType],
+        callback: impl FnMut(&Callback) -> Result<Alert, E>,
+        translate: impl FnMut(&str) -> String,
+    ) -> Result<Vec<Alert>, CreateAlertError<E>> {
+        self.create_alerts_with_presentation(
+            categories,
+            callback,
+            |_, _, _| (BTreeMap::new(), false),
+            translate,
+        )
+    }
+
+    pub fn create_alerts_with_presentation<E>(
+        &self,
+        categories: &[EventType],
         mut callback: impl FnMut(&Callback) -> Result<Alert, E>,
+        mut presentation: impl FnMut(EventName, &str, EventType) -> (BTreeMap<String, String>, bool),
         mut translate: impl FnMut(&str) -> String,
     ) -> Result<Vec<Alert>, CreateAlertError<E>> {
         let mut alerts = Vec::new();
@@ -237,6 +258,20 @@ impl Events {
                 {
                     alert.audible_alert =
                         openpilot_cereal::car_capnp::car_control::h_u_d_control::AudibleAlert::None;
+                }
+                if self.catalog.is_mici() {
+                    let (values, angle_offset_invalid) =
+                        presentation(*event, &definition.name, *category);
+                    let critical = alert.alert_status
+                        == openpilot_cereal::log_capnp::selfdrive_state::AlertStatus::Critical;
+                    crate::alert_presentation::apply_text(
+                        &mut alert,
+                        &definition.name,
+                        *category,
+                        &values,
+                        critical,
+                        angle_offset_invalid,
+                    );
                 }
                 alert.alert_text_1 = translate(&alert.alert_text_1);
                 alert.alert_text_2 = alert.alert_text_2.as_deref().map(&mut translate);
@@ -351,7 +386,7 @@ mod tests {
                         );
                         assert_eq!(
                             no_entry.alert_text_2.as_deref(),
-                            Some("openpilot Unavailable")
+                            Some("오픈파일럿 사용 불가")
                         );
                     } else {
                         assert_eq!(no_entry.alert_text_1, "openpilot Unavailable");
@@ -553,5 +588,132 @@ mod tests {
         let mut events = Events::new(Catalog::load(false).unwrap());
         events.add_lane_change(None, false);
         assert_eq!(events.names(), &[EventName::LaneChange]);
+    }
+
+    #[test]
+    fn mici_presentation_runs_strictly_before_translate_and_tici_is_unchanged() {
+        let tr = |text: &str| {
+            if text.is_empty() {
+                String::new()
+            } else {
+                format!("translated:{text}")
+            }
+        };
+
+        for mici in [false, true] {
+            let mut events = Events::new(Catalog::load(mici).unwrap());
+            assert_eq!(events.catalog().is_mici(), mici);
+            events.add(EventName::Startup, false);
+            let alerts = events
+                .create_alerts(
+                    &[EventType::Permanent],
+                    |_| -> Result<Alert, ()> { unreachable!() },
+                    tr,
+                )
+                .unwrap();
+            assert_eq!(alerts.len(), 1);
+            if mici {
+                assert_eq!(
+                    alerts[0].alert_text_1,
+                    "translated:언제든지 운전대를 잡을 준비를 하세요"
+                );
+                assert_eq!(alerts[0].alert_text_2.as_deref(), Some(""));
+            } else {
+                assert_eq!(
+                    alerts[0].alert_text_1,
+                    "translated:Be ready to take over at any time"
+                );
+                assert_eq!(
+                    alerts[0].alert_text_2.as_deref(),
+                    Some("translated:Always keep hands on wheel and eyes on road")
+                );
+            }
+
+            // Static catalog entries must remain canonical English.
+            let raw = events
+                .catalog()
+                .get(EventName::Startup)
+                .unwrap()
+                .definitions
+                .iter()
+                .find(|d| d.category == EventType::Permanent)
+                .unwrap();
+            let Definition::Static { alert } = &raw.definition else {
+                panic!("expected static startup alert");
+            };
+            assert_eq!(alert.alert_text_1, "Be ready to take over at any time");
+        }
+
+        // Verify new alerts and JSON overrides apply on mici only.
+        for (event, category, mici_t1, mici_t2, tici_t1, tici_t2) in [
+            (
+                EventName::CameraFrameRate,
+                EventType::NoEntry,
+                "카메라 프레임 낮음",
+                "기기 재부팅 요구됨",
+                "openpilot Unavailable",
+                "Camera Frame Rate Low: Reboot Your Device",
+            ),
+            (
+                EventName::JetlinkFallback,
+                EventType::Warning,
+                "JetLink 연결 끊김",
+                "내장 모델로 전환했습니다",
+                "JetLink Disconnected",
+                "Using Onboard Model",
+            ),
+            (
+                EventName::JetlinkSwitching,
+                EventType::NoEntry,
+                "JetLink 모델로 전환 중입니다",
+                "오픈파일럿 사용 불가",
+                "openpilot Unavailable",
+                "Switching to JetLink Model",
+            ),
+            (
+                EventName::CheckExitLane,
+                EventType::Warning,
+                "진출 차로를 미리 확인하세요",
+                "",
+                "Check Exit Lane",
+                "",
+            ),
+            (
+                EventName::CheckRouteGuidance,
+                EventType::Warning,
+                "경로 안내를 확인하세요",
+                "",
+                "Check Route Guidance",
+                "",
+            ),
+        ] {
+            for mici in [false, true] {
+                let mut events = Events::new(Catalog::load(mici).unwrap());
+                events.add(event, false);
+                let alerts = events
+                    .create_alerts(
+                        &[category],
+                        |_| -> Result<Alert, ()> { unreachable!() },
+                        str::to_owned,
+                    )
+                    .unwrap();
+                assert_eq!(alerts.len(), 1, "mici={mici} event={event:?}");
+                if mici {
+                    assert_eq!(alerts[0].alert_text_1, mici_t1, "event={event:?}");
+                    assert_eq!(
+                        alerts[0].alert_text_2.as_deref(),
+                        Some(mici_t2),
+                        "event={event:?}"
+                    );
+                } else {
+                    assert_eq!(alerts[0].alert_text_1, tici_t1, "event={event:?}");
+                    assert_eq!(
+                        alerts[0].alert_text_2.as_deref(),
+                        Some(tici_t2),
+                        "event={event:?}"
+                    );
+                }
+            }
+        }
     }
 }
