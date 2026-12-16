@@ -64,7 +64,13 @@ UBLOX_DECODER_SHA256 = "5a01f62607b3b86db1805045f9cfbbc82e0301ea3057c06bb77bf909
 # Release pins for the path-normalized Git builds. Do not accept a newly
 # compiled decoder against another version of the vehicle messages.
 C4_TIMING_SCHEMA = "82edae91d916e780c8521719fd6216a1e7a7a5f10cc8dc672d05270fdeeb7c92"
+C4_APPLY_SCHEMA = "6185ef3fb9ef5bafa4c46b04280e15eaaa1ec86b176f76b58d73f8cf887881ff"
 PULL_RELEASES = {
+  C4_APPLY_SCHEMA: (
+    "90dac30b581c1aecafb21fdcfd2c5394da52e8f15e8aac0c3eacf994d6e35310",
+    "38d2fd5aa8bcb2d642f5c54c9cd002b4d868a39cfbff1dda3142c5872a0f0bf3",
+    "38de98183b505eaad149eadb5dd1810b7c4c2dea4bdb30c18df2eabd34bcf61d",
+  ),
   C4_TIMING_SCHEMA: (
     "f0a9587252b4f140e12a6c6bf906bf02c4e1555a4694f5e19e2e940b9c0a5b1b",
     "834c8f7a8b45c51332a53ec30144f1cca050adf98b68a0585b50f9798da5042d",
@@ -78,6 +84,17 @@ PULL_RELEASES = {
 }
 # Optional bundles use the same schema as their verified base, with independent receipts.
 PULL_ADDONS = {
+  C4_APPLY_SCHEMA: {
+    "obd": "f573a31746de29ba5aabcc86708f1a591d24186a1bccefbe65172cb544fafda6",
+    "ccnc": "91c8be7645c7208c84cb49f83bde8e620e199b6e3c04fa687a368e89678a68f2",
+    "xiaoge": "cefb32f14bccc996165493475943a4d85d69452ab219c73128d0c1d84db48177",
+    "receiver": "d4c3f33217b1536ca1b7cdd60da4d2daa68db3044b6fb4663071e8b67fc48f33",
+    "buttons": "d5b6cc97af8a94cc0707ebf47069d54ca5d31388b2200db3df544dcf761e45e8",
+    "ipc": "8c9b00ce7bdb3f28282daed954cc9c6e53dcf301b2ab102753e5a879e0d05c4f",
+    "recording": "887a3f8e43c3a2c91b9cd704b8172981f5bef7a03f249ed99743aedecd980d07",
+    "webrtc": "0aed10c75e2ca34e9a89006203f36fae3a0f048f844526f7b02ecd459f6fbdab",
+    "webcam": "9048017d7f6ccfd59602923c49c4557e794773c93b41fcf5d88d752e733bb7ca",
+  },
   C4_TIMING_SCHEMA: {
     "obd": "fd5ff5d5b2e481945147e97731f6eb845ee3116b2ebd09207b0eb3554fd0dc00",
     "ccnc": "d757ed6ca4c231b242e8e52e4f59818ac7a5ee4190d06108a8cccf08ada4292a",

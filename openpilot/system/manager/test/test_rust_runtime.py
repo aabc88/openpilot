@@ -137,13 +137,27 @@ class TestRustDiagnostics(unittest.TestCase):
       self.assertRegex(digest, r"^[0-9a-f]{64}$")
     self.assertIn("b2e4114dd81aeab76db5c136b0944730abca831b0cd2828498dac6a5874875f3", runtime.UBLOX_SCHEMA_HASHES)
 
-  def test_current_unverified_schema_stops_at_estimators(self):
-    # Revisit this expectation with the next verified ARM64 release or schema change.
+  def test_current_schema_requires_current_release(self):
     for path in runtime.SCHEMAS:
       (self.root / path).write_bytes((Path(runtime.BASEDIR) / path).read_bytes())
     schema = "\n".join(f"{hashlib.sha256((self.root / path).read_bytes()).hexdigest()}  {path}" for path in runtime.SCHEMAS)
     key = hashlib.sha256(schema.encode()).hexdigest()
-    self.assertEqual(key, "6185ef3fb9ef5bafa4c46b04280e15eaaa1ec86b176f76b58d73f8cf887881ff")
+    self.assertEqual(key, runtime.C4_APPLY_SCHEMA)
+    self.assertIn(key, runtime.UBLOX_SCHEMA_HASHES)
+    self.assertEqual(set(runtime.PULL_ADDONS[key]), runtime.PERIPHERALS.keys() | runtime.OFFLINE.keys())
+    for digest in (*runtime.PULL_RELEASES[key], *runtime.PULL_ADDONS[key].values()):
+      self.assertRegex(digest, r"^[0-9a-f]{64}$")
+    paths, _ = self.build_profile("estimators", runtime.ESTIMATORS)
+    decoder = self.root / "rust/bin/estimators/openpilot-ubloxd"
+    decoder.write_bytes(self.exe.read_bytes())
+    decoder.chmod(0o755)
+    with patch.object(runtime, "_verified_decoder", return_value=False) as verify:
+      self.assertEqual(runtime.runtime_binaries(self.root), paths)
+      verify.assert_called_once_with(decoder, runtime.PULL_RELEASES[key][0])
+
+  def test_unverified_schema_stops_at_estimators(self):
+    schema = "\n".join(f"{hashlib.sha256((self.root / path).read_bytes()).hexdigest()}  {path}" for path in runtime.SCHEMAS)
+    key = hashlib.sha256(schema.encode()).hexdigest()
     self.assertNotIn(key, runtime.UBLOX_SCHEMA_HASHES)
     self.assertNotIn(key, runtime.PULL_RELEASES)
     self.assertNotIn(key, runtime.PULL_ADDONS)
