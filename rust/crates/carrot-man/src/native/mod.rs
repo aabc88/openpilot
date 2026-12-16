@@ -1,6 +1,6 @@
 pub mod actor;
 mod broadcast;
-mod bus;
+pub mod bus;
 pub mod clock;
 pub mod config;
 mod diagnostics;

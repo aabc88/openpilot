@@ -33,7 +33,7 @@ pub struct RouteUpdate {
 }
 
 /// Borrow the selected polyline until a route publication is actually needed.
-pub(crate) struct RouteRef<'a> {
+pub struct RouteRef<'a> {
     pub session_id: &'a str,
     pub sequence: i64,
     pub points: &'a [Point],
@@ -129,7 +129,7 @@ impl RouteState {
 
     /// Match navigation/source.py. An external session owns geometry even
     /// when it explicitly selects an empty route. Speed-only Waze does not.
-    pub(crate) fn select_live(
+    pub fn select_live(
         &mut self,
         mapbox: Option<Vec<Coordinate>>,
         legacy_session: Option<&str>,
