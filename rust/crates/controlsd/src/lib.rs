@@ -1,6 +1,7 @@
 pub mod centering;
 pub mod config;
 pub mod controller;
+mod early_route_turn;
 mod ev4_path;
 mod high_speed_curve;
 mod feedback;

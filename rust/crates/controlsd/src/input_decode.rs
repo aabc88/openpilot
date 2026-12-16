@@ -55,6 +55,10 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         eof: model.get_timestamp_eof() as f64 * 1e-9,
         maneuver: meta.get_desire() != Ok(log_capnp::Desire::None),
         lane_change: phase != Some(log_capnp::LaneChangeState::Off),
+        lane_change_active: !matches!(
+            phase,
+            Some(log_capnp::LaneChangeState::Off | log_capnp::LaneChangeState::PreLaneChange)
+        ),
         lane_change_starting: phase == Some(log_capnp::LaneChangeState::LaneChangeStarting),
         lane_left: side == Some(log_capnp::LaneChangeDirection::Left),
         lane_right: side == Some(log_capnp::LaneChangeDirection::Right),
@@ -73,6 +77,7 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
     };
     if centering {
         let lines = model.get_lane_lines()?;
+        value.lane_lines_len = lines.len() as usize;
         if lines.len() > 1 {
             let left = lines.get(1);
             value.lane_x = floats(left.get_x()?);
@@ -83,6 +88,7 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
             value.right_y = floats(lines.get(2).get_y()?);
         }
         let probs = model.get_lane_line_probs()?;
+        value.lane_probs_len = probs.len() as usize;
         if probs.len() > 1 {
             value.left_prob = f64::from(probs.get(1));
         }
@@ -104,6 +110,8 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
             });
         let edges = model.get_road_edges()?;
         let stds = model.get_road_edge_stds()?;
+        value.road_edges_len = edges.len() as usize;
+        value.road_edge_stds_len = stds.len() as usize;
         if edges.len() >= 2 && stds.len() >= 2 {
             for i in 0..2u32 {
                 let edge = edges.get(i);
@@ -117,6 +125,7 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         let position = model.get_position()?;
         value.path_x = floats(position.get_x()?);
         value.path_y = floats(position.get_y()?);
+        value.path_t = floats(position.get_t()?);
     }
     Ok(value)
 }
@@ -145,6 +154,15 @@ fn current_motion(topic: &Topic, frame: i64, now: f64) -> bool {
             .is_some_and(|age| age <= 200_000_000)
 }
 
+// Match controlsd.py:287-288,333: valid and 0 <= now - recv_time < 0.25 s.
+fn recent_valid(state: &State, names: &[&str], now: f64) -> bool {
+    names.iter().all(|k| {
+        state
+            .topic(k)
+            .is_ok_and(|t| t.seen && t.valid && (0.0..0.25).contains(&(now - t.receive_time)))
+    })
+}
+
 pub fn decode(state: &State, now: f64) -> Result<Inputs, Error> {
     decode_with_model(state, now, decode_model(state, true)?)
 }
@@ -153,7 +171,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
     let car = service!(state, "carState", CarState);
     let cruise = car.get_cruise_state()?;
     let gear = car.get_gear_shifter();
-    let narrow_road = (4.0..40. / 3.6).contains(&car.get_v_ego())
+    let narrow_road = (4.0..40. / 3.6).contains(&f64::from(car.get_v_ego()))
         && car.get_vehicle_navi_available()
         && !car.get_navi_motorway()
         && !car.get_vehicle_navi_controlled_access_road()
@@ -179,6 +197,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         steering_pressed: car.get_steering_pressed(),
         paddle_pause: car.get_paddle_pause(),
         blinker: car.get_left_blinker() || car.get_right_blinker(),
+        driver_signal,
         can_valid: car.get_can_valid(),
         can_timeout: car.get_can_timeout(),
         drive: gear == Ok(GearShifter::Drive),
@@ -200,6 +219,12 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         cluster: f64::from(car.get_v_cruise_cluster()),
         cluster_ratio: f64::from(car.get_v_clu_ratio()),
         steer_curvature: f64::from(car.get_steering_curvature()),
+        navi_motorway: car.get_navi_motorway(),
+        navi_controlled_access: car.get_vehicle_navi_controlled_access_road(),
+        navi_turn_info: car.get_vehicle_navi_turn_info(),
+        navi_turn_distance: f64::from(car.get_vehicle_navi_turn_distance()),
+        navi_turn_display_type: car.get_vehicle_navi_turn_display_type(),
+        navi_turn_distance_unconfirmed: car.get_vehicle_navi_turn_distance_unconfirmed(),
     };
     let live = service!(state, "liveParameters", LiveParameters);
     let center_to_front_ratio = f64::from(live.get_center_to_front_ratio());
@@ -260,21 +285,15 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         desired_distance: f64::from(plan.get_desired_distance()),
     };
     let lateral = service!(state, "lateralPlan", LateralPlan);
+    let early_route_fresh = recent_valid(
+        state,
+        &["carState", "modelV2", "radarState", "carrotMan"],
+        now,
+    );
+    let path_topics_fresh = early_route_fresh && recent_valid(state, &["lateralPlan"], now);
     let curve_clear = !driver_signal
         && !lateral.get_lane_avoidance()?.get_apply_enabled()
-        && [
-            "carState",
-            "modelV2",
-            "carrotMan",
-            "radarState",
-            "lateralPlan",
-        ]
-        .iter()
-        .all(|k| {
-            state
-                .topic(k)
-                .is_ok_and(|t| t.fresh(now, 0.25) && now - t.receive_time < 0.25)
-        });
+        && path_topics_fresh;
     let narrow_road = narrow_road && !lateral.get_lane_avoidance()?.get_apply_enabled();
     let lateral = LateralPlan {
         lane_lines: lateral.get_use_lane_lines(),
@@ -325,15 +344,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         ]
         .iter()
         .all(|list| list.iter().all(|l| l.get_d_rel() >= 40.))
-        && [
-            "carState",
-            "modelV2",
-            "carrotMan",
-            "radarState",
-            "lateralPlan",
-        ]
-        .iter()
-        .all(|k| state.topic(k).is_ok_and(|topic| topic.fresh(now, 0.25)));
+        && path_topics_fresh;
     let closing_merge = radar.get_closing_merge();
     let radar = Radar {
         lead: Lead {
@@ -341,11 +352,14 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
             status: lead.get_status(),
             distance: f64::from(lead.get_d_rel()),
             relative_speed: f64::from(lead.get_v_rel()),
+            speed: f64::from(lead.get_v_lead()),
+            y_rel: f64::from(lead.get_y_rel()),
             radar: lead.get_radar(),
             path: f64::from(lead.get_d_path()),
         },
         lead_two: radar.get_lead_two()?.get_status(),
         cut_in: radar.get_lead_cut_in_risk()?.get_status(),
+        radar_fault: errors.get_radar_fault(),
     };
     let output = service!(state, "carOutput", CarOutput).get_actuators_output()?;
     let carrot = if state.topic("carrotMan")?.fresh(now, 1.) {
@@ -362,6 +376,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
             turn_info: carrot.get_x_turn_info(),
             sdi: text(carrot.get_sz_sdi_descr()?)?,
             desired_source: text(carrot.get_desired_source()?)?,
+            vehicle_navi_atc_active: carrot.get_vehicle_navi_atc_active(),
         }
     } else {
         Carrot::default()
@@ -396,6 +411,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
             lead_speed: f64::from(lead.get_v_lead()),
             lead_accel: f64::from(lead.get_a_lead_k()),
         },
+        early_route_fresh,
         curve_clear,
         narrow_clear: narrow_clear && (carrot.turn_info <= 0 || carrot.turn_distance > 60.),
         now,
@@ -625,5 +641,91 @@ mod tests {
             .update(1.14, &[capnp::serialize::write_message_to_words(&message)])
             .unwrap();
         assert!(!decode(&state, 1.14).unwrap().selfdrive.enabled);
+    }
+
+    #[test]
+    fn early_route_fresh_and_lane_metadata_decoding() {
+        let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
+        let make = |fill: &dyn Fn(&mut event::Builder<'_>)| {
+            let mut message = capnp::message::Builder::new_default();
+            let mut event = message.init_root::<event::Builder>();
+            event.set_valid(true);
+            fill(&mut event);
+            capnp::serialize::write_message_to_words(&message)
+        };
+        let cs = make(&|ev| {
+            let mut c = ev.reborrow().init_car_state();
+            c.set_can_valid(true);
+            c.set_vehicle_navi_turn_info(2);
+            c.set_vehicle_navi_turn_distance(54.);
+            c.set_vehicle_navi_turn_display_type(0x43);
+            c.set_vehicle_navi_turn_distance_unconfirmed(true);
+            c.set_turn_signal_driver_valid(true);
+            c.set_turn_signal_driver_direction(2);
+        });
+        let radar = make(&|ev| {
+            let mut r = ev.reborrow().init_radar_state();
+            r.reborrow().init_radar_errors().set_radar_fault(true);
+            let mut lead = r.init_lead_one();
+            lead.set_status(true);
+            lead.set_d_rel(14.);
+            lead.set_v_lead(9.);
+            lead.set_y_rel(0.25);
+        });
+        let nav = make(&|ev| {
+            let mut n = ev.reborrow().init_carrot_man();
+            n.set_vehicle_navi_atc_active(true);
+            n.set_x_turn_info(2);
+            n.set_x_dist_to_turn(54);
+            n.set_atc_type("atc right");
+        });
+        let model = |lc: log_capnp::LaneChangeState, prob_len: u32| {
+            make(&|ev| {
+                let mut m = ev.reborrow().init_model_v2();
+                m.reborrow().init_meta().set_lane_change_state(lc);
+                let mut probs = m.reborrow().init_lane_line_probs(prob_len);
+                for i in 0..prob_len {
+                    probs.set(i, 0.2);
+                }
+                let mut pos = m.init_position();
+                let mut t = pos.reborrow().init_t(2);
+                t.set(0, 0.);
+                t.set(1, 0.5);
+            })
+        };
+        state
+            .update(
+                10.0,
+                &[
+                    cs,
+                    radar,
+                    nav,
+                    model(log_capnp::LaneChangeState::PreLaneChange, 4),
+                ],
+            )
+            .unwrap();
+        let d = decode(&state, 10.20).unwrap();
+        assert!(d.early_route_fresh);
+        assert!(d.model.lane_change && !d.model.lane_change_active);
+        assert_eq!(d.model.lane_probs_len, 4);
+        assert_eq!(d.model.path_t, vec![0., 0.5]);
+        assert!(d.car.driver_signal && d.car.navi_turn_distance_unconfirmed);
+        assert_eq!(d.car.navi_turn_display_type, 0x43);
+        assert!(d.carrot.vehicle_navi_atc_active);
+        assert!(d.radar.radar_fault && d.radar.lead.speed == 9. && d.radar.lead.y_rel == 0.25);
+
+        // Age >= 0.25 s expires early_route_fresh.
+        assert!(!decode(&state, 10.25).unwrap().early_route_fresh);
+
+        // Active lane change phase marks lane_change_active, and short probs record real length.
+        state
+            .update(
+                10.05,
+                &[model(log_capnp::LaneChangeState::LaneChangeStarting, 2)],
+            )
+            .unwrap();
+        let starting = decode(&state, 10.10).unwrap();
+        assert!(starting.model.lane_change && starting.model.lane_change_active);
+        assert_eq!(starting.model.lane_probs_len, 2);
     }
 }

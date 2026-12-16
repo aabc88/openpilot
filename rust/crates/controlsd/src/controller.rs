@@ -134,6 +134,196 @@ fn lane_timing(smooth: f64, setting: f64, live: f64, nominal: f64, meb: bool) ->
     (delay, tau)
 }
 
+fn early_route_turn_for(fingerprint: &str) -> Option<crate::early_route_turn::EarlyRouteTurn> {
+    (fingerprint == "KIA_EV4").then(crate::early_route_turn::EarlyRouteTurn::default)
+}
+
+struct PathState<'a> {
+    early_route_turn: &'a mut Option<crate::early_route_turn::EarlyRouteTurn>,
+    ev4_path: &'a mut crate::ev4_path::Path,
+    centering: &'a mut Centering,
+    lane_change_boost: &'a mut crate::lane_change_boost::LaneChangeBoost,
+    pocket_hold: &'a mut crate::pocket_hold::PocketHold,
+    desired: &'a mut f64,
+    target: &'a mut f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_lateral_path(
+    config: &Config,
+    state: PathState<'_>,
+    input: &Inputs,
+    params: &mut impl Parameters,
+    live_roll: f64,
+    measured_curvature: f64,
+    lateral: bool,
+    lane_ready: bool,
+    requested: bool,
+) -> Result<(f64, bool, f64), Error> {
+    let cs = &input.car;
+    let finite_target = input.model.desired_curvature.is_finite();
+    let model_current = current_model(input);
+    let meb = config.meb();
+    let ev4 = config.fingerprint == "KIA_EV4";
+    let model_curvature = if let Some(early) = state.early_route_turn.as_mut() {
+        early.update(
+            input,
+            lateral && input.early_route_fresh,
+            input.model_time as f64 * 1e-9,
+        )
+    } else {
+        input.model.desired_curvature
+    };
+    if ev4 && !lateral {
+        state.ev4_path.narrow.reset();
+    }
+    state.ev4_path.clear_cycle_clamp();
+    let laneless_active = lateral && !meb && !requested && model_current && finite_target;
+    let boundary = if laneless_active {
+        state.ev4_path.update(input, params)?
+    } else {
+        0.
+    };
+    // (aim, smoothing time constant applied to it)
+    let mut curve_eligible = false;
+    let (aim, filter) = if !lateral || !finite_target {
+        (measured_curvature, None)
+    } else if lane_ready && (meb || requested) {
+        let (delay, tau) = lane_timing(
+            params.float("LatSmoothSec")?,
+            params.float("SteerActuatorDelay")?,
+            input.delay,
+            config.steer_delay,
+            meb,
+        );
+        let aim = drive::lag_adjusted(
+            cs.speed,
+            delay + tau,
+            Plan {
+                psis: &input.lateral.psis,
+                curvatures: &input.lateral.curvatures,
+                distances: &input.lateral.distances,
+            },
+        )?;
+        (aim, Some(tau))
+    } else if meb {
+        (input.model.desired_curvature, None)
+    } else if requested {
+        (measured_curvature, None)
+    } else if !model_current {
+        // Do not amplify a stale request or learn lane geometry from it.
+        (model_curvature, Some(LANELESS_SMOOTH_S))
+    } else {
+        let model = &input.model;
+        let atc = input.carrot.turn_type.as_str();
+        let atc_idle = matches!(atc, "" | "none" | "straight") || atc.ends_with(" prepare");
+        let lane_keeping = !model.lane_change
+            && !cs.steering_pressed
+            && atc_idle
+            && keeping_lane(&model.desire);
+        let correction = state.centering.update(&Sample {
+            strength: f64::from(params.integer("LanelessCentering")?) * 0.01,
+            allowed: lane_keeping,
+            speed: cs.speed,
+            model_curvature: model.desired_curvature,
+            lane_x: &model.lane_x,
+            left_y: &model.left_y,
+            right_y: &model.right_y,
+            left_prob: model.left_prob,
+            right_prob: model.right_prob,
+            path_x: &model.path_x,
+            path_y: &model.path_y,
+        });
+        let boost = state
+            .lane_change_boost
+            .update(&crate::lane_change_boost::Sample {
+                gain: f64::from(params.integer("JetlinkLaneChangeBoost")?) * 0.01,
+                speed: cs.speed,
+                jetlink: model.jetlink,
+                starting: boost_starting(input),
+                model_curvature: model.desired_curvature,
+                lane_x: &model.lane_x,
+                left_y: &model.left_y,
+                right_y: &model.right_y,
+                left_prob: model.left_prob,
+                right_prob: model.right_prob,
+            });
+        let pocket = state.pocket_hold.update(&crate::pocket_hold::Sample {
+            strength: f64::from(params.integer("PocketLaneHold")?) * 0.01,
+            allowed: lane_keeping
+                // the pocket is where navigation wants the car
+                && !atc.contains("left")
+                && !atc.starts_with("uturn")
+                && !cs.blinker,
+            speed: cs.speed,
+            model_curvature: model.desired_curvature,
+            lane_x: &model.lane_x,
+            left_y: &model.left_y,
+            right_y: &model.right_y,
+            outer_y: &model.outer_y,
+            left_prob: model.left_prob,
+            right_prob: model.right_prob,
+            outer_prob: model.outer_prob,
+            path_x: &model.path_x,
+            path_y: &model.path_y,
+        });
+        let target = model_curvature + correction + boost + pocket + boundary;
+        let growing = *state.desired * target > 0. && state.desired.abs() < target.abs();
+        let clear = ev4
+            && cs.can_valid
+            && !cs.can_timeout
+            && boundary == 0.
+            && correction == 0.
+            && boost == 0.
+            && pocket == 0.
+            && model_curvature == model.desired_curvature;
+        curve_eligible = clear;
+        let damping = if ev4 {
+            state.ev4_path.narrow.observe(input, clear, growing)
+        } else {
+            0.
+        };
+        let tau =
+            drive::laneless_curvature_smooth_tau(cs.speed, target, *state.desired)? + damping;
+        (target, Some(tau))
+    };
+    if ev4 && lateral && !laneless_active {
+        state.ev4_path.narrow.observe(input, false, false);
+    }
+    *state.target = aim;
+    let new = match filter {
+        Some(tau) => smooth(aim, *state.desired, tau),
+        None => aim,
+    };
+    if !lateral || requested || meb || !model_current {
+        *state.centering = Centering::default();
+        *state.lane_change_boost = crate::lane_change_boost::LaneChangeBoost::default();
+        *state.pocket_hold = crate::pocket_hold::PocketHold::default();
+    }
+    let lat_limits = crate::ev4_path::limits(params)?;
+    let (desired, curvature_limited) =
+        drive::clip_curvature_with_limits(cs.speed, *state.desired, new, live_roll, lat_limits)?;
+    *state.desired = desired;
+    let lead_time = state.ev4_path.refresh_entry_lead(params)?;
+    let mut lead = if lateral && !meb {
+        state.ev4_path.entry_lead(input, desired, lead_time)
+    } else {
+        state.ev4_path.reset_entry();
+        0.
+    };
+    if ev4 {
+        lead = state.ev4_path.narrow.scale(lead, cs.speed);
+        lead += state.ev4_path.high.update(
+            input,
+            curve_eligible && lead_time > 0. && !curvature_limited,
+            desired,
+            lead,
+            lat_limits,
+        )?;
+    }
+    Ok((desired, curvature_limited, lead))
+}
+
 pub struct Command {
     pub enabled: bool,
     pub lateral: bool,
@@ -158,6 +348,7 @@ pub struct Controls {
     pub longitudinal: Longitudinal,
     pub lateral: Lateral,
     pub(crate) ev4_path: crate::ev4_path::Path,
+    pub(crate) early_route_turn: Option<crate::early_route_turn::EarlyRouteTurn>,
     pub suspend: Suspend,
     pub meb: Option<Pid>,
     pub curvature: f64,
@@ -219,6 +410,7 @@ impl Controls {
         let lateral = Lateral::new(&config, &interface, params)?;
         let vm = VehicleModel::new(config.physical.clone());
         let physical_hold = crate::physical_hold::HoldReader::new(&config);
+        let early_route_turn = early_route_turn_for(&config.fingerprint);
         Ok(Self {
             config,
             interface,
@@ -243,6 +435,7 @@ impl Controls {
             calibration: [0.; 3],
             pose: None,
             ev4_path: Default::default(),
+            early_route_turn,
             physical_hold,
         })
     }
@@ -327,156 +520,31 @@ impl Controls {
         let [accel, target, jerk] =
             self.longitudinal
                 .update(&self.config, params, longitudinal, input, limits)?;
-        let finite_target = input.model.desired_curvature.is_finite();
         let model_current = current_model(input);
         let service = input.startup.services.lane;
         let lane_ready = lane.use_lane_lines && model_current && lane.ready(service);
         let requested = lane.use_lane_lines
             && input.carrot.turn_speed.abs() > f64::from(params.integer("UseLaneLineCurveSpeed")?);
         self.lane_lines = requested && lane_ready;
-        let meb = self.config.meb();
-        let ev4_path = self.config.fingerprint == "KIA_EV4"
-            && self.config.angle
-            && lateral
-            && model_current
-            && finite_target
-            && !requested
-            && !meb
-            && cs.can_valid
-            && !cs.can_timeout;
-        let boundary = if ev4_path {
-            self.ev4_path.update(input, params)?
-        } else {
-            self.ev4_path.reset();
-            0.
-        };
-        // (aim, smoothing time constant applied to it)
-        let mut curve_eligible = false;
-        let (aim, filter) = if !lateral || !finite_target {
-            (self.curvature, None)
-        } else if lane_ready && (meb || requested) {
-            let (delay, tau) = lane_timing(
-                params.float("LatSmoothSec")?,
-                params.float("SteerActuatorDelay")?,
-                input.delay,
-                self.config.steer_delay,
-                meb,
-            );
-            let aim = drive::lag_adjusted(
-                cs.speed,
-                delay + tau,
-                Plan {
-                    psis: lane.psis,
-                    curvatures: lane.curvatures,
-                    distances: lane.distances,
-                },
-            )?;
-            (aim, Some(tau))
-        } else if meb {
-            (input.model.desired_curvature, None)
-        } else if requested {
-            (self.curvature, None)
-        } else if !model_current {
-            // Do not amplify a stale request or learn lane geometry from it.
-            (input.model.desired_curvature, Some(LANELESS_SMOOTH_S))
-        } else {
-            let model = &input.model;
-            let atc = input.carrot.turn_type.as_str();
-            let atc_idle = matches!(atc, "" | "none" | "straight") || atc.ends_with(" prepare");
-            let lane_keeping = !model.lane_change
-                && !cs.steering_pressed
-                && atc_idle
-                && keeping_lane(&model.desire);
-            let correction = self.centering.update(&Sample {
-                strength: f64::from(params.integer("LanelessCentering")?) * 0.01,
-                allowed: lane_keeping,
-                speed: cs.speed,
-                model_curvature: model.desired_curvature,
-                lane_x: &model.lane_x,
-                left_y: &model.left_y,
-                right_y: &model.right_y,
-                left_prob: model.left_prob,
-                right_prob: model.right_prob,
-                path_x: &model.path_x,
-                path_y: &model.path_y,
-            });
-            let boost = self
-                .lane_change_boost
-                .update(&crate::lane_change_boost::Sample {
-                    gain: f64::from(params.integer("JetlinkLaneChangeBoost")?) * 0.01,
-                    speed: cs.speed,
-                    jetlink: model.jetlink,
-                    starting: boost_starting(input),
-                    model_curvature: model.desired_curvature,
-                    lane_x: &model.lane_x,
-                    left_y: &model.left_y,
-                    right_y: &model.right_y,
-                    left_prob: model.left_prob,
-                    right_prob: model.right_prob,
-                });
-            let pocket = self.pocket_hold.update(&crate::pocket_hold::Sample {
-                strength: f64::from(params.integer("PocketLaneHold")?) * 0.01,
-                allowed: lane_keeping
-                    // the pocket is where navigation wants the car
-                    && !atc.contains("left")
-                    && !atc.starts_with("uturn")
-                    && !cs.blinker,
-                speed: cs.speed,
-                model_curvature: model.desired_curvature,
-                lane_x: &model.lane_x,
-                left_y: &model.left_y,
-                right_y: &model.right_y,
-                outer_y: &model.outer_y,
-                left_prob: model.left_prob,
-                right_prob: model.right_prob,
-                outer_prob: model.outer_prob,
-                path_x: &model.path_x,
-                path_y: &model.path_y,
-            });
-            let target = model.desired_curvature + correction + boost + pocket + boundary;
-            let growing = self.desired * target > 0. && self.desired.abs() < target.abs();
-            let clear =
-                ev4_path && boundary == 0. && correction == 0. && boost == 0. && pocket == 0.;
-            curve_eligible = clear;
-            let damping = self.ev4_path.narrow.observe(input, clear, growing);
-            let tau =
-                drive::laneless_curvature_smooth_tau(cs.speed, target, self.desired)? + damping;
-            (target, Some(tau))
-        };
-        self.target = aim;
-        let new = match filter {
-            Some(tau) => smooth(aim, self.desired, tau),
-            None => aim,
-        };
-        if !lateral || requested || meb || !model_current {
-            self.centering = Centering::default();
-            self.lane_change_boost = crate::lane_change_boost::LaneChangeBoost::default();
-            self.pocket_hold = crate::pocket_hold::PocketHold::default();
-        }
-        let ev4_limits = if self.config.fingerprint == "KIA_EV4" && self.config.angle {
-            Some(crate::ev4_path::limits(params)?)
-        } else {
-            None
-        };
-        let (desired, curvature_limited) = if let Some(limits) = ev4_limits {
-            drive::clip_curvature_with_limits(cs.speed, self.desired, new, live.roll, limits)?
-        } else {
-            drive::clip_curvature(cs.speed, self.desired, new, live.roll)?
-        };
-        self.desired = desired;
-        let lead = if let Some(limits) = ev4_limits.filter(|_| ev4_path) {
-            let seconds = params.float("LatEntryLead")? * 0.01;
-            let lead = self.ev4_path.lead(input, desired, seconds);
-            lead + self.ev4_path.high.update(
-                input,
-                curve_eligible && seconds > 0. && !curvature_limited,
-                desired,
-                lead,
-                limits,
-            )?
-        } else {
-            0.
-        };
+        let (desired, curvature_limited, lead) = step_lateral_path(
+            &self.config,
+            PathState {
+                early_route_turn: &mut self.early_route_turn,
+                ev4_path: &mut self.ev4_path,
+                centering: &mut self.centering,
+                lane_change_boost: &mut self.lane_change_boost,
+                pocket_hold: &mut self.pocket_hold,
+                desired: &mut self.desired,
+                target: &mut self.target,
+            },
+            input,
+            params,
+            live.roll,
+            self.curvature,
+            lateral,
+            lane_ready,
+            requested,
+        )?;
         let mut curvature = desired;
         if let Some(pid) = &mut self.meb {
             if !lateral {
@@ -737,5 +805,292 @@ mod tests {
         assert!(!keeping_lane(&[1., 0., 0., 0.]));
         assert!(!keeping_lane(&[1., f64::NAN, 0., 0., 0.]));
         assert!(!keeping_lane(&[1., -0.2, 0.3, 0., 0.]));
+    }
+
+    #[derive(Default)]
+    struct TestParams(std::collections::BTreeMap<&'static str, String>);
+
+    impl crate::parameters::Parameters for TestParams {
+        fn integer(&mut self, key: &'static str) -> Result<i32, crate::Error> {
+            Ok(self
+                .0
+                .get(key)
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0))
+        }
+        fn float(&mut self, key: &'static str) -> Result<f64, crate::Error> {
+            Ok(self
+                .0
+                .get(key)
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0.))
+        }
+        fn boolean(&mut self, key: &'static str) -> Result<bool, crate::Error> {
+            Ok(self
+                .0
+                .get(key)
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "True")))
+        }
+        fn string(&mut self, key: &'static str) -> Result<Option<String>, crate::Error> {
+            Ok(self.0.get(key).cloned())
+        }
+        fn put_integer(&mut self, key: &'static str, value: i32) -> Result<(), crate::Error> {
+            self.0.insert(key, value.to_string());
+            Ok(())
+        }
+        fn put_boolean(&mut self, key: &'static str, value: bool) -> Result<(), crate::Error> {
+            self.0
+                .insert(key, if value { "1" } else { "0" }.into());
+            Ok(())
+        }
+    }
+
+    fn test_config(fingerprint: &str, brand: &str, flags: u32) -> super::Config {
+        use openpilot_cereal::car_capnp::car_params;
+        let mut message = capnp::message::Builder::new_default();
+        let mut cp = message.init_root::<car_params::Builder<'_>>();
+        cp.set_car_fingerprint(fingerprint);
+        cp.set_brand(brand);
+        cp.set_flags(flags);
+        super::Config::decode(&capnp::serialize::write_message_to_words(&message)).unwrap()
+    }
+
+    struct Harness {
+        config: super::Config,
+        early_route_turn: Option<crate::early_route_turn::EarlyRouteTurn>,
+        ev4_path: crate::ev4_path::Path,
+        centering: crate::centering::Centering,
+        lane_change_boost: crate::lane_change_boost::LaneChangeBoost,
+        pocket_hold: crate::pocket_hold::PocketHold,
+        desired: f64,
+        target: f64,
+    }
+
+    impl Harness {
+        fn new(fingerprint: &str, brand: &str, flags: u32) -> Self {
+            let config = test_config(fingerprint, brand, flags);
+            let early_route_turn = super::early_route_turn_for(&config.fingerprint);
+            Self {
+                config,
+                early_route_turn,
+                ev4_path: Default::default(),
+                centering: Default::default(),
+                lane_change_boost: Default::default(),
+                pocket_hold: Default::default(),
+                desired: 0.,
+                target: 0.,
+            }
+        }
+
+        fn step(
+            &mut self,
+            input: &Inputs,
+            params: &mut TestParams,
+            lateral: bool,
+        ) -> (f64, bool, f64) {
+            super::step_lateral_path(
+                &self.config,
+                super::PathState {
+                    early_route_turn: &mut self.early_route_turn,
+                    ev4_path: &mut self.ev4_path,
+                    centering: &mut self.centering,
+                    lane_change_boost: &mut self.lane_change_boost,
+                    pocket_hold: &mut self.pocket_hold,
+                    desired: &mut self.desired,
+                    target: &mut self.target,
+                },
+                input,
+                params,
+                0.,
+                0.,
+                lateral,
+                false,
+                false,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn early_route_turn_is_only_ev4_clamps_target_and_disables_curve_eligibility() {
+        assert!(super::early_route_turn_for("KIA_EV4").is_some());
+        assert!(super::early_route_turn_for("KIA_EV6").is_none());
+        assert!(super::early_route_turn_for("VOLKSWAGEN_ID4").is_none());
+
+        let mut ev4 = Harness::new("KIA_EV4", "hyundai", 0);
+        let mut ev6 = Harness::new("KIA_EV6", "hyundai", 0);
+        let mut params = TestParams::default();
+        params.0.insert("ClampEnable", "0".into());
+
+        let mut s = Inputs::default();
+        s.model_checks = true;
+        s.early_route_fresh = true;
+        s.car.can_valid = true;
+        s.car.drive = true;
+        s.car.speed = 9.;
+        s.car.navi_turn_info = 2;
+        s.car.navi_turn_distance = 54.;
+        s.car.navi_turn_display_type = 0x43;
+        s.carrot.vehicle_navi_atc_active = true;
+        s.carrot.turn_info = 2;
+        s.carrot.turn_distance = 54.;
+        s.carrot.turn_type = "atc right".into();
+        s.radar.lead.status = true;
+        s.radar.lead.distance = 14.;
+        s.radar.lead.speed = 9.;
+        s.model.desired_curvature = 0.025;
+        s.model.lane_lines_len = 4;
+        s.model.lane_probs_len = 4;
+        s.model.lane_x = vec![0., 10., 20., 30.];
+        s.model.left_y = vec![-1.8; 4];
+        s.model.right_x = vec![0., 10., 20., 30.];
+        s.model.right_y = vec![1.8; 4];
+        s.model.left_prob = 0.94;
+        s.model.right_prob = 0.51;
+        s.model.path_x = (0..17).map(f64::from).collect();
+        s.model.path_y = vec![0.; 16];
+        s.model.path_y.push(3.);
+        s.model.path_t = (0..17).map(|i| 2.5 * f64::from(i) / 16.).collect();
+        s.model_time = 9_950_000_000;
+        s.now = 10.0;
+
+        for _ in 0..100 {
+            ev4.step(&s, &mut params, true);
+            ev6.step(&s, &mut params, true);
+        }
+        assert!((ev4.target - 0.0025).abs() < 1e-12);
+        assert!((ev4.desired - 0.0025).abs() < 1e-4);
+        assert!((ev6.target - 0.025).abs() < 1e-12);
+        assert!((ev6.desired - 0.025).abs() < 1e-4);
+
+        // When early_route_turn holds a clamped curvature across an unmarked narrow
+        // bend, model_curvature != desired_curvature must keep curve_eligible false
+        // so narrow_curve does not activate (whereas an unclamped EV4 activates it).
+        let mut with_ert = Harness::new("KIA_EV4", "hyundai", 0);
+        let mut without_ert = Harness::new("KIA_EV4", "hyundai", 0);
+        with_ert.step(&s, &mut params, true);
+
+        let mut n_in = s;
+        n_in.narrow_clear = true;
+        n_in.model.desired_curvature = 0.02;
+        n_in.model.left_prob = 0.1;
+        n_in.model.right_prob = 0.1;
+        n_in.model.road_edges_len = 2;
+        n_in.model.road_edge_stds_len = 2;
+        let x = vec![1., 5., 10.];
+        n_in.model.path_x = x.clone();
+        n_in.model.path_y = vec![0., 0.3, 0.6];
+        n_in.model.edges = [-1.8, 1.8].map(|y| Some((x.clone(), vec![y, y, y + 0.2], 0.3)));
+        for i in 0..12 {
+            n_in.now = 10.0 + 0.05 * f64::from(i);
+            n_in.model.eof = n_in.now;
+            n_in.model_time = (n_in.now * 1e9).round() as u64;
+            with_ert.step(&n_in, &mut params, true);
+            let mut plain = Inputs::default();
+            plain.model_checks = true;
+            plain.narrow_clear = true;
+            plain.car.can_valid = true;
+            plain.car.drive = true;
+            plain.car.speed = 9.;
+            plain.now = n_in.now;
+            plain.model.eof = n_in.model.eof;
+            plain.model.desired_curvature = 0.02;
+            plain.model.lane_probs_len = 4;
+            plain.model.left_prob = 0.1;
+            plain.model.right_prob = 0.1;
+            plain.model.road_edges_len = 2;
+            plain.model.road_edge_stds_len = 2;
+            plain.model.path_x = n_in.model.path_x.clone();
+            plain.model.path_y = n_in.model.path_y.clone();
+            plain.model.edges = n_in.model.edges.clone();
+            without_ert.step(&plain, &mut params, true);
+        }
+        assert!((with_ert.target - 0.0025).abs() < 1e-12);
+        assert_eq!(with_ert.ev4_path.narrow.scale(0.001, 9.), 0.001);
+        assert!(without_ert.ev4_path.narrow.scale(0.001, 9.) < 0.001);
+    }
+
+    #[test]
+    fn non_meb_vehicles_run_clamp_entry_lead_and_lat_limits_while_meb_skips_clamp_and_lead() {
+        let mut ev6 = Harness::new("KIA_EV6", "hyundai", 0);
+        let mut meb = Harness::new("VOLKSWAGEN_ID4", "volkswagen", 16);
+        let mut params = TestParams::default();
+        params.0.insert("LatEntryLead", "25".into());
+        params.0.insert("LatAccelMaxLow", "20".into()); // 2.0 m/s^2 cap
+
+        let mut s = Inputs::default();
+        s.model_checks = true;
+        s.car.can_valid = true;
+        s.car.drive = true;
+        s.car.speed = 15.;
+        s.model.desired_curvature = 0.0;
+        s.model.path_x = vec![0., 30.];
+        s.model.path_y = vec![0.; 2];
+        s.model.lane_x = s.model.path_x.clone();
+        s.model.left_y = vec![-1.; 2];
+        s.model.left_prob = 0.6;
+
+        // Tick 0 initializes clamp slew and LatEntryLead cache.
+        s.now = 10.0;
+        ev6.step(&s, &mut params, true);
+        meb.step(&s, &mut params, true);
+
+        // Tick 1: EV6 gets non-zero clamp correction and entry lead; MEB skips both.
+        s.now = 10.10;
+        s.model.desired_curvature = 0.002;
+        let (_, _, ev6_lead) = ev6.step(&s, &mut params, true);
+        let (_, _, meb_lead) = meb.step(&s, &mut params, true);
+        assert!(ev6.target > 0.002, "non-MEB should add clamp correction");
+        assert!(ev6_lead > 0., "non-MEB should produce entry lead");
+        assert_eq!(meb.target, 0.002);
+        assert_eq!(meb_lead, 0.);
+
+        // Both EV6 and MEB honor LatAccelMaxLow = 2.0 m/s^2 (2.0 / 225 = 0.008889).
+        s.now = 10.11;
+        s.model.desired_curvature = 0.05;
+        ev6.desired = 0.02;
+        meb.desired = 0.02;
+        let (ev6_d, ev6_lim, _) = ev6.step(&s, &mut params, true);
+        let (meb_d, meb_lim, _) = meb.step(&s, &mut params, true);
+        let cap = 2.0 / (15. * 15.);
+        assert!(ev6_lim && (ev6_d - cap).abs() < 1e-12);
+        assert!(meb_lim && (meb_d - cap).abs() < 1e-12);
+    }
+
+    #[test]
+    fn brief_inactive_gap_preserves_clamp_state_and_clears_cycle_timestamp() {
+        let mut ev4 = Harness::new("KIA_EV4", "hyundai", 0);
+        let mut params = TestParams::default();
+        params.0.insert("LatEntryLead", "25".into());
+
+        let mut s = Inputs::default();
+        s.model_checks = true;
+        s.car.can_valid = true;
+        s.car.drive = true;
+        s.car.speed = 15.;
+        s.model.path_x = vec![0., 30.];
+        s.model.path_y = vec![0.; 2];
+        s.model.lane_x = s.model.path_x.clone();
+        s.model.left_y = vec![-1.; 2];
+        s.model.left_prob = 0.6;
+
+        s.now = 10.0;
+        ev4.step(&s, &mut params, true);
+        s.now = 10.10;
+        ev4.step(&s, &mut params, true);
+        assert!((ev4.target - 0.001).abs() < 1e-12);
+        assert_eq!(ev4.ev4_path.cycle_clamp, Some(10.10));
+
+        // Inactive tick clears cycle_clamp and resets entry lead, but keeps clamp state.
+        s.now = 10.20;
+        let (_, _, inactive_lead) = ev4.step(&s, &mut params, false);
+        assert_eq!(inactive_lead, 0.);
+        assert_eq!(ev4.ev4_path.cycle_clamp, None);
+
+        // Resuming within 0.5 s slews smoothly from 0.001 -> 0.002.
+        s.now = 10.35;
+        ev4.step(&s, &mut params, true);
+        assert!((ev4.target - 0.002).abs() < 1e-12);
+        assert_eq!(ev4.ev4_path.cycle_clamp, Some(10.35));
     }
 }

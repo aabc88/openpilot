@@ -104,14 +104,19 @@ pub fn publish(
         event.set_valid(input.car.can_valid);
         event.set_log_mono_time(clock());
         let mut cs = event.init_controls_state();
-        cs.set_clamp_steer_active(controls.ev4_path.alert && command.lateral);
+        cs.set_clamp_steer_active(
+            controls.ev4_path.alert
+                && command.lateral
+                && !controls.config.meb()
+                && !controls.lane_lines,
+        );
         cs.set_curvature(controls.curvature as f32);
         write_input_times(
             cs.reborrow(),
             input,
             controls.config.fingerprint == "KIA_EV4",
             if command.lateral {
-                controls.ev4_path.last
+                controls.ev4_path.cycle_clamp
             } else {
                 None
             },

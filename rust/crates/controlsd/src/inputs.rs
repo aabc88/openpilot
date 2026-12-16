@@ -9,6 +9,8 @@ pub struct CarState {
     pub paddle_pause: bool,
     /// Either indicator lamp.
     pub blinker: bool,
+    /// Valid driver stalk actuation (non-zero direction).
+    pub driver_signal: bool,
     pub can_valid: bool,
     pub can_timeout: bool,
     pub drive: bool,
@@ -30,6 +32,12 @@ pub struct CarState {
     pub cluster: f64,
     pub cluster_ratio: f64,
     pub steer_curvature: f64,
+    pub navi_motorway: bool,
+    pub navi_controlled_access: bool,
+    pub navi_turn_info: i8,
+    pub navi_turn_distance: f64,
+    pub navi_turn_display_type: u8,
+    pub navi_turn_distance_unconfirmed: bool,
 }
 pub use openpilot_control_policy::lateral_readiness::LiveParameters;
 #[derive(Default)]
@@ -60,6 +68,8 @@ pub struct Model {
     pub jetlink_latched: bool,
     pub jetlink: bool,
     pub lane_change: bool,
+    /// Lane change state other than `off` / `preLaneChange`.
+    pub lane_change_active: bool,
     /// laneChangeStarting (JetlinkLaneChangeBoost).
     pub lane_change_starting: bool,
     pub lane_left: bool,
@@ -74,6 +84,10 @@ pub struct Model {
     /// Ego lane lines (laneLines[1] left, [2] right) and the plan, for
     /// laneless centring.
     pub confident_lanes: bool,
+    pub lane_lines_len: usize,
+    pub lane_probs_len: usize,
+    pub road_edges_len: usize,
+    pub road_edge_stds_len: usize,
     pub lane_x: Vec<f64>,
     pub left_y: Vec<f64>,
     pub right_y: Vec<f64>,
@@ -84,6 +98,7 @@ pub struct Model {
     pub outer_prob: f64,
     pub path_x: Vec<f64>,
     pub path_y: Vec<f64>,
+    pub path_t: Vec<f64>,
 }
 #[derive(Default)]
 pub struct LongPlan {
@@ -118,6 +133,8 @@ pub struct Lead {
     pub status: bool,
     pub distance: f64,
     pub relative_speed: f64,
+    pub speed: f64,
+    pub y_rel: f64,
     pub radar: bool,
     pub path: f64,
 }
@@ -126,6 +143,7 @@ pub struct Radar {
     pub lead: Lead,
     pub lead_two: bool,
     pub cut_in: bool,
+    pub radar_fault: bool,
 }
 #[derive(Default)]
 pub struct Carrot {
@@ -140,6 +158,7 @@ pub struct Carrot {
     pub turn_info: i32,
     pub sdi: String,
     pub desired_source: String,
+    pub vehicle_navi_atc_active: bool,
 }
 #[derive(Default)]
 pub struct Pose {
@@ -176,6 +195,7 @@ pub struct Inputs {
     pub times: InputTimes,
     pub clamp_time: Option<f64>,
     pub now: f64,
+    pub early_route_fresh: bool,
     pub curve_clear: bool,
     pub narrow_clear: bool,
     pub radar_current: bool,

@@ -168,14 +168,18 @@ impl Longitudinal {
             self.propulsion.arm == 0 && cap.is_infinite(),
         );
         self.smooth_lead = false;
-        if config.fingerprint == "KIA_EV4"
+        if active
             && matches!(previous, State::Pid | State::Stopping)
             && matches!(self.state, State::Pid | State::Stopping)
-            && params.boolean("SmoothLeadStop")?
         {
             if let Some([target, jerk]) = smooth_target(input) {
                 self.reset();
                 self.smooth_lead = true;
+                let jerk = if held && cap.is_finite() {
+                    jerk.min(0.)
+                } else {
+                    jerk
+                };
                 return Ok([limit_accel(target, limits, &mut self.last), target, jerk]);
             }
         }
@@ -610,5 +614,53 @@ mod ev4_tests {
         s.car.gas = false;
         s.longitudinal.fcw = true;
         assert!(smooth_target(&s).is_none());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn smooth_lead_stop_honors_plan_for_k8_and_ev4_without_param_reread() {
+        use openpilot_cereal::car_capnp::car_params;
+        for fingerprint in ["KIA_K8_HEV_1ST_GEN", "KIA_EV4"] {
+            let mut message = capnp::message::Builder::new_default();
+            let mut cp = message.init_root::<car_params::Builder<'_>>();
+            cp.set_brand("hyundai");
+            cp.set_car_fingerprint(fingerprint);
+            cp.set_openpilot_longitudinal_control(true);
+            let config =
+                Config::decode(&capnp::serialize::write_message_to_words(&message)).unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let mut params = openpilot_params::Params::open(tmp.path(), "d").unwrap();
+            let mut control = Longitudinal::new(&config, &mut params).unwrap();
+
+            let mut s = Inputs::default();
+            s.car.can_valid = true;
+            s.car.speed = 5.;
+            s.stop_object_inputs = true;
+            s.plan_age = 0.05;
+            s.longitudinal.speed = 5.;
+            s.longitudinal.acceleration = -1.2;
+            s.longitudinal.jerk = -0.5;
+            s.longitudinal.smooth_lead = Some([-0.6, 0.4]);
+
+            // First active tick transitions Off -> Pid (previous == Off), so smooth_lead is off.
+            let _ = control
+                .update(&config, &mut params, true, &s, [-3.5, 2.])
+                .unwrap();
+            assert_eq!(control.state, State::Pid);
+            assert!(!control.smooth_lead);
+
+            // Second active tick (Pid -> Pid) activates smooth_lead directly from plan.
+            let out = control
+                .update(&config, &mut params, true, &s, [-3.5, 2.])
+                .unwrap();
+            assert!(control.smooth_lead, "{fingerprint}");
+            assert_eq!(out, [-0.6, -0.6, 0.4]);
+
+            // Disengagement clears smooth_lead.
+            let _ = control
+                .update(&config, &mut params, false, &s, [-3.5, 2.])
+                .unwrap();
+            assert!(!control.smooth_lead);
+        }
     }
 }

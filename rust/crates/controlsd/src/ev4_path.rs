@@ -1,6 +1,9 @@
-//! EV4 laneless path corrections. Keep the entry term out of the curvature
-//! history, just as in controlsd.py and the lag estimator.
+//! Laneless path clamp, entry lead, and EV4 curve corrections. Keep the entry
+//! term out of the curvature history, just as in controlsd.py and the lag estimator.
 use crate::{inputs::Inputs, parameters::Parameters, Error};
+
+/// Match `ENTRY_LEAD_PARAM_PERIOD` in `openpilot/selfdrive/controls/lib/drive_helpers.py`.
+const ENTRY_LEAD_PARAM_PERIOD: u64 = 50;
 
 #[derive(Default)]
 pub(crate) struct Path {
@@ -8,6 +11,9 @@ pub(crate) struct Path {
     hold_until: f64,
     correcting: bool,
     pub(crate) last: Option<f64>,
+    /// Current-cycle slew clock only (EV4 `ev4Inputs.clamp`). Cleared on cycles
+    /// where clamp does not run so stale history is never republished.
+    pub(crate) cycle_clamp: Option<f64>,
     correction: f64,
     pub alert: bool,
     cooldown: f64,
@@ -20,16 +26,39 @@ pub(crate) struct Path {
 struct Entry {
     previous: Option<f64>,
     rate: f64,
+    lead_time: f64,
+    frame: u64,
 }
 impl Entry {
+    fn reset(&mut self) {
+        self.previous = None;
+        self.rate = 0.;
+    }
+    fn refresh(&mut self, p: &mut impl Parameters) -> Result<f64, Error> {
+        if self.frame % ENTRY_LEAD_PARAM_PERIOD == 0 {
+            let raw = setting(p, "LatEntryLead", 0.)? * 0.01;
+            self.lead_time = if raw.is_finite() {
+                raw.clamp(0., 0.5)
+            } else {
+                0.
+            };
+        }
+        self.frame = self.frame.wrapping_add(1);
+        Ok(self.lead_time)
+    }
     fn update(&mut self, k: f64, speed: f64, seconds: f64, suppress: bool) -> f64 {
         if !k.is_finite() || !speed.is_finite() {
-            *self = Self::default();
+            self.reset();
             return 0.;
         }
         let raw = (k - self.previous.replace(k).unwrap_or(k)) / 0.01;
         self.rate += (raw - self.rate) / 16.;
-        if suppress || !seconds.is_finite() || raw * k <= 0. || self.rate * k <= 0. {
+        if suppress
+            || !seconds.is_finite()
+            || seconds <= 0.
+            || raw * k <= 0.
+            || self.rate * k <= 0.
+        {
             return 0.;
         }
         let bound = (0.35 * k.abs()).min(0.01);
@@ -62,20 +91,35 @@ pub(crate) fn at(x: &[f64], y: &[f64], distance: f64) -> Option<f64> {
 
 fn setting(p: &mut impl Parameters, key: &'static str, default: f64) -> Result<f64, Error> {
     Ok(p.string(key)?
-        .and_then(|v| v.parse::<f64>().ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|n| n.is_finite())
         .unwrap_or(default))
 }
 
+fn flag(p: &mut impl Parameters, key: &'static str, default: bool) -> Result<bool, Error> {
+    Ok(match p.string(key)? {
+        Some(v) => {
+            let t = v.trim();
+            if let Ok(n) = t.parse::<f64>() {
+                n.is_finite() && n != 0.
+            } else {
+                matches!(t.to_ascii_lowercase().as_str(), "true" | "on" | "yes")
+            }
+        }
+        None => default,
+    })
+}
+
 pub fn limits(p: &mut impl Parameters) -> Result<[f64; 3], Error> {
     Ok([
-        setting(p, "LatAccelMaxLow", 45.)? * 0.1,
-        setting(p, "LatAccelMaxHigh", 30.)? * 0.1,
-        setting(p, "LatJerkMax", 50.)? * 0.1,
+        (setting(p, "LatAccelMaxLow", 45.)? * 0.1).clamp(0.5, 12.),
+        (setting(p, "LatAccelMaxHigh", 30.)? * 0.1).clamp(0.5, 10.),
+        (setting(p, "LatJerkMax", 50.)? * 0.1).clamp(0.5, 20.),
     ])
 }
 
 impl Path {
+    #[cfg(test)]
     pub fn reset(&mut self) {
         let cooldown = self.cooldown;
         *self = Self {
@@ -84,40 +128,65 @@ impl Path {
         };
     }
 
-    pub fn lead(&mut self, input: &Inputs, desired: f64, seconds: f64) -> f64 {
+    fn reset_clamp(&mut self) {
+        self.visible = [false; 2];
+        self.hold_until = 0.;
+        self.correcting = false;
+        self.last = None;
+        self.cycle_clamp = None;
+        self.correction = 0.;
+        self.alert = false;
+    }
+
+    pub fn clear_cycle_clamp(&mut self) {
+        self.cycle_clamp = None;
+    }
+
+    pub fn refresh_entry_lead(&mut self, p: &mut impl Parameters) -> Result<f64, Error> {
+        self.entry.refresh(p)
+    }
+
+    pub fn reset_entry(&mut self) {
+        self.entry.reset();
+    }
+
+    pub fn entry_lead(&mut self, input: &Inputs, desired: f64, seconds: f64) -> f64 {
         let cs = &input.car;
         let m = &input.model;
-        // The caller already requires active lateral control. With
-        // AlwaysLateral, ACC may cancel while the same curve continues.
-        // As in controlsd.py, steering input inhibits anticipation here.
-        // Narrow-road damping checks the pedals separately.
-        let suppress = cs.blinker
-            || cs.steering_pressed
-            || m.maneuver
-            || m.lane_change
-            || !cs.drive
-            || cs.can_timeout
-            || !cs.can_valid;
-        let lead = self.entry.update(desired, cs.speed, seconds, suppress);
-        self.narrow.scale(lead, cs.speed)
+        // Match controlsd.py:358-362: suppress only on driver steering, blinkers,
+        // or active model desire / lane-change state. Narrow-road damping checks
+        // pedals and CAN/gear separately.
+        let suppress = cs.blinker || cs.steering_pressed || m.maneuver || m.lane_change;
+        self.entry.update(desired, cs.speed, seconds, suppress)
+    }
+
+    #[cfg(test)]
+    pub fn lead(&mut self, input: &Inputs, desired: f64, seconds: f64) -> f64 {
+        let lead = self.entry_lead(input, desired, seconds);
+        self.narrow.scale(lead, input.car.speed)
     }
 
     pub fn update(&mut self, input: &Inputs, p: &mut impl Parameters) -> Result<f64, Error> {
+        self.cycle_clamp = None;
         let now = input.clamp_time.unwrap_or(input.now);
         if !now.is_finite() || !input.car.speed.is_finite() || self.last.is_some_and(|v| now < v) {
-            self.reset();
+            self.reset_clamp();
             return Ok(0.);
         }
-        let enabled = setting(p, "ClampEnable", 1.)? == 1.;
+        let enabled = flag(p, "ClampEnable", true)?;
         let gain = (setting(p, "ClampSteerGain", 10.)? * 0.1).clamp(0., 2.);
         let speed = input.car.speed;
+        // controlsd.py:312 also checks `getattr(self.sm['carrotMan'], 'atc_active', False)`,
+        // which always evaluates to False against the CarrotMan schema (no `atc_active` field).
         let changing = input.model.maneuver || input.model.lane_change || input.car.blinker;
-        if changing {
-            self.hold_until = now + 2.;
-        }
-        let target = if !enabled || gain == 0. || changing {
+        let target = if !enabled || gain == 0. {
             self.visible = [false; 2];
             self.correcting = false;
+            0.
+        } else if changing {
+            self.visible = [false; 2];
+            self.correcting = false;
+            self.hold_until = now + 2.;
             0.
         } else if now < self.hold_until || speed * 3.6 <= 20. {
             self.correcting = false;
@@ -128,13 +197,14 @@ impl Path {
             self.target(input, lane, edge, gain)
         };
         let elapsed = self.last.replace(now).map(|prev| now - prev);
+        self.cycle_clamp = Some(now);
         if let Some(dt) = elapsed.filter(|dt| *dt <= 0.5) {
             let step = 0.01 * dt.min(0.1);
             self.correction += (target - self.correction).clamp(-step, step);
         } else {
             self.correction = 0.;
         }
-        if setting(p, "ClampSteerAlert", 1.)? != 1. {
+        if !flag(p, "ClampSteerAlert", true)? {
             self.alert = false;
         } else if self.alert && self.correction.abs() < 0.0005 {
             self.alert = false;
@@ -337,5 +407,148 @@ mod lead_tests {
         p.reset();
         s.car.steering_pressed = false;
         assert_eq!(p.lead(&s, 0.004, 0.15), 0.);
+    }
+
+    #[derive(Default)]
+    struct MockParams {
+        values: std::collections::BTreeMap<&'static str, String>,
+        string_reads: std::collections::BTreeMap<&'static str, usize>,
+    }
+
+    impl Parameters for MockParams {
+        fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+            Ok(self
+                .values
+                .get(key)
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0))
+        }
+        fn float(&mut self, key: &'static str) -> Result<f64, Error> {
+            Ok(self
+                .values
+                .get(key)
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0.))
+        }
+        fn boolean(&mut self, key: &'static str) -> Result<bool, Error> {
+            Ok(self
+                .values
+                .get(key)
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "True")))
+        }
+        fn string(&mut self, key: &'static str) -> Result<Option<String>, Error> {
+            *self.string_reads.entry(key).or_default() += 1;
+            Ok(self.values.get(key).cloned())
+        }
+        fn put_integer(&mut self, key: &'static str, value: i32) -> Result<(), Error> {
+            self.values.insert(key, value.to_string());
+            Ok(())
+        }
+        fn put_boolean(&mut self, key: &'static str, value: bool) -> Result<(), Error> {
+            self.values
+                .insert(key, if value { "1" } else { "0" }.into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn clamp_preserves_state_across_short_gap_and_resets_after_half_second() {
+        let mut params = MockParams::default();
+        let mut s = Inputs::default();
+        s.car.speed = 15.;
+        s.model.path_x = vec![0., 30.];
+        s.model.path_y = vec![0.; 2];
+        s.model.lane_x = s.model.path_x.clone();
+        s.model.left_y = vec![-1.; 2];
+        s.model.left_prob = 0.6;
+        let mut path = Path::default();
+
+        s.now = 10.0;
+        assert_eq!(path.update(&s, &mut params).unwrap(), 0.);
+        assert!(!path.alert);
+        assert_eq!(path.cycle_clamp, Some(10.0));
+        s.now = 10.05;
+        let step1 = path.update(&s, &mut params).unwrap();
+        assert!((step1 - 0.0005).abs() < 1e-12);
+        assert!(!path.alert);
+        s.now = 10.15;
+        let step2 = path.update(&s, &mut params).unwrap();
+        assert!((step2 - 0.0015).abs() < 1e-12);
+        assert!(path.alert);
+
+        // Simulate a 0.30 s inactive gap: cycle_clamp clears, clamp state stays intact.
+        path.clear_cycle_clamp();
+        assert_eq!(path.cycle_clamp, None);
+        s.now = 10.45;
+        let resumed = path.update(&s, &mut params).unwrap();
+        // dt = min(0.30, 0.10) = 0.10 => slews from 0.0015 to 0.0025 without resetting.
+        assert!((resumed - 0.0025).abs() < 1e-12);
+        assert!(path.alert);
+        assert_eq!(path.cycle_clamp, Some(10.45));
+
+        // A > 0.5 s gap drops the slewed correction to 0 and enters alert cooldown.
+        path.clear_cycle_clamp();
+        s.now = 11.00;
+        assert_eq!(path.update(&s, &mut params).unwrap(), 0.);
+        assert!(!path.alert);
+    }
+
+    #[test]
+    fn entry_lead_refreshes_every_50_ticks_and_preserves_cache_across_reset() {
+        let mut params = MockParams::default();
+        params.values.insert("LatEntryLead", "25".into());
+        let mut path = Path::default();
+        let mut s = Inputs::default();
+        s.car.speed = 15.;
+
+        // Tick 0 reads immediately; ticks 1..49 reuse cached value without reading params.
+        assert!((path.refresh_entry_lead(&mut params).unwrap() - 0.25).abs() < 1e-12);
+        assert_eq!(params.string_reads.get("LatEntryLead"), Some(&1));
+        params.values.insert("LatEntryLead", "40".into());
+        for _ in 1..50 {
+            assert!((path.refresh_entry_lead(&mut params).unwrap() - 0.25).abs() < 1e-12);
+        }
+        assert_eq!(params.string_reads.get("LatEntryLead"), Some(&1));
+
+        // Resetting entry state on disengagement must not reset frame counter or cache.
+        path.reset_entry();
+        assert_eq!(path.entry_lead(&s, 0.005, 0.25), 0.);
+        // Tick 50 refreshes and picks up 0.40.
+        assert!((path.refresh_entry_lead(&mut params).unwrap() - 0.40).abs() < 1e-12);
+        assert_eq!(params.string_reads.get("LatEntryLead"), Some(&2));
+
+        // Clamping out-of-range values matches EntryLeadCorrector._read_lead_time.
+        params.values.insert("LatEntryLead", "999".into());
+        for _ in 1..50 {
+            path.refresh_entry_lead(&mut params).unwrap();
+        }
+        assert_eq!(path.refresh_entry_lead(&mut params).unwrap(), 0.5);
+    }
+
+    #[test]
+    fn flag_and_limits_handle_text_bools_whitespace_and_bounds() {
+        let mut params = MockParams::default();
+        assert_eq!(limits(&mut params).unwrap(), [4.5, 3.0, 5.0]);
+        params.values.insert("LatAccelMaxLow", " 0\n".into());
+        params.values.insert("LatAccelMaxHigh", "999".into());
+        params.values.insert("LatJerkMax", " 150 ".into());
+        assert_eq!(limits(&mut params).unwrap(), [0.5, 10.0, 15.0]);
+
+        let mut s = Inputs::default();
+        s.car.speed = 15.;
+        s.model.path_x = vec![0., 30.];
+        s.model.path_y = vec![0.; 2];
+        s.model.lane_x = s.model.path_x.clone();
+        s.model.left_y = vec![-1.; 2];
+        s.model.left_prob = 0.6;
+        params.values.insert("ClampEnable", "false".into());
+        let mut path = Path::default();
+        s.now = 1.0;
+        assert_eq!(path.update(&s, &mut params).unwrap(), 0.);
+        s.now = 1.1;
+        assert_eq!(path.update(&s, &mut params).unwrap(), 0.);
+        params.values.insert("ClampEnable", "true".into());
+        s.now = 1.2;
+        assert!(path.update(&s, &mut params).unwrap() > 0.);
     }
 }

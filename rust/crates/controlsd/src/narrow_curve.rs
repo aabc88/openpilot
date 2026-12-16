@@ -23,9 +23,12 @@ struct Geometry {
     outer_std: f64,
 }
 fn geometry(m: &Model, side: f64) -> Option<Geometry> {
-    if ![m.left_prob, m.right_prob]
-        .iter()
-        .all(|p| (0.0..0.35).contains(p))
+    if m.lane_probs_len != 4
+        || m.road_edges_len != 2
+        || m.road_edge_stds_len != 2
+        || ![m.left_prob, m.right_prob]
+            .iter()
+            .all(|p| (0.0..0.35).contains(p))
     {
         return None;
     }
@@ -72,6 +75,9 @@ pub struct Narrow {
     reduction: f64,
 }
 impl Narrow {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
     fn clear(&mut self) {
         *self = Self {
             reduction: self.reduction,
@@ -260,6 +266,9 @@ mod tests {
         s.car.speed = 9.;
         s.model.desired_curvature = side * 0.02;
         let x = vec![1., 5., 10.];
+        s.model.lane_probs_len = 4;
+        s.model.road_edges_len = 2;
+        s.model.road_edge_stds_len = 2;
         s.model.path_x = x.clone();
         s.model.path_y = vec![0., 0.3 * side, 0.6 * side];
         s.model.edges = [-1.8, 1.8].map(|y| Some((x.clone(), vec![y, y, y + side * 0.2], 0.3)));
@@ -290,5 +299,47 @@ mod tests {
             s.model.left_prob = 0.35;
             assert!(geometry(&s.model, side).is_none());
         }
+    }
+
+    #[test]
+    fn missing_or_short_lane_probs_and_edges_are_rejected() {
+        for side in [-1., 1.] {
+            let mut s = bend(side);
+            assert!(geometry(&s.model, side).is_some());
+            for bad_len in [0, 1, 2, 3, 5] {
+                s.model.lane_probs_len = bad_len;
+                assert!(geometry(&s.model, side).is_none(), "probs len {bad_len}");
+            }
+            s.model.lane_probs_len = 4;
+            s.model.road_edges_len = 1;
+            assert!(geometry(&s.model, side).is_none());
+            s.model.road_edges_len = 3;
+            assert!(geometry(&s.model, side).is_none());
+            s.model.road_edges_len = 2;
+            s.model.road_edge_stds_len = 1;
+            assert!(geometry(&s.model, side).is_none());
+        }
+    }
+
+    #[test]
+    fn reset_clears_lead_reduction_immediately_while_ineligible_fades() {
+        let mut s = bend(1.);
+        let mut n = Narrow::default();
+        for i in 0..12 {
+            s.now = 2. + 0.05 * f64::from(i);
+            s.model.eof = s.now;
+            n.observe(&s, true, true);
+        }
+        for _ in 0..20 {
+            n.scale(0.001, 9.);
+        }
+        assert!(n.scale(0.001, 9.).abs() < 1e-12);
+        // Becoming ineligible preserves lead_reduction so it fades back over 200 ms.
+        assert_eq!(n.observe(&s, false, true), 0.);
+        let faded = n.scale(0.001, 9.);
+        assert!((faded - 0.00005).abs() < 1e-12);
+        // Full reset (lateral disengagement) clears lead_reduction immediately.
+        n.reset();
+        assert_eq!(n.scale(0.001, 9.), 0.001);
     }
 }
