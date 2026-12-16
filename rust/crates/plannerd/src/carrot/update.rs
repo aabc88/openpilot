@@ -88,7 +88,7 @@ impl CarrotPlanner {
             self.stopping_count = 0;
             self.signal_stop_owned = false;
         }
-        self.comfort_brake = 2.4 * self.driving_mode.comfort_brake_factor();
+        self.comfort_brake = 2.5 * self.driving_mode.comfort_brake_factor();
         [self.safe_factor, self.follow_factor] = self.driving_mode.factors();
         let cruise_kph = self.eco_control(input.car.v_ego_cluster * 3.6, cruise_kph);
         let (cruise_kph, atc_active) = self.navigation(input, navigation, cruise_kph, clock);

@@ -46,7 +46,7 @@ impl Default for Config {
 }
 
 impl CarrotPlanner {
-    pub(super) fn parameters_update(
+    pub(crate) fn parameters_update(
         &mut self,
         parameters: &mut impl Parameters,
     ) -> Result<(), Error> {
@@ -66,7 +66,11 @@ impl CarrotPlanner {
             };
         }
         match self.params_count {
-            10 => self.config.traffic_light_mode = parameters.integer("TrafficLightDetectMode")?,
+            10 => {
+                if let Some(mode) = parameters.optional_integer("TrafficLightDetectMode")? {
+                    self.config.traffic_light_mode = mode;
+                }
+            }
             20 => {
                 self.config.response_base = parameters.integer("LeadAccelResponse")?.clamp(0, 5);
                 for (index, key) in [
@@ -78,10 +82,14 @@ impl CarrotPlanner {
                 .into_iter()
                 .enumerate()
                 {
-                    self.config.response_overrides[index] = parameters.integer(key)?.clamp(-1, 5);
+                    self.config.response_overrides[index] = parameters
+                        .optional_integer(key)?
+                        .map_or(-1, |value| value.clamp(-1, 5));
                 }
-                let ratio = parameters.float("DynamicTFollowLC")? / 100.;
-                self.config.lane_change_ratio = if ratio.is_finite() { ratio } else { 1. };
+                if let Some(raw) = parameters.optional_float("DynamicTFollowLC")? {
+                    let ratio = raw / 100.;
+                    self.config.lane_change_ratio = if ratio.is_finite() { ratio } else { 1. };
+                }
                 self.config.gaps.speed_factor = parameters.integer("SpeedTFFactor")?.clamp(10, 30);
                 let boost = parameters.float("TFollowDecelBoost")?;
                 if boost.is_finite() && boost >= 0. {
@@ -91,6 +99,7 @@ impl CarrotPlanner {
             }
             30 => {
                 let mut limits = [0.; 7];
+                let mut all_present = true;
                 for (index, key) in [
                     "CruiseMaxVals0",
                     "CruiseMaxVals1",
@@ -103,9 +112,12 @@ impl CarrotPlanner {
                 .into_iter()
                 .enumerate()
                 {
-                    limits[index] = parameters.float(key)? / 100.;
+                    match parameters.optional_float(key)? {
+                        Some(raw) => limits[index] = raw / 100.,
+                        None => all_present = false,
+                    }
                 }
-                if limits.iter().all(|limit| limit.is_finite() && *limit >= 0.) {
+                if all_present && limits.iter().all(|limit| limit.is_finite() && *limit > 0.) {
                     self.config.cruise_maximum = limits;
                 }
             }
@@ -115,8 +127,11 @@ impl CarrotPlanner {
                     self.config.stop_distance = stop;
                 }
                 self.config.eco_over_speed = parameters.integer("CruiseEcoControl")?;
-                self.config.navigation_decel =
-                    f64::from(parameters.integer("AutoNaviSpeedDecelRate")?) * 0.01;
+                if let Some(raw) = parameters.optional_integer("AutoNaviSpeedDecelRate")? {
+                    if raw > 0 {
+                        self.config.navigation_decel = f64::from(raw) * 0.01;
+                    }
+                }
                 let cost = parameters.float("AChangeCostStarting")?;
                 if cost.is_finite() && cost >= 0. {
                     self.config.change_cost_starting = cost;
@@ -126,10 +141,12 @@ impl CarrotPlanner {
                     self.config.traffic_stop_adjust = adjust;
                 }
                 self.config.stop_go_assist = parameters.integer("StopGoLongAssist")?;
-                self.config.stop_go_stop_strength =
-                    parameters.integer("StopGoStopStrength")?.clamp(0, 10);
-                self.config.stop_go_start_strength =
-                    parameters.integer("StopGoStartStrength")?.clamp(0, 10);
+                if let Some(raw) = parameters.optional_integer("StopGoStopStrength")? {
+                    self.config.stop_go_stop_strength = raw.clamp(0, 10);
+                }
+                if let Some(raw) = parameters.optional_integer("StopGoStartStrength")? {
+                    self.config.stop_go_start_strength = raw.clamp(0, 10);
+                }
                 self.config.vehicle_navi_junction_assist =
                     parameters.integer("VehicleNaviJunctionAssist").unwrap_or(0) > 0;
             }
@@ -263,6 +280,60 @@ mod tests {
             assert_eq!(planner.config.change_cost_starting, 10.);
             assert_eq!(planner.config.traffic_stop_adjust, -1.5);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_zero_legacy_keys_preserve_cruise_accel_and_lead_response() -> Result<(), Error> {
+        struct MissingLegacy;
+        impl Parameters for MissingLegacy {
+            fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+                Ok(match key {
+                    "MyDrivingMode" => 3,
+                    "LeadAccelResponse" => 3,
+                    _ => 0,
+                })
+            }
+            fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+                Ok(0.)
+            }
+            fn optional_integer(&mut self, key: &'static str) -> Result<Option<i32>, Error> {
+                Ok(match key {
+                    "LeadAccelResponse" => Some(3),
+                    _ => None,
+                })
+            }
+            fn optional_float(&mut self, _: &'static str) -> Result<Option<f64>, Error> {
+                Ok(None)
+            }
+        }
+
+        let mut params = MissingLegacy;
+        let mut planner = CarrotPlanner::new(&mut params)?;
+        for frame in [9, 19, 29, 39] {
+            planner.params_count = frame;
+            planner.parameters_update(&mut params)?;
+        }
+        assert_eq!(
+            planner.config.cruise_maximum,
+            [1.6, 1.6, 1.2, 1., 0.8, 0.7, 0.6]
+        );
+        assert!(planner.acceleration(5.)? > 1.0);
+        assert_eq!(planner.config.response_base, 3);
+        assert_eq!(planner.config.response_overrides, [-1; 4]);
+        assert_eq!(
+            crate::following::response_for_gap(
+                planner.config.response_base,
+                &planner.config.response_overrides,
+                crate::types::Personality::Aggressive,
+            ),
+            3
+        );
+        assert_eq!(planner.config.lane_change_ratio, 1.);
+        assert_eq!(planner.config.navigation_decel, 1.5);
+        assert_eq!(planner.config.traffic_light_mode, 2);
+        assert_eq!(planner.config.stop_go_stop_strength, 5);
+        assert_eq!(planner.config.stop_go_start_strength, 5);
         Ok(())
     }
 }

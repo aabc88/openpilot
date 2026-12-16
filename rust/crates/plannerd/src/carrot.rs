@@ -182,7 +182,7 @@ impl CarrotPlanner {
             user_stop_distance: -1.,
             start_sign_count: 0,
             stop_sign_count: 0,
-            comfort_brake: 2.4,
+            comfort_brake: 2.5,
             soft_hold_active: 0,
             lane_change_active: false,
             lane_change_gap: Plan::default(),
@@ -884,5 +884,38 @@ mod stop_release_tests {
                 .unwrap();
             assert_eq!(planner.x_state == XState::E2eCruise, released, "{count}");
         }
+    }
+
+    #[test]
+    fn base_comfort_brake_is_2_5_and_red_stop_caps_at_2_16() -> Result<(), Error> {
+        let mut planner = CarrotPlanner::new(&mut Settings)?;
+        assert!((planner.comfort_brake - 2.5).abs() < 1e-9);
+        let car = CarState {
+            v_ego: 11.,
+            ..CarState::default()
+        };
+        let radar = Radar::default();
+        let mut go = Model::default();
+        go.position.x = vec![140.; 33];
+        go.position.y = vec![0.; 33];
+        go.velocity.x = vec![11., 11.];
+        let mut input = observation(&car, &go, &radar);
+        input.model_ns = 50_000_000;
+        step(&mut planner, &input)?;
+        assert_eq!(planner.x_state, XState::E2eCruise);
+        assert!((planner.comfort_brake - 2.5).abs() < 1e-9);
+
+        let mut red = go;
+        red.position.x = vec![25.; 33];
+        red.velocity.x = vec![11., 0.];
+        let mut red_input = observation(&car, &red, &radar);
+        red_input.model_ns = 50_000_000;
+        for _ in 0..3 {
+            red_input.model_ns += 50_000_000;
+            step(&mut planner, &red_input)?;
+        }
+        assert_eq!(planner.x_state, XState::E2eStop);
+        assert!((planner.comfort_brake - 2.4 * 0.9).abs() < 1e-9);
+        Ok(())
     }
 }

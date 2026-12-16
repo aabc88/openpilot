@@ -53,6 +53,20 @@ impl Parameters for RuntimeParameters {
             .get_scalar_or_default(key, |bytes| float(bytes).unwrap_or(0.))
             .map_err(Error::from)
     }
+    fn optional_integer(&mut self, key: &'static str) -> Result<Option<i32>, Error> {
+        self.0
+            .get_scalar_or_default(key, |bytes| {
+                (!bytes.is_empty()).then(|| integer(bytes).ok()).flatten()
+            })
+            .map_err(Error::from)
+    }
+    fn optional_float(&mut self, key: &'static str) -> Result<Option<f64>, Error> {
+        self.0
+            .get_scalar_or_default(key, |bytes| {
+                (!bytes.is_empty()).then(|| float(bytes).ok()).flatten()
+            })
+            .map_err(Error::from)
+    }
 }
 
 // A bounded persistent worker keeps Params fsync and external-write repairs off
@@ -129,5 +143,44 @@ mod tests {
         let observed = params.get("VEgoStopping").unwrap();
         apply_stopping_repair((params.clone(), observed, 10));
         assert_eq!(params.get("VEgoStopping").unwrap(), Some(b"10".to_vec()));
+    }
+
+    #[test]
+    fn optional_reads_preserve_defaults_when_legacy_or_unset_keys_are_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = RuntimeParameters(Params::open(root.path(), "d").unwrap());
+        settings.0.put("LeadAccelResponse", b"3").unwrap();
+        settings.0.put("LeadAccelResponseTF2", b"1").unwrap();
+        assert_eq!(
+            settings.optional_integer("LeadAccelResponseTF1").unwrap(),
+            None
+        );
+        assert_eq!(
+            settings.optional_integer("LeadAccelResponseTF2").unwrap(),
+            Some(1)
+        );
+        assert_eq!(settings.optional_float("CruiseMaxVals0").unwrap(), None);
+        settings.0.put("CruiseMaxVals0", b"").unwrap();
+        assert_eq!(settings.optional_float("CruiseMaxVals0").unwrap(), None);
+        settings.0.put("CruiseMaxVals0", b"corrupt").unwrap();
+        assert_eq!(settings.optional_float("CruiseMaxVals0").unwrap(), None);
+        settings.0.put("CruiseMaxVals0", b"160").unwrap();
+        assert_eq!(
+            settings.optional_float("CruiseMaxVals0").unwrap(),
+            Some(160.)
+        );
+        let mut planner = crate::carrot::CarrotPlanner::new(&mut settings).unwrap();
+        for _ in 0..50 {
+            planner.parameters_update(&mut settings).unwrap();
+        }
+        assert_eq!(
+            planner.config.cruise_maximum,
+            [1.6, 1.6, 1.2, 1., 0.8, 0.7, 0.6]
+        );
+        assert!(planner.acceleration(10.).unwrap() > 1.0);
+        assert_eq!(planner.config.response_base, 3);
+        assert_eq!(planner.config.response_overrides, [-1, 1, -1, -1]);
+        assert_eq!(planner.config.stop_go_stop_strength, 5);
+        assert_eq!(planner.config.stop_go_start_strength, 5);
     }
 }
