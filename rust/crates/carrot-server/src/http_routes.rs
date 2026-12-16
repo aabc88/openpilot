@@ -85,6 +85,9 @@ pub(crate) async fn dispatch(
         let repository = app.config.repository.clone();
         return Ok(crate::egpu_library::handle(request, &repository).await);
     }
+    if path == crate::jetlink_wifi::ROUTE {
+        return Ok(crate::jetlink_wifi::handle(request, Arc::clone(&app)).await);
+    }
     if crate::egpu_model::matches(&path) {
         let files = Arc::clone(&app.egpu_model);
         return Ok(crate::egpu_model::handle(request, app, files, &path).await);

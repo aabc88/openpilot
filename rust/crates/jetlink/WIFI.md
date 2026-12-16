@@ -1,6 +1,6 @@
 # JetLink Wi-Fi 승인 연동
 
-[공동작업 #40](https://github.com/ssikssik/ssikssik-pilot/issues/40)의 2단계 기기 측 계약이다. `jetlinkd-rs`가 신뢰 지문과 일회성 전송을 관리한다. HTTP 경로는 3단계에서 만도님이 연결한다.
+[공동작업 #40](https://github.com/ssikssik/ssikssik-pilot/issues/40)의 2단계 기기 측 계약이다. `jetlinkd-rs`가 신뢰 지문과 일회성 전송을 관리한다. 3단계에서 `carrot-server`의 `rust/crates/carrot-server/src/jetlink_wifi.rs`가 HTTP 경로를 연결했다.
 
 ## 웹에서 호출하기
 
@@ -11,6 +11,8 @@ use openpilot_jetlink::wifi::{self, Action, Request};
 
 let view = wifi::request(Request { action: Action::View, peer: None });
 ```
+
+`carrot-server`는 HTTP 요청이 도착한 시점에 `openpilot_jetlink::now_ns()`를 기록해 `wifi::request_issued(request, issued_ns)`로 넘긴다. 작업 스레드 대기와 Params 잠금 대기도 500ms 유효 시간에 포함된다.
 
 - `GET /api/jetlink/wifi`는 `Action::View`로 상태만 읽는다. 응답은 성공한 `View`를 그대로 JSON으로 보낸다. 모든 응답에 `Cache-Control: no-store`를 적용한다.
 - `POST`는 Python의 `api_jetlink_wifi`처럼 같은 출처와 `Sec-Fetch-Site`, JSON 형식, 1,024바이트 이하의 명시된 본문 길이, USB와 주차 조건을 확인한다. 본문에는 `action`과 `peer`가 모두 필요하다. 아래 네 동작만 허용한다. `view`는 POST에 허용하지 않는다.
@@ -32,6 +34,8 @@ let view = wifi::request(Request { action: Action::View, peer: None });
 | `Fault::Conflict` | 409 |
 | `Fault::Expired` | 410 |
 | `Fault::Unavailable` | 503 |
+
+예외로 GET·HEAD에서 `Fault::Unavailable`이 나왔고 Params의 `SsikssikJetlinkUSB`가 `1`이 아니거나 없으면, Python `wifi_view`와 같은 `{"enabled":false,"editable":false,"state":"off","trusted":false,"peer":null}`을 200으로 반환한다. `jetlinkd-rs`는 USB 사용 설정이 켜져 있을 때만 실행되므로, 이렇게 해야 화면이 USB 설정 안내를 표시할 수 있다. USB 값을 읽지 못하거나 메모리 백엔드이면 503을 유지한다. POST의 오류는 바꾸지 않는다.
 
 ## 기기 측 동작과 검증
 
