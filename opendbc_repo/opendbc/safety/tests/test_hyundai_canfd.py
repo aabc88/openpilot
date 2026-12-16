@@ -568,6 +568,43 @@ class TestHyundaiCanfdEv4ParkedClearDtc(unittest.TestCase):
     for addr, bus in ((0x7C4, 0), (0x730, 2)):
       self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, allowed_payloads[0])))
 
+  def test_ev_accelerator_accepts_step1_and_step2_only(self):
+    from opendbc.safety.tests.test_hyundai_canfd_cluster import checksum
+
+    def accel_pkt(cnt):
+      data = bytearray(32)
+      data[2] = cnt & 0xFF
+      return libsafety_py.make_CANPacket(0x35, 0, checksum(0x35, data))
+
+    def tcs_pkt(cnt):
+      data = bytearray(24)
+      data[2] = cnt & 0xFF
+      return libsafety_py.make_CANPacket(0x175, 0, checksum(0x175, data))
+
+    # Non-ALT2 Hyundai CAN-FD EV 0x35 must accept both +1 (EV9/EV6) and +2 (PV5/stock-SCC EV4) across rollover.
+    for seq in (
+      [252, 253, 254, 255, 0, 1, 2, 3, 4, 5],   # +1 (EV9)
+      [251, 253, 255, 1, 3, 5, 7, 9, 11, 13],   # +2 odd (EV4/PV5)
+      [250, 252, 254, 0, 2, 4, 6, 8, 10, 12],   # +2 even
+    ):
+      self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.ev4_param)
+      self.safety.init_tests()
+      for cnt in seq:
+        self.assertTrue(self.safety.safety_rx_hook(accel_pkt(cnt)), (seq, cnt))
+
+    # Stuck (+0) and jumped (+3) counters on 0x35 must still trip MAX_WRONG_COUNTERS (5).
+    for bad_seq in ([10, 10, 10, 10, 10, 10], [0, 3, 6, 9, 12, 15, 18]):
+      self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.ev4_param)
+      self.safety.init_tests()
+      results = [self.safety.safety_rx_hook(accel_pkt(c)) for c in bad_seq]
+      self.assertFalse(results[-1], bad_seq)
+
+    # Other Hyundai CAN-FD IDs (e.g. 0x175 TCS) remain strict +1 and reject +2 steps.
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.ev4_param)
+    self.safety.init_tests()
+    tcs_results = [self.safety.safety_rx_hook(tcs_pkt(c)) for c in (0, 2, 4, 6, 8, 10, 12)]
+    self.assertFalse(tcs_results[-1])
+
 
 if __name__ == "__main__":
   unittest.main()

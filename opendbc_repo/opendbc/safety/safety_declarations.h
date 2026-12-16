@@ -126,6 +126,7 @@ typedef struct {
   const uint8_t max_counter;         // maximum value of the counter. 0 means that the counter check is skipped
   const bool quality_flag;           // true is quality flag check is performed
   const uint32_t frequency;          // expected frequency of the message [Hz]
+  const bool allow_step2;            // also accept +2 counter steps (e.g. Hyundai CAN-FD EV 0x35 on PV5/EV4)
 } CanMsgCheck;
 
 typedef struct {

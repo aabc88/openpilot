@@ -9,7 +9,7 @@
 #define HYUNDAI_EV4_WAIT_NEUTRAL 0xffU
 
 static RxCheck hyundai_ev4_rx_checks[] = {
-  {.msg = {{0x35,  0, 32, .max_counter = 0xffU, .frequency = 100U}}},
+  {.msg = {{0x35,  0, 32, .max_counter = 0x7fU, .frequency = 50U}}},
   {.msg = {{0x175, 0, 24, .max_counter = 0xffU, .frequency = 50U}}},
   {.msg = {{0xa0,  0, 24, .max_counter = 0xffU, .frequency = 100U}}},
   {.msg = {{0xea,  0, 24, .max_counter = 0xffU, .frequency = 100U}}},
@@ -47,6 +47,7 @@ static HyundaiEv4 hyundai_ev4;
 static void hyundai_ev4_init(uint16_t param) {
   const bool enabled = GET_FLAG(param, HYUNDAI_PARAM_CANFD_EV4_ALT2) && hyundai_canfd_hda2 && hyundai_camera_scc &&
                        hyundai_longitudinal && hyundai_canfd_alt_buttons && hyundai_ev_gas_signal;
+  hyundai_canfd_ev4_enabled = enabled;
   hyundai_ev4 = (HyundaiEv4){
     .enabled = enabled,
     .always_lateral = enabled && GET_FLAG(param, HYUNDAI_PARAM_CANFD_EV4_ALWAYS_LATERAL),

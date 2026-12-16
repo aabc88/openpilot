@@ -135,7 +135,7 @@ const CanMsg HYUNDAI_CANFD_HDA1_TX_MSGS[] = {
 // *** Addresses checked in rx hook ***
 // EV, ICE, HYBRID: ACCELERATOR (0x35), ACCELERATOR_BRAKE_ALT (0x100), ACCELERATOR_ALT (0x105)
 #define HYUNDAI_CANFD_COMMON_RX_CHECKS(pt_bus)                                                                              \
-  {.msg = {{0x35, (pt_bus), 32, .max_counter = 0xffU, .frequency = 100U},                   \
+  {.msg = {{0x35, (pt_bus), 32, .max_counter = 0xffU, .frequency = 100U, .allow_step2 = true}, \
            {0x100, (pt_bus), 32, .max_counter = 0xffU, .frequency = 100U},                  \
            {0x105, (pt_bus), 32, .max_counter = 0xffU, .frequency = 100U}}},                \
   {.msg = {{0x175, (pt_bus), 24, .max_counter = 0xffU, .frequency = 50U}, { 0 }, { 0 }}},  \
@@ -240,6 +240,7 @@ bool hyundai_canfd_hda2_alt_steering = false;
 bool hyundai_canfd_buffered_fwd = false;
 const int HYUNDAI_PARAM_CANFD_CLUSTER_DIRECT_TX = 2048;
 bool hyundai_canfd_cluster_rx_forwarding = false;
+static bool hyundai_canfd_ev4_enabled = false;
 
 int hyundai_canfd_hda2_get_lkas_addr(void) {
   return hyundai_canfd_hda2_alt_steering ? 0x110 : 0x50;
@@ -249,8 +250,8 @@ static uint8_t hyundai_canfd_get_counter(const CANPacket_t* to_push) {
   uint8_t ret = 0;
   if (GET_LEN(to_push) == 8U) {
     ret = GET_BYTE(to_push, 1) >> 4;
-  } else if (GET_ADDR(to_push) == 0x10B) {
-    ret = GET_BYTE(to_push, 2) >> 1U;  // EV4 RX_SEQUENCE, bits 17..23
+  } else if ((GET_ADDR(to_push) == 0x10B) || (hyundai_canfd_ev4_enabled && (GET_ADDR(to_push) == 0x35))) {
+    ret = GET_BYTE(to_push, 2) >> 1U;  // EV4 7-bit sequence (0x10B, 0x35), bits 17..23
   }
   else {
     ret = GET_BYTE(to_push, 2);

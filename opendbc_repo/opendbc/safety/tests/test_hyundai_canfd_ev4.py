@@ -52,8 +52,9 @@ class Inputs:
     self.counters[addr] += step
     data = bytearray(LENGTHS[addr])
     data[2] = self.counters[addr] & 255
-    if addr == 0x10B:
+    if addr in (0x10B, 0x35):
       data[2] = ((data[2] << 1) | 1) & 255
+    if addr == 0x10B:
       data[10] = button
     if addr == 0x1AA:
       data[4] = legacy << 4
@@ -481,3 +482,45 @@ def test_synthetic_regen_blocks_ev4_brake_resume(stage):
         assert not panda.get_controls_allowed() and not tx_scc()
   finally:
     panda.set_regen_braking_for_test(False)
+
+
+def _raw_ev4_accel(raw_counter, *, gas=False, gear=5):
+  data = bytearray(32)
+  data[2] = raw_counter & 0xFF
+  data[5], data[24] = int(gas), gear
+  return make_CANPacket(0x35, 0, checksum(0x35, data))
+
+
+def test_ev4_accelerator_step2_rollover_and_faults():
+  # Real KIA EV4 0x35 (ACCELERATOR, 50 Hz) increments byte[2] by +2 (odd: 253->255->1->3).
+  stream = Inputs()
+  stream.counters[0x35] = 123  # next 3 ticks produce raw 249, 251, 253
+  for b in [0, 1, 0]:
+    stream.tick(b)
+  assert panda.get_controls_allowed() and tx_scc() and tx_angle()
+
+  # Cross the real 253->255->1->3 rollover at 50 Hz while keeping the other EV4 RX IDs fresh.
+  for raw in (255, 1, 3, 5, 7, 9):
+    stream.tick(omit=0x35, dt=20000)
+    assert panda.safety_rx_hook(_raw_ev4_accel(raw))
+  assert panda.get_controls_allowed() and tx_scc() and tx_angle()
+
+  # Fault: raw +0 stalls, +4 skips a 7-bit step, +1 repeats the shifted counter (33>>1 == 32>>1).
+  # Five consecutive bad 0x35 frames must trip MAX_WRONG_COUNTERS and revoke EV4 authority.
+  for bad_seq in (
+    [9, 9, 9, 9, 9, 9],        # stuck (+0)
+    [11, 15, 19, 23, 27, 31],  # skipped frame (+4 raw == +2 shifted)
+    [32, 33, 33, 33, 33, 33],  # raw +1 repeats shifted counter
+  ):
+    stream = Inputs()
+    for b in [0, 1, 0]:
+      stream.tick(b)
+    assert panda.get_controls_allowed() and tx_scc() and tx_angle()
+    # Sync to first counter in sequence, then inject 5 bad transitions within freshness window.
+    panda.safety_rx_hook(_raw_ev4_accel(bad_seq[0]))
+    results = []
+    for c in bad_seq[1:]:
+      stream.tick(omit=0x35, dt=20000)
+      results.append(panda.safety_rx_hook(_raw_ev4_accel(c)))
+    assert not results[-1], bad_seq
+    assert not panda.get_controls_allowed() and not tx_scc() and not tx_angle()

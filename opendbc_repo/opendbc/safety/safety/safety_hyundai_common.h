@@ -114,8 +114,10 @@ void hyundai_common_cruise_buttons_check(const int cruise_button, const bool mai
 
     // exit controls on cancel press
     if (cruise_button == HYUNDAI_BTN_CANCEL) {
+      if (controls_allowed) {
+        print("controls_allowed2 = false\n");
+      }
       controls_allowed = false;
-      print("controls_allowed2 = false\n");
     }
 
     cruise_button_prev = cruise_button;

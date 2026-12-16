@@ -118,13 +118,22 @@ uint16_t current_safety_param = 0;
 static const safety_hooks *current_hooks = &nooutput_hooks;
 safety_config current_safety_config;
 
+static uint32_t _prev_msgvalid_print_us = 0U;
+static bool _prev_msgvalid_printed = false;
 static bool is_msg_valid(RxCheck addr_list[], int index) {
   bool valid = true;
   if (index != -1) {
     if (!addr_list[index].status.valid_checksum || !addr_list[index].status.valid_quality_flag || (addr_list[index].status.wrong_counters >= MAX_WRONG_COUNTERS)) {
       valid = false;
       controls_allowed = false;
-      print("controls_allowed(msgvalid) = false\n");
+      // Rate-limit to at most once per second so a continuous RX fault cannot flood
+      // Panda's debug UART ring and starve pandad's SPI loop into commIssueAvgFreq.
+      const uint32_t now_us = microsecond_timer_get();
+      if (!_prev_msgvalid_printed || (get_ts_elapsed(now_us, _prev_msgvalid_print_us) >= 1000000U)) {
+        _prev_msgvalid_print_us = now_us;
+        _prev_msgvalid_printed = true;
+        print("controls_allowed(msgvalid) = false\n");
+      }
     }
   }
   return valid;
@@ -170,8 +179,15 @@ static void update_addr_timestamp(RxCheck addr_list[], int index) {
 
 static void update_counter(RxCheck addr_list[], int index, uint8_t counter) {
   if (index != -1) {
-    uint8_t expected_counter = (addr_list[index].status.last_counter + 1U) % (addr_list[index].msg[addr_list[index].status.index].max_counter + 1U);
-    addr_list[index].status.wrong_counters += (expected_counter == counter) ? -1 : 1;
+    const CanMsgCheck *msg = &addr_list[index].msg[addr_list[index].status.index];
+    const uint16_t mod = (uint16_t)msg->max_counter + 1U;
+    uint8_t expected_counter = (uint8_t)(((uint16_t)addr_list[index].status.last_counter + 1U) % mod);
+    bool counter_ok = (expected_counter == counter);
+    if (!counter_ok && msg->allow_step2) {
+      uint8_t expected_counter2 = (uint8_t)(((uint16_t)addr_list[index].status.last_counter + 2U) % mod);
+      counter_ok = (expected_counter2 == counter);
+    }
+    addr_list[index].status.wrong_counters += counter_ok ? -1 : 1;
     addr_list[index].status.wrong_counters = CLAMP(addr_list[index].status.wrong_counters, 0, MAX_WRONG_COUNTERS);
     addr_list[index].status.last_counter = counter;
   }
@@ -453,6 +469,10 @@ int set_safety_hooks(uint16_t mode, uint16_t param) {
   controls_allowed = false;
   relay_malfunction_reset();
   safety_rx_checks_invalid = false;
+  _prev_msgvalid_print_us = 0U;
+  _prev_msgvalid_printed = false;
+  _prev_not_allowed_addr = -1;
+  _prev_not_allowed_print_us = 0U;
 
   current_safety_config.rx_checks = NULL;
   current_safety_config.rx_checks_len = 0;
