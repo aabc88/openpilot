@@ -11,29 +11,34 @@ from opendbc.safety.tests.hyundai_common import Buttons, HyundaiButtonBase, Hyun
 
 
 # Mirrors HYUNDAI_CANFD_HDA1_TX_MSGS in safety_hyundai_canfd.h
-HDA1_TX_MSGS = [
-  [0x10B, 2], [0x12A, 0], [0x1A0, 0], [0x1CF, 0], [0x1CF, 2], [0x1E0, 0], [0x160, 0],
-  [0x7D0, 0], [0x3C1, 0], [0x400, 0], [0x7B1, 0], [0x7B1, 1], [0x165, 0], [0x16A, 0],
-  [0x1AA, 2], [0xCB, 0], [0x175, 2], [0x161, 0], [0x162, 0], [0x200, 0],
-  [0x4A3, 2], [0x4B4, 2], [0xEA, 2], [0x2AF, 2],
+HDA1_TX_MSG_SPECS = [
+  (0x10B, 2, 16), (0x12A, 0, 16), (0x1A0, 0, 32), (0x1CF, 0, 8), (0x1CF, 2, 8), (0x1E0, 0, 16), (0x160, 0, 16),
+  (0x7D0, 0, 8), (0x3C1, 0, 8), (0x400, 0, 8), (0x7B1, 0, 8), (0x7B1, 1, 8), (0x165, 0, 24), (0x16A, 0, 32),
+  (0x1AA, 2, 16), (0xCB, 0, 24), (0x175, 2, 24), (0x161, 0, 32), (0x162, 0, 32), (0x200, 0, 8),
+  (0x4A3, 2, 8), (0x4B4, 2, 8), (0xEA, 2, 24), (0x2AF, 2, 8),
 ]
+HDA1_TX_MSGS = [[addr, bus] for addr, bus, _ in HDA1_TX_MSG_SPECS]
+HDA1_TX_MSG_LENGTHS = {(addr, bus): length for addr, bus, length in HDA1_TX_MSG_SPECS}
 
 # Mirrors HYUNDAI_CANFD_HDA2_LONG_TX_MSGS in safety_hyundai_canfd.h (used for all HDA2 modes)
-HDA2_TX_MSGS = [
-  [0x10B, 2], [0x50, 0], [0x1CF, 0], [0x1CF, 1], [0x1CF, 2],
-  [0x1AA, 0], [0x1AA, 1], [0x1AA, 2], [0x2A4, 0], [0x51, 0], [0x730, 1], [0x730, 2], [0x7C4, 0],
-  [0x7B1, 0], [0x7B1, 1], [0x165, 0], [0x16A, 0], [0x3C1, 0], [0x400, 0],
-  [0x12A, 1], [0x160, 1], [0x1E0, 1], [0x1A0, 1], [0x1EA, 1], [0x200, 1], [0x345, 1], [0x1DA, 1],
-  [0x12A, 0], [0x1E0, 0], [0x160, 0], [0x1EA, 0], [0x200, 0], [0x1A0, 0], [0x345, 0], [0x1DA, 0],
-  [0x362, 0], [0x362, 1], [0x2A4, 1], [0x110, 0], [0x110, 1], [0x50, 1], [0x51, 1],
-  [0x161, 0], [0x162, 0], [0x4A3, 2], [0x4B4, 2], [0xCB, 0], [0x175, 2], [0x1FA, 2],
-  [0xEA, 2], [0x2AF, 2], [0x4BE, 2], [0x4B9, 2],
+HDA2_TX_MSG_SPECS = [
+  (0x10B, 2, 16), (0x50, 0, 16), (0x1CF, 0, 8), (0x1CF, 1, 8), (0x1CF, 2, 8),
+  (0x1AA, 0, 16), (0x1AA, 1, 16), (0x1AA, 2, 16), (0x2A4, 0, 24), (0x51, 0, 32), (0x730, 1, 8), (0x730, 2, 8), (0x7C4, 0, 8),
+  (0x7B1, 0, 8), (0x7B1, 1, 8), (0x165, 0, 24), (0x16A, 0, 32), (0x3C1, 0, 8), (0x400, 0, 8),
+  (0x12A, 1, 16), (0x160, 1, 16), (0x1E0, 1, 16), (0x1A0, 1, 32), (0x1EA, 1, 32), (0x200, 1, 8), (0x345, 1, 8), (0x1DA, 1, 32),
+  (0x12A, 0, 16), (0x1E0, 0, 16), (0x160, 0, 16), (0x1EA, 0, 32), (0x200, 0, 8), (0x1A0, 0, 32), (0x345, 0, 8), (0x1DA, 0, 32),
+  (0x362, 0, 32), (0x362, 1, 32), (0x2A4, 1, 24), (0x110, 0, 32), (0x110, 1, 32), (0x50, 1, 16), (0x51, 1, 32),
+  (0x161, 0, 32), (0x162, 0, 32), (0x4A3, 2, 8), (0x4B4, 2, 8), (0xCB, 0, 24), (0x175, 2, 24), (0x1FA, 2, 32),
+  (0xEA, 2, 24), (0x2AF, 2, 8), (0x4BE, 2, 8), (0x4B9, 2, 8),
 ]
+HDA2_TX_MSGS = [[addr, bus] for addr, bus, _ in HDA2_TX_MSG_SPECS]
+HDA2_TX_MSG_LENGTHS = {(addr, bus): length for addr, bus, length in HDA2_TX_MSG_SPECS}
 
 
 class TestHyundaiCanfdBase(HyundaiButtonBase, common.PandaCarSafetyTest, common.DriverTorqueSteeringSafetyTest, common.SteerRequestCutSafetyTest):
 
   TX_MSGS = HDA2_TX_MSGS
+  TX_MSG_LENGTHS = HDA2_TX_MSG_LENGTHS
   STANDSTILL_THRESHOLD = 12  # 0.375 kph
   # Dynamic TX-based forwarding suppression starts inactive; only bus 0 -> 0x4B9 is statically blocked.
   FWD_BLACKLISTED_ADDRS = {0: [0x4B9]}
@@ -177,6 +182,7 @@ class TestHyundaiCanfdBase(HyundaiButtonBase, common.PandaCarSafetyTest, common.
 class TestHyundaiCanfdLFASteeringBase(TestHyundaiCanfdBase):
 
   TX_MSGS = HDA1_TX_MSGS
+  TX_MSG_LENGTHS = HDA1_TX_MSG_LENGTHS
   RELAY_MALFUNCTION_ADDRS = {0: (0x12A,)}  # LFA
 
   STEER_MSG = "LFA"
@@ -462,6 +468,7 @@ class TestHyundaiCanfdLFASteeringLong(HyundaiCanfdLongitudinalMixin, HyundaiLong
 
 class TestHyundaiCanfdEv4ParkedClearDtc(unittest.TestCase):
   TX_MSGS = HDA2_TX_MSGS
+  TX_MSG_LENGTHS = HDA2_TX_MSG_LENGTHS
 
   def setUp(self):
     self.packer = CANPackerPanda("hyundai_canfd_generated")

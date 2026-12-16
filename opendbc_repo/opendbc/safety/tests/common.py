@@ -691,6 +691,7 @@ class AngleSteeringSafetyTest(PandaSafetyTestBase):
 
 class PandaSafetyTest(PandaSafetyTestBase):
   TX_MSGS: list[list[int]] | None = None
+  TX_MSG_LENGTHS: dict[tuple[int, int], int] = {}
   SHARED_HUD_MSGS: frozenset[tuple[int, int]] = frozenset()
   SCANNED_ADDRS = [*range(0x800),                      # Entire 11-bit CAN address space
                    *range(0x18DA00F1, 0x18DB00F1, 0x100),   # 29-bit UDS physical addressing
@@ -804,14 +805,15 @@ class PandaSafetyTest(PandaSafetyTestBase):
             # A common display message is expected only when both modes explicitly
             # declare it on this bus. Check that it is accepted rather than skipping it.
             shared = self.SHARED_HUD_MSGS.intersection(getattr(tc, "SHARED_HUD_MSGS", ()))
-            all_tx.append([(addr, bus, attr, (addr, bus) in shared) for addr, bus in tx])
+            tx_lengths = getattr(tc, "TX_MSG_LENGTHS", {})
+            all_tx.append([(addr, bus, tx_lengths.get((addr, bus), 8), attr, (addr, bus) in shared) for addr, bus in tx])
 
     # make sure we got all the msgs
     self.assertTrue(len(all_tx) >= len(test_files)-1)
 
     for tx_msgs in all_tx:
-      for addr, bus, test_name, shared_hud in tx_msgs:
-        msg = make_msg(bus, addr)
+      for addr, bus, length, test_name, shared_hud in tx_msgs:
+        msg = make_msg(bus, addr, length)
         self.safety.set_controls_allowed(1)
         # TODO: this should be blocked
         if current_test in ["TestNissanSafety", "TestNissanSafetyAltEpsBus", "TestNissanLeafSafety"] and [addr, bus] in self.TX_MSGS:
