@@ -16,7 +16,7 @@ impl CarrotServ {
     /// Once the pedal is released, the floor there follows the cap down and
     /// stays down for the rest of that cap.
     fn hold_gas_floor_to_turn(&mut self, car: &CarState, desired: f64, source: &str) {
-        let curve = matches!(source, "vturn" | "atc" | "atc2");
+        let curve = matches!(source, "vturn" | "atc" | "atc2" | "hda_atc");
         // left, right, U-turn
         let turn = matches!(self.nav.turn_info, 1 | 2 | 7)
             && self.nav.x_turn_distance > 0.
@@ -211,5 +211,21 @@ mod tests {
                 "{turn_info} {distance}"
             );
         }
+    }
+
+    #[test]
+    fn hda_atc_gas_floor_follows_the_cap_down_before_a_turn() {
+        let mut s = serv(2, 100.);
+        let mut car = CarState {
+            v_ego: 58. / 3.6,
+            gas_pressed: false,
+            ..CarState::default()
+        };
+        assert_eq!(s.gas_floor(&car, 55., "hda_atc", false, 0.), (55., "hda_atc".into()));
+        car.gas_pressed = true;
+        assert_eq!(s.gas_floor(&car, 50., "hda_atc", false, 0.1), (58., "gas".into()));
+        car.gas_pressed = false;
+        s.nav.x_turn_distance = 50.;
+        assert_eq!(s.gas_floor(&car, 30., "hda_atc", false, 0.2), (39., "gas".into()));
     }
 }

@@ -10,6 +10,7 @@ mod speed;
 mod tick;
 mod turn;
 pub mod types;
+pub mod vehicle_tbt;
 pub use projection::TrafficAction;
 pub use tick::{DecelerationCandidate, Decision};
 pub use turn::turn_mapping;
@@ -60,6 +61,36 @@ pub struct CarrotServ {
     /// On-ramp merge state (merge.rs).
     #[serde(skip)]
     pub merge: merge::Merge,
+    #[serde(skip)]
+    pub mapbox_nav_active: bool,
+    #[serde(skip)]
+    pub vehicle_navi_tbt_active: bool,
+    #[serde(skip)]
+    pub vehicle_navi_tbt_display_type: u8,
+    #[serde(skip)]
+    pub vehicle_navi_tbt_distance_unconfirmed: bool,
+    #[serde(skip)]
+    pub vehicle_navi_guidance: Option<VehicleNaviGuidance>,
+    #[serde(skip)]
+    pub vehicle_navi_tbt_hold: Option<vehicle_tbt::VehicleNaviTbtHold>,
+    #[serde(skip)]
+    pub atc_approach: Option<vehicle_tbt::AtcApproach>,
+    #[serde(skip)]
+    pub atc_turn_angle: Option<vehicle_tbt::AtcTurnAngle>,
+    #[serde(skip)]
+    pub atc_ramp_fork: Option<vehicle_tbt::AtcRampFork>,
+    #[serde(skip)]
+    pub atc_keep_mainline: Option<vehicle_tbt::AtcKeepMainline>,
+    #[serde(skip)]
+    pub atc_post_exit_arm: Option<vehicle_tbt::AtcPostExitArm>,
+    #[serde(skip)]
+    pub atc_post_exit_hold: Option<vehicle_tbt::AtcPostExitHold>,
+    #[serde(skip)]
+    pub ramp_connector: Option<vehicle_tbt::RampConnector>,
+    #[serde(skip)]
+    pub map_ramp: vehicle_tbt::MapRampState,
+    #[serde(skip)]
+    pub turn_status_reader: vehicle_tbt::TurnStatusReader,
 }
 
 /// How long the turn floor outlives ATC's last "turn left/right": the
@@ -97,6 +128,21 @@ impl CarrotServ {
             traffic_state: 0,
             main_text_python_json: None,
             turn_floor_until: 0.,
+            mapbox_nav_active: false,
+            vehicle_navi_tbt_active: false,
+            vehicle_navi_tbt_display_type: 0,
+            vehicle_navi_tbt_distance_unconfirmed: false,
+            vehicle_navi_guidance: None,
+            vehicle_navi_tbt_hold: None,
+            atc_approach: None,
+            atc_turn_angle: None,
+            atc_ramp_fork: None,
+            atc_keep_mainline: None,
+            atc_post_exit_arm: None,
+            atc_post_exit_hold: None,
+            ramp_connector: None,
+            map_ramp: vehicle_tbt::MapRampState::default(),
+            turn_status_reader: vehicle_tbt::TurnStatusReader::default(),
         }
     }
 

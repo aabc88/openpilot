@@ -9,9 +9,14 @@ const fn default_one() -> f64 {
 const fn default_three() -> f64 {
     3.0
 }
+const fn default_stock_city_distance() -> f64 {
+    500.0
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub is_ev4: bool,
     #[serde(default, skip_serializing)]
     pub gps_speed_ratio: f64,
     pub bump_speed: f64,
@@ -34,6 +39,8 @@ pub struct Settings {
     pub vehicle_curve_control_end: f64,
     #[serde(default)]
     pub vehicle_junction_assist: bool,
+    #[serde(default)]
+    pub vehicle_navi_route_drive: bool,
     pub camera_control_mode: i64,
     pub safety_factor: f64,
     pub deceleration: f64,
@@ -41,9 +48,17 @@ pub struct Settings {
     pub turn_speed_mode: i64,
     pub map_turn_factor: f64,
     pub auto_turn_speed: f64,
+    #[serde(default)]
+    pub auto_turn_highway_speed: f64,
+    #[serde(default)]
+    pub use_hipass: bool,
     pub auto_turn_map_change: i64,
     pub auto_turn_control: i64,
     pub auto_turn_end: f64,
+    #[serde(default = "default_stock_city_distance")]
+    pub stock_city_distance: f64,
+    #[serde(default)]
+    pub stock_city_pre_lane: bool,
     /// AtcLaneCount (default on): start ATC lane changes earlier on wide roads.
     #[serde(default)]
     pub atc_lane_count: bool,
@@ -116,7 +131,24 @@ impl Settings {
             .trim()
             .parse::<i64>()
             .map_err(|_| crate::Error::Contract("invalid curve lower limit"))?;
+        let opt_bool = |key: &str| -> bool { params.get_bool(key).unwrap_or(false) };
+        let opt_int = |key: &str, default: i64| -> i64 {
+            match params.get(key) {
+                Ok(Some(v)) if !v.is_empty() => openpilot_beepd::integer(&v)
+                    .map(i64::from)
+                    .unwrap_or(default),
+                _ => default,
+            }
+        };
+        let is_ev4 = params
+            .get("CarName")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.as_slice() == b"KIA_EV4");
+        let stock_city_distance = (opt_int("AtcCityPreLaneChangeDistance", 500).clamp(0, 1000)) as f64;
+        let stock_city_pre_lane = opt_bool("AtcPreLaneChange") && stock_city_distance > 0.;
         Ok(Self {
+            is_ev4,
             gps_speed_ratio: if params.get_bool("GpsSpeedCalib")? {
                 let bytes = params.get("GpsSpeedRatio")?.unwrap_or_default();
                 openpilot_calibrationd::parameters::parse_float(&bytes).unwrap_or_default()
@@ -150,6 +182,7 @@ impl Settings {
                 }
             },
             vehicle_junction_assist: params.get_bool("VehicleNaviJunctionAssist")?,
+            vehicle_navi_route_drive: opt_bool("VehicleNaviRouteDrive"),
             camera_control_mode: integer("VehicleSpeedCameraControlMode")?.clamp(0, 3),
             safety_factor: value("AutoNaviSpeedSafetyFactor")? * 0.01,
             deceleration: value("AutoNaviSpeedDecelRate")? * 0.01,
@@ -157,9 +190,13 @@ impl Settings {
             turn_speed_mode: integer("TurnSpeedControlMode")?,
             map_turn_factor: map_turn * 0.01,
             auto_turn_speed: value("AutoTurnControlSpeedTurn")?,
+            auto_turn_highway_speed: (opt_int("AutoTurnControlHighwaySpeed", 0).clamp(0, 120)) as f64,
+            use_hipass: opt_bool("UseHiPass"),
             auto_turn_map_change: integer("AutoTurnMapChange")?,
             auto_turn_control: integer("AutoTurnControl")?,
             auto_turn_end: value("AutoTurnControlTurnEnd")?,
+            stock_city_distance,
+            stock_city_pre_lane,
             atc_lane_count: params.get("AtcLaneCount")?.is_none() || integer("AtcLaneCount")? == 1,
             atc_turn_point_shift: params.get("AtcTurnPointShift")?.is_none()
                 || integer("AtcTurnPointShift")? == 1,
@@ -241,5 +278,40 @@ mod tests {
                 std::str::from_utf8(raw)
             );
         }
+    }
+
+    #[test]
+    fn vehicle_navi_and_highway_atc_settings_defaults_and_clamps() {
+        let (_dir, params) = test_params();
+        let defaults = Settings::read(&params).unwrap();
+        assert!(!defaults.is_ev4);
+        assert!(!defaults.vehicle_navi_route_drive);
+        assert_eq!(defaults.auto_turn_highway_speed, 0.0);
+        assert!(!defaults.use_hipass);
+        assert_eq!(defaults.stock_city_distance, 500.0);
+        assert!(!defaults.stock_city_pre_lane);
+
+        params.put("CarName", b"KIA_EV4").unwrap();
+        params.put("VehicleNaviRouteDrive", b"1").unwrap();
+        params.put("AutoTurnControlHighwaySpeed", b"150").unwrap();
+        params.put("UseHiPass", b"1").unwrap();
+        params.put("AtcPreLaneChange", b"1").unwrap();
+        params.put("AtcCityPreLaneChangeDistance", b"1200").unwrap();
+        let clamped_hi = Settings::read(&params).unwrap();
+        assert!(clamped_hi.is_ev4);
+        assert!(clamped_hi.vehicle_navi_route_drive);
+        assert_eq!(clamped_hi.auto_turn_highway_speed, 120.0);
+        assert!(clamped_hi.use_hipass);
+        assert_eq!(clamped_hi.stock_city_distance, 1000.0);
+        assert!(clamped_hi.stock_city_pre_lane);
+
+        params.put("CarName", b"KIA_EV6").unwrap();
+        params.put("AutoTurnControlHighwaySpeed", b"-10").unwrap();
+        params.put("AtcCityPreLaneChangeDistance", b"0").unwrap();
+        let clamped_lo = Settings::read(&params).unwrap();
+        assert!(!clamped_lo.is_ev4);
+        assert_eq!(clamped_lo.auto_turn_highway_speed, 0.0);
+        assert_eq!(clamped_lo.stock_city_distance, 0.0);
+        assert!(!clamped_lo.stock_city_pre_lane);
     }
 }

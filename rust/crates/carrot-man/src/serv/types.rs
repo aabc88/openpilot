@@ -1,6 +1,25 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VehicleNaviExitPoint {
+    pub side: u8,
+    pub distance: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct VehicleNaviGuidance {
+    pub nav_type: &'static str,
+    pub modifier: &'static str,
+    pub distance: f64,
+    pub label: String,
+}
+
+const fn default_turn_info() -> i8 {
+    -1
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CarState {
     pub v_ego: f64,
@@ -34,6 +53,36 @@ pub struct CarState {
     pub vehicle_navi_junction_distance: f64,
     pub vehicle_navi_junction_lane: u8,
     pub vehicle_navi_frw_info: u8,
+    #[serde(default)]
+    pub cruise_cancel_state: bool,
+    #[serde(default)]
+    pub navi_tunnel: bool,
+    #[serde(default)]
+    pub navi_roundabout: bool,
+    #[serde(default = "default_turn_info")]
+    pub vehicle_navi_turn_info: i8,
+    #[serde(default)]
+    pub vehicle_navi_turn_distance: f64,
+    #[serde(default)]
+    pub vehicle_navi_turn_next_distance: f64,
+    #[serde(default)]
+    pub vehicle_navi_turn_display_type: u8,
+    #[serde(default)]
+    pub vehicle_navi_current_lane: u8,
+    #[serde(default)]
+    pub vehicle_navi_lane_count: u8,
+    #[serde(default)]
+    pub vehicle_navi_exit_points: Vec<VehicleNaviExitPoint>,
+    #[serde(default)]
+    pub vehicle_navi_turn_distance_unconfirmed: bool,
+    #[serde(default)]
+    pub vehicle_navi_mainline: bool,
+    #[serde(default)]
+    pub vehicle_navi_turn_source: u8,
+    #[serde(default)]
+    pub vehicle_navi_isolated_right_fork: bool,
+    #[serde(default)]
+    pub car_state_invalid: bool,
     pub gas_pressed: bool,
     pub brake_pressed: bool,
     pub steering_pressed: bool,
@@ -43,6 +92,68 @@ pub struct CarState {
     pub can_timeout: bool,
     pub left_blindspot: bool,
     pub right_blindspot: bool,
+}
+
+impl Default for CarState {
+    fn default() -> Self {
+        Self {
+            v_ego: 0.,
+            a_ego: 0.,
+            v_clu_ratio: 0.,
+            v_ego_cluster: 0.,
+            v_cruise: 0.,
+            cruise_speed: 0.,
+            cruise_speed_cluster: 0.,
+            log_carrot: String::new(),
+            speed_limit: 0.,
+            speed_limit_distance: 0.,
+            speed_bump_distance: 0.,
+            school_zone_active: false,
+            vehicle_navi_active: false,
+            vehicle_navi_speed: 0.,
+            vehicle_navi_section_active: false,
+            vehicle_navi_available: false,
+            vehicle_navi_curve_distance: 0.,
+            vehicle_navi_curve_speed: 0.,
+            vehicle_navi_curve_curvature: 0.,
+            vehicle_navi_curve_route_active: false,
+            vehicle_navi_curve_route_state: 0,
+            vehicle_navi_curve_target_speed: 0.,
+            vehicle_navi_curve_is_ramp: false,
+            navi_motorway: false,
+            vehicle_navi_controlled_access_road: false,
+            vehicle_navi_curve_road_allowed: false,
+            vehicle_navi_junction_type: 0,
+            vehicle_navi_junction_side: 0,
+            vehicle_navi_junction_distance: 0.,
+            vehicle_navi_junction_lane: 0,
+            vehicle_navi_frw_info: 0,
+            cruise_cancel_state: false,
+            navi_tunnel: false,
+            navi_roundabout: false,
+            vehicle_navi_turn_info: -1,
+            vehicle_navi_turn_distance: 0.,
+            vehicle_navi_turn_next_distance: 0.,
+            vehicle_navi_turn_display_type: 0,
+            vehicle_navi_current_lane: 0,
+            vehicle_navi_lane_count: 0,
+            vehicle_navi_exit_points: Vec::new(),
+            vehicle_navi_turn_distance_unconfirmed: false,
+            vehicle_navi_mainline: false,
+            vehicle_navi_turn_source: 0,
+            vehicle_navi_isolated_right_fork: false,
+            car_state_invalid: false,
+            gas_pressed: false,
+            brake_pressed: false,
+            steering_pressed: false,
+            steering_torque: 0.,
+            steering_angle_deg: 0.,
+            can_valid: false,
+            can_timeout: false,
+            left_blindspot: false,
+            right_blindspot: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -312,6 +423,8 @@ pub struct TickInput {
     /// The desire helper waiting in preLaneChange: 1 left, 2 right, 0 not (gap.rs).
     #[serde(default)]
     pub lane_change_wait: u8,
+    #[serde(default)]
+    pub v2_motorway: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

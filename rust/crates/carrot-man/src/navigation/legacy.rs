@@ -106,7 +106,10 @@ pub fn parse_legacy(data: &Value, now: f64) -> Option<LegacyFields> {
         .any(|key| data.get(key).is_some());
     let destination = data.get("goalPosX").is_some_and(|v| !v.is_null())
         && data.get("goalPosY").is_some_and(|v| !v.is_null());
-    let category = data.get("roadcate").map(|_| integer(data, "roadcate", 0));
+    let category = data
+        .get("roadcate")
+        .filter(|v| !v.is_null())
+        .map(|_| integer(data, "roadcate", 0));
     let road_name = text(data, "szPosRoadName");
     Some(LegacyFields {
         raw_road_limit: number(data, "nRoadLimitSpeed", 20.).trunc(),

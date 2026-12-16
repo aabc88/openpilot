@@ -2,6 +2,9 @@ use super::NavigationRuntime;
 use crate::sources::{Control, Instruction, Lifecycle, SafetyItem, Snapshot, Source};
 use serde::{Deserialize, Serialize};
 
+pub const NAVI_TIMEOUT_S: f64 = 2.0;
+pub const ROAD_TIMEOUT_S: f64 = 10.0;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Meta {
@@ -54,6 +57,7 @@ pub struct Status {
 pub struct Lane {
     pub meta: Meta,
     pub road_category: i64,
+    pub road_category_valid: bool,
     /// TMAP lane guidance: visible, lane count, the car's lane from the left
     /// (1-based, -1 unknown), distance to the guided point and per-lane
     /// `available` flags (non-zero = the lane keeps to the route).
@@ -61,7 +65,21 @@ pub struct Lane {
     pub count: i64,
     pub current_lane: i64,
     pub distance_m: i64,
+    pub turn_info: Vec<i64>,
+    pub etc_info: Vec<i64>,
     pub available: Vec<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct V2GuidanceLanes {
+    pub schema_version: i64,
+    pub connected: bool,
+    pub session_id: String,
+    pub snapshot_sequence: u64,
+    pub off_route: bool,
+    pub guidance_active: bool,
+    pub guidance_current: Guidance,
+    pub lane_current: Lane,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -158,14 +176,177 @@ impl NavigationRuntime {
         .then_some(lane)
     }
 
+    /// Exact parity with `signal_road_policy.navi_motorway`:
+    /// `Some(true/false)` only when carrotNavi has an explicit, fresh road category.
+    pub fn navi_motorway(
+        &self,
+        view: &super::Projected,
+        v2_alive: bool,
+        v2_recv_time: f64,
+        now: f64,
+    ) -> Option<bool> {
+        let owner = view.selection.snapshot.as_ref()?;
+        if owner.source != Source::CarrotNaviV2 {
+            return None;
+        }
+        if !v2_alive
+            || !now.is_finite()
+            || !v2_recv_time.is_finite()
+            || !(0. ..=NAVI_TIMEOUT_S).contains(&(now - v2_recv_time))
+        {
+            return None;
+        }
+        let state = self.v2_state.as_ref()?;
+        if state.schema_version != 1
+            || !state.connected
+            || state.session_id.is_empty()
+            || state.session_id != owner.session_id
+            || state.snapshot_sequence != owner.sequence
+            || state.off_route
+        {
+            return None;
+        }
+        let lane = &state.lane_current;
+        if !lane.meta.present
+            || !lane.road_category_valid
+            || lane.meta.received_mono_time_nanos == 0
+        {
+            return None;
+        }
+        let received = lane.meta.received_mono_time_nanos as f64 / 1e9;
+        if !(0. ..=ROAD_TIMEOUT_S).contains(&(now - received)) {
+            return None;
+        }
+        Some(matches!(lane.road_category, 0 | 1))
+    }
+
+    /// Exact parity with `ssikssik_navi_control.atc_recommended_lanes`:
+    /// Match the visible 7714 lane strip to the current maneuver, never to the next one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn atc_recommended_lanes(
+        &self,
+        view: &super::Projected,
+        v2_alive: bool,
+        v2_recv_time: f64,
+        now: f64,
+        turn_type: i64,
+        turn_info: i64,
+        distance: f64,
+    ) -> (u8, u16) {
+        let Some(owner) = view.selection.snapshot.as_ref() else {
+            return (0, 0);
+        };
+        if owner.source != Source::CarrotNaviV2
+            || owner.session_id.is_empty()
+            || owner.control.off_route
+            || !owner.control.current.present
+            || owner.control.current.turn_type != turn_type
+            || !matches!(turn_info, 1..=4)
+            || !distance.is_finite()
+            || distance <= 0.
+        {
+            return (0, 0);
+        }
+        if !v2_alive
+            || !now.is_finite()
+            || !v2_recv_time.is_finite()
+            || !(0. ..=NAVI_TIMEOUT_S).contains(&(now - v2_recv_time))
+        {
+            return (0, 0);
+        }
+        let Some(state) = self.v2_state.as_ref() else {
+            return (0, 0);
+        };
+        if state.schema_version != 1
+            || !state.connected
+            || state.session_id != owner.session_id
+            || state.snapshot_sequence != owner.sequence
+            || !state.guidance_active
+            || state.off_route
+        {
+            return (0, 0);
+        }
+        let lane = &state.lane_current;
+        let cue = &state.guidance_current;
+        if !lane.meta.present
+            || !lane.visible
+            || !cue.meta.present
+            || !self
+                .v2_items
+                .get("guidanceCurrent")
+                .is_some_and(|(seq, _)| *seq == cue.meta.sequence)
+            || cue.turn_type != turn_type
+        {
+            return (0, 0);
+        }
+        if lane.meta.received_mono_time_nanos == 0 || cue.meta.received_mono_time_nanos == 0 {
+            return (0, 0);
+        }
+        let lane_t = lane.meta.received_mono_time_nanos as f64 / 1e9;
+        let cue_t = cue.meta.received_mono_time_nanos as f64 / 1e9;
+        if !(0. ..=ROAD_TIMEOUT_S).contains(&(now - lane_t))
+            || !(0. ..=ROAD_TIMEOUT_S).contains(&(now - cue_t))
+            || (lane_t - cue_t).abs() > NAVI_TIMEOUT_S
+        {
+            return (0, 0);
+        }
+        if lane.distance_m.min(cue.distance_m) <= 0
+            || lane.distance_m.abs_diff(cue.distance_m) > 25
+            || ((lane.distance_m as f64) - distance).abs() > 25.
+        {
+            return (0, 0);
+        }
+        if !(2..=14).contains(&lane.count) {
+            return (0, 0);
+        }
+        let count = lane.count as usize;
+        if lane.turn_info.len() != count
+            || lane.available.len() != count
+            || lane.etc_info.len() != count
+        {
+            return (0, 0);
+        }
+        let direction: i64 = if matches!(turn_info, 1 | 3) {
+            0x06
+        } else {
+            0x30
+        };
+        let mut mask: u16 = 0;
+        for index in 0..count {
+            let turn = lane.turn_info[index];
+            let available = lane.available[index];
+            let flags = lane.etc_info[index];
+            if !(0..=0x3f).contains(&turn)
+                || !(0..=0x3f).contains(&available)
+                || (available & !turn) != 0
+                || !(0..=0xff).contains(&flags)
+            {
+                return (0, 0);
+            }
+            if (flags & 0x80) != 0 {
+                if (available & direction) == 0 {
+                    return (0, 0);
+                }
+                mask |= 1u16 << index;
+            }
+        }
+        if mask != 0 {
+            (count as u8, mask)
+        } else {
+            (0, 0)
+        }
+    }
+
     pub fn v2_transport_lost(&mut self, now: f64) -> bool {
         self.v2_lane = None;
+        self.v2_state = None;
         self.store
             .record_transport_loss(Source::CarrotNaviV2, &self.v2_session, now)
     }
 
     pub fn accept_v2(&mut self, payload: Payload, now: f64) -> bool {
         self.v2_lane = None;
+        self.v2_state = None;
         if payload.schema_version != 1 || !payload.connected || payload.session_id.is_empty() {
             self.v2_transport_lost(now);
             return false;
@@ -318,6 +499,10 @@ impl NavigationRuntime {
                     },
                 )
             });
+        let saved_schema_version = payload.schema_version;
+        let saved_connected = payload.connected;
+        let saved_session_id = payload.session_id.clone();
+        let saved_guidance_current = payload.guidance_current.clone();
         let c = Control {
             current: guidance(payload.guidance_current, times[1]),
             next: guidance(payload.guidance_next, times[2]),
@@ -432,8 +617,18 @@ impl NavigationRuntime {
         }
         self.v2_sequence = sequence;
         if !off_route && payload.lane_current.meta.present {
-            self.v2_lane = Some((times[6], payload.lane_current));
+            self.v2_lane = Some((times[6], payload.lane_current.clone()));
         }
+        self.v2_state = Some(V2GuidanceLanes {
+            schema_version: saved_schema_version,
+            connected: saved_connected,
+            session_id: saved_session_id,
+            snapshot_sequence: sequence,
+            off_route,
+            guidance_active,
+            guidance_current: saved_guidance_current,
+            lane_current: payload.lane_current,
+        });
         true
     }
 }
@@ -534,5 +729,175 @@ mod tests {
         let second = nav.select(12., None).unwrap();
         assert!(nav.lane_for(&first, 12.).is_none());
         assert!(nav.lane_for(&second, 12.).is_some());
+    }
+
+    fn lane_payload(now_s: f64) -> Payload {
+        let nanos = (now_s * 1e9) as u64;
+        let mut p = guiding();
+        p.guidance_current.meta.present = true;
+        p.guidance_current.meta.sequence = 7;
+        p.guidance_current.meta.received_mono_time_nanos = nanos;
+        p.guidance_current.distance_m = 180;
+        p.guidance_current.turn_type = 101; // off ramp right -> turn_info 4
+        p.lane_current.meta.received_mono_time_nanos = nanos;
+        p.lane_current.road_category = 0;
+        p.lane_current.road_category_valid = true;
+        p.lane_current.distance_m = 185;
+        p.lane_current.count = 4;
+        p.lane_current.turn_info = vec![0x08, 0x08, 0x18, 0x10];
+        p.lane_current.available = vec![0x08, 0x08, 0x10, 0x10];
+        p.lane_current.etc_info = vec![0x00, 0x00, 0x80, 0x80];
+        p
+    }
+
+    #[test]
+    fn navi_motorway_checks_freshness_validity_and_heartbeat_isolation() {
+        let mut nav = NavigationRuntime::default();
+        let mut p = lane_payload(100.);
+        assert!(nav.accept_v2(p.clone(), 100.));
+        let view = nav.select(100., None).unwrap();
+        assert_eq!(nav.navi_motorway(&view, true, 100., 100.), Some(true));
+        // Road categories 0 & 1 are motorway; 2, 8, -1, 12 are non-motorway.
+        for (cat, expected) in [(0, true), (1, true), (2, false), (8, false), (-1, false), (12, false)] {
+            p.lane_current.road_category = cat;
+            assert!(nav.accept_v2(p.clone(), 100.));
+            let v = nav.select(100., None).unwrap();
+            assert_eq!(nav.navi_motorway(&v, true, 100., 100.), Some(expected), "cat={cat}");
+        }
+        p.lane_current.road_category = 0;
+        assert!(nav.accept_v2(p.clone(), 100.));
+        let view = nav.select(100., None).unwrap();
+        // Stale recv_time (> 2s), future recv_time, dead transport -> None.
+        assert_eq!(nav.navi_motorway(&view, false, 100., 100.), None);
+        assert_eq!(nav.navi_motorway(&view, true, 97.9, 100.), None);
+        assert_eq!(nav.navi_motorway(&view, true, 100.1, 100.), None);
+        // Heartbeat with unchanged received_mono_time_nanos cannot refresh past 10 s.
+        assert!(nav.accept_v2(p.clone(), 110.5));
+        let v_hb = nav.select(110.5, None).unwrap();
+        assert_eq!(nav.navi_motorway(&v_hb, true, 110.5, 110.5), None);
+        // road_category_valid=false, zero receipt, off_route, transport_lost -> None.
+        let mut invalid = lane_payload(111.);
+        invalid.lane_current.road_category_valid = false;
+        assert!(nav.accept_v2(invalid, 111.));
+        let v = nav.select(111., None).unwrap();
+        assert_eq!(nav.navi_motorway(&v, true, 111., 111.), None);
+
+        let mut zero_ts = lane_payload(112.);
+        zero_ts.lane_current.meta.received_mono_time_nanos = 0;
+        assert!(nav.accept_v2(zero_ts, 112.));
+        let v = nav.select(112., None).unwrap();
+        assert_eq!(nav.navi_motorway(&v, true, 112., 112.), None);
+
+        let mut off = lane_payload(113.);
+        off.navigation_status.off_route = true;
+        assert!(nav.accept_v2(off, 113.));
+        let v = nav.select(113., None).unwrap();
+        assert_eq!(nav.navi_motorway(&v, true, 113., 113.), None);
+
+        assert!(nav.accept_v2(lane_payload(114.), 114.));
+        let v = nav.select(114., None).unwrap();
+        assert_eq!(nav.navi_motorway(&v, true, 114., 114.), Some(true));
+        nav.v2_transport_lost(114.1);
+        assert_eq!(nav.navi_motorway(&v, true, 114.1, 114.1), None);
+    }
+
+    #[test]
+    fn atc_recommended_lanes_validates_bits_counts_directions_and_freshness() {
+        let mut nav = NavigationRuntime::default();
+        let p = lane_payload(100.);
+        assert!(nav.accept_v2(p.clone(), 100.));
+        let view = nav.select(100., None).unwrap();
+        // Right fork: lanes 2 & 3 (0-indexed) recommended -> bitmask 0b1100, count 4.
+        assert_eq!(
+            nav.atc_recommended_lanes(&view, true, 100., 100., 101, 4, 180.),
+            (4, 0b1100)
+        );
+        // Left fork uses direction bits 0x06 (bit 0 = leftmost lane).
+        let mut left = lane_payload(100.);
+        left.guidance_current.turn_type = 102;
+        left.lane_current.turn_info = vec![0x02, 0x06, 0x08, 0x08];
+        left.lane_current.available = vec![0x02, 0x04, 0x08, 0x08];
+        left.lane_current.etc_info = vec![0x80, 0x80, 0x00, 0x00];
+        assert!(nav.accept_v2(left, 100.));
+        let v_left = nav.select(100., None).unwrap();
+        assert_eq!(
+            nav.atc_recommended_lanes(&v_left, true, 100., 100., 102, 3, 180.),
+            (4, 0b0011)
+        );
+
+        // Count bounds: 2 and 14 accepted; 1 and 15 rejected.
+        for (count, ok) in [(1, false), (2, true), (14, true), (15, false)] {
+            let mut c = lane_payload(100.);
+            c.lane_current.count = count;
+            c.lane_current.turn_info = vec![0x10; count as usize];
+            c.lane_current.available = vec![0x10; count as usize];
+            c.lane_current.etc_info = vec![0x80; count as usize];
+            assert!(nav.accept_v2(c, 100.));
+            let v = nav.select(100., None).unwrap();
+            let got = nav.atc_recommended_lanes(&v, true, 100., 100., 101, 4, 180.);
+            if ok {
+                assert_eq!(got, (count as u8, (1u16 << count) - 1), "count={count}");
+            } else {
+                assert_eq!(got, (0, 0), "count={count}");
+            }
+        }
+
+        // Malformed arrays, bit bounds, available outside turn, mismatched recommended direction -> (0, 0).
+        for fault in [
+            "short_etc",
+            "turn_overflow",
+            "avail_outside_turn",
+            "flags_overflow",
+            "wrong_direction_on_one_recommended_lane",
+            "no_recommended_lane",
+            "skewed_receipts",
+            "distance_mismatch",
+            "not_visible",
+            "off_route",
+            "guidance_inactive",
+            "zero_stamp",
+        ] {
+            let mut bad = lane_payload(100.);
+            match fault {
+                "short_etc" => { bad.lane_current.etc_info.pop(); }
+                "turn_overflow" => { bad.lane_current.turn_info[0] = 0x40; }
+                "avail_outside_turn" => { bad.lane_current.available[0] = 0x10; }
+                "flags_overflow" => { bad.lane_current.etc_info[0] = 0x100; }
+                "wrong_direction_on_one_recommended_lane" => {
+                    // Lane 3 is recommended (0x80) and right (0x10), but lane 0 is also 0x80 with only straight (0x08).
+                    bad.lane_current.etc_info[0] = 0x80;
+                }
+                "no_recommended_lane" => { bad.lane_current.etc_info = vec![0; 4]; }
+                "skewed_receipts" => {
+                    bad.lane_current.meta.received_mono_time_nanos = 97_000_000_000;
+                }
+                "distance_mismatch" => { bad.lane_current.distance_m = 211; }
+                "not_visible" => { bad.lane_current.visible = false; }
+                "off_route" => { bad.navigation_status.off_route = true; }
+                "guidance_inactive" => { bad.navigation_status.guidance_active = false; }
+                "zero_stamp" => { bad.lane_current.meta.received_mono_time_nanos = 0; }
+                _ => unreachable!(),
+            }
+            assert!(nav.accept_v2(bad, 100.), "fault={fault}");
+            let v = nav.select(100., None).unwrap();
+            assert_eq!(
+                nav.atc_recommended_lanes(&v, true, 100., 100., 101, 4, 180.),
+                (0, 0),
+                "fault={fault}"
+            );
+        }
+
+        // Stale heartbeat (> 10 s) and transport loss / recv timeout -> (0, 0).
+        let fresh = lane_payload(100.);
+        assert!(nav.accept_v2(fresh.clone(), 100.));
+        let v = nav.select(100., None).unwrap();
+        assert_eq!(nav.atc_recommended_lanes(&v, false, 100., 100., 101, 4, 180.), (0, 0));
+        assert_eq!(nav.atc_recommended_lanes(&v, true, 97.5, 100., 101, 4, 180.), (0, 0));
+        assert_eq!(nav.atc_recommended_lanes(&v, true, 100., 100., 101, 5, 180.), (0, 0));
+        assert_eq!(nav.atc_recommended_lanes(&v, true, 100., 100., 101, 4, 0.), (0, 0));
+        assert_eq!(nav.atc_recommended_lanes(&v, true, 100., 100., 101, 4, 150.), (0, 0));
+        assert!(nav.accept_v2(fresh, 111.));
+        let v_stale = nav.select(111., None).unwrap();
+        assert_eq!(nav.atc_recommended_lanes(&v_stale, true, 111., 111., 101, 4, 180.), (0, 0));
     }
 }

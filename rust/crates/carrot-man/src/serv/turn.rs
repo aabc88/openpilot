@@ -1,4 +1,12 @@
-use super::{CarState, CarrotServ, TurnResult};
+use super::{
+    vehicle_tbt::{
+        atc_city_turn_speed, is_off_ramp_display_type, is_slight_turn_display_type,
+        ATC_ADAPTIVE_KEEP_RATIO, ATC_ADAPTIVE_MAIN_LIMIT_RATIO, ATC_ADAPTIVE_MIN_KPH,
+        ATC_SLIGHT_TURN_ARTERIAL_LIMIT_KPH, ATC_SLIGHT_TURN_ARTERIAL_MIN_KPH,
+        ATC_SLIGHT_TURN_MIN_KPH, ATC_TURN_MODERATE_DEG, RAMP_TAPER_LEAD_SEC,
+    },
+    CarState, CarrotServ, TurnResult,
+};
 
 pub fn turn_mapping(kind: i64, instruction: bool) -> (&'static str, &'static str, i64) {
     match kind {
@@ -117,9 +125,84 @@ impl CarrotServ {
         car: Option<&CarState>,
         check: bool,
     ) -> TurnResult {
-        let (turn_info, distance) = turn;
-        let turn_speed = self.settings.auto_turn_speed;
-        let fork_speed = self.nav.road_limit;
+        self.auto_turn_with_context(turn, car, check, false, false)
+    }
+
+    pub fn auto_turn_with_context(
+        &mut self,
+        turn: (i64, f64),
+        car: Option<&CarState>,
+        check: bool,
+        highway: bool,
+        controlled_access: bool,
+    ) -> TurnResult {
+        let (turn_info, raw_distance) = turn;
+        let controlled_access = controlled_access || highway;
+        let v_ego_kph = car.map_or(0.0, |c| c.v_ego * 3.6);
+        let mut turn_speed = self.settings.auto_turn_speed;
+        let road_speed = self.nav.road_limit;
+        let mut fork_speed = road_speed;
+        let highway_speed = self.settings.auto_turn_highway_speed;
+        let mut ramp_fork_speed: Option<f64> = None;
+        let mut approach = v_ego_kph;
+        if controlled_access && matches!(turn_info, 1 | 2 | 3 | 4 | 11) && check {
+            let (app, _) = self.atc_approach_speed(turn_info, raw_distance, v_ego_kph, true);
+            approach = app;
+            ramp_fork_speed =
+                self.atc_ramp_fork_speed(car, turn_info, raw_distance, approach, highway);
+        }
+        if let Some(rfs) = ramp_fork_speed {
+            turn_speed = rfs;
+            fork_speed = rfs;
+        } else if highway && highway_speed > 0.0 {
+            turn_speed = highway_speed;
+            fork_speed = highway_speed;
+        } else if controlled_access && matches!(turn_info, 1 | 2 | 3 | 4 | 11) {
+            let (app, main_limit) =
+                self.atc_approach_speed(turn_info, raw_distance, v_ego_kph, check);
+            approach = app;
+            let floor = ATC_ADAPTIVE_MIN_KPH.max(ATC_ADAPTIVE_MAIN_LIMIT_RATIO * main_limit);
+            let adaptive = floor.max(ATC_ADAPTIVE_KEEP_RATIO * approach);
+            let disp_type = self.vehicle_navi_tbt_display_type;
+            let is_off_ramp_exit = self.vehicle_navi_tbt_active
+                && (is_off_ramp_display_type(disp_type)
+                    || (disp_type == 0x2C && matches!(turn_info, 2 | 4)));
+            let target = if is_off_ramp_exit {
+                adaptive
+            } else {
+                road_speed.max(adaptive)
+            };
+            turn_speed = target;
+            fork_speed = target;
+        } else if matches!(turn_info, 1 | 2) && self.vehicle_navi_tbt_active {
+            let configured = turn_speed;
+            let disp_type = self.vehicle_navi_tbt_display_type;
+            let mut angle = None;
+            if check {
+                let (app, _) = self.atc_approach_speed(turn_info, raw_distance, v_ego_kph, true);
+                approach = app;
+                angle = self.atc_city_turn_angle(turn_info, raw_distance, self.speed.tick_now);
+            }
+            if is_slight_turn_display_type(disp_type) {
+                let mut slight_floor = ATC_SLIGHT_TURN_MIN_KPH;
+                if road_speed >= ATC_SLIGHT_TURN_ARTERIAL_LIMIT_KPH
+                    && angle.is_none_or(|a| a < ATC_TURN_MODERATE_DEG)
+                {
+                    slight_floor = ATC_SLIGHT_TURN_ARTERIAL_MIN_KPH
+                        .max(ATC_ADAPTIVE_KEEP_RATIO * approach);
+                }
+                turn_speed = turn_speed.max(road_speed.min(slight_floor));
+            }
+            if angle.is_some() {
+                turn_speed =
+                    turn_speed.max(atc_city_turn_speed(angle, configured, road_speed, approach));
+            }
+        }
+        let tg_speed = if self.settings.use_hipass {
+            0.0
+        } else {
+            road_speed
+        };
         let fork_start = interpolate(self.nav.road_limit, &[30., 50., 100.], &[160., 200., 350.]);
         let turn_start = interpolate(
             num_traits::ToPrimitive::to_f64(&self.nav.next_road_width).unwrap_or(0.),
@@ -135,7 +218,7 @@ impl CarrotServ {
             self.nav
                 .lane_guide
                 .as_ref()
-                .and_then(|guide| guide.changes_for(distance))
+                .and_then(|guide| guide.changes_for(raw_distance))
         } else {
             None
         };
@@ -144,10 +227,11 @@ impl CarrotServ {
         }
         // Turn phase and turn speed from where the car turns rather than
         // TMAP's turn point (TMAP's lane guidance above keeps its own distance).
-        let distance = if self.settings.atc_turn_point_shift {
-            shifted_turn_distance(turn_info, distance)
+        // Stock vNAVI reports the physical turn point directly and is never shifted.
+        let distance = if self.settings.atc_turn_point_shift && !self.vehicle_navi_tbt_active {
+            shifted_turn_distance(turn_info, raw_distance)
         } else {
-            distance
+            raw_distance
         };
         // TMAP's lane guidance knows the car's lane; the node-link only the
         // lane count, so it assumes the far side.
@@ -165,7 +249,7 @@ impl CarrotServ {
         // whatever the lanes to cross: three changes at 100 km/h in 350 m.
         let fork_lane_start =
             lane_changes_start(self.nav.road_limit.max(30.) / 3.6 * FORK_FINISH_S);
-        let (kind, speed, end, start) = match turn_info {
+        let (kind, mut speed, end, start) = match turn_info {
             1 => (
                 "turn left",
                 turn_speed,
@@ -196,10 +280,16 @@ impl CarrotServ {
                 self.settings.auto_turn_end * fork_speed / 3.6,
                 fork_lane_start,
             ),
-            6 => (
-                "straight",
+            11 => (
+                "fork",
                 fork_speed,
                 self.settings.auto_turn_end * fork_speed / 3.6,
+                fork_start,
+            ),
+            6 => (
+                "straight",
+                tg_speed,
+                self.settings.auto_turn_end * tg_speed / 3.6,
                 fork_start,
             ),
             // U-turn: openpilot cannot steer one; the driver turns. carrot slowed
@@ -237,6 +327,32 @@ impl CarrotServ {
                     "atc right"
                 }
                 .into();
+            }
+        }
+        if check
+            && matches!(kind.as_str(), "turn left prepare" | "turn right prepare")
+            && self.vehicle_navi_tbt_active
+            && self.settings.stock_city_pre_lane
+            && !controlled_access
+        {
+            if let Some(car) = car.filter(|c| !c.car_state_invalid && c.can_valid && !c.navi_motorway)
+            {
+                let lookahead_m = 55.0_f64.min(road_speed.max(0.0) / 3.6 * 3.5);
+                let has_lane_position = 1 <= car.vehicle_navi_current_lane
+                    && car.vehicle_navi_current_lane <= car.vehicle_navi_lane_count
+                    && car.vehicle_navi_lane_count < 15;
+                if !has_lane_position
+                    && !car.navi_tunnel
+                    && !car.navi_roundabout
+                    && distance <= self.settings.stock_city_distance.min(start + lookahead_m)
+                {
+                    kind = if turn_info == 1 {
+                        "atc left"
+                    } else {
+                        "atc right"
+                    }
+                    .into();
+                }
             }
         }
         if self.settings.auto_turn_map_change > 0 && check {
@@ -277,15 +393,65 @@ impl CarrotServ {
                 kind.push_str(" canceled");
             }
         }
-        let desired = if speed > 0. && distance > 0. && !(check && self.speed.fork_cancel.paused) {
-            250_f64.min(super::speed::current_speed(
-                distance - end,
-                (speed, 2.),
-                self.settings.deceleration,
-            ))
-        } else {
-            250.
-        };
+        let mut desired = 250.0;
+        let keep_mainline =
+            check && self.atc_keep_left_mainline(car, turn_info, distance, highway);
+        if check && self.vehicle_navi_tbt_distance_unconfirmed {
+            return TurnResult {
+                desired,
+                kind,
+                speed,
+                distance: end,
+            };
+        }
+        if speed > 0. && distance > 0. && !(check && self.speed.fork_cancel.paused) && !keep_mainline
+        {
+            let decel = self.settings.deceleration;
+            let safe_sec = 2.0;
+            let mut approach_dist = distance - end;
+            if let Some(car) = car {
+                if check
+                    && ramp_fork_speed.is_some()
+                    && self.atc_confirmed_exit_taper(car, turn_info, distance)
+                {
+                    approach_dist -= (v_ego_kph / 3.6).max(0.0) * RAMP_TAPER_LEAD_SEC;
+                }
+            }
+            desired = desired.min(super::speed::current_speed(
+                approach_dist,
+                (speed, safe_sec),
+                decel,
+            ));
+            if check
+                && controlled_access
+                && !highway
+                && turn_info == 4
+                && self.vehicle_navi_tbt_active
+                && !self.speed.external_active
+                && self.settings.vehicle_ramp_curve_control
+            {
+                if let Some(car) = car.filter(|c| {
+                    c.vehicle_navi_isolated_right_fork
+                        && !c.car_state_invalid
+                        && c.can_valid
+                        && !c.navi_motorway
+                        && road_speed > 0.0
+                        && road_speed <= 60.0
+                        && (c.vehicle_navi_junction_distance - distance).abs() <= 15.0
+                }) {
+                    let ceiling = ATC_ADAPTIVE_MIN_KPH
+                        .max(self.settings.curve_lower_limit)
+                        .max(road_speed)
+                        .max(ATC_ADAPTIVE_KEEP_RATIO * approach);
+                    speed = speed.min(ceiling);
+                    desired = desired.min(super::speed::current_speed(
+                        car.vehicle_navi_junction_distance,
+                        (ceiling, safe_sec),
+                        decel,
+                    ));
+                }
+            }
+        }
         TurnResult {
             desired,
             kind,
@@ -473,5 +639,230 @@ mod guided_start_tests {
         assert!(LaneGuide::from_tmap(true, 4, -1, 150, &[8, 8, 0, 0]).is_none());
         assert!(LaneGuide::from_tmap(false, 4, 2, 150, &[8, 8, 0, 0]).is_none());
         assert!(LaneGuide::from_tmap(true, 4, 2, 150, &[0, 0, 0, 0]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod vehicle_navi_turn_tests {
+    use crate::serv::{
+        settings::Settings,
+        vehicle_tbt::TurnStatus,
+        CarState, CarrotServ,
+    };
+
+    fn serv() -> CarrotServ {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "bump_speed": 0., "bump_time": 0., "bump_end_distance": 0.,
+            "control_end": 6., "rear_hold_distance": 0., "control_mode": 2,
+            "vehicle_can_control": 1, "school_control": false, "camera_control_mode": 1,
+            "safety_factor": 1., "deceleration": 1.0, "countdown_mode": 0,
+            "turn_speed_mode": 0, "map_turn_factor": 1., "auto_turn_speed": 30.,
+            "auto_turn_map_change": 0, "auto_turn_control": 2, "auto_turn_end": 5.,
+            "curve_lower_limit": 30., "is_metric": true, "road_limit_offset": -1.,
+            "curve_factor": 1., "language": "en"
+        }))
+        .unwrap();
+        settings.atc_lane_count = false;
+        settings.atc_turn_point_shift = true;
+        let mut s = CarrotServ::new(settings);
+        s.turn_status_reader.status_override = Some(None);
+        s.map_ramp.status_override = Some(None);
+        s
+    }
+
+    #[test]
+    fn highway_adaptive_ramp_fork_and_hipass_rules() {
+        let mut s = serv();
+        s.settings.auto_turn_highway_speed = 65.;
+        s.nav.road_limit = 100.;
+        let fast = CarState { v_ego: 100. / 3.6, ..CarState::default() };
+        assert_eq!(s.auto_turn_with_context((4, 100.), Some(&fast), true, true, true).speed, 65.);
+        assert_eq!(s.auto_turn_with_context((6, 100.), Some(&fast), true, true, true).speed, 100.);
+        assert_eq!(s.auto_turn_with_context((9, 100.), Some(&fast), true, true, true).speed, 0.);
+        assert_eq!(s.auto_turn_with_context((11, 100.), Some(&fast), true, true, true).kind, "fork");
+
+        // UseHiPass skips tollgate decel while keeping forks active.
+        s.settings.use_hipass = true;
+        let tg = s.auto_turn_with_context((6, 60.), Some(&fast), true, true, true);
+        assert_eq!((tg.speed, tg.desired, tg.kind.as_str()), (0., 250., "straight"));
+        assert!(s.auto_turn_with_context((4, 120.), Some(&fast), true, true, true).speed > 0.);
+
+        // Adaptive expressway floor (0.6x main_limit) & off-ramp exit below mainline limit.
+        let mut sa = serv();
+        sa.settings.auto_turn_highway_speed = 0.;
+        sa.nav.road_limit = 110.;
+        let slow70 = CarState { v_ego: 70. / 3.6, ..CarState::default() };
+        sa.auto_turn_with_context((4, 700.), Some(&slow70), true, false, true);
+        sa.nav.road_limit = 40.;
+        assert!((sa.auto_turn_with_context((4, 300.), Some(&slow70), true, false, true).speed - 66.).abs() < 1e-6);
+
+        let mut so = serv();
+        so.vehicle_navi_tbt_active = true;
+        so.vehicle_navi_tbt_display_type = 0x11;
+        so.nav.road_limit = 100.;
+        let c105 = CarState { v_ego: 105. / 3.6, ..CarState::default() };
+        so.auto_turn_with_context((4, 600.), Some(&c105), true, true, true);
+        assert!((so.auto_turn_with_context((4, 300.), Some(&c105), true, true, true).speed - 84.).abs() < 1e-6);
+
+        // Ramp curve overrides fixed highway speed and latches across dropout.
+        let mut sr = serv();
+        sr.settings.auto_turn_highway_speed = 65.;
+        sr.settings.vehicle_ramp_curve_control = true;
+        sr.settings.vehicle_curve_mpp_control = true;
+        sr.settings.vehicle_curve_speed_factor = 1.0;
+        sr.settings.vehicle_curve_control_end = 3.0;
+        sr.vehicle_navi_tbt_active = true;
+        sr.nav.road_limit = 100.;
+        let mut rc = CarState {
+            v_ego: 95. / 3.6,
+            vehicle_navi_curve_road_allowed: true,
+            vehicle_navi_curve_is_ramp: true,
+            vehicle_navi_curve_distance: 420.,
+            vehicle_navi_curve_speed: 40.,
+            vehicle_navi_curve_curvature: -0.01,
+            ..CarState::default()
+        };
+        let expected = crate::serv::speed::current_speed(120., (40., 3.0), 1.0);
+        let speed = sr.auto_turn_with_context((4, 300.), Some(&rc), true, true, true).speed;
+        assert!((speed - expected).abs() < 1e-6);
+        rc.vehicle_navi_curve_is_ramp = false;
+        assert!((sr.auto_turn_with_context((4, 250.), Some(&rc), true, true, true).speed - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn city_slight_turn_arterial_angle_and_no_shift_on_stock_tbt() {
+        let mut s = serv();
+        s.settings.auto_turn_speed = 25.;
+        s.vehicle_navi_tbt_active = true;
+        s.vehicle_navi_tbt_display_type = 0x43;
+        s.nav.road_limit = 60.;
+        s.speed.tick_now = 100.;
+        // Stock TBT is NOT shifted by AtcTurnPointShift: at 45 m with turn_start=43 m, stays "atc left".
+        assert_eq!(s.auto_turn_with_context((1, 45.), None, true, false, false).kind, "atc left");
+
+        // Measured angle latches sharpest and eases shallow turns.
+        s.speed.tick_now = 100.3;
+        s.turn_status_reader.status_override = Some(Some(TurnStatus {
+            nav_type: "turn".into(),
+            modifier: "right".into(),
+            distance: 180.,
+            angle: 12.,
+            mono: 100.2,
+        }));
+        let c62 = CarState { v_ego: 62. / 3.6, ..CarState::default() };
+        s.auto_turn_with_context((2, 500.), Some(&c62), true, false, false);
+        assert!((s.auto_turn_with_context((2, 180.), Some(&c62), true, false, false).speed - 49.6).abs() < 1e-6);
+
+        // Arterial 70 km/h slight turn 0x42 keeps 80% approach when angle is absent.
+        let mut sa = serv();
+        sa.vehicle_navi_tbt_active = true;
+        sa.vehicle_navi_tbt_display_type = 0x42;
+        sa.nav.road_limit = 70.;
+        let c75 = CarState { v_ego: 75.6 / 3.6, ..CarState::default() };
+        assert!((sa.auto_turn_with_context((2, 350.), Some(&c75), true, false, false).speed - 75.6 * 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn early_city_lane_window_keep_mainline_taper_lead_and_ev4_isolated_fork() {
+        // Early city lane window with 55 m cap and block conditions.
+        let mut s = serv();
+        s.settings.stock_city_pre_lane = true;
+        s.settings.stock_city_distance = 500.;
+        s.vehicle_navi_tbt_active = true;
+        s.nav.road_limit = 70.;
+        let car = CarState { can_valid: true, v_ego: 55. / 3.6, ..CarState::default() };
+        assert_eq!(s.auto_turn_with_context((2, 316.), Some(&car), true, false, false).kind, "turn right prepare");
+        assert_eq!(s.auto_turn_with_context((2, 315.), Some(&car), true, false, false).kind, "atc right");
+        for block in ["tunnel", "roundabout", "motorway", "invalid", "known_lane"] {
+            let mut bcar = car.clone();
+            match block {
+                "tunnel" => bcar.navi_tunnel = true,
+                "roundabout" => bcar.navi_roundabout = true,
+                "motorway" => bcar.navi_motorway = true,
+                "invalid" => bcar.car_state_invalid = true,
+                _ => {
+                    bcar.vehicle_navi_current_lane = 2;
+                    bcar.vehicle_navi_lane_count = 2;
+                }
+            }
+            assert_eq!(s.auto_turn_with_context((2, 315.), Some(&bcar), true, false, false).kind, "turn right prepare", "block={block}");
+        }
+
+        // Unconfirmed distance returns desired = 250.
+        s.vehicle_navi_tbt_distance_unconfirmed = true;
+        assert_eq!(s.auto_turn_with_context((2, 40.), Some(&car), true, false, false).desired, 250.);
+        s.vehicle_navi_tbt_distance_unconfirmed = false;
+
+        // Keep-left mainline suppresses slowdown and survives unknown junction side.
+        let mut sm = serv();
+        sm.vehicle_navi_tbt_active = true;
+        sm.nav.road_limit = 100.;
+        let mut mc = CarState {
+            can_valid: true,
+            v_ego: 103. / 3.6,
+            vehicle_navi_junction_type: 1,
+            vehicle_navi_junction_side: 2,
+            vehicle_navi_junction_distance: 249.,
+            ..CarState::default()
+        };
+        assert_eq!(sm.auto_turn_with_context((3, 408.), Some(&mc), true, true, true).desired, 250.);
+        mc.vehicle_navi_junction_side = 0;
+        mc.vehicle_navi_junction_distance = 500.;
+        assert_eq!(sm.auto_turn_with_context((3, 60.), Some(&mc), true, true, true).desired, 250.);
+
+        // Confirmed exit taper subtracts 2.0 s lead from approach_dist.
+        let mut st = serv();
+        st.settings.deceleration = 1.5;
+        st.settings.vehicle_ramp_curve_control = true;
+        st.settings.vehicle_curve_mpp_control = true;
+        st.settings.vehicle_curve_control_end = 3.0;
+        st.vehicle_navi_tbt_active = true;
+        st.vehicle_navi_tbt_display_type = 0x93;
+        let mut tc = CarState {
+            can_valid: true,
+            v_ego: 96. / 3.6,
+            vehicle_navi_curve_road_allowed: true,
+            vehicle_navi_curve_is_ramp: true,
+            vehicle_navi_curve_speed: 47.,
+            vehicle_navi_curve_distance: 415.,
+            vehicle_navi_curve_curvature: 0.007,
+            vehicle_navi_junction_type: 1,
+            vehicle_navi_junction_side: 2,
+            vehicle_navi_junction_distance: 130.,
+            vehicle_navi_junction_lane: 5,
+            vehicle_navi_current_lane: 4,
+            vehicle_navi_lane_count: 4,
+            ..CarState::default()
+        };
+        let confirmed = st.auto_turn_with_context((4, 285.), Some(&tc), true, true, true);
+        tc.vehicle_navi_current_lane = 2; // not in exit/adjacent lane -> no taper lead
+        st.atc_ramp_fork = None;
+        let baseline = st.auto_turn_with_context((4, 285.), Some(&tc), true, true, true);
+        assert!(confirmed.desired < baseline.desired);
+
+        // EV4 isolated right fork ceiling applies without leaking into atc_ramp_fork.
+        let mut si = serv();
+        si.settings.vehicle_curve_control = true;
+        si.settings.vehicle_ramp_curve_control = true;
+        si.settings.vehicle_curve_mpp_control = true;
+        si.settings.vehicle_curve_speed_factor = 1.0;
+        si.settings.vehicle_curve_control_end = 3.0;
+        si.vehicle_navi_tbt_active = true;
+        si.nav.road_limit = 40.;
+        let mut ic = CarState {
+            can_valid: true,
+            v_ego: 75. / 3.6,
+            vehicle_navi_curve_road_allowed: true,
+            vehicle_navi_curve_distance: 210.,
+            vehicle_navi_curve_speed: 50.,
+            vehicle_navi_curve_curvature: -0.01,
+            vehicle_navi_junction_distance: 30.,
+            ..CarState::default()
+        };
+        assert!((si.auto_turn_with_context((4, 25.), Some(&ic), true, false, true).desired - 75.).abs() < 1e-6);
+        ic.vehicle_navi_isolated_right_fork = true;
+        assert!((si.auto_turn_with_context((4, 25.), Some(&ic), true, false, true).desired - 60.).abs() < 1e-6);
+        ic.vehicle_navi_isolated_right_fork = false;
+        assert!((si.auto_turn_with_context((4, 25.), Some(&ic), true, false, true).desired - 75.).abs() < 1e-6);
     }
 }

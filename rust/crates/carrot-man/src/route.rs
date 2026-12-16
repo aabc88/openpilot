@@ -76,6 +76,7 @@ pub(crate) struct RouteSources {
     legacy: Option<Vec<Point>>,
     external: bool,
     legacy_selected: bool,
+    vehicle_navi: bool,
     route_id: u64,
     sent_at: u64,
 }
@@ -133,6 +134,7 @@ impl RouteState {
         mapbox: Option<Vec<Coordinate>>,
         legacy_session: Option<&str>,
         projected: Option<RouteRef<'_>>,
+        vehicle_navi_active: bool,
     ) -> Option<Vec<Coordinate>> {
         if let Some(route) = mapbox {
             let points: Vec<_> = route
@@ -148,8 +150,10 @@ impl RouteState {
         let session = projected.as_ref().map(|r| r.session_id).or(legacy_session);
         let external = session.is_some();
         let legacy = projected.is_none() && legacy_session.is_some_and(|s| !s.is_empty());
+        let vehicle_navi = !external && self.sources.mapbox.is_empty() && vehicle_navi_active;
         let source_changed = external != self.sources.external
             || legacy != self.sources.legacy_selected
+            || vehicle_navi != self.sources.vehicle_navi
             || self.session_id != session.unwrap_or_default();
         if source_changed || !legacy {
             self.sources.legacy = None;
@@ -160,6 +164,7 @@ impl RouteState {
         }
         self.sources.external = external;
         self.sources.legacy_selected = legacy;
+        self.sources.vehicle_navi = vehicle_navi;
         let points = if let Some(update) = projected {
             self.sequence = update.sequence;
             if valid_route(update.points) {
@@ -1032,10 +1037,10 @@ mod route_update_tests {
     fn malformed_binary_routes_cannot_replace_a_selected_path() -> Result<(), Error> {
         let mut state = RouteState::default();
         let path = vec![(127., 37.), (127.001, 37.), (127.002, 37.)];
-        assert_eq!(state.select_live(None, Some("phone"), None), Some(vec![]));
+        assert_eq!(state.select_live(None, Some("phone"), None, false), Some(vec![]));
         assert!(state.stage_binary(path.clone(), true));
         assert_eq!(
-            state.select_live(None, Some("phone"), None).unwrap().len(),
+            state.select_live(None, Some("phone"), None, false).unwrap().len(),
             3
         );
         state.start_index = 1;
@@ -1048,14 +1053,14 @@ mod route_update_tests {
             (vec![(128., -91.)], true),
         ] {
             assert!(!state.stage_binary(incoming, complete));
-            assert!(state.select_live(None, Some("phone"), None).is_none());
+            assert!(state.select_live(None, Some("phone"), None, false).is_none());
             assert_eq!(state.points, path);
             assert!(state.active);
             assert_eq!(state.start_index, 1);
         }
         assert!(state.stage_binary(vec![], true));
         assert!(state
-            .select_live(None, Some("phone"), None)
+            .select_live(None, Some("phone"), None, false)
             .unwrap()
             .is_empty());
         assert!(!state.active && state.points.is_empty());
@@ -1072,7 +1077,7 @@ mod route_update_tests {
             ]
         };
         assert_eq!(
-            state.select_live(Some(map(127.)), None, None),
+            state.select_live(Some(map(127.)), None, None, false),
             Some(map(127.))
         );
         let projected = |points| RouteRef {
@@ -1083,24 +1088,24 @@ mod route_update_tests {
         };
         let phone = [(37., 126.), (37.01, 126.)];
         assert_eq!(
-            state.select_live(Some(map(128.)), None, Some(projected(&phone))),
+            state.select_live(Some(map(128.)), None, Some(projected(&phone)), false),
             Some(map(126.))
         );
         // Leaving the route may leave the geometry revision unchanged.
         assert_eq!(
-            state.select_live(None, None, Some(projected(&[]))),
+            state.select_live(None, None, Some(projected(&[])), false),
             Some(vec![])
         );
         assert!(state
-            .select_live(Some(map(129.)), None, Some(projected(&[])))
+            .select_live(Some(map(129.)), None, Some(projected(&[])), false)
             .is_none());
         assert!(!state.active && state.points.is_empty());
         assert_eq!(
-            state.select_live(None, None, Some(projected(&phone))),
+            state.select_live(None, None, Some(projected(&phone)), false),
             Some(map(126.))
         );
-        assert_eq!(state.select_live(None, None, None), Some(map(129.)));
-        assert!(state.select_live(None, None, None).is_none());
+        assert_eq!(state.select_live(None, None, None, false), Some(map(129.)));
+        assert!(state.select_live(None, None, None, false).is_none());
     }
 
     #[test]
@@ -1109,22 +1114,22 @@ mod route_update_tests {
         let map = vec![super::Coordinate::new(37., 127.)];
         assert!(!state.stage_binary(vec![(126., 36.)], true));
         assert_eq!(
-            state.select_live(Some(map.clone()), None, None),
+            state.select_live(Some(map.clone()), None, None, false),
             Some(map.clone())
         );
-        assert_eq!(state.select_live(None, Some("phone"), None), Some(vec![]));
+        assert_eq!(state.select_live(None, Some("phone"), None, false), Some(vec![]));
         assert!(state.stage_binary(vec![(126., 36.)], true));
         assert_eq!(
-            state.select_live(None, Some("phone"), None),
+            state.select_live(None, Some("phone"), None, false),
             Some(vec![super::Coordinate::new(36., 126.)])
         );
-        assert_eq!(state.select_live(None, Some("another"), None), Some(vec![]));
-        assert_eq!(state.select_live(None, None, None), Some(map));
-        assert_eq!(state.select_live(None, Some("phone"), None), Some(vec![]));
+        assert_eq!(state.select_live(None, Some("another"), None, false), Some(vec![]));
+        assert_eq!(state.select_live(None, None, None, false), Some(map));
+        assert_eq!(state.select_live(None, Some("phone"), None, false), Some(vec![]));
         let bad = vec![super::Coordinate::new(86., 126.)];
-        assert_eq!(state.select_live(Some(bad), None, None), Some(vec![]));
+        assert_eq!(state.select_live(Some(bad), None, None, false), Some(vec![]));
         assert!(!state.stage_binary(vec![(126., 36.); super::MAX_ROUTE_POINTS + 1], true));
-        assert_eq!(state.select_live(None, Some("phone"), None), Some(vec![]));
+        assert_eq!(state.select_live(None, Some("phone"), None, false), Some(vec![]));
     }
 
     #[test]
@@ -1134,7 +1139,7 @@ mod route_update_tests {
             super::Coordinate::new(37., 127.),
             super::Coordinate::new(37.1, 127.),
         ];
-        let initial = state.select_live(Some(map.clone()), None, None);
+        let initial = state.select_live(Some(map.clone()), None, None, false);
         assert_eq!(state.publication(1, initial), Some((1, map.clone())));
         assert!(state.publication(2_000_000_000, None).is_none());
         assert_eq!(state.publication(2_000_000_001, None), Some((1, map)));
@@ -1144,13 +1149,13 @@ mod route_update_tests {
             points: &[],
             onroad: true,
         };
-        let clear = state.select_live(None, None, Some(choice));
+        let clear = state.select_live(None, None, Some(choice), false);
         assert_eq!(
             state.publication(2_000_000_002, clear),
             Some((2_000_000_002, vec![]))
         );
         assert!(!state.stage_binary(vec![(126., 36.)], true));
-        assert_eq!(state.select_live(None, Some("legacy"), None), Some(vec![]));
+        assert_eq!(state.select_live(None, Some("legacy"), None, false), Some(vec![]));
     }
 
     #[test]
@@ -1211,5 +1216,35 @@ mod route_update_tests {
         assert!(cleared.is_empty() && !state.active && !state.owned);
         assert!(state.update_borrowed(None, false)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn vehicle_navi_transitions_emit_fresh_route_ids_only_without_mapbox() {
+        let mut state = RouteState::default();
+        // Initial idle -> stock vNAVI emits empty route with a fresh carrotRouteId.
+        let enter = state.select_live(None, None, None, true);
+        assert_eq!(enter, Some(vec![]));
+        let (id1, coords1) = state.publication(100, enter).unwrap();
+        assert!(coords1.is_empty());
+
+        // Steady stock vNAVI does not emit a change.
+        assert!(state.select_live(None, None, None, true).is_none());
+
+        // Leaving stock vNAVI emits empty route with a new carrotRouteId.
+        let leave = state.select_live(None, None, None, false);
+        assert_eq!(leave, Some(vec![]));
+        let (id2, coords2) = state.publication(200, leave).unwrap();
+        assert!(coords2.is_empty());
+        assert!(id2 > id1);
+
+        // When Mapbox geometry is active, stock vNAVI toggles do not trigger transitions.
+        let map = vec![
+            super::Coordinate::new(37., 127.),
+            super::Coordinate::new(37.01, 127.01),
+        ];
+        let mb = state.select_live(Some(map.clone()), None, None, false);
+        assert_eq!(mb, Some(map));
+        assert!(state.select_live(None, None, None, true).is_none());
+        assert!(state.select_live(None, None, None, false).is_none());
     }
 }

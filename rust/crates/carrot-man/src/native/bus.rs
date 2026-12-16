@@ -1,7 +1,7 @@
 use crate::{
     curve::ModelPath,
     navigation::v2,
-    serv::{CarState, GpsInput, InstructionInput},
+    serv::{CarState, GpsInput, InstructionInput, VehicleNaviExitPoint},
     Error,
 };
 use openpilot_cereal::{
@@ -25,6 +25,7 @@ pub struct Inputs {
     pub gps: GpsInput,
     pub v2: Option<v2::Payload>,
     pub v2_alive: bool,
+    pub v2_recv_time: f64,
     pub navd_route: Option<Vec<Coordinate>>,
     pub instruction: Option<InstructionInput>,
     pub x_state: i64,
@@ -82,6 +83,28 @@ pub fn car(reader: car_state::Reader<'_>) -> Result<CarState, Error> {
         vehicle_navi_junction_distance: f64::from(reader.get_vehicle_navi_junction_distance()),
         vehicle_navi_junction_lane: reader.get_vehicle_navi_junction_lane(),
         vehicle_navi_frw_info: reader.get_vehicle_navi_frw_info(),
+        cruise_cancel_state: reader.get_cruise_cancel_state(),
+        navi_tunnel: reader.get_navi_tunnel(),
+        navi_roundabout: reader.get_navi_roundabout(),
+        vehicle_navi_turn_info: reader.get_vehicle_navi_turn_info(),
+        vehicle_navi_turn_distance: f64::from(reader.get_vehicle_navi_turn_distance()),
+        vehicle_navi_turn_next_distance: f64::from(reader.get_vehicle_navi_turn_next_distance()),
+        vehicle_navi_turn_display_type: reader.get_vehicle_navi_turn_display_type(),
+        vehicle_navi_current_lane: reader.get_vehicle_navi_current_lane(),
+        vehicle_navi_lane_count: reader.get_vehicle_navi_lane_count(),
+        vehicle_navi_exit_points: reader
+            .get_vehicle_navi_exit_points()?
+            .iter()
+            .map(|p| VehicleNaviExitPoint {
+                side: p.get_side(),
+                distance: f64::from(p.get_distance()),
+            })
+            .collect(),
+        vehicle_navi_turn_distance_unconfirmed: reader.get_vehicle_navi_turn_distance_unconfirmed(),
+        vehicle_navi_mainline: reader.get_vehicle_navi_mainline(),
+        vehicle_navi_turn_source: reader.get_vehicle_navi_turn_source(),
+        vehicle_navi_isolated_right_fork: reader.get_vehicle_navi_isolated_right_fork(),
+        car_state_invalid: false,
         gas_pressed: reader.get_gas_pressed(),
         brake_pressed: reader.get_brake_pressed(),
         steering_pressed: reader.get_steering_pressed(),
@@ -118,6 +141,7 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
     let car = if car_topic.alive {
         let mut sample = car(topic!(state, "carState", CarState))?;
         sample.can_valid &= car_topic.valid;
+        sample.car_state_invalid = !car_topic.valid;
         Some(sample)
     } else {
         None
@@ -222,6 +246,7 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
         gps,
         v2,
         v2_alive,
+        v2_recv_time: navi_topic.receive_time,
         navd_route,
         instruction,
         x_state: if plan_topic.alive {

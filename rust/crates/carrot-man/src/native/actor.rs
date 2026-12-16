@@ -201,7 +201,7 @@ fn dispatch(
         }
         Action::Health => return Ok(Response::Health(owner.events.health())),
         Action::Kisa(data) => {
-            if let Err(error) = super::network::apply_kisa(&mut owner.serv, data) {
+            if let Err(error) = super::network::apply_kisa(&mut owner.serv, data, params) {
                 super::diagnostics::queue_exception(params, writes, "tmux_send");
                 return Err(error);
             }

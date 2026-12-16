@@ -82,6 +82,12 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
         .navigation
         .select(mono, odometer)
         .map_err(Error::Contract)?;
+    let v2_motorway = owner.navigation.navi_motorway(
+        &projected,
+        inputs.v2_alive,
+        inputs.v2_recv_time,
+        mono,
+    );
     let guide = owner
         .navigation
         .lane_for(&projected, mono)
@@ -121,9 +127,14 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
     });
     let legacy_session = crate::wire::external_route_connected(&owner.serv)
         .then_some(owner.serv.session_id.as_str());
-    let changed = owner
-        .route
-        .select_live(inputs.navd_route.take(), legacy_session, route_update);
+    let vehicle_navi_active =
+        owner.serv.vehicle_navi_tbt_active || owner.serv.vehicle_navi_guidance.is_some();
+    let changed = owner.route.select_live(
+        inputs.navd_route.take(),
+        legacy_session,
+        route_update,
+        vehicle_navi_active,
+    );
     if changed.is_some() && owner.route.legacy_selected() {
         super::super::dispatch::route_destination(owner, params)?;
     }
@@ -204,7 +215,7 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
     } else if refresh {
         owner.serv.nav.merge_ahead = merge_ahead(owner);
     }
-    let decision = owner.serv.tick(TickInput {
+    let mut decision = owner.serv.tick(TickInput {
         now: mono,
         car: inputs.car.clone(),
         selfdrive_alive: inputs.selfdrive_alive,
@@ -214,7 +225,23 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
         gps: inputs.gps.clone(),
         nav_instruction: inputs.instruction.take(),
         lane_change_wait: inputs.lane_change_wait,
+        v2_motorway,
     });
+    if !decision.vehicle_navi_atc_active {
+        if let Some(projected) = owner.serv.projected.as_ref() {
+            let (lane_count, lane_mask) = owner.navigation.atc_recommended_lanes(
+                projected,
+                inputs.v2_alive,
+                inputs.v2_recv_time,
+                mono,
+                owner.serv.nav.turn_type,
+                owner.serv.nav.turn_info,
+                owner.serv.nav.x_turn_distance,
+            );
+            decision.atc_lane_count = lane_count;
+            decision.atc_recommended_lane_mask = lane_mask;
+        }
+    }
     let remote = owner
         .peers
         .selected()

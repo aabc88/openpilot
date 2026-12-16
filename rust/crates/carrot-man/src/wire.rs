@@ -79,6 +79,9 @@ pub fn carrot(
             .map_err(|_| Error::Contract("turn countdown Int32"))?,
     );
     carrot.set_atc_type(decision.atc_type.as_str());
+    carrot.set_vehicle_navi_atc_active(decision.vehicle_navi_atc_active);
+    carrot.set_atc_lane_count(decision.atc_lane_count);
+    carrot.set_atc_recommended_lane_mask(decision.atc_recommended_lane_mask);
     carrot.set_v_turn_speed(integer(decision.vturn_speed)?);
     carrot.set_sz_pos_road_name(format!("{} {}", state.nav.road_name, decision.debug_text).trim());
     carrot.set_sz_t_b_t_main_text(state.nav.main_text.as_str());
@@ -238,6 +241,55 @@ pub fn instruction(
             item.set_type(next.0);
             item.set_modifier(next.1);
         }
+    } else if state.vehicle_navi_tbt_active && state.nav.turn_info > 0 {
+        let (nav_type, nav_modifier) = crate::serv::vehicle_tbt::vehicle_navi_tbt_maneuver(
+            state.vehicle_navi_tbt_display_type,
+            state.nav.turn_info,
+        );
+        if nav_type != "invalid" {
+            event.set_valid(true);
+            let mut instruction = event.init_nav_instruction_carrot();
+            instruction.set_speed_limit(float(if state.nav.road_limit > 0. {
+                state.nav.road_limit / 3.6
+            } else {
+                0.
+            })?);
+            let dist = float(state.nav.x_turn_distance.max(0.))?;
+            instruction.set_maneuver_distance(dist);
+            instruction.set_maneuver_primary_text(state.nav.main_text.as_str());
+            instruction.set_maneuver_type(nav_type);
+            instruction.set_maneuver_modifier(nav_modifier);
+            // An unsided fork is useful on the HUD. The model encodes a bare fork as keep-straight.
+            if state.nav.turn_info == 11 {
+                instruction.init_all_maneuvers(0);
+            } else {
+                let mut maneuvers = instruction.init_all_maneuvers(1);
+                let mut item = maneuvers.reborrow().get(0);
+                item.set_distance(dist);
+                item.set_type(nav_type);
+                item.set_modifier(nav_modifier);
+            }
+        } else {
+            event.init_nav_instruction_carrot();
+        }
+    } else if let Some(guidance) = &state.vehicle_navi_guidance {
+        event.set_valid(true);
+        let mut instruction = event.init_nav_instruction_carrot();
+        instruction.set_speed_limit(float(if state.nav.road_limit > 0. {
+            state.nav.road_limit / 3.6
+        } else {
+            0.
+        })?);
+        let dist = float(guidance.distance)?;
+        instruction.set_maneuver_distance(dist);
+        instruction.set_maneuver_type(guidance.nav_type);
+        instruction.set_maneuver_modifier(guidance.modifier);
+        instruction.set_maneuver_primary_text(guidance.label.as_str());
+        let mut maneuvers = instruction.init_all_maneuvers(1);
+        let mut item = maneuvers.reborrow().get(0);
+        item.set_distance(dist);
+        item.set_type(guidance.nav_type);
+        item.set_modifier(guidance.modifier);
     } else if let Some(fallback) = fallback.filter(|_| !external_route_connected(state)) {
         // carrot_serv.py: with no Carrot route app connected, navd's (Mapbox)
         // instruction is republished, valid, so a destination set on Carrot
@@ -336,6 +388,9 @@ mod tests {
             debug_text: String::new(),
             position_speed: 0.,
             deceleration_candidates: Vec::new(),
+            vehicle_navi_atc_active: false,
+            atc_lane_count: 0,
+            atc_recommended_lane_mask: 0,
         };
 
         // Stock vNAVI bump/curve/school/section sets active_carrot to 4/5/6 while
@@ -413,6 +468,9 @@ mod tests {
                     distance_m: -1.0,
                 },
             ],
+            vehicle_navi_atc_active: false,
+            atc_lane_count: 0,
+            atc_recommended_lane_mask: 0,
         };
         let bytes = carrot(&state, &decision, "", 123_456, "")?;
         let message = capnp::serialize::read_message(&mut bytes.as_slice(), Default::default())?;
@@ -430,6 +488,113 @@ mod tests {
         let second = candidates.get(1);
         assert_eq!(second.get_source()?.to_str().unwrap(), "route");
         assert!((second.get_distance_m() + 1.0).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn carrot_and_instruction_round_trip_stock_vnavi_and_7714_lanes() -> Result<(), Error> {
+        use crate::serv::VehicleNaviGuidance;
+
+        let mut fallback_msg = capnp::message::Builder::new_default();
+        {
+            let mut nav = fallback_msg.init_root::<nav_instruction::Builder<'_>>();
+            nav.set_maneuver_primary_text("Mapbox Fallback");
+            nav.set_maneuver_type("turn");
+            nav.set_maneuver_modifier("left");
+            nav.set_maneuver_distance(90.);
+        }
+        let fallback_reader = fallback_msg.get_root_as_reader::<nav_instruction::Reader<'_>>()?;
+
+        let decision = Decision {
+            desired_speed: 60.,
+            source: "hda_atc".into(),
+            atc_type: "fork right".into(),
+            route_speed: 250.,
+            vturn_speed: 250.,
+            published_road_limit: 80.,
+            rear_holding: false,
+            rear_remaining: 0.,
+            vehicle_display: (false, 0, false),
+            vehicle_available: true,
+            vehicle_curve_display: (0., false),
+            vehicle_junction_display: (0, 0, 0),
+            safety_rejection: String::new(),
+            decel_provider: "hda".into(),
+            debug_text: String::new(),
+            position_speed: 60.,
+            deceleration_candidates: Vec::new(),
+            vehicle_navi_atc_active: true,
+            atc_lane_count: 4,
+            atc_recommended_lane_mask: 0b1100,
+        };
+
+        // CarrotMan round-trip for vehicleNaviAtcActive, atcLaneCount, atcRecommendedLaneMask.
+        let mut state = serv();
+        state.nav.road_limit = 72.;
+        let cm_bytes = carrot(&state, &decision, "", 500, "")?;
+        let cm_msg = capnp::serialize::read_message(&mut cm_bytes.as_slice(), Default::default())?;
+        let cm_ev = cm_msg.get_root::<event::Reader<'_>>()?;
+        let event::Which::CarrotMan(Ok(cm)) = cm_ev.which()? else {
+            panic!("expected carrotMan");
+        };
+        assert!(cm.get_vehicle_navi_atc_active());
+        assert_eq!(cm.get_atc_lane_count(), 4);
+        assert_eq!(cm.get_atc_recommended_lane_mask(), 0b1100);
+
+        // Instruction Branch 2: turn_info == 2 emits 1 maneuver; turn_info == 11 emits empty allManeuvers.
+        state.vehicle_navi_tbt_active = true;
+        state.vehicle_navi_tbt_display_type = 0x43;
+        state.nav.turn_info = 2;
+        state.nav.x_turn_distance = 45.;
+        state.nav.main_text = "Right turn".into();
+        let b2 = instruction(&state, &decision, Some(fallback_reader), 600)?;
+        let m2 = capnp::serialize::read_message(&mut b2.as_slice(), Default::default())?;
+        let e2 = m2.get_root::<event::Reader<'_>>()?;
+        assert!(e2.get_valid());
+        let event::Which::NavInstructionCarrot(Ok(n2)) = e2.which()? else { panic!() };
+        assert_eq!(n2.get_maneuver_type()?.to_str().unwrap(), "turn");
+        assert_eq!(n2.get_maneuver_modifier()?.to_str().unwrap(), "right");
+        assert_eq!(n2.get_all_maneuvers()?.len(), 1);
+        assert!((n2.get_speed_limit() - 20.).abs() < 1e-3);
+
+        state.nav.turn_info = 11;
+        state.vehicle_navi_tbt_display_type = 0x95;
+        state.nav.main_text = "Fork".into();
+        let b11 = instruction(&state, &decision, Some(fallback_reader), 700)?;
+        let m11 = capnp::serialize::read_message(&mut b11.as_slice(), Default::default())?;
+        let e11 = m11.get_root::<event::Reader<'_>>()?;
+        assert!(e11.get_valid());
+        let event::Which::NavInstructionCarrot(Ok(n11)) = e11.which()? else { panic!() };
+        assert_eq!(n11.get_maneuver_type()?.to_str().unwrap(), "fork");
+        assert_eq!(n11.get_maneuver_modifier()?.to_str().unwrap(), "");
+        assert_eq!(n11.get_all_maneuvers()?.len(), 0);
+
+        // Branch 2 with invalid nav_type (turn_info == 5) must NOT fall through to Mapbox fallback.
+        state.nav.turn_info = 5;
+        state.vehicle_navi_tbt_display_type = 0;
+        let b_inv = instruction(&state, &decision, Some(fallback_reader), 800)?;
+        let m_inv = capnp::serialize::read_message(&mut b_inv.as_slice(), Default::default())?;
+        let e_inv = m_inv.get_root::<event::Reader<'_>>()?;
+        assert!(!e_inv.get_valid());
+
+        // Branch 3: vehicle_navi_guidance (roundabout / straight).
+        state.vehicle_navi_tbt_active = false;
+        state.nav.turn_info = -1;
+        state.vehicle_navi_guidance = Some(VehicleNaviGuidance {
+            nav_type: "roundabout",
+            modifier: "right",
+            distance: 15.,
+            label: "Roundabout exit".into(),
+        });
+        let b3 = instruction(&state, &decision, Some(fallback_reader), 900)?;
+        let m3 = capnp::serialize::read_message(&mut b3.as_slice(), Default::default())?;
+        let e3 = m3.get_root::<event::Reader<'_>>()?;
+        assert!(e3.get_valid());
+        let event::Which::NavInstructionCarrot(Ok(n3)) = e3.which()? else { panic!() };
+        assert_eq!(n3.get_maneuver_type()?.to_str().unwrap(), "roundabout");
+        assert_eq!(n3.get_maneuver_modifier()?.to_str().unwrap(), "right");
+        assert_eq!(n3.get_maneuver_primary_text()?.to_str().unwrap(), "Roundabout exit");
+        assert_eq!(n3.get_all_maneuvers()?.len(), 1);
         Ok(())
     }
 }

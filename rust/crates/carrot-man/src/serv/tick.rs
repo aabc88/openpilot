@@ -32,23 +32,27 @@ pub struct Decision {
     pub debug_text: String,
     pub position_speed: f64,
     pub deceleration_candidates: Vec<DecelerationCandidate>,
+    pub vehicle_navi_atc_active: bool,
+    pub atc_lane_count: u8,
+    pub atc_recommended_lane_mask: u16,
 }
 
 impl CarrotServ {
     pub fn tick(&mut self, input: TickInput) -> Decision {
         let car = input.car.as_ref().filter(|_| input.selfdrive_alive);
-        let (v_ego, delta) = if let Some(car) = car {
-            let delta = if input.distance_traveled.is_finite() && input.distance_traveled >= 0. {
+        let (v_ego, raw_delta) = if let Some(car) = car {
+            let moved = if input.distance_traveled.is_finite() {
                 let moved = input.distance_traveled - self.speed.total_distance;
                 self.speed.total_distance = input.distance_traveled;
-                moved.max(0.)
+                moved
             } else {
                 0.
             };
-            (car.v_ego, delta)
+            (car.v_ego, moved)
         } else {
             (0., 0.)
         };
+        let delta = raw_delta.max(0.);
         self.gps.bearing = self.update_gps(&input.gps, (v_ego, input.now));
         self.nav.speed_distance = (self.nav.speed_distance - delta).max(-1000.);
         if self.settings.control_mode <= 0
@@ -116,6 +120,7 @@ impl CarrotServ {
             self.nav.goal_distance = 0.;
         }
         let mut debug_text = String::new();
+        self.mapbox_nav_active = false;
         if !route_connected {
             // c5bbdfd8f: Mapbox has no next-TBT field. Never keep an old
             // external turn, or a Mapbox turn once its instruction is stale.
@@ -127,6 +132,7 @@ impl CarrotServ {
             self.nav.goal_time = 0.;
             self.nav.main_text.clear();
             if let Some(instruction) = &input.nav_instruction {
+                self.mapbox_nav_active = true;
                 self.nav.goal_distance = instruction.distance_remaining.trunc();
                 self.nav.goal_time = instruction.time_remaining.trunc();
                 if self.nav.active_kisa_count <= 0 && instruction.speed_limit > 0. {
@@ -160,7 +166,8 @@ impl CarrotServ {
                 );
             }
         }
-        let (rear_speed, rear_remaining) = self.rear_camera(car, delta);
+        self.apply_vehicle_navi_tbt(car, delta, input.now);
+        let (rear_speed, rear_remaining) = self.rear_camera(car, raw_delta);
         let rear_speed = self.camera_target(rear_speed, car);
         let bump_distance = self.bump_distance(car, delta, input.now);
         if self.nav.speed_type < 0
@@ -215,6 +222,7 @@ impl CarrotServ {
         let mut vehicle_curve_is_ramp = false;
         let mut school = 250.;
         let mut section = 250.;
+        self.update_map_ramp_curves(car, v_ego, input.now);
         if let Some(car) = car {
             if self.vehicle_camera(car) {
                 vehicle_camera_active = true;
@@ -241,6 +249,11 @@ impl CarrotServ {
             }
             vehicle_curve = self.vehicle_curve_speed(car);
             vehicle_curve_is_ramp = car.vehicle_navi_curve_is_ramp;
+            let map_ramp_speed = self.map_ramp_curve_speed();
+            if map_ramp_speed < vehicle_curve {
+                vehicle_curve = map_ramp_speed;
+                vehicle_curve_is_ramp = true;
+            }
             if vehicle_curve < 250. {
                 self.nav.active_carrot = 6;
             }
@@ -256,21 +269,83 @@ impl CarrotServ {
                 self.nav.active_carrot = 4;
             }
         }
+        let projected_owner = self
+            .projected
+            .as_ref()
+            .and_then(|p| p.selection.snapshot.as_ref());
+        let atc_highway = if projected_owner
+            .is_some_and(|s| s.source == crate::sources::Source::CarrotNaviV2)
+            || (self.navi_active && projected_owner.is_none())
+        {
+            input.v2_motorway == Some(true)
+        } else if route_connected {
+            projected_owner.is_some_and(|s| {
+                matches!(s.control.road_category, Some(0 | 1))
+                    && s.control.road_category_received_mono_s.is_some_and(|t| {
+                        t > 0.
+                            && (0. ..=crate::navigation::v2::ROAD_TIMEOUT_S)
+                                .contains(&(input.now - t))
+                    })
+            })
+        } else {
+            car.is_some_and(|c| !c.car_state_invalid && c.vehicle_navi_controlled_access_road)
+        };
+        let atc_controlled_access = atc_highway
+            || (self.vehicle_navi_tbt_active
+                && car.is_some_and(|c| !c.car_state_invalid && c.vehicle_navi_curve_road_allowed));
         self.speed.tick_now = input.now;
-        let mut atc = self.auto_turn((self.nav.turn_info, self.nav.x_turn_distance), car, true);
-        let mut next_atc = self.auto_turn(
+        let mut atc = self.auto_turn_with_context(
+            (self.nav.turn_info, self.nav.x_turn_distance),
+            car,
+            true,
+            atc_highway,
+            atc_controlled_access,
+        );
+        let mut next_atc = self.auto_turn_with_context(
             (self.nav.next_turn_info, self.nav.x_next_turn_distance),
             car,
             false,
+            atc_highway,
+            atc_controlled_access,
         );
         self.note_turn(&atc.kind, input.now);
         let curve_floor = self.curve_floor(input.now);
-        if !matches!(self.settings.auto_turn_control, 2 | 3) {
+        let atc_mode = self.settings.auto_turn_control;
+        if !matches!(atc_mode, 2 | 3) {
             atc.desired = 250.;
             next_atc.desired = 250.;
         }
-        if !matches!(self.settings.auto_turn_control, 1 | 2) {
+        if !matches!(atc_mode, 1 | 2) {
             atc.kind = "none".into();
+        }
+        let post_exit_speed = self.update_atc_post_exit_hold(
+            car,
+            v_ego * 3.6,
+            delta,
+            atc_mode,
+            atc_controlled_access,
+            atc.desired,
+            atc.speed,
+            input.now,
+        );
+        let post_exit_active = post_exit_speed < atc.desired;
+        if post_exit_active {
+            atc.desired = post_exit_speed;
+        }
+        let connector_speed = self.ramp_connector_speed(
+            car,
+            v_ego * 3.6,
+            raw_delta,
+            atc_controlled_access,
+            atc.speed,
+            input.now,
+        );
+        if connector_speed < vehicle_curve {
+            vehicle_curve = connector_speed;
+            vehicle_curve_is_ramp = true;
+            if self.nav.active_carrot == 0 {
+                self.nav.active_carrot = 6;
+            }
         }
         let ahead = self.nav.merge_ahead.take();
         let car_current = car.is_some_and(|c| c.can_valid && !c.can_timeout);
@@ -332,8 +407,13 @@ impl CarrotServ {
         } else {
             f64::INFINITY
         };
+        let atc_source = if self.vehicle_navi_tbt_active || post_exit_active {
+            "hda_atc"
+        } else {
+            "atc"
+        };
         let mut candidates = [
-            (atc.desired, "atc"),
+            (atc.desired, atc_source),
             (next_atc.desired, "atc2"),
             (sdi_speed, sdi_source),
             (section, "hda_section"),
@@ -372,6 +452,7 @@ impl CarrotServ {
                 atc_mode: self.settings.auto_turn_control,
                 atc_speed: atc.speed,
                 atc_distance: self.nav.x_turn_distance,
+                atc_post_exit_active: post_exit_active,
                 atc2_speed: next_atc.speed,
                 atc2_distance: self.nav.x_next_turn_distance,
                 sdi_active: legacy || rear_holding,
@@ -471,7 +552,7 @@ impl CarrotServ {
             .into();
         let provider = if matches!(
             source.as_str(),
-            "hda" | "hda_bump" | "hda_section" | "hda_curve" | "hda_ramp" | "school"
+            "hda" | "hda_bump" | "hda_section" | "hda_curve" | "hda_ramp" | "hda_atc" | "school"
         ) {
             "hda"
         } else if owner.is_some()
@@ -504,6 +585,9 @@ impl CarrotServ {
             debug_text,
             position_speed: v_ego * 3.6,
             deceleration_candidates,
+            vehicle_navi_atc_active: self.vehicle_navi_tbt_active,
+            atc_lane_count: 0,
+            atc_recommended_lane_mask: 0,
         }
     }
 }
@@ -518,6 +602,7 @@ struct DecelDisplayContext<'a> {
     atc_mode: i64,
     atc_speed: f64,
     atc_distance: f64,
+    atc_post_exit_active: bool,
     atc2_speed: f64,
     atc2_distance: f64,
     sdi_active: bool,
@@ -569,7 +654,8 @@ fn collect_deceleration_candidates(
             "hda_curve" | "hda_ramp" => Some((ctx.vehicle_curve, None)),
             "school" => Some((ctx.school, None)),
             "hda_section" => Some((ctx.section, None)),
-            "atc" | "hda_atc" => (matches!(ctx.atc_mode, 2 | 3) && ctx.atc_distance > 0.)
+            "atc" | "hda_atc" => (matches!(ctx.atc_mode, 2 | 3)
+                && (ctx.atc_distance > 0. || ctx.atc_post_exit_active))
                 .then_some((ctx.atc_speed, Some(ctx.atc_distance.max(0.)))),
             "atc2" => (matches!(ctx.atc_mode, 2 | 3) && ctx.atc2_distance > 0.)
                 .then_some((ctx.atc2_speed, Some(ctx.atc2_distance))),
@@ -633,7 +719,7 @@ fn cluster_kph(car: &super::types::CarState) -> f64 {
 /// 37 km/h at the turn point, 22 km/h at the exit, 11 s of braking).
 fn release_curve_limits(candidates: &mut [(f64, &str)], ego_kph: f64) {
     for (value, name) in candidates.iter_mut() {
-        if matches!(*name, "vturn" | "route" | "atc" | "atc2") && ego_kph.is_finite() {
+        if matches!(*name, "vturn" | "route" | "atc" | "atc2" | "hda_atc") && ego_kph.is_finite() {
             *value = value.max(ego_kph);
         }
     }
@@ -765,6 +851,7 @@ mod corner_exit_tests {
             gps: Default::default(),
             nav_instruction: None,
             lane_change_wait: 0,
+            v2_motorway: None,
         });
         let bumps: Vec<_> = decision
             .deceleration_candidates
@@ -816,6 +903,7 @@ mod corner_exit_tests {
                 atc_mode: 2,
                 atc_speed: 35.,
                 atc_distance: 220.,
+                atc_post_exit_active: false,
                 atc2_speed: 45.,
                 atc2_distance: 480.,
                 sdi_active: true,
@@ -835,5 +923,199 @@ mod corner_exit_tests {
         assert_eq!(candidates[2].distance_m, 130.);
         assert_eq!(candidates[3].target_kph, 65.);
         assert_eq!(candidates[3].distance_m, -1.);
+    }
+
+    #[test]
+    fn stock_vnavi_tick_mapbox_arrival_priority_and_hda_atc_release() {
+        use crate::serv::{CarState, InstructionInput, TickInput};
+
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "bump_speed": 25., "bump_time": 5., "bump_end_distance": 0.,
+            "control_end": 6., "rear_hold_distance": 100., "control_mode": 2,
+            "vehicle_can_control": 1, "school_control": false, "camera_control_mode": 1,
+            "safety_factor": 1.0, "deceleration": 1.5, "countdown_mode": 0,
+            "turn_speed_mode": 0, "map_turn_factor": 1.0, "auto_turn_speed": 30.,
+            "auto_turn_map_change": 0, "auto_turn_control": 2, "auto_turn_end": 5.,
+            "curve_lower_limit": 20., "is_metric": true, "road_limit_offset": -1.,
+            "curve_factor": 1.0, "language": "en"
+        }))
+        .unwrap();
+        settings.vehicle_navi_route_drive = true;
+        settings.atc_lane_count = false;
+        let mut s = CarrotServ::new(settings);
+        s.turn_status_reader.status_override = Some(None);
+        s.map_ramp.status_override = Some(None);
+
+        let stock_car = CarState {
+            v_ego: 50. / 3.6,
+            can_valid: true,
+            vehicle_navi_turn_info: 2,
+            vehicle_navi_turn_distance: 35.,
+            vehicle_navi_turn_display_type: 0x43,
+            vehicle_navi_turn_source: 1,
+            ..CarState::default()
+        };
+        let arrival = InstructionInput {
+            distance_remaining: 0.4,
+            time_remaining: 1.,
+            speed_limit: 50. / 3.6,
+            maneuver_distance: 0.4,
+            primary_text: "Arrive".into(),
+            kind: "arrive".into(),
+            modifier: "straight".into(),
+        };
+        // Mapbox arrival (< 1 m) keeps priority over stock vNAVI.
+        let d1 = s.tick(TickInput {
+            now: 100.,
+            car: Some(stock_car.clone()),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: Some(arrival),
+            lane_change_wait: 0,
+            v2_motorway: None,
+        });
+        assert!(!d1.vehicle_navi_atc_active);
+        assert!(s.mapbox_nav_active);
+
+        // Once Mapbox instruction drops, stock vNAVI activates with hda_atc and hda provider.
+        let d2 = s.tick(TickInput {
+            now: 100.1,
+            car: Some(stock_car),
+            selfdrive_alive: true,
+            distance_traveled: 1.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            v2_motorway: None,
+        });
+        assert!(d2.vehicle_navi_atc_active);
+        assert_eq!(d2.source, "hda_atc");
+        assert_eq!(d2.decel_provider, "hda");
+        assert!(d2.deceleration_candidates.iter().any(|c| c.source == "hda_atc"));
+
+        // release_curve_limits includes hda_atc.
+        let mut cands = [(25., "hda_atc"), (30., "cam")];
+        release_curve_limits(&mut cands, 32.);
+        assert_eq!(cands, [(32., "hda_atc"), (30., "cam")]);
+    }
+
+    #[test]
+    fn legacy_null_roadcate_and_v2_motorway_drive_atc_highway() {
+        use crate::{navigation::{parse_legacy, NavigationRuntime}, serv::{CarState, TickInput}};
+
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "bump_speed": 25., "bump_time": 5., "bump_end_distance": 0.,
+            "control_end": 6., "rear_hold_distance": 100., "control_mode": 2,
+            "vehicle_can_control": 1, "school_control": false, "camera_control_mode": 1,
+            "safety_factor": 1.0, "deceleration": 1.5, "countdown_mode": 0,
+            "turn_speed_mode": 0, "map_turn_factor": 1.0, "auto_turn_speed": 30.,
+            "auto_turn_map_change": 0, "auto_turn_control": 2, "auto_turn_end": 5.,
+            "curve_lower_limit": 20., "is_metric": true, "road_limit_offset": -1.,
+            "curve_factor": 1.0, "language": "en"
+        }))
+        .unwrap();
+        settings.auto_turn_highway_speed = 65.;
+        let mut nav = NavigationRuntime::default();
+        let mut s = CarrotServ::new(settings);
+        let car = CarState { v_ego: 80. / 3.6, can_valid: true, ..CarState::default() };
+
+        // JSON null roadcate is absent, NOT motorway 0.
+        let null_fields = parse_legacy(
+            &serde_json::json!({"nRoadLimitSpeed": 100, "roadcate": null, "nTBTTurnType": 13, "nTBTDist": 100}),
+            100.,
+        )
+        .unwrap();
+        assert!(null_fields.control.road_category.is_none());
+        assert!(nav.accept_legacy(null_fields, "legacy", 100.));
+        let projected = nav.select(100., None).unwrap();
+        s.project(projected);
+        let d = s.tick(TickInput {
+            now: 100.,
+            car: Some(car.clone()),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            v2_motorway: None,
+        });
+        assert!(d.desired_speed < 65., "null roadcate must use city turn speed, got {}", d.desired_speed);
+
+        // Explicit roadcate=1 activates highway ATC speed 65.
+        let hw_fields = parse_legacy(
+            &serde_json::json!({"nRoadLimitSpeed": 100, "roadcate": 1, "nTBTTurnType": 13, "nTBTDist": 20}),
+            101.,
+        )
+        .unwrap();
+        assert!(nav.accept_legacy(hw_fields, "legacy", 101.));
+        let projected = nav.select(101., None).unwrap();
+        s.project(projected);
+        let d_hw = s.tick(TickInput {
+            now: 101.,
+            car: Some(car.clone()),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            v2_motorway: None,
+        });
+        assert_eq!(d_hw.desired_speed, 65.);
+
+        // Stale roadcate (> 10 s old) falls back to city turn speed 30.
+        let d_stale = s.tick(TickInput {
+            now: 112.,
+            car: Some(car.clone()),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            v2_motorway: None,
+        });
+        assert_eq!(d_stale.desired_speed, 30.);
+
+        // CarrotNaviV2 uses TickInput.v2_motorway directly.
+        s.projected = None;
+        s.navi_active = true;
+        s.nav.turn_info = 2;
+        s.nav.x_turn_distance = 20.;
+        let d_v2_hw = s.tick(TickInput {
+            now: 113.,
+            car: Some(car.clone()),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            v2_motorway: Some(true),
+        });
+        assert_eq!(d_v2_hw.desired_speed, 65.);
+        let d_v2_city = s.tick(TickInput {
+            now: 113.1,
+            car: Some(car),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            v2_motorway: Some(false),
+        });
+        assert_eq!(d_v2_city.desired_speed, 30.);
     }
 }
