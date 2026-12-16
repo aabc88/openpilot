@@ -1,4 +1,6 @@
-# 만도님 Rust 공동작업 안내
+# 만도님 Rust 공동작업 안내 (이관 보관)
+
+> **분담 변경 안내 (2026-12-16)**: 기존 만도님 담당 영역(웹·UI·HUD·씩씩비전, 블랙박스·영상 공유, 블루투스 리모컨·음성·알림음·OBD 진단, 로그·업로드·네트워크) 전체가 통합 담당자(`ssikssik`, 작업 브랜치 `ssikssik-rust`)로 이관되었습니다. 아래 내용은 이관 전 후보 기록 참고용으로 보관합니다. 현재 기준은 [공통 분담표](TEAM.md)와 [공동작업 현황 #10](https://github.com/ssikssik/ssikssik-pilot/issues/10)을 확인하세요.
 
 작업 브랜치는 [ssikssik-rust-sub](https://github.com/ssikssik/ssikssik-pilot/tree/ssikssik-rust-sub)입니다. 통합 대상은 `ssikssik-rust`입니다. 최초 기준은 `6e278fea1d`입니다.
 
