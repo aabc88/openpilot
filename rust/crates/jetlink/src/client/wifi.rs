@@ -27,6 +27,8 @@ impl<T: Transport> Client<T> {
             }
             body["client"]["name"] = json!("provision");
             body["client"]["ssikssik_wifi"] = json!(packet);
+        } else {
+            body["client"]["ssikssik_host_ip"] = json!(1);
         }
         let bytes = serde_json::to_vec(&body)?;
         self.require_setup()?;
@@ -41,6 +43,11 @@ impl<T: Transport> Client<T> {
             self.send(1, &bytes, Deadline::after(Duration::from_millis(500))?)?
         };
         self.provisioning = request.is_some();
+        // Server Session.greet() clears `request = nil` on every HELLO_REQ, so
+        // the next modeld session must send ENGINE_REQ again before inference.
+        if let Some(app) = &mut self.app {
+            app.released = true;
+        }
         let timeout = if matches!(request, Some(("offer", _))) {
             4
         } else {
@@ -55,7 +62,38 @@ impl<T: Transport> Client<T> {
         if let Some(session) = &self.session {
             crate::selection::check_loaded(&session.spec, &hello)?;
         }
+        if request.is_some() {
+            self.observe_server_version(&hello);
+            self.server_version_observed = true;
+        }
         Ok(hello)
+    }
+
+    /// Read-only parked `provision` HELLO to read `ssikssik_update_v1`, which
+    /// Jetson 0.10.4-ssikssik-0.6 includes only for `name == "provision"`.
+    pub(super) fn probe_server_version(&mut self) -> Result<(), Error> {
+        let nonce = self.client_nonce.as_deref().ok_or(Error::Closed)?;
+        let body =
+            json!({"client":{"name":"provision","nonce":nonce,"ssikssik_n16":1,"ssik_n16":1}});
+        let bytes = serde_json::to_vec(&body)?;
+        self.require_setup()?;
+        let seq = self.send(1, &bytes, Deadline::after(Duration::from_millis(500))?)?;
+        self.provisioning = true;
+        if let Some(app) = &mut self.app {
+            app.released = true;
+        }
+        let reply = self.expect_setup(2, seq, Deadline::after(Duration::from_secs(1))?)?;
+        let hello: Value = serde_json::from_slice(&reply.payload)
+            .map_err(|_| Error::Contract("invalid server version HELLO"))?;
+        if !self.wifi_eligible(&hello) {
+            return Err(Error::Contract("USB peer changed"));
+        }
+        if let Some(session) = &self.session {
+            crate::selection::check_loaded(&session.spec, &hello)?;
+        }
+        self.observe_server_version(&hello);
+        self.server_version_observed = true;
+        self.resume_owner()
     }
 
     pub(super) fn resume_owner(&mut self) -> Result<(), Error> {

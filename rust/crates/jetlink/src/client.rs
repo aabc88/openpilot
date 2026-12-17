@@ -87,6 +87,12 @@ pub struct Client<T: Transport> {
     pick_checked_at: u64,
     /// Connected USB peer is a Jetson Orin whose active model tracks `jetson_pick::requested`.
     orin_peer: bool,
+    /// Connected peer follows the mobile/Mac App lifecycle (`release_app_request`).
+    follows_app: bool,
+    /// True once a `provision` (or explicit versioned) HELLO observed `ssikssik_update_v1`.
+    server_version_observed: bool,
+    /// True when the comma's own composite NCM gadget (`192.168.60.1/24`) is active alongside USB FFS.
+    ncm_active: bool,
     /// Injectable base directory for `server-version.json` (defaults to AGNOS model root or cache).
     server_version_dir: Option<std::path::PathBuf>,
     pub status: std::sync::Arc<std::sync::Mutex<Value>>,
@@ -196,6 +202,9 @@ impl<T: Transport> Client<T> {
             aux_live: false,
             pick_checked_at: 0,
             orin_peer: false,
+            follows_app: false,
+            server_version_observed: false,
+            ncm_active: false,
             server_version_dir: None,
             status: std::sync::Arc::new(std::sync::Mutex::new(json!({}))),
             hello_complete: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -217,7 +226,10 @@ impl<T: Transport> Client<T> {
     pub fn set_server_version_dir(&mut self, dir: std::path::PathBuf) {
         self.server_version_dir = Some(dir);
     }
-    fn observe_server_version(&self, hello: &Value) {
+    pub fn set_ncm_active(&mut self, active: bool) {
+        self.ncm_active = active;
+    }
+    pub(super) fn observe_server_version(&self, hello: &Value) {
         let dir = if let Some(dir) = &self.server_version_dir {
             dir.clone()
         } else if std::path::Path::new("/AGNOS").is_file() {
@@ -296,7 +308,7 @@ impl<T: Transport> Client<T> {
                     }
                     value["telemetry"] = json!({"carrot_health": compact});
                     value["telemetry_updated"] = json!(crate::now_ns() as f64 / 1e9);
-                } else if let Some(v3) = parse_v3_health(telemetry) {
+                } else if let Some(v3) = parse_v3_health_with(telemetry, self.ncm_active) {
                     let mut compact = serde_json::Map::new();
                     compact.insert("age_s".into(), json!(0.0));
                     compact.insert("severity".into(), json!("ok"));
@@ -320,9 +332,6 @@ impl<T: Transport> Client<T> {
                     let mut snapshot = v3;
                     snapshot.insert("carrot_health".into(), Value::Object(compact));
                     value["telemetry"] = Value::Object(snapshot);
-                    value["telemetry_updated"] = json!(crate::now_ns() as f64 / 1e9);
-                } else {
-                    value["telemetry"] = json!({"carrot_health": {}});
                     value["telemetry_updated"] = json!(crate::now_ns() as f64 / 1e9);
                 }
             }
@@ -361,13 +370,26 @@ impl<T: Transport> Client<T> {
             if self.orin_switch_pending() {
                 return Err(Error::Contract("Orin model changed while parked"));
             }
+            if self.orin_peer
+                && !self.server_version_observed
+                && !self.provisioning
+                && self.transport.version() == wire::Version::V3
+            {
+                self.probe_server_version()?;
+            }
             self.release_app_request()?;
         } else if self.picked_in_park() {
             return Err(Error::Contract("model picked on the comma"));
         } else if self.orin_switch_pending() {
             return Err(Error::Contract("Orin model changed while parked"));
         }
-        self.idle_at = crate::now_ns().saturating_add(2_000_000_000);
+        // Jetson TelemetrySampler expires samples after 1.0 s; poll under that bound.
+        let idle_interval_ns = if self.orin_peer {
+            750_000_000
+        } else {
+            2_000_000_000
+        };
+        self.idle_at = crate::now_ns().saturating_add(idle_interval_ns);
         let deadline = Deadline::after(Duration::from_millis(500))?;
         let sequence = self.send(12, b"{}", deadline)?;
         let state: Value = serde_json::from_slice(&self.expect(13, sequence, deadline)?.payload)?;
@@ -564,7 +586,7 @@ impl<T: Transport> Client<T> {
                 "model contract changed before local inference",
             ));
         }
-        self.app_request_pending = true;
+        self.app_request_pending = self.follows_app;
         if let Some(app) = &mut self.app {
             app.released = false;
         }
@@ -763,8 +785,15 @@ impl<T: Transport> Client<T> {
         if let Some(check) = &self.hello_check {
             check(&hello)?;
         }
-        if self.transport.gadget() && crate::physical::legacy_usb_peer(&hello) {
+        // Jetson 0.10.4-ssikssik-0.6 only sends `ssikssik_update_v1` to `name == "provision"`.
+        // Never overwrite `server-version.json` with `null` on a normal `jetlinkd-rs` HELLO;
+        // parked `idle_inner` runs a read-only `provision` probe when absent here.
+        if self.transport.gadget()
+            && crate::physical::legacy_usb_peer(&hello)
+            && hello.get("ssikssik_update_v1").is_some()
+        {
             self.observe_server_version(&hello);
+            self.server_version_observed = true;
         }
         // A peer capability by itself never requests or authorizes sharing.
         let wifi_eligible = self.wifi_eligible(&hello);
@@ -779,6 +808,7 @@ impl<T: Transport> Client<T> {
         };
         let follows_app = crate::peer::classify(&hello, path).is_some()
             && self.transport.version() == wire::Version::V3;
+        self.follows_app = follows_app;
         if self.transport.version() == wire::Version::V3
             && !follows_app
             && hello.get("loaded").is_none()
@@ -1082,7 +1112,11 @@ impl<T: Transport> Client<T> {
         }
         self.last_frame = None;
         self.telemetry_at = 0;
-        self.idle_at = crate::now_ns().saturating_add(2_000_000_000);
+        self.idle_at = crate::now_ns().saturating_add(if self.orin_peer {
+            750_000_000
+        } else {
+            2_000_000_000
+        });
         self.report("ready", "ready", None, None);
         if park_token != 0 {
             crate::park::complete(park_token);
@@ -1194,9 +1228,11 @@ impl<T: Transport> Client<T> {
         if self.sequence >= 0xffff_fffe {
             return Err(Error::Contract("sequence exhausted; reconnect"));
         }
+        // Jetson TelemetrySampler keeps samples fresh for 1.0 s and only refreshes
+        // asynchronously after a read; polling every 0.5 s stays safely inside maxAge.
         let want_state = self.app.is_some() && crate::now_ns() >= self.telemetry_at;
         if want_state {
-            self.telemetry_at = crate::now_ns().saturating_add(1_000_000_000);
+            self.telemetry_at = crate::now_ns().saturating_add(500_000_000);
         }
         let v2_map = self.transport.version() == wire::Version::V2
             && self.session_contract().spec.navigation();
@@ -1501,7 +1537,15 @@ pub(crate) fn supports_n16(hello: &Value) -> bool {
         == Some(1)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_v3_health(telemetry: &Value) -> Option<serde_json::Map<String, Value>> {
+    parse_v3_health_with(telemetry, false)
+}
+
+pub(crate) fn parse_v3_health_with(
+    telemetry: &Value,
+    exclude_ncm_subnet: bool,
+) -> Option<serde_json::Map<String, Value>> {
     let object = telemetry.as_object()?;
     let mut health = serde_json::Map::new();
     for (key, low, high, nonzero) in [
@@ -1536,6 +1580,7 @@ pub(crate) fn parse_v3_health(telemetry: &Value) -> Option<serde_json::Map<Strin
                 || ip.is_multicast()
                 || ip.is_broadcast()
                 || ip.octets()[0] >= 240
+                || (exclude_ncm_subnet && ip.octets()[..3] == [192, 168, 60])
             {
                 continue;
             }
@@ -2056,12 +2101,23 @@ mod tests {
         assert_eq!(request(Action::View, None).state, Stage::Off);
         let mut offered = hello.clone();
         offered["ssikssik_wifi"] = json!(1);
+        offered["ssikssik_update_v1"] = json!("0.10.4-ssikssik-0.6");
         offered["ssikssik_wifi_result"] = json!({"key":STANDARD.encode([8;32]),"challenge":"bf".repeat(16),"extra":"NO_PUBLIC_COPY"});
         client
             .transport
             .replies
             .push_back(json_reply(2, 13, offered));
         client.transport.replies.push_back(json_reply(2, 14, hello));
+        // session_start() must re-request the engine because HELLO_REQ cleared server request.
+        client
+            .transport
+            .replies
+            .push_back(json_reply(13, 15, json!({"loaded": spec.sha256})));
+        client.transport.replies.push_back(json_reply(
+            4,
+            16,
+            json!({"state": "ready", "sha256": spec.sha256, "spec": spec}),
+        ));
         request(Action::Find, None);
         client.idle().unwrap();
         let candidate = request(Action::View, None);
@@ -2077,6 +2133,7 @@ mod tests {
         assert_eq!(packet(12)["name"], "provision");
         assert_eq!(packet(12)["ssikssik_wifi"], "offer");
         assert_eq!(packet(13)["name"], "jetlinkd-rs");
+        assert_eq!(packet(13)["ssikssik_host_ip"], 1);
         assert_eq!(packet(12)["nonce"], packet(13)["nonce"]);
         assert!(packet(13).get("ssikssik_wifi").is_none());
         assert!(!client
@@ -2094,8 +2151,11 @@ mod tests {
         request(Action::Sync, candidate.peer);
         client.session_start().unwrap();
         assert_eq!(request(Action::View, None).state, Stage::Disconnected);
+        // STATE_REQ (15) + ENGINE_REQ (16) restored the engine request on the server.
+        assert_eq!(client.transport.sent.len(), 16);
+        assert!(!client.app_request_pending);
         client.idle().unwrap();
-        assert_eq!(client.transport.sent.len(), 14);
+        assert_eq!(client.transport.sent.len(), 16);
     }
 
     #[test]
@@ -2847,8 +2907,82 @@ mod tests {
         assert!(saved["checked"].as_u64().unwrap() > 0);
         assert_eq!(saved["automatic"], false);
 
-        // Missing `ssikssik_update_v1` records `version: null`.
+        // A non-`provision` HELLO without `ssikssik_update_v1` (live Jetson 0.10.4-ssikssik-0.6
+        // behavior for `name == "jetlinkd-rs"`) must NOT overwrite the saved version with `null`.
         connect_orin_v3(&cache, "n16-kr-v5", None, vec![], Some(vdir.clone()));
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(vdir.join("server-version.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["version"], "0.10.4-ssikssik-0.6");
+
+        // While parked (offroad), idle() runs one read-only `provision` HELLO to observe the real
+        // version, restores `jetlinkd-rs` with `ssikssik_host_ip: 1`, and marks `released` so
+        // `session_start()` re-sends ENGINE_REQ before driving.
+        let v5_spec = crate::jetson_pick::resolve(&cache).unwrap().unwrap().spec;
+        let base_hello = json!({
+            "protocol": 3,
+            "backend": "trt",
+            "device": "NVIDIA Orin",
+            "ssikssik_n16": 1,
+            "loaded": v5_spec.sha256,
+        });
+        let mut versioned_hello = base_hello.clone();
+        versioned_hello["ssikssik_update_v1"] = json!("0.10.4-ssikssik-0.6");
+        let (mut parked_client, _) = connect_orin_v3(
+            &cache,
+            "n16-kr-v5",
+            None,
+            vec![
+                json_reply(2, 13, versioned_hello),
+                json_reply(2, 14, base_hello.clone()),
+                json_reply(13, 15, json!({"loaded": v5_spec.sha256, "temp_c": 45.0})),
+                json_reply(13, 16, json!({"loaded": v5_spec.sha256})),
+                json_reply(
+                    4,
+                    17,
+                    json!({"state": "ready", "sha256": v5_spec.sha256, "spec": v5_spec}),
+                ),
+            ],
+            Some(vdir.clone()),
+        );
+        parked_client.app.as_mut().unwrap().parked = std::sync::Arc::new(|| true);
+        parked_client.idle_at = 0;
+        parked_client.idle().unwrap();
+        let decode_client = |bytes: &[u8]| -> Value {
+            let hdr =
+                Header::decode_version(bytes[..32].try_into().unwrap(), wire::Version::V3).unwrap();
+            serde_json::from_slice::<Value>(&bytes[32..32 + hdr.length as usize]).unwrap()
+                ["client"]
+                .clone()
+        };
+        assert_eq!(decode_client(&parked_client.transport.sent[12])["name"], "provision");
+        assert!(decode_client(&parked_client.transport.sent[12])
+            .get("ssikssik_wifi")
+            .is_none());
+        assert_eq!(decode_client(&parked_client.transport.sent[13])["name"], "jetlinkd-rs");
+        assert_eq!(decode_client(&parked_client.transport.sent[13])["ssikssik_host_ip"], 1);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(vdir.join("server-version.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["version"], "0.10.4-ssikssik-0.6");
+        parked_client.session_start().unwrap();
+        assert_eq!(parked_client.transport.sent.len(), 17);
+
+        // An older Jetson omitting `ssikssik_update_v1` even on `provision` records `version: null`.
+        let (mut legacy_client, _) = connect_orin_v3(
+            &cache,
+            "n16-kr-v5",
+            None,
+            vec![
+                json_reply(2, 13, base_hello.clone()),
+                json_reply(2, 14, base_hello),
+                json_reply(13, 15, json!({"loaded": v5_spec.sha256})),
+            ],
+            Some(vdir.clone()),
+        );
+        legacy_client.app.as_mut().unwrap().parked = std::sync::Arc::new(|| true);
+        legacy_client.idle_at = 0;
+        legacy_client.idle().unwrap();
         let saved: Value =
             serde_json::from_slice(&std::fs::read(vdir.join("server-version.json")).unwrap())
                 .unwrap();
@@ -2914,7 +3048,7 @@ mod tests {
         let (mut client, _) = connect_orin_v3(
             &cache,
             "n16-kr-v5",
-            None,
+            Some(json!("0.10.4-ssikssik-0.6")),
             vec![
                 json_reply(13, 13, json!({"loaded": v5_spec.sha256})),
                 json_reply(13, 14, json!({"loaded": v5_spec.sha256})),
@@ -2971,5 +3105,115 @@ mod tests {
         client.pick_checked_at = 0;
         assert!(client.after_reply().is_err());
         assert!(client.dead() && client.transport.closed);
+    }
+
+    #[test]
+    fn v3_telemetry_preserves_valid_health_across_empty_replies_and_filters_ncm_subnet() {
+        // Composite NCM active: strips internal 192.168.60.x gadget lease while keeping LAN IP.
+        assert_eq!(
+            parse_v3_health_with(
+                &json!({"temp_c": 44.3, "addresses": ["192.168.1.42", "192.168.60.20"]}),
+                true
+            )
+            .map(Value::Object),
+            Some(json!({"temp_c": 44.3, "addresses": ["192.168.1.42"]}))
+        );
+        // Plain USB (no NCM): keeps 192.168.60.x untouched.
+        assert_eq!(
+            parse_v3_health_with(
+                &json!({"addresses": ["192.168.1.42", "192.168.60.20"]}),
+                false
+            )
+            .map(Value::Object),
+            Some(json!({"addresses": ["192.168.1.42", "192.168.60.20"]}))
+        );
+
+        // Valid telemetry must survive a subsequent empty `{}` reply without wiping or refreshing
+        // `telemetry_updated`, and infer polling stays under Jetson TelemetrySampler's 1.0 s maxAge.
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let (mut client, spec) = connect_orin_v3(
+            &cache,
+            "n16-kr-t6w5",
+            Some(json!("0.10.4-ssikssik-0.6")),
+            vec![],
+            None,
+        );
+        client.set_ncm_active(true);
+        let count = 2213;
+        let mut with_health = reply(13, 10, 0, &vec![0.; count]);
+        with_health.payload.extend(
+            serde_json::to_vec(&json!({
+                "temp_c": 44.3,
+                "gpu_load_pct": 99,
+                "power_w": 14.2,
+                "fan_rpm": 0,
+                "addresses": ["192.168.1.42", "192.168.60.20"]
+            }))
+            .unwrap(),
+        );
+        with_health.header.length = with_health.payload.len() as u32;
+        let mut empty_health = reply(14, 11, 0, &vec![0.; count]);
+        empty_health.payload.extend(b"{}");
+        empty_health.header.length = empty_health.payload.len() as u32;
+        client.transport.replies.push_back(with_health);
+        client.transport.replies.push_back(empty_health);
+        client
+            .transport
+            .replies
+            .push_back(json_reply(13, 15, json!({"loaded": spec.sha256})));
+
+        let warped = vec![0; contract::WARPED_BYTES];
+        let packed = vec![0.; 59];
+        let before = crate::now_ns();
+        client
+            .infer_inner(
+                10,
+                &warped,
+                &packed,
+                Deadline::after(Duration::from_secs(1)).unwrap(),
+                true,
+            )
+            .unwrap();
+        let poll_delta_ns = client.telemetry_at.saturating_sub(before);
+        assert!(
+            poll_delta_ns <= 600_000_000,
+            "telemetry poll interval must stay under 1.0 s maxAge, got {poll_delta_ns} ns"
+        );
+        let first = client.status.lock().unwrap().clone();
+        assert_eq!(first["telemetry"]["carrot_health"]["temp_c"], 44.3);
+        assert_eq!(
+            first["telemetry"]["carrot_health"]["addresses"],
+            json!([{"address": "192.168.1.42"}])
+        );
+        let first_updated = first["telemetry_updated"].as_f64().unwrap();
+
+        // Force another WANT_STATE frame that receives `{}` from Jetson.
+        client.telemetry_at = 0;
+        client
+            .infer_inner(
+                11,
+                &warped,
+                &packed,
+                Deadline::after(Duration::from_secs(1)).unwrap(),
+                false,
+            )
+            .unwrap();
+        let after_empty = client.status.lock().unwrap().clone();
+        assert_eq!(after_empty["telemetry"]["carrot_health"]["temp_c"], 44.3);
+        assert_eq!(
+            after_empty["telemetry_updated"].as_f64().unwrap(),
+            first_updated
+        );
+
+        // And a sensorless STATE_RESP during idle() also keeps prior telemetry intact.
+        client.idle_at = 0;
+        client.idle().unwrap();
+        let after_idle = client.status.lock().unwrap().clone();
+        assert_eq!(after_idle["telemetry"]["carrot_health"]["temp_c"], 44.3);
+        assert_eq!(
+            after_idle["telemetry_updated"].as_f64().unwrap(),
+            first_updated
+        );
     }
 }

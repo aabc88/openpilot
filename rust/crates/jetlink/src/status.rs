@@ -315,10 +315,16 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
         return Some(result);
     }
     let health = &link["telemetry"]["carrot_health"];
-    let age = float(&link["telemetry_updated"])
+    let fresh_health = float(&link["telemetry_updated"])
         .zip(float(&health["age_s"]))
-        .map(|(updated, age)| now - updated + age);
-    if !age.is_some_and(|age| (0. ..3.).contains(&age)) {
+        .is_some_and(|(updated, health_age)| {
+            health_age.is_finite()
+                && health_age >= 0.
+                && updated.is_finite()
+                && now - updated >= -1.
+                && (-1. ..3.).contains(&(now - updated + health_age))
+        });
+    if !fresh_health {
         return Some(result);
     }
     result.fresh = true;
@@ -519,5 +525,19 @@ mod freshness_tests {
         assert!(!diag_stale.fresh);
         assert!(!diag_stale.reports_ip);
         assert_eq!(serde_json::to_value(&diag_stale).unwrap()["reports_ip"], false);
+
+        // Concurrent atomic write slightly newer than `now` stays fresh, while
+        // negative peer `age_s` or timestamps >1 s in the future are rejected.
+        let diag_concurrent = diagnostics(&link, &link, &json!({"active": true}), 99.99).unwrap();
+        assert!(diag_concurrent.fresh);
+        assert_eq!(diag_concurrent.severity, "ok");
+
+        let diag_far_future = diagnostics(&link, &link, &json!({"active": true}), 98.5).unwrap();
+        assert!(!diag_far_future.fresh);
+
+        let mut negative_age = link.clone();
+        negative_age["telemetry"]["carrot_health"]["age_s"] = json!(-0.1);
+        let diag_neg = diagnostics(&negative_age, &negative_age, &json!({"active": true}), 100.5).unwrap();
+        assert!(!diag_neg.fresh);
     }
 }

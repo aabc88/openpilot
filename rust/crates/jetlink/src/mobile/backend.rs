@@ -155,6 +155,7 @@ impl Backend for MobileBackend {
         } else {
             Client::app(transport, self.cache.clone())
         };
+        client.set_ncm_active(!tcp && self.mode.composite());
         if !tcp && !self.legacy && matches!(self.admission_mode, Mode::Auto | Mode::Usb) {
             client.wifi_service = self.wifi.clone();
         }
