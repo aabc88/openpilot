@@ -171,13 +171,31 @@ pub fn connected(shared: Arc<Shared>, global: &Stop, mut ws: Connection) -> Resu
     drop(session);
     Ok(())
 }
+pub const AFFINITY_CORES: [usize; 3] = [0, 1, 2];
+
+fn affinity_cpu_set() -> rustix::thread::CpuSet {
+    let mut cores = rustix::thread::CpuSet::new();
+    for core in AFFINITY_CORES {
+        cores.set(core);
+    }
+    cores
+}
+
 pub fn run(shared: Arc<Shared>, stop: &Stop) -> Result<(), Error> {
+    run_with_connect(shared, stop, openpilot_registration::comma_connect_enabled())
+}
+
+pub fn run_with_connect(
+    shared: Arc<Shared>,
+    stop: &Stop,
+    connect_enabled: bool,
+) -> Result<(), Error> {
+    if !connect_enabled {
+        return Ok(());
+    }
     let mut logger = shared.factory.logger();
     if !shared.config.pc {
-        let mut cores = rustix::thread::CpuSet::new();
-        for core in 0..4 {
-            cores.set(core);
-        }
+        let cores = affinity_cpu_set();
         if let Err(error) = rustix::thread::sched_setaffinity(None, &cores) {
             logging::failure(&mut logger, "failed to set core affinity", &error);
         }
@@ -243,4 +261,63 @@ pub fn run(shared: Arc<Shared>, stop: &Stop) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shared(root: &std::path::Path) -> Arc<Shared> {
+        Arc::new(Shared {
+            config: state::Config {
+                host: "wss://unused.invalid".into(),
+                handlers: 0,
+                log_root: root.join("routes"),
+                swaglog_root: root.join("swaglog"),
+                stats_root: root.join("stats"),
+                persist_root: root.join("persist"),
+                basedir: root.into(),
+                process_launcher: root.join("unused-launcher"),
+                pc: true,
+            },
+            params: openpilot_params::Params::open(&root.join("params"), "d").unwrap(),
+            uploads: Default::default(),
+            available: Default::default(),
+            factory: openpilot_logging::producer::Factory::new(format!(
+                "ipc://{}",
+                root.join("unused-log.sock").display()
+            ))
+            .unwrap(),
+            proxies: Default::default(),
+            requests: Default::default(),
+            replies: Default::default(),
+            low_priority: Default::default(),
+            log_responses: Default::default(),
+            upload_agent: crate::http_socket::agent(),
+            attributes: Default::default(),
+        })
+    }
+
+    #[test]
+    fn affinity_cpu_set_selects_cores_0_1_2_only() {
+        let cores = affinity_cpu_set();
+        assert!(cores.is_set(0));
+        assert!(cores.is_set(1));
+        assert!(cores.is_set(2));
+        for core in 3..8 {
+            assert!(!cores.is_set(core), "core {core} must not be set");
+        }
+    }
+
+    #[test]
+    fn runtime_exits_cleanly_when_comma_connect_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = test_shared(root.path());
+        let stop = Stop::default();
+        assert!(run_with_connect(Arc::clone(&shared), &stop, false).is_ok());
+        assert!(matches!(
+            run_with_connect(shared, &stop, true),
+            Err(Error::Contract("DongleId missing"))
+        ));
+    }
 }

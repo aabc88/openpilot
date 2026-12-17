@@ -752,6 +752,90 @@ def test_transient_failure_retries_after_backoff(monkeypatch, tmp_path):
     assert spawn.call_count == 2
 
 
+@pytest.mark.parametrize("code", [-signal.SIGKILL, -signal.SIGTERM])
+def test_signal_exit_retries_as_transient_without_latching_failed_state(monkeypatch, tmp_path, code):
+  monkeypatch.setenv("SSIKSSIK_RUST", "estimators")
+  scheduler, _, sm, tick = _parked_scheduler(tmp_path)
+
+  with patch("subprocess.Popen") as spawn:
+    spawn.return_value.poll.return_value = None
+    tick(0, "a")
+    tick(10, "a")
+    assert spawn.call_count == 1
+    spawn.return_value.poll.return_value = code
+    tick(11, "a")
+    assert scheduler.failed is None
+    assert scheduler.failed_code is None
+    assert not (tmp_path / FAILED_STATE).exists()
+    assert scheduler.retry == 1811
+    tick(1810.9, "a")
+    assert spawn.call_count == 1
+    spawn.return_value.poll.return_value = None
+    tick(1811, "a")
+    assert spawn.call_count == 2
+
+    # Legacy persisted negative signal code must not suppress retries on restart.
+    failed_path = tmp_path / FAILED_STATE
+    failed_path.parent.mkdir(parents=True, exist_ok=True)
+    failed_path.write_text(json.dumps({
+      "head": "a", "mode": "estimators", "code": code, "stamp": scheduler._install_stamp(),
+    }))
+    restarted = RustUpdate(tmp_path)
+    for t in (0, 10):
+      sm.logMonoTime = dict.fromkeys(sm.valid, t * 10**9)
+      restarted.update(sm, "a", t)
+    assert restarted.failed is None
+    assert spawn.call_count == 3
+
+
+def test_fast_path_rechecks_install_stamp_without_restart(monkeypatch, tmp_path):
+  monkeypatch.setenv("SSIKSSIK_RUST", "estimators")
+  manifest = tmp_path / "rust/bin/estimators/ssikssik-services.sha256"
+  manifest.parent.mkdir(parents=True)
+  manifest.write_text("v1\n")
+  scheduler, _, sm, tick = _parked_scheduler(tmp_path)
+
+  with patch("subprocess.Popen") as spawn:
+    spawn.return_value.poll.return_value = None
+    tick(0, "a")
+    tick(10, "a")
+    assert spawn.call_count == 1
+    spawn.return_value.poll.return_value = 101
+    tick(11, "a")
+    assert scheduler.failed == "a"
+    assert (tmp_path / FAILED_STATE).is_file()
+
+    # Unchanged install stamp stays paused in the in-memory fast path.
+    tick(12, "a")
+    assert spawn.call_count == 1
+
+    # Updating the prebuilt bundle invalidates the fast path without restarting manager.
+    manifest.write_text("v2-prebuilt\n")
+    spawn.return_value.poll.return_value = None
+    tick(13, "a")
+    assert spawn.call_count == 2
+    assert scheduler.failed is None
+    assert not (tmp_path / FAILED_STATE).exists()
+
+    # Persisted failure loaded on restart also rechecks _install_stamp() in the fast path.
+    spawn.return_value.poll.return_value = 101
+    tick(14, "a")
+    assert (tmp_path / FAILED_STATE).is_file()
+    restarted = RustUpdate(tmp_path)
+    for t in (0, 10, 11):
+      sm.logMonoTime = dict.fromkeys(sm.valid, t * 10**9)
+      restarted.update(sm, "a", t)
+    assert restarted.failed == "a"
+    assert spawn.call_count == 2
+
+    manifest.write_text("v3-prebuilt-longer\n")
+    spawn.return_value.poll.return_value = None
+    sm.logMonoTime = dict.fromkeys(sm.valid, 12 * 10**9)
+    restarted.update(sm, "a", 12)
+    assert spawn.call_count == 3
+    assert restarted.failed is None
+
+
 @pytest.mark.parametrize(("exc", "expected"), [
   (update.RepoBusyError("busy"), EXIT_LOCK_BUSY),
   (update.TransientUpdateError("less than 6 GiB"), EXIT_TRANSIENT),

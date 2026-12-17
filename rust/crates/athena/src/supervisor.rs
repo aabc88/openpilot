@@ -40,6 +40,12 @@ impl Drop for ChildOwner {
     }
 }
 pub fn run(shared: &Shared, stop: &Stop) -> Result<(), Error> {
+    run_with_connect(shared, stop, openpilot_registration::comma_connect_enabled())
+}
+pub fn run_with_connect(shared: &Shared, stop: &Stop, connect_enabled: bool) -> Result<(), Error> {
+    if !connect_enabled {
+        return Ok(());
+    }
     logging::bind(shared)?;
     let mut logger = shared.factory.logger();
     let context = logger.context_snapshot()?.to_json()?;
@@ -78,4 +84,48 @@ pub fn run(shared: &Shared, stop: &Stop) -> Result<(), Error> {
     }
     state::remove(&shared.params, "AthenadPid")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervisor_exits_cleanly_without_touching_pid_when_comma_connect_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = Shared {
+            config: state::Config {
+                host: "wss://unused.invalid".into(),
+                handlers: 0,
+                log_root: root.path().join("routes"),
+                swaglog_root: root.path().join("swaglog"),
+                stats_root: root.path().join("stats"),
+                persist_root: root.path().join("persist"),
+                basedir: root.path().into(),
+                process_launcher: root.path().join("unused-launcher"),
+                pc: true,
+            },
+            params: openpilot_params::Params::open(&root.path().join("params"), "d").unwrap(),
+            uploads: Default::default(),
+            available: Default::default(),
+            factory: openpilot_logging::producer::Factory::new(format!(
+                "ipc://{}",
+                root.path().join("unused-log.sock").display()
+            ))
+            .unwrap(),
+            proxies: Default::default(),
+            requests: Default::default(),
+            replies: Default::default(),
+            low_priority: Default::default(),
+            log_responses: Default::default(),
+            upload_agent: crate::http_socket::agent(),
+            attributes: Default::default(),
+        };
+        shared.params.put("AthenadPid", b"12345").unwrap();
+        run_with_connect(&shared, &Stop::default(), false).unwrap();
+        assert_eq!(
+            shared.params.get("AthenadPid").unwrap().as_deref(),
+            Some(b"12345".as_slice())
+        );
+    }
 }

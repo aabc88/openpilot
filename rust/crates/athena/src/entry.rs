@@ -18,6 +18,17 @@ pub fn main(supervise: bool) -> ExitCode {
 }
 fn run(supervise: bool) -> Result<(), Error> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    run_with_connect(
+        supervise,
+        &args,
+        openpilot_registration::comma_connect_enabled(),
+    )
+}
+pub(crate) fn run_with_connect(
+    supervise: bool,
+    args: &[String],
+    connect_enabled: bool,
+) -> Result<(), Error> {
     if args == ["--help"] {
         println!("Native Athena RPC/transfers and reconnect runtime; use openpilot-manage-athenad for restart supervision. Paths follow Params/Paths and OPENPILOT_BASEDIR (default current directory).");
         return Ok(());
@@ -25,12 +36,15 @@ fn run(supervise: bool) -> Result<(), Error> {
     if !args.is_empty() {
         return Err(Error::Contract("unexpected argument"));
     }
+    if !connect_enabled {
+        return Ok(());
+    }
     let stop = Stop::default();
     signal_hook::flag::register(signal_hook::consts::SIGINT, stop.signal_flag())?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.signal_flag())?;
     let shared = Arc::new(Shared::new(Config::for_runtime()?)?);
     if supervise {
-        return supervisor::run(&shared, &stop);
+        return supervisor::run_with_connect(&shared, &stop, connect_enabled);
     }
     logging::inherit(&shared)?;
     shared.factory.bind_global(
@@ -53,7 +67,24 @@ fn run(supervise: bool) -> Result<(), Error> {
         "athenad",
         || Ok(()),
         |()| Ok(shared),
-        |shared, _| runtime::run(shared, &stop).map_err(StepError::raised),
+        |shared, _| runtime::run_with_connect(shared, &stop, connect_enabled).map_err(StepError::raised),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_exits_cleanly_when_comma_connect_disabled_and_validates_args() {
+        assert!(run_with_connect(false, &[], false).is_ok());
+        assert!(run_with_connect(true, &[], false).is_ok());
+        assert!(run_with_connect(false, &["--help".into()], false).is_ok());
+        assert!(run_with_connect(true, &["--help".into()], false).is_ok());
+        assert!(matches!(
+            run_with_connect(false, &["--unexpected".into()], false),
+            Err(Error::Contract("unexpected argument"))
+        ));
+    }
 }

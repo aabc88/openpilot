@@ -2,9 +2,15 @@ use crate::Error;
 use openpilot_http_transport::socket_timeout_agent;
 use std::{io::Read, path::Path, time::Duration};
 
+#[derive(Debug)]
 pub struct Response {
     pub status: u16,
     pub text: String,
+}
+
+/// Cloud access is opt-in; public software downloads use separate clients.
+pub fn comma_connect_enabled() -> bool {
+    std::env::var_os("COMMA_CONNECT_ENABLED").is_some_and(|value| value == "1")
 }
 
 /// The registration subset of common/api.py: POST query, no request body, new session per call.
@@ -14,6 +20,19 @@ pub fn api_get(
     endpoint: &str,
     params: &[(&str, Option<&str>)],
 ) -> Result<Response, Error> {
+    api_get_with_connect(comma_connect_enabled(), host, source_root, endpoint, params)
+}
+
+pub(crate) fn api_get_with_connect(
+    connect_enabled: bool,
+    host: &str,
+    source_root: &Path,
+    endpoint: &str,
+    params: &[(&str, Option<&str>)],
+) -> Result<Response, Error> {
+    if !connect_enabled {
+        return Err(Error::Contract("comma Connect is disabled"));
+    }
     let version = openpilot_runtime_version::get_version(source_root)?;
     let mut url = url::Url::parse(&format!("{host}/{endpoint}"))?;
     for (name, value) in params {

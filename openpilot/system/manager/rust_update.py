@@ -21,6 +21,7 @@ class RustUpdate:
     self.failed: str | None = None
     self.failed_code: int | None = None
     self._failed_mode: str | None = None
+    self._failed_stamp: dict[str, list[int]] | None = None
     self._failed_persisted = False
     self._loaded_failed: tuple[str, str] | None = None
     self.since = 0.
@@ -59,6 +60,7 @@ class RustUpdate:
     self.failed = None
     self.failed_code = None
     self._failed_mode = None
+    self._failed_stamp = None
     self._failed_persisted = False
     self._loaded_failed = None
     if remove_file:
@@ -74,12 +76,14 @@ class RustUpdate:
   def _record_failure(self, head: str | None, mode: str, code: int) -> None:
     if not head:
       return
+    stamp = self._install_stamp()
     self.failed = head
     self.failed_code = code
     self._failed_mode = mode
+    self._failed_stamp = stamp
     self._failed_persisted = False
     self._loaded_failed = (head, mode)
-    record = {"head": head, "mode": mode, "code": code, "stamp": self._install_stamp()}
+    record = {"head": head, "mode": mode, "code": code, "stamp": stamp}
     try:
       if self._safe_failed_path():
         self._failed_path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +102,9 @@ class RustUpdate:
 
   def _is_failed(self, head: str, mode: str) -> bool:
     if self.failed == head and self._failed_mode == mode:
+      if self._failed_stamp != self._install_stamp():
+        self._clear_failed()
+        return False
       if self._failed_persisted:
         try:
           if not self._safe_failed_path() or not self._failed_path.is_file():
@@ -116,12 +123,14 @@ class RustUpdate:
     except (OSError, ValueError):
       return False
     code = data.get("code") if isinstance(data, dict) else None
+    stamp = self._install_stamp()
     if (isinstance(data, dict) and data.get("head") == head and data.get("mode") == mode
-        and isinstance(code, int) and not isinstance(code, bool)
-        and isinstance(data.get("stamp"), dict) and data.get("stamp") == self._install_stamp()):
+        and isinstance(code, int) and not isinstance(code, bool) and code > 0
+        and isinstance(data.get("stamp"), dict) and data.get("stamp") == stamp):
       self.failed = head
       self.failed_code = code
       self._failed_mode = mode
+      self._failed_stamp = stamp
       self._failed_persisted = True
       print(f"Rust update still paused for {head[:10]} (prior exit {code}); waiting for checkout change or manual refresh", flush=True)
       return True
@@ -160,7 +169,7 @@ class RustUpdate:
         self._clear_failed(remove_file=True)
       elif result == EXIT_LOCK_BUSY:
         self.retry = now + 30
-      elif result == EXIT_TRANSIENT:
+      elif result == EXIT_TRANSIENT or result < 0:
         self.retry = now + 1800
       else:
         self._record_failure(self.target, mode, result)

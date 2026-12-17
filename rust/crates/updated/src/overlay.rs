@@ -8,6 +8,26 @@ fn text(path: &Path) -> Result<&str, Error> {
     path.to_str()
         .ok_or(Error::Contract("non UTF8 updater path"))
 }
+fn remove_staging_dir(
+    directory: &Path,
+    commands: &mut dyn crate::process::Commands,
+    remove_tree: impl Fn(&Path) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if !directory.try_exists()? {
+        return Ok(());
+    }
+    match remove_tree(directory) {
+        Ok(()) => Ok(()),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            commands.run(&args(&["sudo", "rm", "-rf", text(directory)?]), None)?;
+            if directory.try_exists()? {
+                remove_tree(directory)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
 fn agnos_manifest_for_device(device_type: &str) -> &'static str {
     let normalized = device_type.trim().to_ascii_lowercase();
     let board = normalized.strip_prefix("comma ").unwrap_or(&normalized);
@@ -86,9 +106,7 @@ impl Updater<'_> {
             if directory == &paths.finalized() && ready {
                 continue;
             }
-            if directory.try_exists()? {
-                common::remove_tree(directory)?;
-            }
+            remove_staging_dir(directory, self.context.commands, common::remove_tree)?;
         }
         for directory in [&paths.upper(), &paths.metadata(), &merged] {
             fs::DirBuilder::new().mode(0o755).create(directory)?;
@@ -321,8 +339,7 @@ impl Updater<'_> {
         self.params.alert("Offroad_NeosUpdate", true, None)?;
         let result = (|| -> Result<(), Error> {
             let manifest = self.resolve_agnos_manifest()?;
-            let slot = self.context.agnos.get_target_slot_number()?;
-            self.context.agnos.flash_agnos_update(&manifest, slot)
+            self.context.agnos.update_agnos(&manifest)
         })();
         let clear = self.params.alert("Offroad_NeosUpdate", false, None);
         result?;
@@ -602,6 +619,143 @@ mod tests {
                 stage_argv.get(target_pos + 1).map(String::as_str),
                 Some(target_sha.as_str())
             );
+        }
+    }
+
+    #[test]
+    fn remove_staging_dir_falls_back_to_sudo_rm_rf_on_permission_denied() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // Writable temp directory is removed directly without invoking sudo.
+        let writable = temp.path().join("writable");
+        fs::create_dir_all(writable.join("nested")).unwrap();
+        fs::write(writable.join("nested/file"), b"ok").unwrap();
+        let mut commands = FakeCommands::new(|argv, _| panic!("unexpected command: {argv:?}"));
+        remove_staging_dir(&writable, &mut commands, common::remove_tree).unwrap();
+        assert!(!writable.exists());
+        assert!(commands.calls.is_empty());
+
+        // PermissionDenied falls back to `sudo rm -rf <directory>`.
+        let protected = temp.path().join("metadata");
+        fs::create_dir_all(protected.join("work")).unwrap();
+        let mut commands = FakeCommands::new(|argv, cwd| {
+            assert_eq!(cwd, None);
+            assert_eq!(argv.len(), 4);
+            assert_eq!(&argv[..3], &["sudo", "rm", "-rf"][..]);
+            fs::remove_dir_all(&argv[3]).unwrap();
+            Ok(String::new())
+        });
+        remove_staging_dir(&protected, &mut commands, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EACCES").into())
+        })
+        .unwrap();
+        assert!(!protected.exists());
+        assert_eq!(
+            commands.calls,
+            vec![(
+                args(&["sudo", "rm", "-rf", protected.to_str().unwrap()]),
+                None
+            )]
+        );
+
+        // Symlinked directory is rejected without invoking sudo.
+        let target = temp.path().join("real-target");
+        fs::create_dir_all(&target).unwrap();
+        let link = temp.path().join("link-dir");
+        symlink(&target, &link).unwrap();
+        let mut commands = FakeCommands::new(|argv, _| panic!("unexpected command: {argv:?}"));
+        let error = remove_staging_dir(&link, &mut commands, common::remove_tree).unwrap_err();
+        assert!(matches!(error, Error::Contract("cannot rmtree a symlink")));
+        assert!(commands.calls.is_empty());
+
+        // Non-zero exit from sudo rm -rf propagates as an error.
+        let stuck = temp.path().join("stuck");
+        fs::create_dir_all(&stuck).unwrap();
+        let mut commands = FakeCommands::new(|argv, _| {
+            Err(Error::Command {
+                command: argv.to_vec(),
+                code: 1,
+                output: "sudo failed".into(),
+            })
+        });
+        let error = remove_staging_dir(&stuck, &mut commands, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EACCES").into())
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::Command { code: 1, .. }));
+    }
+
+    #[test]
+    fn init_overlay_falls_back_to_sudo_rm_rf_for_unremovable_metadata_work() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermissions(PathBuf);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                if self.0.exists() {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, params, mut logger) = test_env(temp.path());
+        fs::create_dir_all(paths.upper()).unwrap();
+        let work = paths.metadata().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("locked"), b"root-owned").unwrap();
+        let _restore = RestorePermissions(work.clone());
+        let non_root = !rustix::process::geteuid().is_root();
+        if non_root {
+            fs::set_permissions(&work, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        let metadata_path = paths.metadata();
+        let mut commands = FakeCommands::new(|argv, _| {
+            if argv.len() == 4 && &argv[..3] == ["sudo", "rm", "-rf"].as_slice() {
+                let target = Path::new(&argv[3]);
+                let work_dir = target.join("work");
+                if work_dir.exists() {
+                    fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                fs::remove_dir_all(target).unwrap();
+                Ok(String::new())
+            } else {
+                Ok(String::new())
+            }
+        });
+        let hardware = FakeHardware::new("mici", Some("20.8"));
+        let clock = FakeClock::default();
+        let mut agnos = FakeAgnos::default();
+        let mut updater = Updater::new(
+            params,
+            Context {
+                paths: &paths,
+                commands: &mut commands,
+                hardware: &hardware,
+                agnos: &mut agnos,
+                clock: &clock,
+                logger: &mut logger,
+                is_agnos: false,
+            },
+        );
+        updater.init_overlay().unwrap();
+        drop(updater);
+        assert!(paths.upper().is_dir());
+        assert!(paths.metadata().is_dir());
+        assert!(paths.merged().is_dir());
+        if non_root {
+            assert!(commands.calls.iter().any(|(argv, cwd)| {
+                cwd.is_none()
+                    && argv == &args(&["sudo", "rm", "-rf", metadata_path.to_str().unwrap()])
+            }));
+            assert!(!commands.calls.iter().any(|(argv, _)| {
+                argv.len() == 4
+                    && &argv[..3] == ["sudo", "rm", "-rf"].as_slice()
+                    && argv[3] == paths.upper().to_str().unwrap()
+            }));
         }
     }
 }
