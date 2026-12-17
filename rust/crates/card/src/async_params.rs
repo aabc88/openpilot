@@ -15,6 +15,8 @@ struct Task {
     worker: JoinHandle<Vec<WriteFailure>>,
 }
 
+const MAX_RETAINED_FAILURES: usize = 64;
+
 fn spawn(
     write: impl Fn(&str, &[u8]) -> Result<(), openpilot_params::Error> + Send + 'static,
 ) -> io::Result<Task> {
@@ -25,7 +27,9 @@ fn spawn(
             let mut failures = Vec::new();
             for (key, value) in receiver {
                 if let Err(error) = write(&key, &value) {
-                    failures.push(WriteFailure { key, error });
+                    if failures.len() < MAX_RETAINED_FAILURES {
+                        failures.push(WriteFailure { key, error });
+                    }
                 }
             }
             failures
@@ -149,5 +153,16 @@ mod tests {
             settings.get("CarParamsPersistent").unwrap().unwrap(),
             b"persistent"
         );
+    }
+
+    #[test]
+    fn worker_caps_retained_write_failures() {
+        let task = spawn(|key, _| Err(openpilot_params::Error::UnknownKey(key.into()))).unwrap();
+        for i in 0..(MAX_RETAINED_FAILURES * 3) {
+            task.sender.send((format!("k{i}"), vec![1])).unwrap();
+        }
+        drop(task.sender);
+        let failures = task.worker.join().unwrap();
+        assert_eq!(failures.len(), MAX_RETAINED_FAILURES);
     }
 }

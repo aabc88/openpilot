@@ -15,6 +15,18 @@ use openpilot_messaging::state::State;
 use openpilot_params::Params;
 
 pub type Message = Builder<HeapAllocator>;
+
+/// Replace a stored Cap'n Proto message with a fresh arena so repeated 100 Hz
+/// root replacements do not accumulate abandoned segments in memory.
+pub(crate) fn replace_root<'a, T: capnp::traits::Owned>(
+    target: &mut Message,
+    reader: T::Reader<'a>,
+) -> capnp::Result<()> {
+    let mut fresh = Message::new_default();
+    fresh.set_root(reader)?;
+    *target = fresh;
+    Ok(())
+}
 pub const SERVICES: [&str; 15] = [
     "pandaStates",
     "carControl",
@@ -318,5 +330,46 @@ impl Card {
             diagnostics: Diagnostics::default(),
             native_voice,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_root_keeps_arena_size_bounded_across_repeated_updates() {
+        let mut stored = Message::new_default();
+        stored.init_root::<car_state::Builder>();
+        let mut source = Message::new_default();
+        {
+            let mut cs = source.init_root::<car_state::Builder>();
+            cs.set_v_ego(22.5);
+            cs.set_can_valid(true);
+            cs.reborrow().init_cruise_state().set_enabled(true);
+            cs.reborrow().init_wheel_speeds().set_fl(22.5);
+        }
+        let reader = source.get_root_as_reader::<car_state::Reader<'_>>().unwrap();
+
+        replace_root::<car_state::Owned>(&mut stored, reader).unwrap();
+        let initial_bytes: usize = stored
+            .get_segments_for_output()
+            .iter()
+            .map(|s| s.len())
+            .sum();
+
+        for _ in 0..1000 {
+            replace_root::<car_state::Owned>(&mut stored, reader).unwrap();
+        }
+
+        let segments = stored.get_segments_for_output();
+        let total_bytes: usize = segments.iter().map(|s| s.len()).sum();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(total_bytes, initial_bytes);
+        assert!(total_bytes < 2048, "unexpected arena growth: {total_bytes} bytes");
+        let saved = stored.get_root_as_reader::<car_state::Reader<'_>>().unwrap();
+        assert_eq!(saved.get_v_ego(), 22.5);
+        assert!(saved.get_can_valid());
+        assert!(saved.get_cruise_state().unwrap().get_enabled());
     }
 }

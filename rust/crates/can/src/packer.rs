@@ -3,6 +3,8 @@ use num_bigint::BigInt;
 use num_traits::{FromPrimitive, One};
 use std::{collections::BTreeMap, sync::Arc};
 
+const MAX_DIAGNOSTICS: usize = 256;
+
 pub struct Packer {
     pub dbc: Arc<Dbc>,
     pub counters: BTreeMap<u32, BigInt>,
@@ -25,10 +27,11 @@ impl Packer {
         rx_counter: Option<i64>,
     ) -> Result<Vec<u8>, Error> {
         let Some(address) = self.dbc.names.get(name) else {
-            self.diagnostics.push(Diagnostic {
-                address: 0,
-                message: format!("msg not found for name_or_addr='{name}'"),
-            });
+            push_diagnostic(
+                &mut self.diagnostics,
+                0,
+                format!("msg not found for name_or_addr='{name}'"),
+            );
             return Ok(Vec::new());
         };
         self.pack_address(*address, values, rx_counter)
@@ -41,20 +44,22 @@ impl Packer {
         rx_counter: Option<i64>,
     ) -> Result<Vec<u8>, Error> {
         let Some(message) = self.dbc.messages.get(&address) else {
-            self.diagnostics.push(Diagnostic {
+            push_diagnostic(
+                &mut self.diagnostics,
                 address,
-                message: format!("msg not found for address={address}"),
-            });
+                format!("msg not found for address={address}"),
+            );
             return Ok(Vec::new());
         };
         let mut data = vec![0; message.size];
         let mut counter_set = false;
         for (name, value) in values {
             let Some(signal) = message.signals.iter().find(|s| s.name == *name) else {
-                self.diagnostics.push(Diagnostic {
+                push_diagnostic(
+                    &mut self.diagnostics,
                     address,
-                    message: format!("unknown signal name='{name}' in {}", message.name),
-                });
+                    format!("unknown signal name='{name}' in {}", message.name),
+                );
                 continue;
             };
             if signal.factor == 0. {
@@ -95,11 +100,32 @@ impl Packer {
     }
 }
 
+fn push_diagnostic(diagnostics: &mut Vec<Diagnostic>, address: u32, message: String) {
+    if diagnostics.len() < MAX_DIAGNOSTICS {
+        diagnostics.push(Diagnostic { address, message });
+    }
+}
+
 fn modulo(value: BigInt, modulus: &BigInt) -> BigInt {
     let remainder = value % modulus;
     if remainder < BigInt::from(0) {
         remainder + modulus
     } else {
         remainder
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packer_diagnostics_are_bounded_when_not_drained() {
+        let dbc = Arc::new(Dbc::parse("test", "").unwrap());
+        let mut packer = Packer::new(dbc);
+        for _ in 0..(MAX_DIAGNOSTICS * 2) {
+            packer.pack("MISSING_MSG", &[], None).unwrap();
+        }
+        assert_eq!(packer.diagnostics.len(), MAX_DIAGNOSTICS);
     }
 }

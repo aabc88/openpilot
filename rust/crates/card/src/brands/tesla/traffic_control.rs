@@ -69,6 +69,7 @@ impl TrafficControl {
                 bus: source,
             }],
         }])?;
+        self.parser.diagnostics.clear();
         let get = |p: &Parser, name: &str| p.signal("APP_trafficControl", name);
         self.distance = get(&self.parser, "APP_tcControlDistance")?;
         self.light = get(&self.parser, "APP_tcControlLightState")? as i64;

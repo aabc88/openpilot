@@ -237,9 +237,11 @@ impl Inputs {
         }
         if let Some(navi_tbt) = &mut self.navi_tbt {
             navi_tbt.update(packets)?;
+            self.diagnostics.retain_warnings(navi_tbt);
         }
         if let Some(pedal) = &mut self.pedal {
             pedal.update(packets)?;
+            self.diagnostics.retain_warnings(pedal);
         }
         Ok(())
     }

@@ -908,4 +908,37 @@ mod tests {
         hyundai.poll_remote_blinker_for_apply(true, 10.2).unwrap();
         assert_eq!(hyundai.remote_blinker(), 0);
     }
+
+    #[test]
+    fn repeated_ev4_update_and_commit_keeps_cached_state_arena_bounded() {
+        let params_dir = tempfile::tempdir().unwrap();
+        let mut hyundai = test_hyundai_ev4(params_dir.path());
+        let first_msg = hyundai.update(&[], 10_000_000_000).unwrap();
+        hyundai
+            .commit_state(
+                first_msg
+                    .get_root_as_reader::<car_state::Reader<'_>>()
+                    .unwrap(),
+            )
+            .unwrap();
+        let initial_bytes: usize = hyundai
+            .state
+            .out
+            .get_segments_for_output()
+            .iter()
+            .map(|segment| segment.len())
+            .sum();
+
+        for tick in 1..500u64 {
+            let now_ns = 10_000_000_000 + tick * 10_000_000;
+            let message = hyundai.update(&[], now_ns).unwrap();
+            let reader = message.get_root_as_reader::<car_state::Reader<'_>>().unwrap();
+            hyundai.commit_state(reader).unwrap();
+        }
+        let segments = hyundai.state.out.get_segments_for_output();
+        let bytes: usize = segments.iter().map(|segment| segment.len()).sum();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(bytes, initial_bytes);
+        assert!(bytes < 2048, "unexpected Hyundai state.out arena growth: {bytes} bytes");
+    }
 }
