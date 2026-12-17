@@ -149,6 +149,13 @@ VEHICLE_NAVI_GV80_BUMP_RESET_KEEP_DISTANCE = 120.0  # 경로 리셋 때 이 거�
 VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_MIN_OFFSET = 250.0  # FRC 5는 250m 이내 근거리 재확인된 지점만 허용
 VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_SPEED = 55.0 * CV.KPH_TO_MS  # FRC 4·5 비고속(55 km/h 이하) 주행에서만 허용
 VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_SPEED_LIMIT = 60.0  # 제한속도 60 km/h 이상 간선도로에서는 FRC 4·5 방지턱 차단
+# FRC 4·5 과밀 연발 차단: 300m 창(±150m) 안에 방지턱 예고가 3개 이상 몰리면 유령으로 본다.
+# (2026-12-16 2022 GV80 도심 FRC 5 구간 1.86km에 평균 56m 간격 유령 33건 실측)
+VEHICLE_NAVI_GV80_FRC5_BUMP_BURST_HALF_WINDOW = 150.0
+VEHICLE_NAVI_GV80_FRC5_BUMP_BURST_COUNT = 3
+VEHICLE_NAVI_GV80_BUMP_HISTORY_KEEP = 600.0  # 과밀 판정용 방지턱 목표 이력 보존 거리(m)
+# 0x4A3 TollExist 고정 40m 톨게이트: 한 번 지나간 뒤 이 거리 동안은 재무장하지 않는다.
+VEHICLE_NAVI_GV80_TOLL_EXIST_COOLDOWN = 500.0
 VEHICLE_NAVI_GV80_BUMP_FAR_OFFSET_THRESHOLD = 700.0  # 원거리 1회 송출 방지턱 거리 적분 오차 보정 기준(m)
 VEHICLE_NAVI_GV80_BUMP_FAR_OFFSET_SCALE = 0.994      # 2km 원거리 적분 지연(-0.6%, 약 -12m) 선행 보정 계수
 VEHICLE_NAVI_GV80_BUMP_RECONFIRM_DELTA = 20.0       # 단일 버스트(3프레임)와 구분하기 위한 최소 접근 재확인 거리차(m)
@@ -567,6 +574,8 @@ class CarState(CarStateBase):
     self.vehicleNaviLaneHorizon = []  # (시작 거리, 차로 수) 목록: 0x4B4 본선 차로 수 추적용
     self.vehicleNaviTbtTurnEvents = []  # 0x4B5 단독 TBT 회전(1/2) 큐
     self.vehicleNaviGv80TollgateTarget = None  # 톨게이트 예고 목표 거리
+    self.vehicleNaviGv80TollCooldownUntil = None  # 0x4A3 TollExist 재무장 금지 종료 거리
+    self.vehicleNaviGv80BumpHistory = []  # FRC 4·5 과밀 연발 판정용 방지턱 목표 이력
     self.vehicleNaviGv80SteerHistory = deque(maxlen=VEHICLE_NAVI_GV80_RESET_STEER_WINDOW_FRAMES)
     self.vehicleNaviGv80FarBumpTargets = deque(maxlen=32)
     self.vehicleNaviProfileTimestamp = 0
@@ -1873,13 +1882,19 @@ class CarState(CarStateBase):
       ev for ev in self.vehicleNaviTbtTurnEvents if ev["target"] >= self.totalDistance
     ]
     if hda_fresh and self.hda_info_4a3 is not None and int(self.hda_info_4a3.get("TollExist", 0)) > 0:
-      near_tg = self.totalDistance + 40.0
-      if self.vehicleNaviGv80TollgateTarget is None:
-        self.vehicleNaviGv80TollgateTarget = near_tg
-      else:
-        self.vehicleNaviGv80TollgateTarget = min(self.vehicleNaviGv80TollgateTarget, near_tg)
+      # TollExist는 거리 없이 켜지기만 해서 40m 고정 목표를 쓴다. 목표를 지난 뒤 신호가
+      # 유지되거나 깜빡이면 매번 새 40m 목표가 생겨 카운트다운이 반복되므로(2026-12-16
+      # 실측: 1분에 6회) 한 번 지나간 뒤에는 일정 거리 동안 다시 무장하지 않는다.
+      cooldown_until = getattr(self, "vehicleNaviGv80TollCooldownUntil", None)
+      if cooldown_until is None or self.totalDistance >= cooldown_until:
+        near_tg = self.totalDistance + 40.0
+        if self.vehicleNaviGv80TollgateTarget is None:
+          self.vehicleNaviGv80TollgateTarget = near_tg
+        else:
+          self.vehicleNaviGv80TollgateTarget = min(self.vehicleNaviGv80TollgateTarget, near_tg)
     if self.vehicleNaviGv80TollgateTarget is not None and self.vehicleNaviGv80TollgateTarget < self.totalDistance - 15.0:
       self.vehicleNaviGv80TollgateTarget = None
+      self.vehicleNaviGv80TollCooldownUntil = self.totalDistance + VEHICLE_NAVI_GV80_TOLL_EXIST_COOLDOWN
 
     lanes = self._gv80_current_road_lanes()
     if lanes > 0 and getattr(ret, "vehicleNaviMappedLaneCount", 0) == 0:
@@ -2713,16 +2728,36 @@ class CarState(CarStateBase):
 
   def _gv80_bump_event_allowed(self, event, v_ego, on_controlled_access_road, speed_limit=0.0):
     # 기본 허용(등급 6 또는 스쿨존) 외에, 지방도/보조간선(FRC 4·5)에서는
-    # 비자동차전용도로 + 제한속도 60 미만 + 주행속도 55 km/h 이하 조건에서만 허용한다.
+    # 비자동차전용도로 + 제한속도 확인(0 초과 60 미만) + 주행속도 55 km/h 이하 +
+    # 300m 내 과밀 연발이 아닐 때만 허용한다.
     # (robo80 75be4d9 52개 루트 405건 IMU 충격 전수 리플레이 검증: FRC 1~3 유령 차단 유지,
     #  FRC 4·5 2km 단일 버스트 실물·서행 +71건 복구.)
+    # 2026-12-16 도심 FRC 5 실측: 제한속도 미수신(0) 구간과 50 km/h 구간에서 평균 56m 간격으로
+    # 유령 방지턱이 연발해 7분간 26 km/h로 묶였다. 제한속도 미수신과 과밀 연발을 추가로 차단한다.
     if self._gv80_bump_output_allowed():
       return True
     if on_controlled_access_road or self._gv80_current_road_class() not in (4, 5):
       return False
-    if speed_limit >= VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_SPEED_LIMIT:
+    if not 0.0 < speed_limit < VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_SPEED_LIMIT:
       return False
-    return v_ego <= VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_SPEED
+    if v_ego > VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_SPEED:
+      return False
+    return not self._gv80_bump_burst(event)
+
+  def _gv80_bump_burst(self, event):
+    # 이 방지턱 목표점 ±150m 안에 등록된 방지턱 예고(지나간 것 포함)가 3개 이상이면 과밀 연발.
+    history = getattr(self, "vehicleNaviGv80BumpHistory", None) or []
+    target = event["target"]
+    nearby = sum(1 for past in history if abs(past - target) <= VEHICLE_NAVI_GV80_FRC5_BUMP_BURST_HALF_WINDOW)
+    return nearby >= VEHICLE_NAVI_GV80_FRC5_BUMP_BURST_COUNT
+
+  def _gv80_record_bump_target(self, target):
+    history = getattr(self, "vehicleNaviGv80BumpHistory", None)
+    if history is None:
+      history = []
+    history = [past for past in history if past >= self.totalDistance - VEHICLE_NAVI_GV80_BUMP_HISTORY_KEEP]
+    history.append(target)
+    self.vehicleNaviGv80BumpHistory = history[-32:]
 
   def _gv80_prune_bumps_on_reset(self, road_class_4b4):
     # 0x4B4 path_index == 0 리셋 시 직진·완만 주행(직전 3초 최대 |조향각| < 60°)이고
@@ -3146,6 +3181,8 @@ class CarState(CarStateBase):
       new_event["min_offset"] = offset
       if deferred_path is not None:
         new_event["deferred_path"] = deferred_path
+      if self._is_alt_legacy_navi_arch():
+        self._gv80_record_bump_target(target)
     self.vehicleNaviEvents.append(new_event)
     self.vehicleNaviEvents.sort(key=lambda event: event["target"])
     self.vehicleNaviEvents = self.vehicleNaviEvents[:VEHICLE_NAVI_MAX_EVENTS]
@@ -3655,7 +3692,7 @@ class CarState(CarStateBase):
     bumps = [event for event in upcoming if event["type"] == "bump"]
     if alt_navi_arch and bumps:
       # 0x4B5/0x4B8/0x4DE 계열 방지턱 게이팅: 생활·이면도로(등급 6)·스쿨존은 전 지점 허용,
-      # 등급 4·5(지방도·보조간선)는 비자동차전용·제한속도 60 미만·55 km/h 이하 비고속 주행에서 허용.
+      # 등급 4·5(지방도·보조간선)는 비자동차전용·제한속도 확인(0 초과 60 미만)·55 km/h 이하·과밀 연발 아님일 때 허용.
       v_ego = float(getattr(ret, "vEgo", 0.0))
       speed_limit = float(getattr(ret, "speedLimit", 0.0))
       bumps = [event for event in bumps

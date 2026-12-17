@@ -312,6 +312,8 @@ class SsikssikServ:
     self.atc_ramp_fork = None  # [x_turn_info, x_dist_to_turn, fork speed from the ramp curve]
     self.atc_post_exit_arm = None
     self.atc_post_exit_hold = None
+    self.ramp_post_exit_arm = None
+    self.ramp_post_exit_hold = None
     self.ramp_connector = None
     self.atc_keep_mainline = None  # [x_turn_info, x_dist_to_turn, latched]: fork left that stays on the mainline
     self.map_ramp_odo = 0.
@@ -1913,6 +1915,65 @@ class SsikssikServ:
 
     return hold["speed"]
 
+  def _update_ramp_post_exit_hold(self, CS, v_ego_kph, delta_dist, road_allowed,
+                                  ramp_speed, is_ramp, now=None):
+    """Bridge stock ADASIS ramp-curve speed past the 0 m exit gore on non-TBT vehicles (e.g. GV80)."""
+    now = time.monotonic() if now is None else now
+    if (CS is None or self.external_navigation_active or self.vehicle_navi_tbt_active or
+        not getattr(self, "vehicleNaviRampCurveControl", False) or
+        not road_allowed or not getattr(CS, "canValid", True)):
+      self.ramp_post_exit_arm = None
+      self.ramp_post_exit_hold = None
+      return 250.0
+
+    gas_pressed = bool(getattr(CS, "gasPressed", False))
+    cruise_canceled = bool(getattr(CS, "cruiseCancelState", False))
+    j_type = int(getattr(CS, "vehicleNaviJunctionType", 0))
+    j_dist = float(getattr(CS, "vehicleNaviJunctionDistance", 0.0))
+
+    if (is_ramp and 0.0 < float(ramp_speed) < 250.0 and
+        j_type == 1 and 0.0 <= j_dist <= ATC_POST_EXIT_ARM_DIST_M and
+        not gas_pressed and not cruise_canceled):
+      lower_limit = float(getattr(self, "autoCurveSpeedLowerLimit", 10.0))
+      target_speed = float(ramp_speed)
+      hold_speed = max(lower_limit, min(target_speed, max(float(v_ego_kph), target_speed - ATC_POST_EXIT_SPEED_MARGIN_KPH)))
+      self.ramp_post_exit_arm = {
+        "speed": hold_speed,
+        "j_dist": j_dist,
+        "mono": now,
+      }
+      self.ramp_post_exit_hold = None
+      return 250.0
+
+    arm = getattr(self, "ramp_post_exit_arm", None)
+    if arm is not None:
+      arm_fresh = 0.0 <= now - arm["mono"] <= ATC_POST_EXIT_ARM_MAX_AGE_S
+      still_before_exit = (
+        j_type == 1 and 0.0 < j_dist <= ATC_POST_EXIT_ARM_DIST_M and j_dist <= arm["j_dist"] + 5.0
+      )
+      if arm_fresh and not gas_pressed and not cruise_canceled and not is_ramp and not still_before_exit:
+        self.ramp_post_exit_hold = {
+          "speed": arm["speed"],
+          "remaining_m": ATC_POST_EXIT_HOLD_DIST_M,
+          "expires": now + ATC_POST_EXIT_HOLD_SEC,
+        }
+      self.ramp_post_exit_arm = None
+
+    hold = getattr(self, "ramp_post_exit_hold", None)
+    if hold is None:
+      return 250.0
+
+    if gas_pressed or cruise_canceled or is_ramp or now >= hold["expires"]:
+      self.ramp_post_exit_hold = None
+      return 250.0
+
+    hold["remaining_m"] -= max(0.0, float(delta_dist))
+    if hold["remaining_m"] <= 0.0:
+      self.ramp_post_exit_hold = None
+      return 250.0
+
+    return hold["speed"]
+
   def _ramp_connector_speed(self, CS, v_ego_kph, delta_dist, controlled_access, now):
     """Keep the last near ramp limit when a right fork advances to another right fork."""
     # 0x42 also means an ordinary mainline fork. Require the actual branch curve
@@ -2321,6 +2382,16 @@ class SsikssikServ:
     connector_speed = self._ramp_connector_speed(CS, v_ego * 3.6, delta_dist, atc_controlled_access, now)
     if connector_speed < vehicle_curve_speed:
       vehicle_curve_speed = connector_speed
+      vehicle_curve_is_ramp = True
+      if self.active_ssikssik == 0:
+        self.active_ssikssik = 6
+
+    ramp_road_allowed = bool(sm.valid['carState'] and getattr(CS, "vehicleNaviCurveRoadAllowed", False))
+    ramp_post_exit_speed = self._update_ramp_post_exit_hold(
+      CS, v_ego * 3.6, delta_dist, ramp_road_allowed, vehicle_curve_speed, vehicle_curve_is_ramp, now,
+    )
+    if ramp_post_exit_speed < vehicle_curve_speed:
+      vehicle_curve_speed = ramp_post_exit_speed
       vehicle_curve_is_ramp = True
       if self.active_ssikssik == 0:
         self.active_ssikssik = 6

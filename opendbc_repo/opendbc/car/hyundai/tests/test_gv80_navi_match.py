@@ -87,6 +87,37 @@ def test_tollgate_from_target_and_toll_exist():
   assert (ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance) == (6, 40.0)
 
 
+def test_toll_exist_does_not_rearm_right_after_passing():
+  # 2026-12-16 실측: TollExist가 유지·깜빡이면 지날 때마다 새 40m 목표가 생겨 1분에 6회 카운트다운.
+  state = _state()
+  state.hda_info_4a3 = {'TollExist': 1}
+  ret = _ret()
+  state._update_gv80_navi_match_output(ret, link_class=1, hda_fresh=True)
+  assert (ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance) == (6, 40.0)
+
+  # 목표(40m)를 15m 넘게 지나면 해제되고, 신호가 남아 있어도 500m 동안 다시 무장하지 않는다.
+  for distance in (56.0, 200.0, 400.0, 555.0):
+    state.totalDistance = distance
+    ret = _ret()
+    state._update_gv80_navi_match_output(ret, link_class=1, hda_fresh=True)
+    assert ret.vehicleNaviTurnInfo == -1
+
+  # 쿨다운이 끝나면 다시 정상 예고
+  state.totalDistance = 557.0
+  ret = _ret()
+  state._update_gv80_navi_match_output(ret, link_class=1, hda_fresh=True)
+  assert (ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance) == (6, 40.0)
+
+
+def test_toll_cooldown_does_not_block_4b8_tollgate_preview():
+  state = _state()
+  state.vehicleNaviGv80TollCooldownUntil = 1000.0
+  state.vehicleNaviGv80TollgateTarget = 300.0  # 0x4B8 kind=8 실제 거리 예고
+  ret = _ret()
+  state._update_gv80_navi_match_output(ret, link_class=1, hda_fresh=True)
+  assert (ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance) == (6, 300.0)
+
+
 def test_explicit_tbt_is_never_overwritten():
   state = _state()
   state.vehicleNaviGv80TollgateTarget = 100.0

@@ -889,6 +889,64 @@ def test_post_exit_off_ramp_speed_hold_bridges_gore_and_cancels_cleanly(navigati
   assert serv.atc_post_exit_arm is None
 
 
+def test_non_tbt_ramp_post_exit_hold_bridges_gore_and_guards_false_positives(navigation):
+  """GV80 00000086--11: hold stock ADASIS ramp speed past the 0 m exit gore when 0x2A3 TBT is absent."""
+  serv, sm, values, _ = navigation
+  values["VehicleNaviRampCurveControl"] = 1
+  serv.update_params()
+  state = sm["carState"]
+  state.canValid = True
+  state.gasPressed = False
+  state.cruiseCancelState = False
+  state.vehicleNaviJunctionType = 1
+  state.vehicleNaviJunctionDistance = 0.0
+  serv.external_navigation_active = False
+  serv.vehicle_navi_tbt_active = False
+
+  # Armed at exit gore (0 m) under 58 km/h ramp decel (v_ego=64 km/h).
+  assert serv._update_ramp_post_exit_hold(state, 64.0, 1.5, True, 58.0, True, now=100.0) == 250.0
+  assert serv.ramp_post_exit_arm["speed"] == pytest.approx(58.0)
+
+  # Gore crossed: ramp flag drops as next distant junction (158 m) appears -> holds 58 km/h.
+  state.vehicleNaviJunctionDistance = 158.0
+  assert serv._update_ramp_post_exit_hold(state, 62.4, 20.0, True, 79.0, False, now=100.5) == pytest.approx(58.0)
+  assert serv._update_ramp_post_exit_hold(state, 60.0, 100.0, True, 75.0, False, now=104.0) == pytest.approx(58.0)
+  # Distance exhaustion (> 160 m total) releases hold cleanly.
+  assert serv._update_ramp_post_exit_hold(state, 58.0, 50.0, True, 70.0, False, now=106.0) == 250.0
+  assert serv.ramp_post_exit_hold is None
+
+  # Early blinker cancel before gore (40 m -> 35 m) must NOT trigger hold.
+  state.vehicleNaviJunctionDistance = 40.0
+  serv._update_ramp_post_exit_hold(state, 70.0, 1.0, True, 60.0, True, now=200.0)
+  assert serv.ramp_post_exit_arm is not None
+  state.vehicleNaviJunctionDistance = 35.0
+  assert serv._update_ramp_post_exit_hold(state, 70.0, 5.0, True, 250.0, False, now=200.5) == 250.0
+  assert serv.ramp_post_exit_hold is None
+
+  # Gas override releases active hold immediately.
+  state.vehicleNaviJunctionDistance = 5.0
+  serv._update_ramp_post_exit_hold(state, 52.0, 1.0, True, 60.0, True, now=300.0)
+  assert serv.ramp_post_exit_arm["speed"] == pytest.approx(52.0)
+  state.vehicleNaviJunctionDistance = 200.0
+  assert serv._update_ramp_post_exit_hold(state, 55.0, 10.0, True, 250.0, False, now=300.5) == pytest.approx(52.0)
+  state.gasPressed = True
+  assert serv._update_ramp_post_exit_hold(state, 58.0, 10.0, True, 250.0, False, now=301.0) == 250.0
+  assert serv.ramp_post_exit_hold is None
+  state.gasPressed = False
+
+  # Leaving controlled-access roads (road_allowed=False) or TBT-active vehicles stay untouched.
+  state.vehicleNaviJunctionDistance = 0.0
+  serv._update_ramp_post_exit_hold(state, 60.0, 1.0, True, 55.0, True, now=400.0)
+  state.vehicleNaviJunctionDistance = 200.0
+  assert serv._update_ramp_post_exit_hold(state, 60.0, 10.0, False, 250.0, False, now=400.5) == 250.0
+  assert serv.ramp_post_exit_hold is None
+
+  serv.vehicle_navi_tbt_active = True
+  state.vehicleNaviJunctionDistance = 0.0
+  assert serv._update_ramp_post_exit_hold(state, 60.0, 1.0, True, 55.0, True, now=500.0) == 250.0
+  assert serv.ramp_post_exit_arm is None
+
+
 def test_map_ramp_curves_persist_past_gore_during_post_exit_hold(navigation, monkeypatch):
   serv, sm, values, _ = navigation
   state = sm["carState"]
