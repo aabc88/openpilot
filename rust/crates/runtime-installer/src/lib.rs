@@ -4,9 +4,11 @@ mod identity;
 pub mod transaction;
 mod transport;
 
-use identity::{BundleArchive, Descriptor, DescriptorV1, DescriptorV2, Manifest, MAX_JSON_BYTES};
+use identity::{
+    BundleArchive, DeltaAsset, Descriptor, DescriptorV1, DescriptorV2, Manifest, MAX_JSON_BYTES,
+};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     os::unix::fs::{symlink, PermissionsExt},
     path::{Component, Path, PathBuf},
@@ -156,9 +158,9 @@ pub fn run(options: &Options, download: &impl Download) -> Result<()> {
             )?;
         }
     }
-    identity::verify_generation(staging.path(), &descriptor)?;
-    activation::activate(&root, staging, &descriptor)?;
-    check_installed(&root, &sha)
+    let manifest = identity::verify_generation(staging.path(), &descriptor)?;
+    activation::activate(&root, staging, &descriptor, manifest)?;
+    Ok(())
 }
 
 fn install_v1(
@@ -224,7 +226,7 @@ fn install_v2(
     let manifest: Manifest = identity::read_json(&manifest_path)?;
     manifest.validate(sha)?;
 
-    let placed = reuse_matching_files(staging, &manifest, reuse_roots)?;
+    let placed = reuse_matching_files(staging, &manifest, reuse_roots, &descriptor.delta_files)?;
     let mut missing_companions = Vec::new();
     let mut missing_delta = Vec::new();
     let mut missing_metadata = Vec::new();
@@ -411,6 +413,7 @@ fn reuse_matching_files(
     staging: &Path,
     manifest: &Manifest,
     reuse_roots: &[PathBuf],
+    delta_files: &BTreeMap<PathBuf, DeltaAsset>,
 ) -> Result<BTreeSet<PathBuf>> {
     let mut roots = Vec::new();
     for candidate in reuse_roots {
@@ -427,6 +430,7 @@ fn reuse_matching_files(
 
     // Pass 1: reuse verified regular files (preferring same-filesystem hard links).
     for artifact in &manifest.files {
+        let expected_size = delta_files.get(&artifact.path).map(|d| d.bytes);
         for reuse_root in &roots {
             let src = reuse_root.join(&artifact.path);
             let Ok(meta) = fs::symlink_metadata(&src) else {
@@ -434,6 +438,11 @@ fn reuse_matching_files(
             };
             if !meta.is_file() || meta.permissions().mode() & 0o6000 != 0 {
                 continue;
+            }
+            if let Some(expected_size) = expected_size {
+                if meta.len() != expected_size {
+                    continue;
+                }
             }
             let Some(src_parent_canon) = src.parent().and_then(|p| p.canonicalize().ok()) else {
                 continue;
@@ -565,15 +574,12 @@ pub(crate) fn checkout_sha(root: &Path) -> Result<String> {
 }
 
 fn check_installed(root: &Path, sha: &str) -> Result<()> {
-    let manifest: Manifest = identity::read_json(&root.join("rust/runtime-manifest.json"))?;
-    manifest.validate(sha)?;
-    identity::verify_files(root, &manifest)?;
     if fs::symlink_metadata(root.join("rust/.runtime-active")).is_ok() {
         let generation = activation::active_generation(root)?;
         let descriptor: Descriptor =
             identity::read_json(&generation.join(".runtime-release.json"))?;
         descriptor.validate(sha)?;
-        identity::verify_generation(&generation, &descriptor)?;
+        let manifest = identity::verify_generation(&generation, &descriptor)?;
         for (path, expected) in [
             ("rust/bin", generation.join("rust/bin")),
             (
@@ -585,8 +591,12 @@ fn check_installed(root: &Path, sha: &str) -> Result<()> {
                 return Err(invalid("runtime paths do not refer to active generation"));
             }
         }
+        identity::verify_source_assets(root, &manifest)?;
+        return Ok(());
     }
-    Ok(())
+    let manifest: Manifest = identity::read_json(&root.join("rust/runtime-manifest.json"))?;
+    manifest.validate(sha)?;
+    identity::verify_files(root, &manifest)
 }
 
 fn ensure_space(root: &Path, reserve: u64, growth: u64) -> Result<()> {

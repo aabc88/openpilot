@@ -1,7 +1,7 @@
 use crate::{
     archive::real_directory,
     copy_bounded,
-    identity::{self, Descriptor},
+    identity::{self, Descriptor, Manifest},
     invalid, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,7 @@ pub(crate) fn activate(
     root: &Path,
     staging: tempfile::TempDir,
     descriptor: &Descriptor,
+    manifest: Manifest,
 ) -> Result<()> {
     let suffix = staging
         .path()
@@ -67,7 +68,7 @@ pub(crate) fn activate(
     sync_directory(&root.join(STORE))?;
     let journal = Journal { generation: name };
     write_json_atomic(root, &journal)?;
-    finish(root, &journal)?;
+    finish(root, &journal, Some(manifest))?;
     clean_generations(root, &journal.generation)
 }
 
@@ -76,7 +77,7 @@ pub(crate) fn recover(root: &Path) -> Result<()> {
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => {
             let journal: Journal = identity::read_json(&path)?;
-            finish(root, &journal)?;
+            finish(root, &journal, None)?;
             clean_generations(root, &journal.generation)
         }
         Ok(_) => Err(invalid("activation journal is not a regular file")),
@@ -122,7 +123,14 @@ fn cleanup_completed(root: &Path) -> Result<()> {
     sync_directory(&root.join("rust"))
 }
 
-fn sync_tree(root: &Path) -> Result<()> {
+pub(crate) fn sync_tree(root: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = File::open(root)?;
+        if rustix::fs::syncfs(&dir).is_ok() {
+            return Ok(());
+        }
+    }
     let mut pending = vec![root.to_path_buf()];
     let mut directories = Vec::new();
     while let Some(directory) = pending.pop() {
@@ -140,7 +148,7 @@ fn sync_tree(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn finish(root: &Path, journal: &Journal) -> Result<()> {
+fn finish(root: &Path, journal: &Journal, preverified: Option<Manifest>) -> Result<()> {
     if !valid_name(&journal.generation) {
         return Err(invalid("invalid journal generation"));
     }
@@ -149,9 +157,15 @@ fn finish(root: &Path, journal: &Journal) -> Result<()> {
     if !fs::symlink_metadata(&generation)?.is_dir() {
         return Err(invalid("journal generation is not a real directory"));
     }
-    let descriptor: Descriptor = identity::read_json(&generation.join(".runtime-release.json"))?;
-    descriptor.validate(descriptor.source_commit())?;
-    let manifest = identity::verify_generation(&generation, &descriptor)?;
+    let manifest = match preverified {
+        Some(manifest) => manifest,
+        None => {
+            let descriptor: Descriptor =
+                identity::read_json(&generation.join(".runtime-release.json"))?;
+            descriptor.validate(descriptor.source_commit())?;
+            identity::verify_generation(&generation, &descriptor)?
+        }
+    };
     let rollback = real_directory(root, Path::new("rust/.runtime-install-rollback"))?;
     clean_source_temps(&rollback)?;
     for artifact in manifest
@@ -216,8 +230,19 @@ fn finish(root: &Path, journal: &Journal) -> Result<()> {
         &root.join("rust/.runtime-active"),
         &Path::new(".runtime-packages").join(&journal.generation),
     )?;
-    // Check all source paths and the installed bin view before releasing the journal.
-    identity::verify_files(root, &manifest)?;
+    // Verify materialized source assets and active symlink bindings before releasing the journal.
+    identity::verify_source_assets(root, &manifest)?;
+    for (path, expected) in [
+        ("rust/bin", generation.join("rust/bin")),
+        (
+            "rust/runtime-manifest.json",
+            generation.join("rust/runtime-manifest.json"),
+        ),
+    ] {
+        if root.join(path).canonicalize()? != expected.canonicalize()? {
+            return Err(invalid("activated runtime paths do not refer to generation"));
+        }
+    }
     fs::remove_file(root.join(JOURNAL))?;
     sync_directory(&root.join("rust"))?;
     fs::remove_dir_all(&rollback)?;

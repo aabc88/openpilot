@@ -422,29 +422,39 @@ pub(crate) fn verify_files(root: &Path, manifest: &Manifest) -> Result<()> {
     let root = root.canonicalize()?;
     let expected: BTreeSet<_> = manifest.files.iter().map(|f| f.path.clone()).collect();
     for artifact in &manifest.files {
-        let path = root.join(&artifact.path).canonicalize()?;
-        if !path.starts_with(&root) {
-            return Err(invalid("artifact escapes package root"));
-        }
-        let metadata = fs::metadata(&path)?;
-        if !metadata.is_file()
-            || metadata.permissions().mode() & 0o6000 != 0
-            || (artifact.executable && metadata.permissions().mode() & 0o111 == 0)
-        {
-            return Err(invalid(format!(
-                "artifact type or executable mode mismatch: {}",
-                artifact.path.display()
-            )));
-        }
-        if digest(&path)? != artifact.sha256 {
-            return Err(invalid(format!(
-                "artifact digest mismatch: {}",
-                artifact.path.display()
-            )));
-        }
-        verify_elf(&path, artifact.executable)?;
+        verify_one_artifact(&root, artifact)?;
     }
     verify_tree(&root, Path::new("rust/bin"), &expected)
+}
+pub(crate) fn verify_source_assets(root: &Path, manifest: &Manifest) -> Result<()> {
+    let root = root.canonicalize()?;
+    for artifact in manifest.files.iter().filter(|f| source_asset(&f.path)) {
+        verify_one_artifact(&root, artifact)?;
+    }
+    Ok(())
+}
+fn verify_one_artifact(root: &Path, artifact: &Artifact) -> Result<()> {
+    let path = root.join(&artifact.path).canonicalize()?;
+    if !path.starts_with(root) {
+        return Err(invalid("artifact escapes package root"));
+    }
+    let metadata = fs::metadata(&path)?;
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o6000 != 0
+        || (artifact.executable && metadata.permissions().mode() & 0o111 == 0)
+    {
+        return Err(invalid(format!(
+            "artifact type or executable mode mismatch: {}",
+            artifact.path.display()
+        )));
+    }
+    if digest(&path)? != artifact.sha256 {
+        return Err(invalid(format!(
+            "artifact digest mismatch: {}",
+            artifact.path.display()
+        )));
+    }
+    verify_elf(&path, artifact.executable)
 }
 pub(crate) fn verify_elf(path: &Path, executable: bool) -> Result<()> {
     let mut bytes = [0; 64];

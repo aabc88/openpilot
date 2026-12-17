@@ -244,7 +244,7 @@ fn read_ready(root: &Path) -> Result<Ready> {
     ready.validate()?;
     Ok(ready)
 }
-fn verify(root: &Path, ready: &Ready) -> Result<()> {
+fn verify_git_checkout(root: &Path, ready: &Ready) -> Result<()> {
     directory_identity(root)?;
     ready.validate()?;
     if checkout_sha(root)? != ready.target_commit {
@@ -261,6 +261,10 @@ fn verify(root: &Path, ready: &Ready) -> Result<()> {
             return Err(invalid(format!("staged tracked source changed: {path}")));
         }
     }
+    Ok(())
+}
+fn verify(root: &Path, ready: &Ready) -> Result<()> {
+    verify_git_checkout(root, ready)?;
     super::check_installed(root, &ready.target_commit)
 }
 fn tree_bytes(root: &Path) -> Result<u64> {
@@ -281,22 +285,160 @@ fn tree_bytes(root: &Path) -> Result<u64> {
     Ok(bytes)
 }
 fn sync_tree(root: &Path) -> Result<()> {
-    let mut pending = vec![root.to_path_buf()];
-    let mut directories = Vec::new();
-    while let Some(path) = pending.pop() {
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_dir() {
-            for entry in fs::read_dir(&path)? {
-                pending.push(entry?.path());
-            }
-            directories.push(path);
-        } else if metadata.is_file() {
-            File::open(path)?.sync_all()?;
+    crate::activation::sync_tree(root)
+}
+fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst)?;
+    Ok(())
+}
+fn object_exists(repo: &Path, sha: &str) -> bool {
+    git_command(repo)
+        .args(["cat-file", "-e", &format!("{sha}^{{object}}")])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+fn existing_objects(repo: &Path, shas: &[&str]) -> Result<std::collections::HashSet<String>> {
+    use std::process::Stdio;
+    let mut existing = std::collections::HashSet::new();
+    if shas.is_empty() {
+        return Ok(existing);
+    }
+    let mut child = git_command(repo)
+        .args(["cat-file", "--batch-check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for sha in shas {
+            writeln!(stdin, "{sha}")?;
         }
     }
-    for directory in directories.iter().rev() {
-        sync_directory(directory)?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(invalid(format!(
+            "native update Git command failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
     }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(sha), Some(kind)) = (parts.next(), parts.next()) {
+            if kind != "missing" {
+                existing.insert(sha.to_owned());
+            }
+        }
+    }
+    Ok(existing)
+}
+fn fast_clone_local_objects(common: &Path, candidate: &Path, target: &str) -> Result<()> {
+    let src_objects = common.join("objects");
+    if common.join("objects/info/alternates").exists() || !src_objects.is_dir() {
+        return Err(invalid("source uses alternates or lacks standard object store"));
+    }
+    fs::create_dir(candidate)?;
+    output(git_command(candidate).args(["init", "--quiet"]))?;
+    let dst_git = candidate.join(".git");
+    let dst_objects = dst_git.join("objects");
+    for entry in fs::read_dir(&src_objects)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if name_str == "pack" {
+            let dst_pack = dst_objects.join("pack");
+            fs::create_dir_all(&dst_pack)?;
+            for pack_entry in fs::read_dir(entry.path())? {
+                let pack_entry = pack_entry?;
+                if !pack_entry.file_type()?.is_file() {
+                    continue;
+                }
+                let pname = pack_entry.file_name();
+                if pname.to_str().is_some_and(|s| s.ends_with(".promisor")) {
+                    return Err(invalid("source uses promisor packs"));
+                }
+                let keep = pname.to_str().is_some_and(|s| {
+                    s.starts_with("pack-")
+                        && (s.ends_with(".pack")
+                            || s.ends_with(".idx")
+                            || s.ends_with(".rev")
+                            || s.ends_with(".bitmap")
+                            || s.ends_with(".keep"))
+                });
+                if keep {
+                    link_or_copy(&pack_entry.path(), &dst_pack.join(&pname))?;
+                }
+            }
+        } else if identity::hex(name_str, 2) {
+            let dst_fanout = dst_objects.join(name_str);
+            let mut created = false;
+            for obj_entry in fs::read_dir(entry.path())? {
+                let obj_entry = obj_entry?;
+                if !obj_entry.file_type()?.is_file() {
+                    continue;
+                }
+                let oname = obj_entry.file_name();
+                if oname.to_str().is_some_and(|s| identity::hex(s, 38)) {
+                    if !created {
+                        fs::create_dir_all(&dst_fanout)?;
+                        created = true;
+                    }
+                    link_or_copy(&obj_entry.path(), &dst_fanout.join(&oname))?;
+                }
+            }
+        }
+    }
+    let shallow = common.join("shallow");
+    if fs::symlink_metadata(&shallow).is_ok_and(|m| m.is_file()) {
+        fs::copy(&shallow, dst_git.join("shallow"))?;
+    }
+    let grafts = common.join("info/grafts");
+    if fs::symlink_metadata(&grafts).is_ok_and(|m| m.is_file()) {
+        fs::create_dir_all(dst_git.join("info"))?;
+        fs::copy(&grafts, dst_git.join("info/grafts"))?;
+    }
+    git(candidate, &["cat-file", "-e", &format!("{target}^{{commit}}")])?;
+    Ok(())
+}
+fn clone_local_checkout(source: &Path, common: &Path, candidate: &Path, target: &str) -> Result<()> {
+    if fast_clone_local_objects(common, candidate, target).is_ok() {
+        return Ok(());
+    }
+    if candidate.exists() {
+        let _ = fs::remove_dir_all(candidate);
+    }
+    output(
+        git_command(source)
+            .args([
+                "clone",
+                "--no-hardlinks",
+                "--no-checkout",
+                "--dissociate",
+                "--",
+            ])
+            .arg(source)
+            .arg(candidate),
+    )?;
+    // A local clone invents origin refs from local heads. They are not the
+    // upstream branch inventory used by maintenance/UI, so replace that namespace
+    // with the source's actual fetched remote refs before selecting a branch.
+    git(candidate, &["remote", "remove", "origin"])?;
+    if !object_exists(candidate, target) {
+        output(
+            git_command(candidate)
+                .args(["fetch", "--no-tags", "--"])
+                .arg(source)
+                .arg(target),
+        )?;
+    }
+    git(candidate, &["cat-file", "-e", &format!("{target}^{{commit}}")])?;
     Ok(())
 }
 
@@ -571,10 +713,17 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
                 .checked_add(size)
                 .ok_or_else(|| invalid("source size overflow"))
         })?;
+    let hardlink_objects = !common.join("objects/info/alternates").exists()
+        && fs::metadata(&common).is_ok_and(|m| m.dev() == fs::metadata(&staging).map(|s| s.dev()).unwrap_or(u64::MAX));
+    let git_growth = if hardlink_objects {
+        64 * 1024 * 1024
+    } else {
+        tree_bytes(&common)?
+    };
     super::ensure_space(
         &staging,
         options.reserve,
-        tree_bytes(&common)?
+        git_growth
             .checked_add(source_bytes)
             .ok_or_else(|| invalid("source size overflow"))?,
     )?;
@@ -583,22 +732,7 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
         .rand_bytes(PENDING_NONCE_LENGTH)
         .tempdir_in(&staging)?;
     let candidate = pending.path().join("checkout");
-    output(
-        git_command(&source)
-            .args([
-                "clone",
-                "--no-hardlinks",
-                "--no-checkout",
-                "--dissociate",
-                "--",
-            ])
-            .arg(&source)
-            .arg(&candidate),
-    )?;
-    // A local clone invents origin refs from local heads. They are not the
-    // upstream branch inventory used by maintenance/UI, so replace that namespace
-    // with the source's actual fetched remote refs before selecting a branch.
-    git(&candidate, &["remote", "remove", "origin"])?;
+    clone_local_checkout(&source, &common, &candidate, &target)?;
     for (key, value) in &remotes {
         git(&candidate, &["config", "--local", "--add", key, value])?;
     }
@@ -613,25 +747,6 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
             "refs/remotes/",
         ],
     )?;
-    for symbolic in [false, true] {
-        for line in upstreams.lines() {
-            let fields: Vec<_> = line.split('\t').collect();
-            if fields.len() != 3
-                || !identity::hex(fields[0], 40)
-                || !fields[1].starts_with("refs/remotes/")
-                || (!fields[2].is_empty() && !fields[2].starts_with("refs/remotes/"))
-            {
-                return Err(invalid("invalid upstream branch identity"));
-            }
-            if symbolic && !fields[2].is_empty() {
-                git(&candidate, &["symbolic-ref", fields[1], fields[2]])?;
-            } else if !symbolic && fields[2].is_empty() {
-                git(&candidate, &["update-ref", fields[1], fields[0]])?;
-            }
-        }
-    }
-    // Clone normally turns the other local branches into remote-tracking refs.
-    // Keep the user's local branch names and commits in the new active checkout.
     let heads = git(
         &root,
         &[
@@ -640,6 +755,19 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
             "refs/heads/",
         ],
     )?;
+    let mut parsed_upstreams = Vec::new();
+    for line in upstreams.lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() != 3
+            || !identity::hex(fields[0], 40)
+            || !fields[1].starts_with("refs/remotes/")
+            || (!fields[2].is_empty() && !fields[2].starts_with("refs/remotes/"))
+        {
+            return Err(invalid("invalid upstream branch identity"));
+        }
+        parsed_upstreams.push((fields[0], fields[1], fields[2]));
+    }
+    let mut parsed_heads = Vec::new();
     for line in heads.lines() {
         let (sha, reference) = line
             .split_once('\t')
@@ -647,7 +775,35 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
         if !identity::hex(sha, 40) || !reference.starts_with("refs/heads/") {
             return Err(invalid("invalid source branch identity"));
         }
-        git(&candidate, &["update-ref", reference, sha])?;
+        parsed_heads.push((sha, reference));
+    }
+    let check_shas: Vec<&str> = parsed_upstreams
+        .iter()
+        .map(|(sha, _, _)| *sha)
+        .chain(parsed_heads.iter().map(|(sha, _)| *sha))
+        .collect();
+    let present = existing_objects(&candidate, &check_shas)?;
+    let mut copied_upstreams = std::collections::HashSet::new();
+    for (sha, reference, symref) in &parsed_upstreams {
+        if symref.is_empty() && present.contains(*sha) {
+            git(&candidate, &["update-ref", reference, sha])?;
+            copied_upstreams.insert(*reference);
+        }
+    }
+    for (sha, reference, symref) in &parsed_upstreams {
+        if !symref.is_empty()
+            && present.contains(*sha)
+            && copied_upstreams.contains(*symref)
+        {
+            git(&candidate, &["symbolic-ref", reference, symref])?;
+        }
+    }
+    // Clone normally turns the other local branches into remote-tracking refs.
+    // Keep the user's local branch names and commits in the new active checkout.
+    for (sha, reference) in &parsed_heads {
+        if present.contains(*sha) {
+            git(&candidate, &["update-ref", reference, sha])?;
+        }
     }
 
     // The durable selection stamp is generated state, not a local source edit.
@@ -715,7 +871,7 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
         target_commit: target.clone(),
         nonce,
     };
-    publish_ready(&root, &candidate, &ready)?;
+    publish_ready(&root, &candidate, &ready, true)?;
     if let Some(identity) = previous_candidate {
         unchanged_directory(&finalized, identity)?;
         rustix::fs::renameat_with(
@@ -743,8 +899,17 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
     Ok(target)
 }
 
-fn publish_ready(root: &Path, candidate: &Path, ready: &Ready) -> Result<()> {
-    verify(candidate, ready)?;
+fn publish_ready(
+    root: &Path,
+    candidate: &Path,
+    ready: &Ready,
+    package_verified: bool,
+) -> Result<()> {
+    if package_verified {
+        verify_git_checkout(candidate, ready)?;
+    } else {
+        verify(candidate, ready)?;
+    }
     if checkout_sha(root)? != ready.previous_commit {
         return Err(invalid("active source changed while preparing update"));
     }
@@ -820,7 +985,7 @@ pub fn adopt(options: StageOptions, download: &impl super::Download) -> Result<S
         nonce,
     };
     ensure_ready_excluded(&candidate)?;
-    publish_ready(&root, &candidate, &ready)?;
+    publish_ready(&root, &candidate, &ready, false)?;
     Ok(target)
 }
 
@@ -1984,5 +2149,164 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"), "got {err}");
         assert_eq!(checkout_sha(&root).unwrap(), v1);
+    }
+
+    #[test]
+    fn fast_clone_preserves_shallow_boundary_hardlinks_packs_and_skips_orphan_tmp_packs() {
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin");
+        let root = temp.path().join("openpilot");
+        let staging = temp.path().join("safe_staging");
+        let packages = temp.path().join("packages");
+        fs::create_dir_all(&packages).unwrap();
+        let _c1 = init_repo(&origin);
+        let c2 = commit_file(&origin, "README.md", "v2\n", "v2");
+        // Create a real shallow clone with depth=1 at c2, then advance origin to c3 and fetch (matching C4 /data/openpilot).
+        output(
+            git_command(temp.path())
+                .args(["clone", "--depth=1", "--branch", "main", "--"])
+                .arg(format!("file://{}", origin.display()))
+                .arg(&root),
+        )
+        .unwrap();
+        let c3 = commit_file(&origin, "README.md", "v3\n", "v3");
+        // Also create an unrelated remote-tracking branch like C4's origin/ssikssik/feat-*.
+        git(&origin, &["checkout", "-b", "other-feature", &c2]).unwrap();
+        let other = commit_file(&origin, "OTHER.md", "side\n", "other-feature");
+        git(&origin, &["checkout", "main"]).unwrap();
+        git(
+            &root,
+            &[
+                "fetch",
+                "origin",
+                "+refs/heads/main:refs/remotes/origin/main",
+                "+refs/heads/other-feature:refs/remotes/origin/other-feature",
+            ],
+        )
+        .unwrap();
+        git(&root, &["repack", "-a", "-d"]).unwrap();
+        // Plant an orphaned tmp_pack_* file like C4's stale 1.1 GB junk.
+        let pack_dir = root.join(".git/objects/pack");
+        let orphan = pack_dir.join("tmp_pack_stale99");
+        fs::write(&orphan, b"stale-temp-pack-junk").unwrap();
+        let real_pack = fs::read_dir(&pack_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("pack-") && s.ends_with(".pack"))
+            })
+            .expect("expected real packfile")
+            .path();
+        let real_pack_ino = fs::metadata(&real_pack).unwrap().ino();
+
+        let pkg = build_offline_package(&packages, &c3, "v3");
+        prepare(
+            StageOptions {
+                root: root.clone(),
+                source: None,
+                target: "origin/main".into(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: Some(pkg),
+                reuse_roots: Vec::new(),
+                reserve: 0,
+            },
+            &NoDownload,
+        )
+        .unwrap();
+
+        let finalized = staging.join("finalized");
+        assert_eq!(checkout_sha(&finalized).unwrap(), c3);
+        assert!(finalized.join(".git/shallow").is_file());
+        assert!(!finalized.join(".git/objects/pack/tmp_pack_stale99").exists());
+        assert_eq!(
+            git(&finalized, &["rev-parse", "refs/remotes/origin/other-feature"])
+                .unwrap()
+                .trim(),
+            other
+        );
+        let cloned_pack = finalized
+            .join(".git/objects/pack")
+            .join(real_pack.file_name().unwrap());
+        assert_eq!(
+            fs::metadata(&cloned_pack).unwrap().ino(),
+            real_pack_ino,
+            "packfile should be hardlinked without pack-objects recompression"
+        );
+    }
+
+    #[test]
+    fn fallback_clone_skips_untransferred_remote_refs_and_fetches_untagged_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin");
+        let root = temp.path().join("openpilot");
+        let staging = temp.path().join("safe_staging");
+        let packages = temp.path().join("packages");
+        fs::create_dir_all(&packages).unwrap();
+        let _c1 = init_repo(&origin);
+        let c2 = commit_file(&origin, "README.md", "v2\n", "v2");
+        output(
+            git_command(temp.path())
+                .args(["clone", "--depth=1", "--branch", "main", "--"])
+                .arg(format!("file://{}", origin.display()))
+                .arg(&root),
+        )
+        .unwrap();
+        let c3 = commit_file(&origin, "README.md", "v3\n", "v3");
+        git(&origin, &["checkout", "-b", "other-feature", &c2]).unwrap();
+        let other = commit_file(&origin, "OTHER.md", "side\n", "other-feature");
+        git(&origin, &["checkout", "main"]).unwrap();
+        git(
+            &root,
+            &[
+                "fetch",
+                "origin",
+                "+refs/heads/main:refs/remotes/origin/main",
+                "+refs/heads/other-feature:refs/remotes/origin/other-feature",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            git(&root, &["rev-parse", "refs/remotes/origin/other-feature"])
+                .unwrap()
+                .trim(),
+            other
+        );
+        // Force fallback to `git clone` by adding an empty alternates file (valid to git).
+        fs::create_dir_all(root.join(".git/objects/info")).unwrap();
+        fs::write(root.join(".git/objects/info/alternates"), "").unwrap();
+
+        let pkg = build_offline_package(&packages, &c3, "v3");
+        prepare(
+            StageOptions {
+                root: root.clone(),
+                source: None,
+                target: "origin/main".into(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: Some(pkg),
+                reuse_roots: Vec::new(),
+                reserve: 0,
+            },
+            &NoDownload,
+        )
+        .unwrap();
+
+        let finalized = staging.join("finalized");
+        assert_eq!(checkout_sha(&finalized).unwrap(), c3);
+        assert_eq!(
+            git(&finalized, &["rev-parse", "refs/remotes/origin/main"])
+                .unwrap()
+                .trim(),
+            c3
+        );
     }
 }
