@@ -30,6 +30,7 @@ pub mod shared_input;
 pub mod status;
 pub mod tcp;
 pub mod transition;
+pub mod tuning;
 pub mod wifi;
 pub mod wire;
 

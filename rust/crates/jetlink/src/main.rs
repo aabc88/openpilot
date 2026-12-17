@@ -315,6 +315,20 @@ fn run() -> Result<(), EntryError> {
         recovery::apply(&helper_args[1], helper_args[2].parse()?)?;
         return Ok(());
     }
+    if helper_args == ["--tune-apply"] {
+        let report = openpilot_jetlink::tuning::apply_device()?;
+        for err in &report.errors {
+            eprintln!("jetlink tuning: {err}");
+        }
+        std::process::exit(if report.ok() || report.applied > 0 { 0 } else { 1 });
+    }
+    if helper_args == ["--tune-restore"] {
+        let report = openpilot_jetlink::tuning::restore_device()?;
+        for err in &report.errors {
+            eprintln!("jetlink tuning restore: {err}");
+        }
+        std::process::exit(if report.ok() || report.applied > 0 { 0 } else { 1 });
+    }
     if helper_args == ["--usb-power"] {
         if !rustix::process::geteuid().is_root() {
             return Err(EntryError::Arguments(
@@ -449,6 +463,7 @@ fn run() -> Result<(), EntryError> {
     let mut dormancy = Dormancy::default();
     let mut server_sleeps = true;
     let agnos = Path::new("/AGNOS").is_file();
+    let mut tuned = false;
     let mut link: Option<Link> = None;
     let mut usb_probes = 0usize;
     let mut grace = Duration::from_secs(5);
@@ -727,6 +742,21 @@ fn run() -> Result<(), EntryError> {
             Ok(())
         };
         let attempt_error = result.is_err();
+        if agnos && owner.enabled() && !tuned {
+            tuned = true;
+            if let Err(err) = usb_helper(&["--tune-apply"]) {
+                eprintln!("Jetlink kernel tuning apply: {err}");
+            }
+        } else if agnos
+            && tuned
+            && openpilot_jetlink::gadget::egpu_present(Path::new("/sys/bus/usb/devices"))
+                .unwrap_or(false)
+        {
+            match usb_helper(&["--tune-restore"]) {
+                Ok(_) => tuned = false,
+                Err(err) => eprintln!("Jetlink kernel tuning restore: {err}"),
+            }
+        }
         if let Err(error) = result {
             failed = true;
             failure_detail = error.to_string();
@@ -829,6 +859,14 @@ fn run() -> Result<(), EntryError> {
                 },
             )
         });
+        if tuned
+            && openpilot_jetlink::gadget::egpu_present(Path::new("/sys/bus/usb/devices"))
+                .unwrap_or(false)
+        {
+            if let Err(err) = usb_helper(&["--tune-restore"]) {
+                eprintln!("Jetlink kernel tuning restore: {err}");
+            }
+        }
     }
     Ok(())
 }
