@@ -24,6 +24,17 @@ impl IntegerSet {
         self.used = 0;
     }
 
+    pub fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        let kept: Vec<u32> = self.iter().filter(|&value| keep(value)).collect();
+        if kept.len() == self.used {
+            return;
+        }
+        self.clear();
+        for value in kept {
+            self.insert(value);
+        }
+    }
+
     pub fn contains(&self, value: u32) -> bool {
         self.iter().any(|entry| entry == value)
     }

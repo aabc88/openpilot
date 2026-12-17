@@ -35,6 +35,9 @@ from openpilot.common.runtime_diagnostics import PhaseTiming
 MAX_ANGLE = 85
 MAX_ANGLE_FRAMES = 89
 MAX_ANGLE_CONSECUTIVE_FRAMES = 2
+# Safety bounds matching HYUNDAI_STEERING_LIMITS in safety_hyundai.h (and 11-bit CAN torque packing).
+HYUNDAI_CUSTOM_STEER_MAX = 512
+HYUNDAI_CUSTOM_STEER_DELTA_MAX = 10
 DRIVER_TORQUE_FILTER_TAU = 0.12
 PRE_OVERRIDE_PREDICTION_TIME = 0.15
 PRE_OVERRIDE_START_RATIO = 0.90
@@ -454,6 +457,7 @@ class CarController(CarControllerBase):
     self.enable_corner_radar = 0
     self.paddle_mode = Params().get_int("PaddleMode")
 
+    self.steerMaxOrg = self.params.STEER_MAX
     self.steerDeltaUpOrg = self.steerDeltaUp = self.steerDeltaUpLC = self.params.STEER_DELTA_UP
     self.steerDeltaDownOrg = self.steerDeltaDown = self.steerDeltaDownLC = self.params.STEER_DELTA_DOWN
 
@@ -910,24 +914,26 @@ class CarController(CarControllerBase):
       steerDeltaUpLC = params.get_int("CustomSteerDeltaUpLC")
       steerDeltaDownLC = params.get_int("CustomSteerDeltaDownLC")
       if steerMax > 0:
-        self.params.STEER_MAX = steerMax
+        self.params.STEER_MAX = min(steerMax, HYUNDAI_CUSTOM_STEER_MAX)
+      else:
+        self.params.STEER_MAX = self.steerMaxOrg
       if steerDeltaUp > 0:
-        self.steerDeltaUp = steerDeltaUp
+        self.steerDeltaUp = min(steerDeltaUp, HYUNDAI_CUSTOM_STEER_DELTA_MAX)
         #self.params.ANGLE_TORQUE_UP_RATE = steerDeltaUp
       else:
         self.steerDeltaUp = self.steerDeltaUpOrg
       if steerDeltaDown > 0:
-        self.steerDeltaDown = steerDeltaDown
+        self.steerDeltaDown = min(steerDeltaDown, HYUNDAI_CUSTOM_STEER_DELTA_MAX)
         #self.params.ANGLE_TORQUE_DOWN_RATE = steerDeltaDown
       else:
         self.steerDeltaDown = self.steerDeltaDownOrg
 
       if steerDeltaUpLC > 0:
-        self.steerDeltaUpLC = steerDeltaUpLC
+        self.steerDeltaUpLC = min(steerDeltaUpLC, HYUNDAI_CUSTOM_STEER_DELTA_MAX)
       else:
         self.steerDeltaUpLC = self.steerDeltaUp
       if steerDeltaDownLC > 0:
-        self.steerDeltaDownLC = steerDeltaDownLC
+        self.steerDeltaDownLC = min(steerDeltaDownLC, HYUNDAI_CUSTOM_STEER_DELTA_MAX)
       else:
         self.steerDeltaDownLC = self.steerDeltaDown
 

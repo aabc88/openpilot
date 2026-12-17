@@ -8,13 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from opendbc.can import CANParser
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, structs
 import opendbc.car.hyundai.hyundaicanfd as hyundaicanfd
 import opendbc.car.hyundai.radar_interface as radar_interface_module
 import opendbc.car.hyundai.radar_bosch as radar_bosch_module
 from opendbc.car.hyundai.radar_interface import (
   CORNER_OBJECT_STABLE_TRACK_ID_START,
+  OPTIONAL_TRACK_WAIT_FRAMES,
   RADAR_MSG_COUNT,
   RADAR_MSG_COUNT3,
   RADAR_MSG_COUNT4,
@@ -168,6 +169,354 @@ class TestMandoRadar:
     radar_data = radar_interface.update([0, lower_bank])
     assert not radar_data.errors.canError
     assert all(point.trackId != 77 for point in radar_data.points)
+
+  @staticmethod
+  def pack_mando_track(packer, addr, *, state=3, long_dist=25.0, azimuth=0.0, rel_speed=-1.0, rel_accel=-0.5):
+    return packer.make_can_msg(
+      addr,
+      1,
+      {
+        "STATE": state,
+        "LONG_DIST": long_dist,
+        "AZIMUTH": azimuth,
+        "REL_SPEED": rel_speed,
+        "REL_ACCEL": rel_accel,
+      },
+    )
+
+  @classmethod
+  def build_bank(cls, start_addr, end_addr_exclusive, active_tracks=None):
+    active_tracks = active_tracks or {}
+    return [active_tracks[addr] if addr in active_tracks else (addr, bytes(8), 1)
+            for addr in range(start_addr, end_addr_exclusive)]
+
+  def test_split_batch_64_slot_scan_publishes_atomically_on_upper_trigger(self, monkeypatch):
+    radar_interface = self.make_interface(monkeypatch)
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+    assert radar_interface.has_optional_tracks
+    assert not radar_interface.optional_tracks_active
+
+    # Initial full scan enables upper-bank tracking.
+    t_ns = 1_000_000_000
+    track_52f = self.pack_mando_track(packer, 0x52F, long_dist=30.0, azimuth=0.0, rel_speed=-2.0, rel_accel=-0.4)
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x540, {0x52F: track_52f})])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    assert radar_interface.optional_tracks_active
+    point = next(p for p in radar_data.points if p.trackId == 79)
+    assert point.measured
+    assert point.dRel == pytest.approx(30.0)
+    assert point.vRel == pytest.approx(-2.0)
+
+    # 2-batch split scan: 0x500..0x51F then 0x520..0x53F.
+    t_ns += 50_000_000
+    track_52f = self.pack_mando_track(packer, 0x52F, long_dist=29.5, azimuth=0.0, rel_speed=-2.2, rel_accel=-0.4)
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x520)]) is None
+    t_ns += 10_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x520, 0x540, {0x52F: track_52f})])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    point = next(p for p in radar_data.points if p.trackId == 79)
+    assert point.measured
+    assert point.dRel == pytest.approx(29.5)
+    assert point.vRel == pytest.approx(-2.2)
+
+    # 3-batch split scan: 0x500..0x51F -> 0x520..0x53C -> 0x53D..0x53F.
+    t_ns += 40_000_000
+    track_52f = self.pack_mando_track(packer, 0x52F, long_dist=29.0, azimuth=0.0, rel_speed=-2.4, rel_accel=-0.4)
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x520)]) is None
+    t_ns += 10_000_000
+    assert radar_interface.update([t_ns, self.build_bank(0x520, 0x53D, {0x52F: track_52f})]) is None
+    t_ns += 10_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x53D, 0x540)])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    point = next(p for p in radar_data.points if p.trackId == 79)
+    assert point.measured
+    assert point.dRel == pytest.approx(29.0)
+    assert point.vRel == pytest.approx(-2.4)
+
+  def test_phase_drift_sequence_preserves_track_and_mytrack_acceleration(self, monkeypatch):
+    radar_interface = self.make_interface(monkeypatch)
+    radar_interface.init_done = True
+    radar_interface.dt = 0.05
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+
+    # 12 consecutive scans with phase drift across same-batch, 2-batch, and 3-batch splits.
+    patterns = (
+      "same", "split2", "same", "split3",
+      "split2", "split3", "same", "split2",
+      "split3", "same", "split2", "split3",
+    )
+    v_ego = 20.0
+    t_ns = 1_000_000_000
+    published = []
+
+    for scan_idx, pattern in enumerate(patterns):
+      v_rel = -0.10 * scan_idx  # -2.0 m/s^2 steady deceleration at 20 Hz
+      d_rel = 40.0 - 0.05 * scan_idx
+      track_52f = self.pack_mando_track(packer, 0x52F, long_dist=d_rel, azimuth=0.0, rel_speed=v_rel, rel_accel=-2.0)
+
+      if pattern == "same":
+        batches = [self.build_bank(0x500, 0x540, {0x52F: track_52f})]
+      elif pattern == "split2":
+        batches = [
+          self.build_bank(0x500, 0x520),
+          self.build_bank(0x520, 0x540, {0x52F: track_52f}),
+        ]
+      else:
+        batches = [
+          self.build_bank(0x500, 0x520),
+          self.build_bank(0x520, 0x53D, {0x52F: track_52f}),
+          self.build_bank(0x53D, 0x540),
+        ]
+
+      scan_outputs = []
+      for batch_idx, batch in enumerate(batches):
+        batch_t_ns = t_ns + batch_idx * 10_000_000
+        ret = radar_interface.update_ssikssik(v_ego, 0.0, batch_t_ns * 1e-9, [batch_t_ns, batch])
+        if ret is not None:
+          scan_outputs.append(ret)
+
+      assert len(scan_outputs) == 1
+      radar_data = scan_outputs[0]
+      assert not radar_data.errors.canError
+      point = next((p for p in radar_data.points if p.trackId == 79), None)
+      assert point is not None
+      assert point.measured
+      assert radar_interface.tracks[79].cnt == scan_idx + 1
+      published.append(point)
+      t_ns += 50_000_000
+
+    # After the 6-frame warmup, MyTrack must publish continuous negative aLead without resetting.
+    assert all(p.aLead < -0.5 for p in published[6:])
+
+  def test_mid_scan_startup_discards_orphan_tail_and_waits_for_upper_trigger(self, monkeypatch):
+    radar_interface = self.make_interface(monkeypatch)
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+    t_ns = 1_000_000_000
+
+    # Mid-scan startup receives 0x525..0x53F before any 0x51F.
+    orphan_52d = self.pack_mando_track(packer, 0x52D, long_dist=18.0, azimuth=0.0, rel_speed=-1.0)
+    assert radar_interface.update([t_ns, self.build_bank(0x525, 0x540, {0x52D: orphan_52d})]) is None
+    assert radar_interface.optional_tracks_active
+    assert not radar_interface.updated_tracks
+
+    # Next lower bank must not prematurely publish on 0x51F.
+    t_ns += 20_000_000
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x520)]) is None
+
+    # Completing upper bank publishes fresh scan without leaking the discarded orphan track.
+    t_ns += 10_000_000
+    fresh_52f = self.pack_mando_track(packer, 0x52F, long_dist=32.0, azimuth=0.0, rel_speed=-0.5)
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x520, 0x540, {0x52F: fresh_52f})])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    track_ids = {p.trackId for p in radar_data.points}
+    assert 79 in track_ids
+    assert 77 not in track_ids
+
+  def test_single_upper_slot_disappearance_expires_immediately(self, monkeypatch):
+    radar_interface = self.make_interface(monkeypatch)
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+    t_ns = 1_000_000_000
+
+    track_52d = self.pack_mando_track(packer, 0x52D, long_dist=22.0, azimuth=0.0, rel_speed=-1.0)
+    track_52f = self.pack_mando_track(packer, 0x52F, long_dist=35.0, azimuth=0.0, rel_speed=-2.0)
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x540, {0x52D: track_52d, 0x52F: track_52f})])
+    assert {p.trackId for p in radar_data.points} >= {77, 79}
+
+    # Next scan omits 0x52F while 0x52D and 0x53F arrive.
+    t_ns += 50_000_000
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x520)]) is None
+    t_ns += 10_000_000
+    upper_without_52f = [msg for msg in self.build_bank(0x520, 0x540, {0x52D: track_52d}) if msg[0] != 0x52F]
+    radar_data = radar_interface.update([t_ns, upper_without_52f])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    track_ids = {p.trackId for p in radar_data.points}
+    assert 79 not in track_ids
+    assert 77 in track_ids
+
+  def test_single_dropped_upper_trigger_flushes_after_wait_and_keeps_upper_bank_active(self, monkeypatch):
+    radar_interface = self.make_interface(monkeypatch)
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+    t_ns = 1_000_000_000
+
+    track_52f = self.pack_mando_track(packer, 0x52F, long_dist=28.0, azimuth=0.0, rel_speed=-1.5)
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x540, {0x52F: track_52f})])
+    assert radar_data is not None
+    assert radar_interface.optional_tracks_active
+
+    # Scan drops 0x53F: lower bank (wait=1), partial upper bank 0x520..0x53E (wait=2),
+    # then empty ticks until OPTIONAL_TRACK_WAIT_FRAMES is exceeded.
+    t_ns += 50_000_000
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x520)]) is None
+    t_ns += 10_000_000
+    track_52f = self.pack_mando_track(packer, 0x52F, long_dist=27.5, azimuth=0.0, rel_speed=-1.6)
+    assert radar_interface.update([t_ns, self.build_bank(0x520, 0x53F, {0x52F: track_52f})]) is None
+
+    for _ in range(OPTIONAL_TRACK_WAIT_FRAMES - 2):
+      t_ns += 10_000_000
+      assert radar_interface.update([t_ns, []]) is None
+
+    t_ns += 10_000_000
+    radar_data = radar_interface.update([t_ns, []])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    assert radar_interface.optional_tracks_active
+    point = next(p for p in radar_data.points if p.trackId == 79)
+    assert point.measured
+    assert point.dRel == pytest.approx(27.5)
+
+    # Next split-batch scan still waits for 0x53F because optional_tracks_active stayed True.
+    t_ns += 20_000_000
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x520)]) is None
+    t_ns += 10_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x520, 0x540, {0x52F: track_52f})])
+    assert radar_data is not None
+    assert any(p.trackId == 79 for p in radar_data.points)
+
+  def test_full_upper_bank_stop_100hz_timeout_and_reactivation(self, monkeypatch):
+    radar_interface = self.make_interface(monkeypatch)
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+    t_ns = 1_000_000_000
+
+    track_52f = self.pack_mando_track(packer, 0x52F, long_dist=24.0, azimuth=0.0, rel_speed=-1.0)
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x540, {0x52F: track_52f})])
+    assert any(p.trackId == 79 for p in radar_data.points)
+    assert radar_interface.optional_tracks_active
+
+    # Upper bank stops completely at 100 Hz: lower bank arrives, followed by empty batches.
+    t_ns += 50_000_000
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x520)]) is None
+    for _ in range(OPTIONAL_TRACK_WAIT_FRAMES - 1):
+      t_ns += 10_000_000
+      assert radar_interface.update([t_ns, []]) is None
+
+    t_ns += 10_000_000
+    radar_data = radar_interface.update([t_ns, []])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    assert all(p.trackId != 79 for p in radar_data.points)
+    assert not radar_interface.optional_tracks_active
+
+    # Subsequent 32-slot scans publish immediately on 0x51F without waiting.
+    t_ns += 20_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x520)])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    assert all(p.trackId != 79 for p in radar_data.points)
+
+    # Auto-reactivates when 0x53F returns.
+    t_ns += 50_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x540, {0x52F: track_52f})])
+    assert radar_data is not None
+    assert radar_interface.optional_tracks_active
+    assert any(p.trackId == 79 for p in radar_data.points)
+
+    # Subsequent split scan waits for 0x53F again.
+    t_ns += 50_000_000
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x520)]) is None
+    t_ns += 10_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x520, 0x540, {0x52F: track_52f})])
+    assert radar_data is not None
+    assert any(p.trackId == 79 for p in radar_data.points)
+
+  def test_full_upper_bank_stop_20hz_back_to_back_and_reactivation(self, monkeypatch):
+    radar_interface = self.make_interface(monkeypatch)
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+    t_ns = 1_000_000_000
+
+    track_52f = self.pack_mando_track(packer, 0x52F, long_dist=26.0, azimuth=0.0, rel_speed=-1.2)
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x540, {0x52F: track_52f})])
+    assert any(p.trackId == 79 for p in radar_data.points)
+    assert radar_interface.optional_tracks_active
+
+    # First 20 Hz lower-only call waits for upper bank.
+    t_ns += 50_000_000
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x520)]) is None
+
+    # Second back-to-back 20 Hz lower-only call detects upper bank is gone and flushes.
+    t_ns += 50_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x520)])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    assert all(p.trackId != 79 for p in radar_data.points)
+    assert not radar_interface.optional_tracks_active
+
+    # Next 32-slot call publishes immediately on 0x51F.
+    t_ns += 50_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x520)])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    assert all(p.trackId != 79 for p in radar_data.points)
+
+    # Auto-reactivates when 0x53F returns.
+    t_ns += 50_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x500, 0x540, {0x52F: track_52f})])
+    assert radar_data is not None
+    assert radar_interface.optional_tracks_active
+    assert any(p.trackId == 79 for p in radar_data.points)
+
+  def test_20hz_dropped_upper_trigger_strips_stale_upper_on_partial_next_scan(self, monkeypatch):
+    radar_interface = self.make_interface(monkeypatch)
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+    t_ns = 1_000_000_000
+
+    track_52d = self.pack_mando_track(packer, 0x52D, long_dist=20.0, azimuth=0.0, rel_speed=-1.0)
+    track_52f = self.pack_mando_track(packer, 0x52F, long_dist=30.0, azimuth=0.0, rel_speed=-1.0)
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x540, {0x52D: track_52d})]) is not None
+
+    # Scan 2 drops 0x53F while delivering 0x52D, leaving trigger waiting.
+    t_ns += 50_000_000
+    assert radar_interface.update([t_ns, self.build_bank(0x500, 0x53F, {0x52D: track_52d})]) is None
+    assert radar_interface.optional_tracks_wait == 1
+
+    # Scan 3 starts with 0x500..0x530 (partial upper bank, 0x52D absent, 0x52F present).
+    # Stale 0x52D from scan 2 must be stripped before waiting for scan 3's 0x53F.
+    t_ns += 50_000_000
+    partial_scan3 = [msg for msg in self.build_bank(0x500, 0x531, {0x52F: track_52f}) if msg[0] != 0x52D]
+    assert radar_interface.update([t_ns, partial_scan3]) is None
+    assert radar_interface.optional_tracks_wait == 1
+    assert 0x52D not in radar_interface.updated_tracks
+
+    t_ns += 10_000_000
+    radar_data = radar_interface.update([t_ns, self.build_bank(0x531, 0x540)])
+    assert radar_data is not None
+    assert not radar_data.errors.canError
+    track_ids = {p.trackId for p in radar_data.points}
+    assert 79 in track_ids
+    assert 77 not in track_ids
+
+  @pytest.mark.parametrize(
+    ("flags", "ext_flags", "fingerprint"),
+    (
+      (0, HyundaiExtFlags.RADAR_GROUP4.value, CAR.KIA_SORENTO),
+      (HyundaiFlags.CANFD.value, HyundaiExtFlags.RADAR_GROUP1.value, None),
+      (HyundaiFlags.CANFD.value, 0, None),
+      (HyundaiFlags.CANFD.value, HyundaiExtFlags.RADAR_GROUP3.value, None),
+    ),
+  )
+  def test_non_optional_radars_keep_has_optional_tracks_false(self, monkeypatch, flags, ext_flags, fingerprint):
+    class FakeParams:
+      def get_int(self, key):
+        return 1 if key == "EnableRadarTracks" else 0
+
+    monkeypatch.setattr(radar_interface_module, "Params", FakeParams)
+    monkeypatch.setattr(hyundaicanfd, "Params", FakeParams)
+    cp = structs.CarParams()
+    if fingerprint is None:
+      cp.carFingerprint = next(car for car, dbc in radar_interface_module.DBC.items() if "hyundai_canfd" in dbc[Bus.pt])
+    else:
+      cp.carFingerprint = fingerprint
+    cp.flags = flags
+    cp.extFlags = ext_flags
+    cp.radarUnavailable = False
+    cp.safetyConfigs = [structs.CarParams.SafetyConfig()]
+
+    radar_interface = RadarInterface(cp)
+    assert not radar_interface.has_optional_tracks
 
 
 class TestCanfdGroup2Radar:

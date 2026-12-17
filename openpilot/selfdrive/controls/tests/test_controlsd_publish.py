@@ -42,7 +42,7 @@ def new_message(service):
   return message
 
 
-def publish_fixture(brand, flags, enabled):
+def publish_fixture_with_cc(brand='hyundai', flags=0, *, enabled=False, long_active=False, lat_active=False):
   # Execute the entire production method with real cereal messages. Only live
   # IPC, settings and the physical blinker reader are replaced.
   path = Path(__file__).parents[1] / 'controlsd.py'
@@ -64,13 +64,21 @@ def publish_fixture(brand, flags, enabled):
   control = NS(CP=cp, sm=Messages(), curvature=0.0, desired_curvature=0.0, calibrated_pose=None,
                desired_curvature_target=0.0, force_decel=lambda: False,
                physical_blinker_hold=NS(read=lambda valid: 0), is_vw_meb=False,
+               steer_limited_by_safety=False,
                params=NS(get_int=lambda key: 0), clamp_steer_corrector=NS(alert_active=False),
                lat_hud_state=lambda lat_active, lac_log: 0,  # joongyu01: Controls.lat_hud_state is outside the compiled publish()
                LoC=NS(long_control_state='off', pid=NS(p=0.0, i=0.0, f=0.0)),
                pm=NS(send=lambda service, message: sent.update({service: message})))
-  cc = car.CarControl.new_message(enabled=enabled, longActive=enabled, latActive=enabled)
+  cc = car.CarControl.new_message(enabled=enabled, longActive=long_active, latActive=lat_active)
   lac_log = log.ControlsState.LateralPIDState.new_message()
-  return control, sent, lambda: namespace['publish'](control, cc, lac_log)
+  return control, cc, sent, lambda: namespace['publish'](control, cc, lac_log)
+
+
+def publish_fixture(brand, flags, enabled):
+  control, _, sent, publish = publish_fixture_with_cc(
+    brand, flags, enabled=enabled, long_active=enabled, lat_active=enabled,
+  )
+  return control, sent, publish
 
 
 @pytest.mark.parametrize('brand,flags', [
@@ -164,3 +172,34 @@ def test_sendcan_apply_clock_survives_without_next_output(monkeypatch):
       assert event.sendcanApplyMonoTime == expected
       assert event.logMonoTime == 2_000_000_000 and not event.valid
     assert wire.can_capnp_to_list([packet], kind) == [(2_000_000_000, frames)]
+
+
+@pytest.mark.parametrize('cmd_torque, out_torque, expected', [
+  (0.50, 0.40, True),
+  (-0.30, -0.25, True),
+  (0.50, 0.495, False),
+  (0.50, 0.50, False),
+])
+def test_always_lateral_updates_steer_limited_by_safety(cmd_torque, out_torque, expected):
+  control, cc, _, publish = publish_fixture_with_cc(enabled=False, long_active=False, lat_active=True)
+  control.sm['selfdriveState'].active = False
+  cc.actuators.torque = cmd_torque
+  control.sm['carOutput'].actuatorsOutput.torque = out_torque
+  publish()
+  assert control.steer_limited_by_safety is expected
+
+
+@pytest.mark.parametrize('sd_active', [False, True])
+def test_lat_inactive_clears_stale_steer_limited_by_safety(sd_active):
+  control, cc, _, publish = publish_fixture_with_cc(enabled=sd_active, long_active=sd_active, lat_active=True)
+  control.sm['selfdriveState'].active = sd_active
+  cc.actuators.torque = 0.80
+  control.sm['carOutput'].actuatorsOutput.torque = 0.20
+  publish()
+  assert control.steer_limited_by_safety is True
+
+  # Disengage / steerFaultTemporary drops CC.latActive: stale saturation must clear.
+  cc.latActive = False
+  control.sm['carState'].steerFaultTemporary = True
+  publish()
+  assert control.steer_limited_by_safety is False

@@ -35,11 +35,7 @@ impl Reader {
         Ok(Self { parser, bus })
     }
 
-    pub fn update(
-        &mut self,
-        packets: &[Packet],
-        accumulated: &mut IntegerSet,
-    ) -> Result<(), Error> {
+    pub fn parse(&mut self, packets: &[Packet]) -> Result<IntegerSet, Error> {
         if u8::try_from(self.bus).is_ok() {
             self.parser.update(packets)?;
         } else {
@@ -52,9 +48,18 @@ impl Reader {
                 .collect::<Vec<_>>();
             self.parser.update(&without_matching_bus)?;
         }
-        accumulated.merge(&IntegerSet::from_arrivals(
+        Ok(IntegerSet::from_arrivals(
             self.parser.successful_addresses().iter().copied(),
-        ));
+        ))
+    }
+
+    pub fn update(
+        &mut self,
+        packets: &[Packet],
+        accumulated: &mut IntegerSet,
+    ) -> Result<(), Error> {
+        let arrived = self.parse(packets)?;
+        accumulated.merge(&arrived);
         Ok(())
     }
 

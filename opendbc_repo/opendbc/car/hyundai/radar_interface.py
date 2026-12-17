@@ -24,6 +24,7 @@ SCC_TID = 0
 RADAR_START_ADDR = 0x500
 RADAR_MSG_COUNT = 64
 RADAR_REQUIRED_MSG_COUNT = 32
+OPTIONAL_TRACK_WAIT_FRAMES = 3
 RADAR_MSG_COUNT4 = 8
 RADAR_GROUP4_MAX_LONG_DIST = 325.0
 RADAR_GROUP4_MAX_YREL = 6.0
@@ -590,6 +591,9 @@ class RadarInterface(RadarInterfaceBase):
     self.radar_required_msg_count = self.radar_msg_count
     if not self.canfd and not self.radar_group4:
       self.radar_required_msg_count = RADAR_REQUIRED_MSG_COUNT
+    self.has_optional_tracks = self.radar_msg_count > self.radar_required_msg_count
+    self.optional_tracks_active = False
+    self.optional_tracks_wait = 0
 
     self.params = Params()
     self.radar_track_mode = self.params.get_int("EnableRadarTracks")
@@ -817,8 +821,11 @@ class RadarInterface(RadarInterfaceBase):
         track_ready = True
     if self.radar_tracks and self.rcp_tracks is not None:
       vls_t = self.rcp_tracks.update(can_strings)
-      self.updated_tracks.update(vls_t)
-      track_ready = self.trigger_msg_tracks in self.updated_tracks
+      if self.has_optional_tracks:
+        track_ready = self._update_optional_track_trigger(vls_t)
+      else:
+        self.updated_tracks.update(vls_t)
+        track_ready = self.trigger_msg_tracks in self.updated_tracks
 
     corner_ready = False
     if self.rcp_corner_objects is not None:
@@ -918,6 +925,41 @@ class RadarInterface(RadarInterfaceBase):
       ret.errors.canError = True
     ret.points = [point for point in self.pts.values() if point.measured]
     return ret
+
+  def _update_optional_track_trigger(self, vls_t) -> bool:
+    lower_trigger = self.trigger_msg_tracks
+    upper_start = self.radar_start_addr + self.radar_required_msg_count
+    upper_trigger = self.radar_start_addr + self.radar_msg_count - 1
+    already_waiting = self.optional_tracks_wait > 0
+    if lower_trigger in vls_t and (already_waiting or self.optional_tracks_active):
+      self.updated_tracks.difference_update([addr for addr in self.updated_tracks if addr >= upper_start])
+      self.optional_tracks_wait = 0
+    if upper_trigger in vls_t:
+      self.optional_tracks_active = True
+    self.updated_tracks.update(vls_t)
+    if not self.optional_tracks_active:
+      return lower_trigger in self.updated_tracks
+    if lower_trigger not in self.updated_tracks:
+      if upper_trigger in vls_t:
+        self.updated_tracks.clear()
+      self.optional_tracks_wait = 0
+      return False
+    if upper_trigger in vls_t:
+      self.optional_tracks_wait = 0
+      return True
+    if already_waiting and lower_trigger in vls_t:
+      if any(addr >= upper_start for addr in vls_t):
+        self.optional_tracks_wait = 1
+        return False
+      self.optional_tracks_active = False
+      return True
+    self.optional_tracks_wait += 1
+    if self.optional_tracks_wait > OPTIONAL_TRACK_WAIT_FRAMES:
+      self.optional_tracks_wait = 0
+      if not any(addr >= upper_start for addr in self.updated_tracks):
+        self.optional_tracks_active = False
+      return True
+    return False
 
   def _update(self, updated_messages):
     if self.radar_group3:
