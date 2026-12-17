@@ -254,6 +254,17 @@ def test_verified_position_wins_and_never_interpolates():
   assert parser._frame_from_car_state(legacy, 1.9).stock_lanes == StockLanes(4, 2)
 
 
+def test_uncertain_lane_is_marked_in_the_hud_only(readouts):
+  state = replace(standby_state(), gear_text="D", onroad=True, stock_lanes=StockLanes(3),
+                  left_road_edge_distance_m=3., right_road_edge_distance_m=3.)
+  labels, _ = readouts(state, drive_time=1.)
+  assert {"~2차로", "총 3차로"} <= labels.keys()
+  assert state.stock_lanes == StockLanes(3)
+  confirmed = replace(state, stock_lanes=StockLanes(3, 1))
+  assert "1차로" in readouts(confirmed, drive_time=1.)[0]
+  assert "~2차로" not in readouts(replace(state, external_nav_active=True), drive_time=1.)[0]
+
+
 @pytest.mark.parametrize("left,right,expected", [(24, 10, 1), (21, 10, 1), (10, 18, 3), (10, 13, 3), (10, 10, 0),
                                                 (21, 11, 0), (24, 13, 0), (11, 10, 0), (10, 11, 0)])
 def test_display_only_boundary_position(left, right, expected):

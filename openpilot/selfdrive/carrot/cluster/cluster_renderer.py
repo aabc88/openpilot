@@ -126,9 +126,11 @@ from cluster_k8_park_style import draw_k8_park_shadow, load_k8_park_shadow_textu
 from cluster_surround_blindspot import SurroundBlindSpotCue
 from cluster_surround_fork import ForkRoad
 from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
+from cluster_surround_lines import LaneHint, StoppedRoadLines
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, LaneStrip, TurnEdgePulse, draw_surround_hud
 from cluster_surround_maneuver import ManeuverRoad
+from cluster_surround_signals import SurroundSignals
 from cluster_vehicle_models import K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
 from cluster_utils import batch_vertex_functions, blink_visible, clamp
 
@@ -1450,6 +1452,9 @@ class ClusterUiRenderer:
         self._lane_strip: LaneStrip | None = None
         self._surround_blindspot_cue = SurroundBlindSpotCue()
         self._turn_edge_pulse = TurnEdgePulse()
+        self._surround_signals = SurroundSignals()
+        self._stopped_road_lines = StoppedRoadLines()
+        self._lane_hint = LaneHint()
         self._surround_cue_frame_time: float | None = None
         self._lead_start_cue = LeadStartCue()
         self._lead_start_age: float | None = None
@@ -1722,6 +1727,9 @@ class ClusterUiRenderer:
             rl.unload_texture(self._nav_model_texture)
             self._nav_model_texture = None
         self._system_stats.close()
+        self._surround_signals.close()
+        self._stopped_road_lines.reset()
+        self._lane_hint.reset()
         if not self._window_open:
             return
         self._close_park_textures()
@@ -2021,6 +2029,10 @@ class ClusterUiRenderer:
         if not surround_drive:
             self._surround_blindspot_cue.reset()
             self._turn_edge_pulse.reset()
+            self._surround_signals.reset()
+        if not surround_drive or cluster_camera_view_is_road_camera(state.camera_view_mode):
+            self._stopped_road_lines.reset()
+            self._lane_hint.reset()
 
         if park_screen:
             self._ev6_draw_park_screen(state)
@@ -4662,12 +4674,25 @@ class ClusterUiRenderer:
                 self._draw_strip(strip)
             self._profile_add("draw_scene.highlight_lanes", profile_stage)
             profile_stage = self._profile_start()
-            for strip in scene.road_edges:
-                self._draw_strip(strip)
-            self._profile_add("draw_scene.road_edges", profile_stage)
-            profile_stage = self._profile_start()
-            for strip in scene.lane_markings:
-                self._draw_strip(strip)
+            held = None
+            if surround_theme is not None and self._surround_cue_frame_time is not None:
+                held = self._stopped_road_lines.update(state, scene, self._surround_cue_frame_time, surround_theme.is_dark)
+            lines = held or scene
+            # The scene origin also follows the estimated lane center. Cancel
+            # its motion only for held lines, leaving the path and traffic live.
+            if held is not None:
+                rl.rl_push_matrix()
+                rl.rl_translatef(held.scene_shift_x_m - scene.scene_shift_x_m, 0., 0.)
+            try:
+                for strip in lines.road_edges:
+                    self._draw_strip(strip)
+                self._profile_add("draw_scene.road_edges", profile_stage)
+                profile_stage = self._profile_start()
+                for strip in lines.lane_markings:
+                    self._draw_strip(strip)
+            finally:
+                if held is not None:
+                    rl.rl_pop_matrix()
             self._profile_add("draw_scene.lane_markings", profile_stage)
             profile_stage = self._profile_start()
             path_grey = not scene.fork_path and clean_ui_enabled() and state.lfa_active is False

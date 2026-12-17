@@ -316,7 +316,7 @@ def _draw_stock_turn(renderer: ClusterUiRenderer, turn: StockTurn, dark: bool, t
 class LaneStrip:
     """One small scratch buffer per active HUD. Raylib consumes each point by value."""
     __slots__ = ("dark", "accent", "glass", "divider", "line", "base", "active", "highlight", "points",
-                 "lanes", "korean", "position", "total")
+                 "lanes", "korean", "position", "total", "hint")
 
     def __init__(self, dark: bool, muted):
         self.dark = dark
@@ -329,34 +329,37 @@ class LaneStrip:
         self.highlight = rl.Color(*self.accent, 255)
         self.points = tuple(rl.Vector2(0., 0.) for _ in range(4))
         self.lanes: StockLanes | None = None
+        self.hint = 0
         self.korean = False
         self.position = self.total = ""
 
-    def update_labels(self, lanes: StockLanes, korean: bool) -> None:
-        if self.lanes is lanes and self.korean == korean:
+    def update_labels(self, lanes: StockLanes, korean: bool, hint: int = 0) -> None:
+        if self.lanes is lanes and self.korean == korean and hint == self.hint:
             return
-        self.lanes, self.korean = lanes, korean
-        current = lanes.current
+        self.lanes, self.korean, self.hint = lanes, korean, hint
+        current = lanes.current or hint
         if not 1 <= current <= lanes.total:
             self.position = "---"
+        elif hint and not lanes.current:
+            self.position = f"~{current}차로" if korean else f"Lane ~{current}"
         else:
             self.position = f"{current}차로" if korean else f"Lane {current}"
         self.total = f"총 {lanes.total}차로" if korean else f"of {lanes.total}"
 
 
-def _draw_stock_lanes(renderer: ClusterUiRenderer, lanes: StockLanes, dark: bool, text, muted) -> None:
+def _draw_stock_lanes(renderer: ClusterUiRenderer, lanes: StockLanes, dark: bool, text, muted, hint: int = 0) -> None:
     """The highlighted slot is the ego lane, never a turn instruction."""
-    count, current = lanes.total, lanes.current
+    count, current = lanes.total, lanes.current or hint
     if not 1 <= count < 15:
         return
     strip = renderer._lane_strip
     if strip is None or strip.dark != dark:
         renderer._lane_strip = strip = LaneStrip(dark, muted)
-    strip.update_labels(lanes, renderer.language == CLUSTER_LANGUAGE_KO)
+    strip.update_labels(lanes, renderer.language == CLUSTER_LANGUAGE_KO, hint)
     cx, y = 505., 345.
     size = 23
     split = cx + (renderer._measure_text(strip.position, size)[0] - renderer._measure_text(strip.total, size)[0]) / 2
-    ink = strip.accent if 1 <= current <= count else muted
+    ink = strip.accent if 1 <= lanes.current <= count else muted
     renderer._draw_text(strip.position, split - 11, y - 28, size, ink, anchor="right")
     renderer._draw_text(strip.total, split + 11, y - 28, size, text)
     rl.draw_rectangle(int(split), int(y - 37), 2, 18, strip.divider)
@@ -422,9 +425,11 @@ def draw_surround_hud(
             lights = state.rear_lamps[:2]
         else:
             lights = renderer._turn_signal_lights(state) if signal_lights is None else signal_lights
-        left, right = renderer._turn_edge_pulse.update(renderer._surround_cue_frame_time, lights)
-        _draw_turn_edge(False, left, dark)
-        _draw_turn_edge(True, right, dark)
+        age, level = renderer._surround_signals.update(renderer._surround_cue_frame_time, lights)
+        if not renderer._window_open or not renderer._surround_signals.draw(renderer.width, renderer.height, dark, age, level):
+            left, right = renderer._turn_edge_pulse.update(renderer._surround_cue_frame_time, lights)
+            _draw_turn_edge(False, left, dark)
+            _draw_turn_edge(True, right, dark)
 
     gear = (state.gear_text or "").strip().upper()[:2]
     if len(gear) == 1 and gear in "12345678":
@@ -468,8 +473,9 @@ def draw_surround_hud(
 
     if show_turn:
         _draw_stock_turn(renderer, state.stock_turn, dark, text)
+    hint = renderer._lane_hint.update(state, lanes, renderer._surround_cue_frame_time)
     if lanes is not None:
-        _draw_stock_lanes(renderer, lanes, dark, text, muted)
+        _draw_stock_lanes(renderer, lanes, dark, text, muted, hint)
     _draw_assist(renderer, state, assist, muted)
     _draw_follow(renderer, state, text, muted, assist, track)
 
