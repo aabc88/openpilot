@@ -217,8 +217,81 @@ def test_should_log_shadow_throttles_idle_and_emits_changes_tracks_and_heartbeat
   emit3, _ = should_log_shadow(idle, sig2, 10.0, 11.0)
   assert emit3 is True
 
-  with_tracks = {**idle, 'tracks': [{'id': 1}]}
-  assert should_log_shadow(with_tracks, sig2, 10.0, 10.1)[0] is True
+  with_active_track = {**idle, 'tracks': [{'id': 1, 'state': 'red'}]}
+  assert should_log_shadow(with_active_track, sig2, 10.0, 10.1)[0] is True
 
-  changed = {**idle, 'prediction': 'green', 'reason': 'confirmed'}
+  changed = {**idle, 'prediction': 'green', 'reason': 'agreeing_visible_tracks'}
   assert should_log_shadow(changed, sig2, 10.0, 10.1)[0] is True
+
+
+def test_should_log_shadow_throttles_daytime_unknown_tracks_and_emits_active_transitions():
+  from openpilot.selfdrive.modeld.signal_tracking_shadow import should_log_shadow
+
+  idle = {
+    'session': 's1', 'prediction': 'unknown', 'fresh': True, 'reason': 'conflict_or_unconfirmed',
+    'assist_transport': False, 'start_guard_transport': True, 'tracks': [],
+  }
+  emit0, sig0 = should_log_shadow(idle, None, 0.0, 10.0)
+  assert emit0 is True
+
+  # Daytime rejected/unconfirmed unknown tracks stay subject to the 1.0 s throttle.
+  rejected_tracks = {
+    **idle,
+    'tracks': [
+      {
+        'id': 1, 'state': 'unknown', 'observations': 1, 'seen_red': False,
+        'support_state': 'unknown', 'support_count': 0,
+        'evidence': {'raw': 'unknown', 'source': 'day_color_core', 'green_rejected': 'unlit_or_border'},
+      },
+      {
+        'id': 2, 'state': 'unknown', 'observations': 1, 'seen_red': False,
+        'support_state': 'red', 'support_count': 1,
+        'evidence': {'raw': 'red', 'source': 'day_color_core'},
+      },
+      {'id': 3},
+    ],
+  }
+  emit_rejected, sig_rejected = should_log_shadow(rejected_tracks, sig0, 10.0, 10.1)
+  assert emit_rejected is False
+  assert sig_rejected == sig0
+  emit_rejected_hb, _ = should_log_shadow(rejected_tracks, sig_rejected, 10.0, 11.0)
+  assert emit_rejected_hb is True
+
+  # Active colored track bypasses the throttle even while overall prediction stays unknown.
+  with_active_track = {
+    **idle,
+    'tracks': [
+      {'id': 1, 'state': 'unknown', 'support_count': 0},
+      {'id': 7, 'state': 'red', 'observations': 3, 'seen_red': True, 'support_state': 'red', 'support_count': 3},
+    ],
+  }
+  emit_active, sig_active = should_log_shadow(with_active_track, sig0, 10.0, 10.1)
+  assert emit_active is True
+  emit_active_cont, sig_active2 = should_log_shadow(with_active_track, sig_active, 10.1, 10.2)
+  assert emit_active_cont is True
+
+  # Dropping back from an active track to unknown tracks logs the transition immediately,
+  # then resumes 1.0 s throttling on subsequent unchanged unknown frames.
+  emit_clear, sig_clear = should_log_shadow(rejected_tracks, sig_active2, 10.2, 10.3)
+  assert emit_clear is True
+  emit_after_clear, _ = should_log_shadow(rejected_tracks, sig_clear, 10.3, 10.4)
+  assert emit_after_clear is False
+
+  # Non-unknown prediction logs immediately and continues bypassing throttle while active.
+  green_pred = {**idle, 'prediction': 'green', 'reason': 'agreeing_visible_tracks'}
+  emit_pred, sig_pred = should_log_shadow(green_pred, sig_clear, 10.3, 10.4)
+  assert emit_pred is True
+  emit_pred_cont, sig_pred2 = should_log_shadow(green_pred, sig_pred, 10.4, 10.5)
+  assert emit_pred_cont is True
+  emit_pred_clear, sig_pred_clear = should_log_shadow(idle, sig_pred2, 10.5, 10.6)
+  assert emit_pred_clear is True
+  assert should_log_shadow(idle, sig_pred_clear, 10.6, 10.7)[0] is False
+
+  # Optional raw_prediction and stale transitions still emit immediately.
+  raw_changed = {**rejected_tracks, 'raw_prediction': 'red'}
+  emit_raw, sig_raw = should_log_shadow(raw_changed, sig_pred_clear, 10.6, 10.7)
+  assert emit_raw is True
+  assert should_log_shadow(raw_changed, sig_raw, 10.7, 10.8)[0] is False
+
+  stale = {**rejected_tracks, 'fresh': False, 'reason': 'stale_result'}
+  assert should_log_shadow(stale, sig_pred_clear, 10.6, 10.7)[0] is True

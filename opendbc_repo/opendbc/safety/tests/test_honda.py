@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 
 from opendbc.car.honda.values import HondaSafetyFlags
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 from opendbc.car.structs import CarParams
@@ -249,6 +250,16 @@ class HondaBase(common.PandaCarSafetyTest):
     self.assertTrue(self._tx(self._send_steer_msg(0x0000)))
     self.assertFalse(self._tx(self._send_steer_msg(0x1000)))
 
+  def test_always_on_lateral_steering_only(self):
+    self.safety.set_controls_allowed(0)
+    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
+    self.assertTrue(self._tx(self._send_steer_msg(0x1000)))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
+    self.assertFalse(self._tx(self._send_steer_msg(0x1000)))
+    self.assertTrue(self._tx(self._send_steer_msg(0x0000)))
+
 
 # ********************* Honda Nidec **********************
 
@@ -288,6 +299,14 @@ class TestHondaNidecSafetyBase(HondaBase):
         for pcm_speed in range(100):
           send = (controls_allowed and pcm_gas <= self.MAX_GAS) or (pcm_gas == 0 and pcm_speed == 0)
           self.assertEqual(send, self._tx(self._send_acc_hud_msg(pcm_gas, pcm_speed)))
+
+  def test_always_on_lateral_blocks_longitudinal(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
+    self.assertFalse(self._tx(self._send_acc_hud_msg(50, 0)))
+    self.assertFalse(self._tx(self._send_acc_hud_msg(0, 50)))
+    self.assertFalse(self._tx(self._send_brake_msg(50)))
+    self.assertFalse(self.safety.get_controls_allowed())
 
   def test_fwd_hook(self):
     # normal operation, not forwarding AEB
@@ -507,6 +526,13 @@ class TestHondaBoschLongSafety(HondaButtonEnableBase, TestHondaBoschSafetyBase):
         self.safety.set_controls_allowed(controls_allowed)
         send = self.MIN_ACCEL <= accel <= self.MAX_ACCEL if controls_allowed else accel == 0
         self.assertEqual(send, self._tx(self._send_gas_brake_msg(self.NO_GAS, accel)), (controls_allowed, accel))
+
+  def test_always_on_lateral_blocks_longitudinal(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
+    self.assertFalse(self._tx(self._send_gas_brake_msg(500, 0.5)))
+    self.assertFalse(self._tx(self._send_gas_brake_msg(self.NO_GAS, -1.0)))
+    self.assertFalse(self.safety.get_controls_allowed())
 
 
 class TestHondaBoschRadarlessSafetyBase(TestHondaBoschSafetyBase):

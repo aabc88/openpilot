@@ -10,6 +10,29 @@ use openpilot_cereal::car_capnp::car_params;
 use openpilot_params::Params;
 
 const ALT_EXP_EV4_BRAKE_RESUME: i16 = 32;
+const ALT_EXP_ALWAYS_ON_LATERAL: i16 = 64;
+const HYUNDAI_PARAM_CANFD_EV4_MASK: u16 = 8192 | 16384;
+
+fn has_ev4_dedicated_safety(cp: car_params::Reader<'_>) -> Result<bool, Error> {
+    let configs = cp.get_safety_configs()?;
+    for config in configs {
+        if matches!(config.get_safety_model(), Ok(car_params::SafetyModel::HyundaiCanfd))
+            && (config.get_safety_param() & HYUNDAI_PARAM_CANFD_EV4_MASK) != 0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn always_lateral_enabled(settings: &Params) -> Result<bool, Error> {
+    Ok(settings.get("AlwaysLateral")?.is_some_and(|value| {
+        std::str::from_utf8(&value)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .is_some_and(|flag| flag > 0)
+    }))
+}
 
 fn alternative_experience(
     settings: &Params,
@@ -17,6 +40,12 @@ fn alternative_experience(
     controller_available: bool,
 ) -> Result<i16, Error> {
     let mut experience = i16::from(!settings.get_bool("DisengageOnAccelerator")?);
+    if controller_available
+        && !has_ev4_dedicated_safety(cp)?
+        && always_lateral_enabled(settings)?
+    {
+        experience |= ALT_EXP_ALWAYS_ON_LATERAL;
+    }
     // Only an explicit, valid startup setting can opt this EV4 into brake resume.
     if controller_available
         && crate::cruise::is_ev4_alt2(cp)?
@@ -247,5 +276,30 @@ mod tests {
         assert_eq!(ev4(), 32);
         settings.put("AutoCruiseControl", b"0").unwrap();
         assert_eq!(ev4(), 0);
+    }
+
+    #[test]
+    fn always_on_lateral_sets_bit_only_for_active_non_ev4_cars() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Params::open(dir.path(), "d").unwrap();
+        let read = |car: &str, model: SafetyModel, param: u16, active: bool| {
+            let mut message = Builder::new_default();
+            let mut cp = message.init_root::<car_params::Builder<'_>>();
+            cp.set_car_fingerprint(car);
+            let mut cfg = cp.reborrow().init_safety_configs(1).get(0);
+            cfg.set_safety_model(model);
+            cfg.set_safety_param(param);
+            alternative_experience(&settings, cp.reborrow_as_reader(), active).unwrap()
+        };
+        settings.put("AlwaysLateral", b"1").unwrap();
+        // Active non-EV4 CAN-FD and classic Hyundai (including bits 8192/16384 on classic) receive bit 64.
+        assert_eq!(read("KIA_EV6", SafetyModel::HyundaiCanfd, 157, true), 65);
+        assert_eq!(read("HYUNDAI_RAY_EV", SafetyModel::Hyundai, 8192 | 16384, true), 65);
+        // Passive mode or EV4-dedicated CAN-FD safety does not set bit 64.
+        assert_eq!(read("KIA_EV6", SafetyModel::HyundaiCanfd, 157, false), 1);
+        assert_eq!(read("KIA_EV4", SafetyModel::HyundaiCanfd, 189 | 8192, true), 1);
+        assert_eq!(read("KIA_EV4", SafetyModel::HyundaiCanfd, 189 | 16384, true), 1);
+        settings.put("AlwaysLateral", b"0").unwrap();
+        assert_eq!(read("KIA_EV6", SafetyModel::HyundaiCanfd, 157, true), 1);
     }
 }

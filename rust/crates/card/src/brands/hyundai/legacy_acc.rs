@@ -79,7 +79,7 @@ pub fn commands(
         match i.carrot_cruise {
             1 => {
                 long_enabled = false;
-                accel = -0.5;
+                accel = 0.;
             }
             2 => accel = super::limits::controller_acceleration(i.carrot_accel, 0),
             _ => {}
@@ -140,13 +140,16 @@ pub fn commands(
     }
     if !camera || source.scc12.is_some() {
         let mut data = source.scc12.cloned().unwrap_or_default();
+        let scc12_inactive = mode12 == 0. || mode12 == 2.;
+        let scc12_accel = if scc12_inactive { 0. } else { accel };
+        let scc12_stop = stop && !scc12_inactive;
         set(
             &mut data,
             &[
                 ("ACCMode", mode12),
-                ("StopReq", boolean(stop)),
-                ("aReqRaw", if !camera && stop { 0. } else { accel }),
-                ("aReqValue", accel),
+                ("StopReq", boolean(scc12_stop)),
+                ("aReqRaw", if !camera && scc12_stop { 0. } else { scc12_accel }),
+                ("aReqValue", scc12_accel),
                 ("CR_VSM_ChkSum", 0.),
                 ("CR_VSM_Alive", f64::from(i.index % 15)),
             ],

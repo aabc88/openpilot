@@ -300,6 +300,11 @@ bool get_longitudinal_allowed(void) {
   return controls_allowed && !gas_pressed_prev;
 }
 
+bool get_lateral_allowed(void) {
+  return controls_allowed ||
+         (GET_FLAG(alternative_experience, ALT_EXP_ALWAYS_ON_LATERAL) && !safety_rx_checks_invalid && !relay_malfunction);
+}
+
 // Given a CRC-8 poly, generate a static lookup table to use with a fast CRC-8
 // algorithm. Called at init time for safety modes using CRC-8.
 void gen_crc_lookup_table_8(uint8_t poly, uint8_t crc_lut[]) {
@@ -659,8 +664,9 @@ bool longitudinal_interceptor_checks(const CANPacket_t *to_send) {
 bool steer_torque_cmd_checks(int desired_torque, int steer_req, const TorqueSteeringLimits limits) {
   bool violation = false;
   uint32_t ts = microsecond_timer_get();
+  const bool lateral_allowed = get_lateral_allowed();
 
-  if (controls_allowed) {
+  if (lateral_allowed) {
     // *** global torque limit check ***
     violation |= max_limit_check(desired_torque, limits.max_steer, -limits.max_steer);
 
@@ -686,8 +692,8 @@ bool steer_torque_cmd_checks(int desired_torque, int steer_req, const TorqueStee
     }
   }
 
-  // no torque if controls is not allowed
-  if (!controls_allowed && (desired_torque != 0)) {
+  // no torque if lateral controls are not allowed
+  if (!lateral_allowed && (desired_torque != 0)) {
     violation = true;
   }
 
@@ -728,8 +734,8 @@ bool steer_torque_cmd_checks(int desired_torque, int steer_req, const TorqueStee
     }
   }
 
-  // reset to 0 if either controls is not allowed or there's a violation
-  if (violation || !controls_allowed) {
+  // reset to 0 if either lateral controls are not allowed or there's a violation
+  if (violation || !lateral_allowed) {
     valid_steer_req_count = 0;
     invalid_steer_req_count = 0;
     desired_torque_last = 0;
@@ -839,7 +845,7 @@ static bool steer_angle_cmd_checks_common(int desired_angle, bool steer_control_
 }
 
 bool steer_angle_cmd_checks(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
-  return steer_angle_cmd_checks_common(desired_angle, steer_control_enabled, limits, controls_allowed);
+  return steer_angle_cmd_checks_common(desired_angle, steer_control_enabled, limits, get_lateral_allowed());
 }
 
 bool steer_angle_cmd_checks_aol(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {

@@ -741,6 +741,14 @@ class CarState(CarStateBase):
     # Keep observing after startup fingerprint registration has finished.
     # Reading seen_addresses does not register extra CAN validity checks.
     self._update_camera_scc_hint(can_parsers[Bus.cam], canfd)
+    if canfd and self.accelerator_msg_canfd == "ACCELERATOR":
+      accel_msg = can_parsers[Bus.pt].dbc.name_to_msg.get("ACCELERATOR")
+      if accel_msg is not None:
+        accel_state = can_parsers[Bus.pt].message_states.get(accel_msg.address)
+        if accel_state is not None:
+          accel_state.ignore_counter = True
+          accel_state.counter_fail = 0
+
     if self.controls_ready_count <= READY_COUNT_OK:
       if Params().get_bool("ControlsReady"):
         self.controls_ready_count += 1
@@ -757,6 +765,10 @@ class CarState(CarStateBase):
         if msg.address not in parser.seen_addresses:
           return
         if msg.address in parser.addresses:
+          if ignore_counter:
+            state = parser.message_states[msg.address]
+            state.ignore_counter = True
+            state.counter_fail = 0
           return
         parser._add_message(name, ignore_counter = ignore_counter)   # ← 이름으로 등록
 
@@ -848,7 +860,7 @@ class CarState(CarStateBase):
             add_and_cache(self.cp_cam, "CAM_0x2a4", "cam_0x2a4")
         elif self.controls_ready_count == 125:
           add_and_cache(self.cp, "MANUAL_SPEED_LIMIT_ASSIST", "manual_speed_limit_assist", ignore_counter = True)
-          if self.gear_msg_canfd == "ACCELERATOR":
+          if self.accelerator_msg_canfd == "ACCELERATOR":
             add_and_cache(self.cp, "ACCELERATOR", "accelerator", ignore_counter = True)
           add_and_cache(self.cp, "BLINKERS", "blinkers")
           add_and_cache(self.cp, "BLINKERS_ALT", "blinkers_alt")

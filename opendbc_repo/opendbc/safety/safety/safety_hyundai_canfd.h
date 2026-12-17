@@ -143,7 +143,7 @@ const CanMsg HYUNDAI_CANFD_HDA1_TX_MSGS[] = {
   {.msg = {{0xea, (pt_bus), 24, .max_counter = 0xffU, .frequency = 100U}, { 0 }, { 0 }}},   \
 
 #define HYUNDAI_CANFD_BUTTONS_ADDR_CHECK(pt_bus)                                                                            \
-  {.msg = {{0x1cf, (pt_bus), 8, .ignore_checksum = true, .max_counter = 0xfU, .frequency = 50U}, { 0 }, { 0 }}}, \
+  {.msg = {{0x1cf, (pt_bus), 8, .ignore_checksum = true, .max_counter = 0xfU, .frequency = 50U, .allow_step2 = true}, { 0 }, { 0 }}}, \
 
 #define HYUNDAI_CANFD_ALT_BUTTONS_ADDR_CHECK(pt_bus)                                                                            \
   {.msg = {{0x1aa, (pt_bus), 16, .ignore_checksum = true, .max_counter = 0xffU, .frequency = 50U}, { 0 }, { 0 }}},   \
@@ -626,6 +626,7 @@ static void hyundai_canfd_reset_commands(bool keep_angle) {
 
 static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
   const bool was_allowed = controls_allowed;
+  const bool was_lateral_allowed = get_lateral_allowed();
   const bool was_braking = brake_pressed;
   const bool was_resumed = hyundai_ev4.resume == EV4_RESUME_ACTIVE;
   bool resumed = false;
@@ -739,16 +740,27 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
     }
   }
   if (was_allowed != controls_allowed) {
-    // Brake ends SCC, but an independently permitted EV4 angle stream
-    // must not lose its next camera frame while the SCC queue is cleared.
-    const bool resume_edge = resumed || (was_resumed && !controls_allowed);
-    const bool keep_angle = hyundai_ev4.enabled && ((brake_pressed && !controls_allowed) || resume_edge) &&
-                            hyundai_ev4_brake_continuation() && hyundai_ev4_angle_allowed();
-    // Avoid re-priming an inactive camera stream on a hold transition.
-    const bool keep_inactive = resume_edge && hyundai_ev4.always_lateral && !hyundai_ev4.angle_pending &&
-                               !hyundai_ev4.lateral_cancelled && hyundai_ev4_ready();
-    hyundai_ev4.angle_pending = keep_angle;
-    hyundai_canfd_reset_commands(keep_angle || keep_inactive);
+    if (hyundai_ev4.enabled) {
+      // Brake ends SCC, but an independently permitted EV4 angle stream
+      // must not lose its next camera frame while the SCC queue is cleared.
+      const bool resume_edge = resumed || (was_resumed && !controls_allowed);
+      const bool keep_angle = ((brake_pressed && !controls_allowed) || resume_edge) &&
+                              hyundai_ev4_brake_continuation() && hyundai_ev4_angle_allowed();
+      // Avoid re-priming an inactive camera stream on a hold transition.
+      const bool keep_inactive = resume_edge && hyundai_ev4.always_lateral && !hyundai_ev4.angle_pending &&
+                                 !hyundai_ev4.lateral_cancelled && hyundai_ev4_ready();
+      hyundai_ev4.angle_pending = keep_angle;
+      hyundai_canfd_reset_commands(keep_angle || keep_inactive);
+    } else if (was_lateral_allowed && get_lateral_allowed()) {
+      // Non-EV4 always-on lateral stays continuous across cruise transitions;
+      // clear only queued longitudinal commands.
+      CanfdBufferedFwd *scc = canfd_bfwd_find(0x1A0, 0);
+      if (scc != NULL) {
+        canfd_bfwd_reset(scc);
+      }
+    } else {
+      hyundai_canfd_reset_commands(false);
+    }
   }
 }
 
@@ -786,7 +798,7 @@ static bool hyundai_canfd_angle_allowed(const CANPacket_t *pkt) {
   if (active != 2U) {
     return (active <= 1U) && (limit == 0U);
   }
-  const bool allowed = hyundai_ev4.enabled ? (alt && hyundai_ev4_angle_allowed()) : controls_allowed;
+  const bool allowed = hyundai_ev4.enabled ? (alt && hyundai_ev4_angle_allowed()) : get_lateral_allowed();
   return allowed && (angle >= -1750) && (angle <= 1750);
 }
 
@@ -811,7 +823,8 @@ static bool hyundai_canfd_steering_allowed(const CANPacket_t *pkt) {
   }
   const bool angle_active = ((GET_BYTE(pkt, 9) >> 4U) & 3U) == 2U;
   const bool torque_active = GET_BIT(pkt, 52U) || (canfd_bfwd_lfa_torque(pkt) != 0);
-  return !torque_active || (controls_allowed && !angle_active);
+  const bool torque_allowed = hyundai_ev4.enabled ? controls_allowed : get_lateral_allowed();
+  return !torque_active || (torque_allowed && !angle_active);
 }
 
 static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
@@ -878,7 +891,8 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
         (GET_BUS(to_send) != (lkas ? 0 : ecan)) || !hyundai_canfd_steering_allowed(to_send)) {
       return false;
     }
-    if (!controls_allowed) {
+    const bool torque_allowed = hyundai_ev4.enabled ? controls_allowed : get_lateral_allowed();
+    if (!torque_allowed) {
       hyundai_canfd_mirror_pending = false;
       hyundai_canfd_reset_steering();
     } else if ((addr != 0xCB) && !hyundai_canfd_lfa_marker(to_send)) {
@@ -1238,6 +1252,8 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   gen_crc_lookup_table_16(0x1021, hyundai_canfd_crc_lut);
   hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
   hyundai_canfd_hda2_alt_steering = GET_FLAG(param, HYUNDAI_PARAM_CANFD_HDA2_ALT_STEERING);
+  hyundai_canfd_buffered_fwd = false;
+  hyundai_canfd_cluster_rx_forwarding = false;
   hyundai_ev4_init(param);
   if (!hyundai_ev4.enabled && ((param & (HYUNDAI_PARAM_CANFD_EV4_ALT2 | HYUNDAI_PARAM_CANFD_EV4_ALWAYS_LATERAL)) != 0U)) {
     return nooutput_init(param);

@@ -3,6 +3,7 @@ import unittest
 
 from opendbc.car.gm.values import GMSafetyFlags
 from opendbc.car.structs import CarParams
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.common import CANPackerPanda
@@ -80,6 +81,17 @@ class GmLongitudinalBase(common.PandaCarSafetyTest, common.LongitudinalGasBrakeS
     self.assertFalse(self._tx(msg))
     self.assertFalse(self.safety.get_controls_allowed())
 
+  def test_always_on_lateral_blocks_longitudinal(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
+    self.assertFalse(self._tx(self._send_gas_msg(100)))
+    self.assertFalse(self._tx(self.packer.make_can_msg_panda("ASCMGasRegenCmd", 0, {
+      "GasRegenCmd": self.INACTIVE_GAS,
+      "GasRegenCmdActive": 1,
+    })))
+    self.assertFalse(self._tx(self._send_brake_msg(100)))
+    self.assertFalse(self.safety.get_controls_allowed())
+
 
 class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSafetyTest):
   STANDSTILL_THRESHOLD = 10 * 0.0311
@@ -151,6 +163,22 @@ class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSaf
   def _button_msg(self, buttons):
     values = {"ACCButtons": buttons}
     return self.packer.make_can_msg_panda("ASCMSteeringButton", self.BUTTONS_BUS, values)
+
+  def test_always_on_lateral_steering_only(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
+    self._set_prev_torque(0)
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+    self._set_prev_torque(0)
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP + 1)))
+    # RX check failure revokes ALWAYS_ON_LATERAL immediately.
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
+    self._set_prev_torque(0)
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
 
 
 class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):

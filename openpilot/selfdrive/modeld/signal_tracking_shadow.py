@@ -13,16 +13,50 @@ MAX_RESULT_AGE_MS = 200
 SHADOW_LOG_INTERVAL_S = 1.0
 
 
+def _shadow_text(value):
+  return value if isinstance(value, str) else ''
+
+
+def _is_active_shadow_state(state):
+  return isinstance(state, str) and bool(state) and state != 'unknown'
+
+
+def _active_shadow_tracks(record):
+  tracks = record.get('tracks')
+  if not isinstance(tracks, (list, tuple)):
+    return ()
+  active = []
+  for track in tracks:
+    if not isinstance(track, dict):
+      continue
+    state = track.get('state')
+    if not _is_active_shadow_state(state):
+      continue
+    track_id = track.get('id')
+    if isinstance(track_id, bool) or not isinstance(track_id, (int, float, str)):
+      id_text = ''
+    else:
+      id_text = str(track_id)
+    active.append((id_text, state))
+  active.sort()
+  return tuple(active)
+
+
 def should_log_shadow(record, last_sig, last_log_time, now, interval_s=SHADOW_LOG_INTERVAL_S):
+  prediction = _shadow_text(record.get('prediction'))
+  active_tracks = _active_shadow_tracks(record)
+  active = _is_active_shadow_state(prediction) or bool(active_tracks)
   sig = (
-    record.get('session'),
-    record.get('prediction'),
-    record.get('fresh'),
-    record.get('reason'),
-    record.get('assist_transport'),
-    record.get('start_guard_transport'),
+    _shadow_text(record.get('session')),
+    prediction,
+    _shadow_text(record.get('raw_prediction')),
+    bool(record.get('fresh', False)),
+    _shadow_text(record.get('reason')),
+    bool(record.get('assist_transport', False)),
+    bool(record.get('start_guard_transport', False)),
+    active_tracks,
   )
-  if last_sig is None or bool(record.get('tracks')) or sig != last_sig or (now - last_log_time) >= interval_s:
+  if last_sig is None or active or sig != last_sig or (now - last_log_time) >= interval_s:
     return True, sig
   return False, last_sig
 

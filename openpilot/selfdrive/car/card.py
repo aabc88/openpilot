@@ -138,10 +138,14 @@ class Car:
     else:
       self.CI, self.CP = CI, CI.CP
 
-    self.CP.alternativeExperience = get_alternative_experience(self.params.get_bool("DisengageOnAccelerator"))
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
     controller_available = self.CI.CC is not None and openpilot_enabled_toggle and not self.CP.dashcamOnly
     self.CP.passive = not controller_available or self.CP.dashcamOnly
+    self.CP.alternativeExperience = get_alternative_experience(
+      self.params.get_bool("DisengageOnAccelerator"),
+      always_lateral=not self.CP.passive and self.params.get_bool("AlwaysLateral"),
+      cp=self.CP,
+    )
     if self.CP.passive:
       safety_config = structs.CarParams.SafetyConfig()
       safety_config.safetyModel = structs.CarParams.SafetyModel.noOutput
@@ -609,6 +613,11 @@ class Car:
 
     initialized = (not any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
                    self.sm.seen['onroadEvents'])
+    if initialized and not self.initialized_prev:
+      self.card_diag_slow_loop = 0
+      self.card_diag_loop_max_us = 0
+      self.card_diag_can_timeouts = 0
+      self.card_diag_prev_recv_ns = 0
     diag_now = time.clock_gettime(time.CLOCK_BOOTTIME) if self.aprk_diag.supported else time.monotonic()
     diag_owner_busy = any(getattr(self.CI.CC, name, 0) for name in ('aprk_state', 'steer_angle_test', 'spas_steer_test'))
     diag_sends = self.aprk_diag.update(CS, self.sm, time.monotonic(), diag_now, initialized and self.initialized_prev,

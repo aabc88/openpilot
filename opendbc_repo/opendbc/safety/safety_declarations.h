@@ -126,7 +126,7 @@ typedef struct {
   const uint8_t max_counter;         // maximum value of the counter. 0 means that the counter check is skipped
   const bool quality_flag;           // true is quality flag check is performed
   const uint32_t frequency;          // expected frequency of the message [Hz]
-  const bool allow_step2;            // also accept +2 counter steps (e.g. Hyundai CAN-FD EV 0x35 on PV5/EV4)
+  const bool allow_step2;            // also accept +2 counter steps (e.g. Hyundai CAN-FD EV 0x35, 0x1CF mod-15 wrap)
 } CanMsgCheck;
 
 typedef struct {
@@ -187,6 +187,7 @@ uint32_t get_ts_elapsed(uint32_t ts, uint32_t ts_last);
 int to_signed(int d, int bits);
 void update_sample(struct sample_t *sample, int sample_new);
 bool get_longitudinal_allowed(void);
+bool get_lateral_allowed(void);
 int ROUND(float val);
 void gen_crc_lookup_table_8(uint8_t poly, uint8_t crc_lut[]);
 #ifdef CANFD
@@ -264,6 +265,9 @@ extern struct sample_t angle_meas;         // last 6 steer angles/curvatures
 
 // Opt in to the EV4 camera SCC brake-release handshake only.
 #define ALT_EXP_EV4_BRAKE_RESUME 32
+
+// Opt in to always-on lateral steering for non-EV4 vehicles (longitudinal stays gated on controls_allowed).
+#define ALT_EXP_ALWAYS_ON_LATERAL 64
 
 extern int alternative_experience;
 

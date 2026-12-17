@@ -32,6 +32,7 @@ _DEFAULT_FPS = 60 if _IS_MICI else 20
 FPS_LOG_INTERVAL = 5  # Seconds between logging FPS drops
 FPS_DROP_THRESHOLD = 0.9  # FPS drop threshold for triggering a warning
 FPS_CRITICAL_THRESHOLD = 0.5  # Critical threshold for triggering strict actions
+_MICI_DISPLAY_PACED_FPS_WARN = 25
 MOUSE_THREAD_RATE = 140  # touch controller runs at 140Hz
 MAX_TOUCH_SLOTS = 2
 TOUCH_HISTORY_TIMEOUT = 3.0  # Seconds before touch points fade out
@@ -417,6 +418,7 @@ class GuiApplication:
     self._ffmpeg_stop_event: threading.Event | None = None
     self._textures: dict[str, rl.Texture] = {}
     self._target_fps: int = _DEFAULT_FPS
+    self._display_paced: bool = False
     self._last_fps_log_time: float = time.monotonic()
     self._frame = 0
     self._window_close_requested = False
@@ -652,8 +654,8 @@ class GuiApplication:
         self._ffmpeg_thread.start()
 
       # The C4 DRM backend waits for vblank on page flip. A second 60 fps timer can miss the next refresh.
-      display_paced = _IS_MICI and fps == 60
-      rl.set_target_fps(0 if OFFSCREEN or display_paced else fps)
+      self._display_paced = _IS_MICI and fps == 60
+      rl.set_target_fps(0 if OFFSCREEN or self._display_paced else fps)
 
       self._target_fps = fps
       self._load_fonts(font_weights)
@@ -1263,10 +1265,16 @@ class GuiApplication:
     fps = rl.get_fps()
 
     # Log FPS drop below threshold at regular intervals
-    if fps < self._target_fps * FPS_DROP_THRESHOLD:
+    if _IS_MICI and self._display_paced:
+      warn_threshold = _MICI_DISPLAY_PACED_FPS_WARN
+      warn_label = _MICI_DISPLAY_PACED_FPS_WARN
+    else:
+      warn_threshold = self._target_fps * FPS_DROP_THRESHOLD
+      warn_label = self._target_fps
+    if fps < warn_threshold:
       current_time = time.monotonic()
       if current_time - self._last_fps_log_time >= FPS_LOG_INTERVAL:
-        cloudlog.warning(f"FPS dropped below {self._target_fps}: {fps}")
+        cloudlog.warning(f"FPS dropped below {warn_label}: {fps}")
         self._last_fps_log_time = current_time
 
     # Strict mode: terminate UI if FPS drops too much

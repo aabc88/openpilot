@@ -178,6 +178,12 @@ class CANParser:
     self.seen_addresses: set[int] = set()
     self.controls_ready = False
     self._updated_lists: list[list[float]] = []
+    self.can_invalid_cnt: int = CAN_INVALID_CNT
+    self.last_nonempty_nanos: int = 0
+    self._last_update_nanos: int = 0
+    # (message count, all ignore_alive, smallest timeout) for bus_timeout. It is read several times per
+    # frame; the inputs change only when a message is registered or update() learns a frequency.
+    self._bus_timeout_limits: tuple[int, bool, float] | None = None
 
     for name_or_addr, freq in messages:
       if isinstance(name_or_addr, numbers.Number):
@@ -190,13 +196,6 @@ class CANParser:
         raise RuntimeError("Duplicate Message Check: %d" % msg.address)
 
       self._add_message(name_or_addr, freq)
-
-    self.can_invalid_cnt: int = CAN_INVALID_CNT
-    self.last_nonempty_nanos: int = 0
-    self._last_update_nanos: int = 0
-    # (message count, all ignore_alive, smallest timeout) for bus_timeout. It is read several times per
-    # frame; the inputs change only when a message is registered or update() learns a frequency.
-    self._bus_timeout_limits: tuple[int, bool, float] | None = None
 
   def _add_message(self, name_or_addr: str | int, freq: int | None = None, ignore_counter: bool = False) -> None:
     if isinstance(name_or_addr, numbers.Number):
@@ -224,7 +223,7 @@ class CANParser:
       ignore_alive=freq is not None and math.isnan(freq),
       ignore_counter=ignore_counter or self.ignore_counter,
     )
-    state.first_seen_nanos = time.monotonic_ns()  # 등록시 즉시 타임스탬프 설정
+    state.first_seen_nanos = self._last_update_nanos if self._last_update_nanos > 0 else time.monotonic_ns()
     if freq is not None and freq > 0:
       state.frequency = freq
     else:

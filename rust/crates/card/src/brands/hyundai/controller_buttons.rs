@@ -160,7 +160,7 @@ impl Buttons {
             }
             if self.last_frame != i64::from(frame) {
                 let button = self.spam(input, settings, frame)?;
-                if button == 1
+                if matches!(button, 1 | 2)
                     && cs.get_cruise_state()?.get_enabled()
                     && !cc.get_cruise_control()?.get_cancel()
                 {

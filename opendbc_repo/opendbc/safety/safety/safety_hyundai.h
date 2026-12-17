@@ -539,9 +539,14 @@ static bool hyundai_tx_hook(const CANPacket_t *to_send) {
   if (addr == 0x421) {
     const int raw = (int)(GET_BYTES(to_send, 3, 2) & 0x7FFU) - 1023;
     const int value = (int)((GET_BYTES(to_send, 4, 2) >> 5) & 0x7FFU) - 1023;
-    const bool requested = (raw != 0) || (value != 0) || ((GET_BYTE(to_send, 1) & 0xE0U) != 0U);
+    const uint32_t mode = (GET_BYTE(to_send, 1) >> 5U) & 3U;
+    const bool stop_req = GET_BIT(to_send, 15U);
+    const bool idle = (raw == 0) && (value == 0) && !stop_req;
+    // A driver gas override can report ACCMode == 2 with zero demand while engaged.
+    const bool gas_override = controls_allowed && (mode == 2U) && idle;
+    const bool requested = !idle || (mode != 0U);
     const bool aeb = (GET_BYTE(to_send, 2) != 0U) || GET_BIT(to_send, 1U) || GET_BIT(to_send, 54U) || GET_BIT(to_send, 55U);
-    if ((requested && !get_longitudinal_allowed()) || (raw > 200) || (raw < -350) ||
+    if ((requested && !gas_override && !get_longitudinal_allowed()) || (raw > 200) || (raw < -350) ||
         (value > 200) || (value < -350) || aeb) {
       tx = false;
     }
@@ -555,7 +560,7 @@ static bool hyundai_tx_hook(const CANPacket_t *to_send) {
     const TorqueSteeringLimits limits = hyundai_alt_limits_2 ? HYUNDAI_STEERING_LIMITS_ALT_2 :
                                         hyundai_alt_limits ? HYUNDAI_STEERING_LIMITS_ALT : HYUNDAI_STEERING_LIMITS;
 
-    if (!controls_allowed) {
+    if (!get_lateral_allowed()) {
       // Do not carry an old torque or a run of valid requests into a re-engagement.
       desired_torque_last = 0;
       rt_torque_last = 0;
@@ -576,13 +581,14 @@ static bool hyundai_tx_hook(const CANPacket_t *to_send) {
     }
   }
 
-  // BUTTONS: used for resume spamming and cruise cancellation
+  // BUTTONS: used for resume/set speed spamming while engaged and cruise cancellation
   if ((addr == 0x4F1) && !hyundai_longitudinal) {
     int button = GET_BYTE(to_send, 0) & 0x7U;
 
     const bool resume = (button == HYUNDAI_BTN_RESUME) && controls_allowed;
+    const bool set = (button == HYUNDAI_BTN_SET) && controls_allowed;
     const bool cancel = (button == HYUNDAI_BTN_CANCEL) && cruise_engaged_prev;
-    if (!resume && !cancel) {
+    if (!resume && !set && !cancel) {
       tx = false;
     }
   }
@@ -690,6 +696,7 @@ static safety_config hyundai_classic_config(bool legacy_car) {
   static const CanMsg HYUNDAI_CAMERA_LONG_TX_MSGS[] = {
     {0x340, 0, 8}, {0x4F1, 2, 4}, {0x485, 0, 8}, {0x251, 2, 8},
     {0x420, 0, 8}, {0x421, 0, 8}, {0x50A, 0, 8}, {0x389, 0, 8},
+    {0x38D, 0, 8}, // FCA11 Bus 0 (e.g. Casper EV fault-suppressed forwarding)
   };
 
   hyundai_mdps_index = 0U;

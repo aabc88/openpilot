@@ -33,6 +33,9 @@ impl Monitor {
         now: u64,
     ) -> Result<(), Error> {
         let fd = config.flags & f::CANFD != 0;
+        if fd && config.accelerator_message() == "ACCELERATOR" {
+            Self::relax_accelerator_counter(inputs);
+        }
         let hint_name = if fd { "SCC_CONTROL" } else { "SCC12" };
         if self.hint_enabled
             && !self.hint
@@ -242,8 +245,9 @@ impl Monitor {
                     true,
                     now,
                 )?;
-                if config.gear_message() == "ACCELERATOR" {
+                if config.accelerator_message() == "ACCELERATOR" {
                     inputs.capture((Channel::Pt, "ACCELERATOR", "accelerator"), true, now)?;
+                    Self::relax_accelerator_counter(inputs);
                 }
                 for (name, key) in [("BLINKERS", "blinkers"), ("BLINKERS_ALT", "blinkers_alt")] {
                     inputs.capture((Channel::Pt, name, key), false, now)?;
@@ -279,6 +283,19 @@ impl Monitor {
         self.discover_camera_templates(inputs, now)?;
         Ok(())
     }
+    fn relax_accelerator_counter(inputs: &mut Inputs) {
+        if let Some(state) = inputs
+            .pt
+            .dbc
+            .names
+            .get("ACCELERATOR")
+            .and_then(|address| inputs.pt.states.get_mut(address))
+        {
+            state.ignore_counter = true;
+            state.counter_fail = 0;
+        }
+    }
+
     fn discover_camera_templates(&self, inputs: &mut Inputs, now: u64) -> Result<(), Error> {
         for (name, key, ready) in [
             ("LFA", "lfa", 121),

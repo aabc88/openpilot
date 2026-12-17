@@ -86,5 +86,99 @@ def test_ioniq5pe_missing_1cf_keeps_cruise_buttons(monkeypatch, hda2):
   assert invalid_can_messages(CI.can_parsers.values())
 
 
+def test_card_step_resets_pre_init_loop_diag_on_initialized_transition():
+  import ast
+  from pathlib import Path
+
+  path = Path(__file__).parents[1] / "card.py"
+  tree = ast.parse(path.read_text(encoding="utf-8"))
+  cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Car")
+  method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "step")
+  ns = {
+    "time": SimpleNamespace(thread_time=lambda: 0.0, monotonic_ns=lambda: 1_000_000_000, monotonic=lambda: 1.0),
+    "EventName": SimpleNamespace(selfdriveInitializing="selfdriveInitializing"),
+    "CAN_BACKEND": "test",
+  }
+  exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), ns)
+
+  class Inputs(dict):
+    seen = {"onroadEvents": True}
+
+  state = SimpleNamespace(buttonEvents=[])
+  controls_seen = []
+
+  def fake_controls_update(cs, cc):
+    controls_seen.append((
+      car.card_diag_slow_loop,
+      car.card_diag_loop_max_us,
+      car.card_diag_can_timeouts,
+      car.card_diag_prev_recv_ns,
+    ))
+
+  car = SimpleNamespace(
+    state_update=lambda: state,
+    state_publish=lambda cs: None,
+    cruise_main_toggle=SimpleNamespace(update=lambda *a: False),
+    CP=SimpleNamespace(passive=False),
+    CI=SimpleNamespace(CC=None),
+    aprk_diag=SimpleNamespace(supported=False, update=lambda *a, **k: []),
+    sm=Inputs(carControl=SimpleNamespace(enabled=False), onroadEvents=[SimpleNamespace(name="selfdriveInitializing")]),
+    v_cruise_helper=SimpleNamespace(frame=1, runtime_timing={}),
+    runtime_diagnostics=SimpleNamespace(record=lambda **k: None),
+    card_diag_recv_ns=999_000_000,
+    card_diag_prev_recv_ns=980_000_000,
+    card_diag_loop_max_us=45_000,
+    card_diag_slow_loop=17,
+    card_diag_can_timeouts=3,
+    card_diag_stage_current={},
+    initialized_prev=False,
+    controls_update=fake_controls_update,
+  )
+
+  # Pre-init step: counters stay untouched.
+  ns["step"](car)
+  assert not car.initialized_prev
+  assert (car.card_diag_slow_loop, car.card_diag_loop_max_us, car.card_diag_can_timeouts, car.card_diag_prev_recv_ns) == (
+    17, 45_000, 3, 980_000_000
+  )
+  assert controls_seen == []
+
+  # First initialized step (False -> True): pre-init counters reset before controls_update.
+  car.sm["onroadEvents"] = []
+  ns["step"](car)
+  assert car.initialized_prev
+  assert controls_seen == [(0, 0, 0, 0)]
+
+  # Steady-state initialized step (True -> True): counters are NOT reset.
+  car.card_diag_slow_loop = 2
+  car.card_diag_loop_max_us = 15_000
+  car.card_diag_can_timeouts = 1
+  car.card_diag_prev_recv_ns = 1_010_000_000
+  ns["step"](car)
+  assert controls_seen[-1] == (2, 15_000, 1, 1_010_000_000)
+
+
+def test_hyundai_init_uses_nonblocking_personality_max(monkeypatch):
+  from opendbc.car import structs
+  from opendbc.car.hyundai import interface
+
+  calls = []
+
+  class FakeParams:
+    def put_int(self, key, val):
+      calls.append(("put_int", key, val))
+
+    def put_int_nonblocking(self, key, val):
+      calls.append(("put_int_nonblocking", key, val))
+
+    def get_int(self, key, *a, **kw):
+      return 0
+
+  monkeypatch.setattr(interface, "Params", lambda: FakeParams())
+  CP = structs.CarParams(openpilotLongitudinalControl=False)
+  interface.CarInterface.init(CP, lambda *a, **k: [], lambda *a, **k: None)
+  assert calls == [("put_int_nonblocking", "LongitudinalPersonalityMax", 4)]
+
+
 if __name__ == "__main__":
   unittest.main()

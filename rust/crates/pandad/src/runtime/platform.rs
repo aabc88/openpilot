@@ -98,7 +98,11 @@ pub struct RateKeeper {
 
 impl RateKeeper {
     pub fn new() -> Self {
-        let interval = f64::from(1.0_f32 / 100.0);
+        Self::with_rate(100.0)
+    }
+
+    pub fn with_rate(rate_hz: f32) -> Self {
+        let interval = f64::from(1.0_f32 / rate_hz);
         Self {
             frame: 0,
             next: seconds() + interval,

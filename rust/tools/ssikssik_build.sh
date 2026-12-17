@@ -28,7 +28,7 @@ if [[ ! -x $sdk/rust/bin/cargo ]]; then
     if [[ -f device-inputs/$part ]]; then
       cp "device-inputs/$part" "$tmp/"
     else
-      curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 --max-time 600 "$base/$part" -o "$tmp/$part"
+      ssikssik_fetch 600 "$base/$part" "$tmp/$part"
     fi
   done
   (cd "$tmp" && sha256sum -c - <<'SUM'
@@ -61,6 +61,28 @@ for dir in "$sdk/capnp/usr/lib/aarch64-linux-gnu" "$sdk/ffmpeg/lib" "$sdk/opencv
   export LD_LIBRARY_PATH="$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   RUSTFLAGS+=" -C link-arg=-Wl,-rpath-link,$dir"
 done
+x264_stage=""
+cleanup_x264() {
+  if [[ -n ${x264_stage:-} ]]; then
+    rm -rf -- "$x264_stage"
+    x264_stage=""
+  fi
+}
+if [[ $mode == offline || $mode == offline-test ]]; then
+  x264_required=1
+  if [[ $mode == offline && -n ${SSIKSSIK_UPDATE_OUT:-} ]]; then
+    if ! ssikssik_offline_needs_x264 "${SSIKSSIK_UPDATE_BINS:-}"; then
+      x264_required=0
+    fi
+  fi
+  ssikssik_stage_x264 "$sdk" "$root" "$store" "$x264_required"
+  if [[ -n ${SSIKSSIK_X264_STAGE_DIR:-} ]]; then
+    x264_stage=$SSIKSSIK_X264_STAGE_DIR
+    trap cleanup_x264 EXIT
+    export LD_LIBRARY_PATH="$x264_stage${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    RUSTFLAGS+=" -C link-arg=-Wl,-rpath-link,$x264_stage"
+  fi
+fi
 bins=(openpilot-logmessaged openpilot-proclogd-runtime statsd-rs)
 peripheral_bins=(--bin ssikssik-bt2 --bin ssikssik-ccnc-lane-type --bin ssikssik-obdd)
 assets=()
@@ -186,7 +208,7 @@ if [[ $mode == verify || $mode == runtime ]]; then
         mkdir -p "$(dirname "$fixtures/$file")"
         tmpfile=$(mktemp "$fixtures/$file.XXXXXXXX")
         trap 'rm -f -- "$tmpfile"' EXIT
-        curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 --max-time 600 "$base/usbgpu-models/$file" -o "$tmpfile"
+        ssikssik_fetch 600 "$base/usbgpu-models/$file" "$tmpfile"
         echo "$digest  $tmpfile" | sha256sum -c -
         mv "$tmpfile" "$fixtures/$file"
         trap - EXIT
@@ -225,7 +247,7 @@ if [[ $mode == offline-test ]]; then
   ssikssik_cargo test "${args[@]}" --lib
   scratch=$(mktemp -d)
   ipc=$(mktemp -d /dev/shm/msgq_rust-probe-video-XXXXXXXX)
-  trap 'rm -r -- "$scratch" "$ipc"' EXIT
+  trap 'cleanup_x264; rm -rf -- "$scratch" "$ipc"' EXIT
   export OPENPILOT_PREFIX="${ipc##*/msgq_}" PARAMS_ROOT="$scratch/params" SSIKSSIK_TEST_CLIP="$scratch/camera.mp4"
   "$sdk/ffmpeg/bin/ffmpeg" -loglevel error -f lavfi -i color=c=blue:s=320x240:r=20 -frames:v 5 -c:v libx264 -threads 1 "$SSIKSSIK_TEST_CLIP"
   ssikssik_cargo test "${args[@]}" --test ssikssik_capture -- --ignored
@@ -269,6 +291,8 @@ fi
 ssikssik_cargo "$command" "${args[@]}"
 if [[ $mode == test || $mode == modeld-test || $mode == peripherals-test ]]; then exit 0; fi
 if [[ $mode == offline ]]; then
+  cleanup_x264
+  trap - EXIT
   export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
   exec python3 -B rust/tools/ssikssik_offline.py "$dest"
 fi

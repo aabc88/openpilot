@@ -335,7 +335,7 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def init(CP, can_recv, can_send):
 
-    Params().put_int('LongitudinalPersonalityMax', 4)
+    Params().put_int_nonblocking('LongitudinalPersonalityMax', 4)
 
     params = Params()
     bosch_passive = bool(CP.extFlags & HyundaiExtFlags.BOSCH_RADAR) and params.get_int("EnableRadarTracks") > 0

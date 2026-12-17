@@ -1498,7 +1498,7 @@ class CarController(CarControllerBase):
 
       if self.last_button_frame != self.frame:
         send_button = self.make_spam_button(CC, CS)
-        if send_button == Buttons.RES_ACCEL and CS.out.cruiseState.enabled and not CC.cruiseControl.cancel:
+        if send_button in (Buttons.RES_ACCEL, Buttons.SET_DECEL) and CS.out.cruiseState.enabled and not CC.cruiseControl.cancel:
           can_sends.append(hyundaican.create_clu11_button(self.packer, self.frame, CS.clu11, send_button, self.CP))
 
     else:

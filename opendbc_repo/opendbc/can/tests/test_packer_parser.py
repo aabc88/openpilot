@@ -79,6 +79,42 @@ class TestCanParserPacker:
     parser.update([registered_ns + elapsed_ns, []])
     assert parser.can_valid is expected
 
+  def test_dynamic_registration_seeds_from_last_update_and_times_out_after_grace(self):
+    packer = CANPacker(TEST_DBC)
+    parser = CANParser(TEST_DBC, [("CAN_FD_MESSAGE", 10)], 0)
+
+    # Feed a timestamp far earlier than wall-clock monotonic_ns() (e.g. replay or skewed clock domain).
+    t0 = 10_000_000_000
+    parser.update([t0, [packer.make_can_msg("CAN_FD_MESSAGE", 0, {})]])
+    assert parser.can_valid
+
+    # Dynamic registration via VLDict seeds first_seen_nanos from _last_update_nanos,
+    # avoiding negative elapsed_ns on the registration tick.
+    _ = parser.vl["Brake_Status"]
+    state = parser.message_states[316]
+    assert state.first_seen_nanos == t0
+    assert state.valid(t0, False)
+    assert parser.can_valid
+
+    # Still valid right before the 2 s missing-message grace expires.
+    t_before_timeout = t0 + 1_999_999_999
+    parser.update([t_before_timeout, [packer.make_can_msg("CAN_FD_MESSAGE", 0, {})]])
+    assert state.valid(t_before_timeout, False)
+    assert parser.can_valid
+
+    # Genuine missing-message timeout triggers once 2 s have elapsed since registration.
+    t_timeout = t0 + 2_000_000_000
+    assert not state.valid(t_timeout, False)
+    for i in range(5):
+      parser.update([t_timeout + i * 10_000_000, [packer.make_can_msg("CAN_FD_MESSAGE", 0, {})]])
+      can_valid = parser.can_valid
+    assert not can_valid
+
+    # Before any update (_last_update_nanos == 0), dynamic registration falls back to monotonic_ns().
+    fresh_parser = CANParser(TEST_DBC, [], 0)
+    _ = fresh_parser.vl["Brake_Status"]
+    assert fresh_parser.message_states[316].first_seen_nanos > 0
+
   def test_parser_updated_list(self):
     msgs = [("CAN_FD_MESSAGE", 10), ]
     parser = CANParser(TEST_DBC, msgs, 0)

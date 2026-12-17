@@ -109,7 +109,7 @@ fn run_classical_selected(
         .ok_or("missing signal source identity")?;
     let comparison_selection = flag(config, "daytime_comparison_enabled")?;
     let mut last_file = 0.;
-    let mut last_shadow_sig: Option<(String, String, bool, String, bool, bool)> = None;
+    let mut last_shadow_sig: Option<ShadowLogSignature> = None;
     let mut last_shadow_log = 0.;
     let mut tracker = Process::default();
     let mut brake_observer = crate::lead_brake::runtime::Runtime::default();
@@ -229,29 +229,99 @@ fn run_classical_selected(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowLogSignature {
+    pub session: String,
+    pub prediction: String,
+    pub raw_prediction: String,
+    pub fresh: bool,
+    pub reason: String,
+    pub assist_transport: bool,
+    pub start_guard_transport: bool,
+    pub active_tracks: Vec<(String, String)>,
+}
+
+fn is_active_shadow_state(state: Option<&str>) -> bool {
+    state.is_some_and(|value| !value.is_empty() && value != "unknown")
+}
+
+fn active_shadow_tracks(record: &Value) -> Vec<(String, String)> {
+    let mut active = record
+        .get("tracks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|track| {
+            let state = track.get("state").and_then(Value::as_str)?;
+            if !is_active_shadow_state(Some(state)) {
+                return None;
+            }
+            let id = match track.get("id") {
+                Some(Value::Number(number)) => number.to_string(),
+                Some(Value::String(text)) => text.clone(),
+                _ => String::new(),
+            };
+            Some((id, state.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    active.sort();
+    active
+}
+
 pub fn should_log_shadow(
     record: &Value,
-    last_sig: Option<&(String, String, bool, String, bool, bool)>,
+    last_sig: Option<&ShadowLogSignature>,
     last_log_time: f64,
     now: f64,
-) -> (bool, (String, String, bool, String, bool, bool)) {
+) -> (bool, ShadowLogSignature) {
     const SHADOW_LOG_INTERVAL_S: f64 = 1.0;
-    let sig = (
-        record["session"].as_str().unwrap_or_default().to_owned(),
-        record["prediction"].as_str().unwrap_or_default().to_owned(),
-        record["fresh"].as_bool().unwrap_or(false),
-        record["reason"].as_str().unwrap_or_default().to_owned(),
-        record["assist_transport"].as_bool().unwrap_or(false),
-        record["start_guard_transport"].as_bool().unwrap_or(false),
-    );
-    let has_tracks = record["tracks"]
-        .as_array()
-        .is_some_and(|tracks| !tracks.is_empty());
+    let prediction = record
+        .get("prediction")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let active_tracks = active_shadow_tracks(record);
+    let active = is_active_shadow_state(Some(prediction.as_str())) || !active_tracks.is_empty();
+    let sig = ShadowLogSignature {
+        session: record
+            .get("session")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        prediction,
+        raw_prediction: record
+            .get("raw_prediction")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        fresh: record
+            .get("fresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        reason: record
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        assist_transport: record
+            .get("assist_transport")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        start_guard_transport: record
+            .get("start_guard_transport")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        active_tracks,
+    };
     let emit = last_sig.is_none()
-        || has_tracks
+        || active
         || last_sig != Some(&sig)
         || (now - last_log_time) >= SHADOW_LOG_INTERVAL_S;
-    (emit, sig)
+    if emit {
+        (true, sig)
+    } else {
+        (false, last_sig.cloned().unwrap_or(sig))
+    }
 }
 
 /// Production enable override; isolated paths retain their source file flags.
@@ -335,28 +405,151 @@ mod tests {
         let (emit3, _) = should_log_shadow(&idle, Some(&sig2), 10.0, 11.0);
         assert!(emit3);
 
-        let with_track = json!({
+        let with_active_track = json!({
             "session": "s1",
             "prediction": "unknown",
             "fresh": true,
             "reason": "conflict_or_unconfirmed",
             "assist_transport": false,
             "start_guard_transport": true,
-            "tracks": [{"id": 1}],
+            "tracks": [{"id": 1, "state": "red"}],
         });
-        let (emit_track, _) = should_log_shadow(&with_track, Some(&sig2), 10.0, 10.1);
+        let (emit_track, _) = should_log_shadow(&with_active_track, Some(&sig2), 10.0, 10.1);
         assert!(emit_track);
 
         let changed = json!({
             "session": "s1",
             "prediction": "green",
             "fresh": true,
-            "reason": "confirmed",
+            "reason": "agreeing_visible_tracks",
             "assist_transport": false,
             "start_guard_transport": true,
             "tracks": [],
         });
         let (emit_change, _) = should_log_shadow(&changed, Some(&sig2), 10.0, 10.1);
         assert!(emit_change);
+    }
+
+    #[test]
+    fn throttles_daytime_unknown_tracks_and_emits_active_transitions() {
+        let idle = json!({
+            "session": "s1",
+            "prediction": "unknown",
+            "fresh": true,
+            "reason": "conflict_or_unconfirmed",
+            "assist_transport": false,
+            "start_guard_transport": true,
+            "tracks": [],
+        });
+        let (emit0, sig0) = should_log_shadow(&idle, None, 0.0, 10.0);
+        assert!(emit0);
+
+        let rejected_tracks = json!({
+            "session": "s1",
+            "prediction": "unknown",
+            "fresh": true,
+            "reason": "conflict_or_unconfirmed",
+            "assist_transport": false,
+            "start_guard_transport": true,
+            "tracks": [
+                {
+                    "id": 1,
+                    "state": "unknown",
+                    "observations": 1,
+                    "seen_red": false,
+                    "support_state": "unknown",
+                    "support_count": 0,
+                    "evidence": {"raw": "unknown", "source": "day_color_core", "green_rejected": "unlit_or_border"},
+                },
+                {
+                    "id": 2,
+                    "state": "unknown",
+                    "observations": 1,
+                    "seen_red": false,
+                    "support_state": "red",
+                    "support_count": 1,
+                    "evidence": {"raw": "red", "source": "day_color_core"},
+                },
+                {"id": 3},
+            ],
+        });
+        let (emit_rejected, sig_rejected) =
+            should_log_shadow(&rejected_tracks, Some(&sig0), 10.0, 10.1);
+        assert!(!emit_rejected);
+        assert_eq!(sig_rejected, sig0);
+        let (emit_rejected_hb, _) =
+            should_log_shadow(&rejected_tracks, Some(&sig_rejected), 10.0, 11.0);
+        assert!(emit_rejected_hb);
+
+        let with_active_track = json!({
+            "session": "s1",
+            "prediction": "unknown",
+            "fresh": true,
+            "reason": "conflict_or_unconfirmed",
+            "assist_transport": false,
+            "start_guard_transport": true,
+            "tracks": [
+                {"id": 1, "state": "unknown", "support_count": 0},
+                {"id": 7, "state": "red", "observations": 3, "seen_red": true, "support_state": "red", "support_count": 3},
+            ],
+        });
+        let (emit_active, sig_active) =
+            should_log_shadow(&with_active_track, Some(&sig0), 10.0, 10.1);
+        assert!(emit_active);
+        let (emit_active_cont, sig_active2) =
+            should_log_shadow(&with_active_track, Some(&sig_active), 10.1, 10.2);
+        assert!(emit_active_cont);
+
+        let (emit_clear, sig_clear) =
+            should_log_shadow(&rejected_tracks, Some(&sig_active2), 10.2, 10.3);
+        assert!(emit_clear);
+        let (emit_after_clear, _) =
+            should_log_shadow(&rejected_tracks, Some(&sig_clear), 10.3, 10.4);
+        assert!(!emit_after_clear);
+
+        let green_pred = json!({
+            "session": "s1",
+            "prediction": "green",
+            "fresh": true,
+            "reason": "agreeing_visible_tracks",
+            "assist_transport": false,
+            "start_guard_transport": true,
+            "tracks": [],
+        });
+        let (emit_pred, sig_pred) = should_log_shadow(&green_pred, Some(&sig_clear), 10.3, 10.4);
+        assert!(emit_pred);
+        let (emit_pred_cont, sig_pred2) =
+            should_log_shadow(&green_pred, Some(&sig_pred), 10.4, 10.5);
+        assert!(emit_pred_cont);
+        let (emit_pred_clear, sig_pred_clear) =
+            should_log_shadow(&idle, Some(&sig_pred2), 10.5, 10.6);
+        assert!(emit_pred_clear);
+        assert!(!should_log_shadow(&idle, Some(&sig_pred_clear), 10.6, 10.7).0);
+
+        let raw_changed = json!({
+            "session": "s1",
+            "prediction": "unknown",
+            "raw_prediction": "red",
+            "fresh": true,
+            "reason": "conflict_or_unconfirmed",
+            "assist_transport": false,
+            "start_guard_transport": true,
+            "tracks": rejected_tracks["tracks"],
+        });
+        let (emit_raw, sig_raw) =
+            should_log_shadow(&raw_changed, Some(&sig_pred_clear), 10.6, 10.7);
+        assert!(emit_raw);
+        assert!(!should_log_shadow(&raw_changed, Some(&sig_raw), 10.7, 10.8).0);
+
+        let stale = json!({
+            "session": "s1",
+            "prediction": "unknown",
+            "fresh": false,
+            "reason": "stale_result",
+            "assist_transport": false,
+            "start_guard_transport": true,
+            "tracks": rejected_tracks["tracks"],
+        });
+        assert!(should_log_shadow(&stale, Some(&sig_pred_clear), 10.6, 10.7).0);
     }
 }

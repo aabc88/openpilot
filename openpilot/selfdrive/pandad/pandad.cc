@@ -265,10 +265,14 @@ void fill_panda_can_state(cereal::PandaState::PandaCanState::Builder &cs, const 
   cs.setCanCoreResetCnt(can_health.can_core_reset_cnt);
 }
 
-std::optional<bool> send_panda_states(PubMaster *pm, const std::vector<Panda *> &pandas, bool is_onroad, bool spoofing_started) {
+std::optional<bool> send_panda_states(PubMaster *pm, const std::vector<Panda *> &pandas, bool is_onroad, bool spoofing_started,
+                                      std::optional<health_t> *peripheral_health = nullptr) {
   static std::unordered_map<std::string, uint16_t> spi_checksum_counts;
   bool ignition_local = false;
   const uint32_t pandas_cnt = pandas.size();
+  if (peripheral_health != nullptr) {
+    peripheral_health->reset();
+  }
 
   // build msg
   MessageBuilder msg;
@@ -293,6 +297,9 @@ std::optional<bool> send_panda_states(PubMaster *pm, const std::vector<Panda *> 
     }
 
     health_t health = *health_opt;
+    if (panda_index == 0 && peripheral_health != nullptr) {
+      *peripheral_health = health;
+    }
 
     const std::string panda_serial = panda->hw_serial();
     const std::string log_source = "panda[" + std::to_string(panda_index) + "]";
@@ -388,7 +395,7 @@ std::optional<bool> send_panda_states(PubMaster *pm, const std::vector<Panda *> 
   return ignition_local;
 }
 
-void send_peripheral_state(Panda *panda, PubMaster *pm) {
+void send_peripheral_state(Panda *panda, PubMaster *pm, const std::optional<health_t> &cached_health = std::nullopt) {
   // build msg
   MessageBuilder msg;
   auto evt = msg.initEvent();
@@ -407,7 +414,7 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
 
   // fall back to panda's voltage and current measurement
   if (ps.getVoltage() == 0 && ps.getCurrent() == 0) {
-    auto health_opt = panda->get_state();
+    auto health_opt = cached_health ? cached_health : panda->get_state();
     if (health_opt) {
       health_t health = *health_opt;
       ps.setVoltage(health.voltage_pkt);
@@ -421,14 +428,15 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
   pm->send("peripheralState", msg);
 }
 
-std::optional<bool> process_panda_state(const std::vector<Panda *> &pandas, PubMaster *pm, bool engaged, bool is_onroad, bool spoofing_started) {
+std::optional<bool> process_panda_state(const std::vector<Panda *> &pandas, PubMaster *pm, bool engaged, bool is_onroad, bool spoofing_started,
+                                        std::optional<health_t> *peripheral_health = nullptr) {
   std::vector<std::string> connected_serials;
   connected_serials.reserve(pandas.size());
   for (Panda *panda : pandas) {
     connected_serials.push_back(panda->hw_serial());
   }
 
-  auto ignition_opt = send_panda_states(pm, pandas, is_onroad, spoofing_started);
+  auto ignition_opt = send_panda_states(pm, pandas, is_onroad, spoofing_started, peripheral_health);
   if (!ignition_opt) {
     LOGE("Failed to get ignition_opt");
     return std::nullopt;
@@ -567,42 +575,41 @@ void pandad_run(std::vector<Panda *> &pandas) {
   std::thread spi_diag_thread(spi_error_report_thread);
 
   Params params;
-  RateKeeper rk("pandad", 100);
+  RateKeeper rk("pandad", 20);
   SubMaster sm({"selfdriveState"});
   PubMaster pm({"pandaStates", "peripheralState"});
   PandaSafety panda_safety(pandas);
   Panda *peripheral_panda = pandas[0];
+  std::optional<health_t> peripheral_health;
   bool engaged = false;
   bool is_onroad = false;
 
-  // Main loop: process lower-rate state, peripheral, and diagnostic work.
+  // Main loop: process lower-rate state, peripheral, and diagnostic work at 20 Hz (50 ms tick).
   while (!do_exit && check_all_connected(pandas)) {
     // Process peripheral state at 20 Hz
-    if (rk.frame() % 5 == 0) {
-      process_peripheral_state(peripheral_panda, &pm, no_fan_control);
-    }
+    process_peripheral_state(peripheral_panda, &pm, no_fan_control);
 
-    // Process panda state at 10 Hz
-    if (rk.frame() % 10 == 0) {
+    // Process panda state at 10 Hz (even ticks)
+    if (rk.frame() % 2 == 0) {
       sm.update(0);
       engaged = sm.allAliveAndValid({"selfdriveState"}) && sm["selfdriveState"].getSelfdriveState().getEnabled();
       is_onroad = params.getBool("IsOnroad");
       pandad_is_onroad.store(is_onroad, std::memory_order_relaxed);
-      const auto ignition_opt = process_panda_state(pandas, &pm, engaged, is_onroad, spoofing_started);
+      const auto ignition_opt = process_panda_state(pandas, &pm, engaged, is_onroad, spoofing_started, &peripheral_health);
       // A vehicle sleep can drop ignition without ending the onroad session.
       // Reset on a known ignition drop, and always preserve offroad cleanup even
       // when a Panda state read fails.
       panda_safety.configureSafetyMode(is_onroad && ignition_opt.value_or(true));
     }
 
-    // Send out peripheralState at 2Hz
-    if (rk.frame() % 50 == 0) {
-      send_peripheral_state(peripheral_panda, &pm);
+    // Send out peripheralState at 2 Hz (odd ticks, staggered away from send_panda_states)
+    if (rk.frame() % 10 == 1) {
+      send_peripheral_state(peripheral_panda, &pm, peripheral_health);
     }
 
-    // Forward logs from pandas to cloudlog if available. Panda retains serial
-    // output, so 10 Hz is enough while avoiding a control SPI transfer every tick.
-    if (rk.frame() % 10 == 0) {
+    // Forward logs from pandas to cloudlog at 10 Hz (odd ticks, staggered away from send_panda_states).
+    // Panda retains serial output, so 10 Hz is enough while avoiding a control SPI transfer every tick.
+    if (rk.frame() % 2 == 1) {
       for (size_t i = 0; i < pandas.size(); ++i) {
         Panda *panda = pandas[i];
         std::string log = panda->serial_read();

@@ -4,6 +4,7 @@ import unittest
 
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from opendbc.car.structs import CarParams
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.common import CANPackerPanda
@@ -117,6 +118,47 @@ class TestHyundaiSafety(HyundaiButtonBase, common.PandaCarSafetyTest, common.Dri
   def _prime_forwarding(self):
     self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
     self.assertTrue(self._tx(common.make_msg(0, 0x485)))
+
+  def test_button_sends(self):
+    """
+      Only RES, SET and CANCEL buttons are allowed:
+      - RES and SET allowed only while controls allowed (never while disengaged)
+      - CANCEL allowed while cruise is enabled
+    """
+    self.safety.set_controls_allowed(0)
+    self.safety.set_cruise_engaged_prev(False)
+    for btn in range(8):
+      self.assertFalse(self._tx(self._button_msg(btn, bus=self.BUTTONS_TX_BUS)), btn)
+
+    self.safety.set_controls_allowed(1)
+    for btn in range(8):
+      expected = btn in (Buttons.RESUME, Buttons.SET)
+      self.assertEqual(expected, self._tx(self._button_msg(btn, bus=self.BUTTONS_TX_BUS)), btn)
+
+    for enabled in (True, False):
+      self._rx(self._pcm_status_msg(enabled))
+      self.assertEqual(enabled, self._tx(self._button_msg(Buttons.CANCEL, bus=self.BUTTONS_TX_BUS)))
+
+  def test_always_on_lateral_steering_only(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.set_cruise_engaged_prev(False)
+    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
+    self._set_prev_torque(0)
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+    self._set_prev_torque(0)
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP + 1)))
+    # Non-longitudinal cruise buttons remain strictly blocked when !controls_allowed.
+    if [0x421, 0] not in self.TX_MSGS:
+      self.assertFalse(self._tx(self._button_msg(Buttons.RESUME, bus=self.BUTTONS_TX_BUS)))
+      self.assertFalse(self._tx(self._button_msg(Buttons.SET, bus=self.BUTTONS_TX_BUS)))
+    # RX check failure revokes ALWAYS_ON_LATERAL immediately.
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
+    self._set_prev_torque(0)
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
 
   def test_mdps_camera_feedback_only(self):
     def send(data, bus=2):
@@ -274,6 +316,25 @@ class TestHyundaiLegacySafetyHEV(TestHyundaiSafety):
     return self.packer.make_can_msg_panda("E_EMS11", 0, values, fix_checksum=checksum)
 
 class ClassicSccChecks:
+  SHARED_HUD_MSGS = frozenset({(0x485, 0), (0x38D, 0)})  # LFAHDA_MFC, non-actuating FCA11
+
+  def _fca11_msg(self, idx=0, vsm_aeb_req=False, fca_aeb_req=False, aeb_decel=0):
+    values = {
+      "CR_FCA_Alive": idx % 0xF,
+      "FCA_Status": 2,
+      "CR_VSM_DecCmd": aeb_decel,
+      "CF_VSM_DecCmdAct": int(vsm_aeb_req),
+      "FCA_CmdAct": int(fca_aeb_req),
+    }
+    return self.packer.make_can_msg_panda("FCA11", 0, values)
+
+  def test_no_aeb_fca11(self):
+    self.assertTrue(self._tx(self._fca11_msg()))
+    self.assertFalse(self._tx(self._fca11_msg(vsm_aeb_req=True)))
+    self.assertFalse(self._tx(self._fca11_msg(fca_aeb_req=True)))
+    self.assertFalse(self._tx(self._fca11_msg(aeb_decel=1.0)))
+    self.assertFalse(self._tx(self.packer.make_can_msg_panda("FCA11", 0, {"FCA_StopReq": 1})))
+
   def test_stop_and_emergency_bits(self):
     for field in ("StopReq", "AEB_StopReq", "CF_VSM_DecCmdAct", "AEB_CmdAct"):
       for allowed in (False, True):
@@ -294,6 +355,34 @@ class ClassicSccChecks:
             expected = (mode == 0 and accel == 0) or (allowed and -3.5 <= accel <= 2)
             self.assertEqual(expected, self._tx(msg), (values, allowed))
             self.assertEqual(allowed, self.safety.get_controls_allowed(), values)
+
+  def test_scc12_gas_override_and_always_on_lateral(self):
+    # Driver gas press while engaged (DisengageOnAccelerator=0): ACCMode=2 with zero demand and StopReq=0 is allowed.
+    self.safety.set_controls_allowed(True)
+    self.safety.set_gas_pressed_prev(True)
+    self.assertFalse(self.safety.get_longitudinal_allowed())
+    self.assertTrue(self._tx(self.packer.make_can_msg_panda("SCC12", 0, {"ACCMode": 2, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0})))
+    self.assertTrue(self._tx(self.packer.make_can_msg_panda("SCC12", 0, {"ACCMode": 0, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0})))
+    for bad in (
+      {"ACCMode": 2, "aReqRaw": 0.01, "aReqValue": 0, "StopReq": 0},
+      {"ACCMode": 2, "aReqRaw": 0, "aReqValue": -0.01, "StopReq": 0},
+      {"ACCMode": 2, "aReqRaw": 0, "aReqValue": 0, "StopReq": 1},
+      {"ACCMode": 1, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0},
+      {"ACCMode": 3, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0},
+    ):
+      self.assertFalse(self._tx(self.packer.make_can_msg_panda("SCC12", 0, bad)), bad)
+
+    # Disengaged + ALWAYS_ON_LATERAL: SCC12 acceleration, StopReq and ACCMode!=0 remain strictly blocked.
+    self.safety.set_controls_allowed(False)
+    self.safety.set_gas_pressed_prev(False)
+    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
+    for bad in (
+      {"ACCMode": 2, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0},
+      {"ACCMode": 1, "aReqRaw": 0.5, "aReqValue": 0.5, "StopReq": 0},
+      {"ACCMode": 0, "aReqRaw": 0, "aReqValue": 0, "StopReq": 1},
+    ):
+      self.assertFalse(self._tx(self.packer.make_can_msg_panda("SCC12", 0, bad)), bad)
+    self.assertFalse(self.safety.get_controls_allowed())
 
 
 class TestHyundaiLongitudinalSafety(ClassicSccChecks, HyundaiLongitudinalBase, TestHyundaiSafety):
@@ -328,23 +417,6 @@ class TestHyundaiLongitudinalSafety(ClassicSccChecks, HyundaiLongitudinalBase, T
     }
     return self.packer.make_can_msg_panda("SCC12", self.SCC_BUS, values)
 
-  def _fca11_msg(self, idx=0, vsm_aeb_req=False, fca_aeb_req=False, aeb_decel=0):
-    values = {
-      "CR_FCA_Alive": idx % 0xF,
-      "FCA_Status": 2,
-      "CR_VSM_DecCmd": aeb_decel,
-      "CF_VSM_DecCmdAct": int(vsm_aeb_req),
-      "FCA_CmdAct": int(fca_aeb_req),
-    }
-    return self.packer.make_can_msg_panda("FCA11", 0, values)
-
-  def test_no_aeb_fca11(self):
-    self.assertTrue(self._tx(self._fca11_msg()))
-    self.assertFalse(self._tx(self._fca11_msg(vsm_aeb_req=True)))
-    self.assertFalse(self._tx(self._fca11_msg(fca_aeb_req=True)))
-    self.assertFalse(self._tx(self._fca11_msg(aeb_decel=1.0)))
-    self.assertFalse(self._tx(self.packer.make_can_msg_panda("FCA11", 0, {"FCA_StopReq": 1})))
-
   def test_no_aeb_scc12(self):
     self.assertTrue(self._tx(self._accel_msg(0)))
     self.assertFalse(self._tx(self._accel_msg(0, aeb_req=True)))
@@ -352,7 +424,7 @@ class TestHyundaiLongitudinalSafety(ClassicSccChecks, HyundaiLongitudinalBase, T
 
 
 class TestHyundaiLongitudinalSafetyCameraSCC(ClassicSccChecks, HyundaiLongitudinalBase, TestHyundaiSafety):
-  TX_MSGS = [[0x251, 2], [0x340, 0], [0x4F1, 2], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0]]
+  TX_MSGS = [[0x251, 2], [0x340, 0], [0x4F1, 2], [0x485, 0], [0x420, 0], [0x421, 0], [0x50A, 0], [0x389, 0], [0x38D, 0]]
 
   FWD_BLACKLISTED_ADDRS = {2: [0x340, 0x485, 0x420, 0x421, 0x50A, 0x389]}
   # Camera SCC originates on bus 2. SCC12 on bus 0 is a relay fault in LONG mode.

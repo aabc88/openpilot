@@ -14,6 +14,7 @@ import tomllib
 
 from openpilot.common.repo_update import LOCK_PATH, RepoBusyError, repo_lock
 from openpilot.system.manager import rust_runtime as rt
+from openpilot.system.manager.rust_update import EXIT_DETERMINISTIC, EXIT_LOCK_BUSY, EXIT_TRANSIENT, FAILED_STATE
 
 MANIFEST = "ssikssik-services.sha256"
 BIN = Path("rust/bin")
@@ -39,9 +40,17 @@ INPUTS = {"cereal": ("openpilot/cereal/include/", *rt.SCHEMAS), "msgq": ("msgq_r
           "params": ("openpilot/common/params.h", "openpilot/common/params_keys.h")}
 
 
-def require(value, message):
+class TransientUpdateError(ValueError):
+  """Temporary checkout, disk, or external condition; safe to retry later."""
+
+
+class DeterministicUpdateError(ValueError):
+  """Repeatable build, dependency, or release pin failure for the current checkout."""
+
+
+def require(value, message, *, error=DeterministicUpdateError):
   if not value:
-    raise ValueError(message)
+    raise error(message)
 
 
 def git(*args):
@@ -49,11 +58,12 @@ def git(*args):
 
 
 def clean(head):
-  require(git("rev-parse", "HEAD") == head, "checkout moved")
+  require(git("rev-parse", "HEAD") == head, "checkout moved", error=TransientUpdateError)
   paths = sorted({p.rstrip("/") for inputs in INPUTS.values() for p in inputs})
   require(not git("status", "--porcelain", "--untracked-files=normal", "--", "rust", *paths, "openpilot/common/params*.h",
                   "openpilot/system/manager",
-                  "openpilot/selfdrive/ssikssik/lane_type/assets", "openpilot/selfdrive/ssikssik/xiaoge"), "dirty build inputs")
+                  "openpilot/selfdrive/ssikssik/lane_type/assets", "openpilot/selfdrive/ssikssik/xiaoge"),
+          "dirty build inputs", error=TransientUpdateError)
 
 
 def digest(path):
@@ -244,13 +254,53 @@ def refresh(stage, groups, selected):
     path.write_text("".join(lines), encoding="ascii")
 
 
+def _pin_mismatches(stage, groups):
+  """Report which pinned bundles in stage differ from rust_runtime release pins."""
+  mismatches = []
+  try:
+    schema_lines = [f"{digest(stage / name)}  {name}" for name in rt.SCHEMAS]
+    schema = hashlib.sha256("\n".join(schema_lines).encode("ascii")).hexdigest()
+  except (OSError, ValueError):
+    return mismatches
+  if schema not in rt.UBLOX_SCHEMA_HASHES:
+    return mismatches
+  decoder_pin, support_pin, guidance_pin = rt.PULL_RELEASES.get(
+    schema, (rt.UBLOX_DECODER_SHA256, rt.SUPPORT_MANIFEST_SHA256, rt.GUIDANCE_MANIFEST_SHA256))
+  addon_pins = rt.PULL_ADDONS.get(schema, {})
+  checks = []
+  if BIN / "estimators" in groups and (stage / BIN / "estimators/openpilot-ubloxd").is_file():
+    checks.append(("ubloxd", stage / BIN / "estimators/openpilot-ubloxd", decoder_pin))
+  for folder, default_pin in (("support", support_pin), ("guidance", guidance_pin)):
+    if BIN / folder in groups:
+      checks.append((folder, stage / BIN / folder / MANIFEST, default_pin))
+  for folder, (_, default_pin, _) in rt.PERIPHERALS.items():
+    if BIN / folder in groups:
+      checks.append((folder, stage / BIN / folder / MANIFEST, addon_pins.get(folder, default_pin)))
+  for folder, addon in rt.OFFLINE.items():
+    if BIN / folder in groups:
+      checks.append((folder, stage / BIN / folder / MANIFEST, addon_pins.get(folder, addon.pin)))
+  for label, path, expected_pin in checks:
+    try:
+      if digest(path) != expected_pin:
+        mismatches.append(label)
+    except (OSError, ValueError):
+      mismatches.append(label)
+  return mismatches
+
+
 def verify(stage, groups, selected):
   # Reuse the real startup verifier, including all independent manifest pins.
   for name in inputs(groups):
-    require(digest(stage / name) == digest(Path(name)), f"input changed: {name}")
+    require(digest(stage / name) == digest(Path(name)), f"input changed: {name}", error=TransientUpdateError)
   expected = {name for services in groups.values() for name in services}
   available = set(rt.runtime_binaries(stage.absolute()))
-  require(available == expected, f"service, ABI, schema or release pin mismatch: {sorted(expected ^ available)}")
+  if available != expected:
+    mismatched = _pin_mismatches(stage, groups)
+    extra = (
+      f"; mismatched pins: {', '.join(mismatched)} (prebuilt release artifacts required if on-device toolchain/CRT differs)"
+      if mismatched else ""
+    )
+    raise DeterministicUpdateError(f"service, ABI, schema or release pin mismatch: {sorted(expected ^ available)}{extra}")
   for name in sorted(selected):
     lib = stage / name.parent / "lib"
     env = dict(os.environ)
@@ -258,8 +308,9 @@ def verify(stage, groups, selected):
       env["LD_LIBRARY_PATH"] = str(lib.absolute())
     result = subprocess.run(["ldd", "-r", str(stage / name)], text=True, capture_output=True, timeout=10, env=env)
     output = result.stdout + result.stderr
+    detail = f": {output.strip()}" if output.strip() else ""
     require("not found" not in output and "undefined symbol" not in output and
-            (result.returncode == 0 or "statically linked" in output), f"dependencies: {name}")
+            (result.returncode == 0 or "statically linked" in output), f"dependencies: {name}{detail}")
 
 
 def check_pending(pending, groups, head, mode, before):
@@ -303,6 +354,7 @@ def prepare(head, mode):
     require(set(rt.runtime_binaries()) == {name for services in groups.values() for name in services}, "invalid existing installation")
     clean(head)
     write(CACHE / "last.json", {"head": head, "receipts": before})
+    (CACHE / FAILED_STATE.name).unlink(missing_ok=True)
     print("Rust: no affected installed binaries")
     return
   stage = CACHE / "building"
@@ -310,11 +362,11 @@ def prepare(head, mode):
     shutil.rmtree(stage)
   # SIGKILL on ignition can interrupt the SDK extraction trap. Only this
   # updater uses this cache and the checkout lock excludes another builder.
-  for pattern in ("store/.sdk.*", "store/gcc-*/.unpack.*"):
+  for pattern in ("store/.sdk.*", "store/gcc-*/.unpack.*", "store/.x264.*"):
     for orphan in CACHE.glob(pattern):
       if orphan.is_dir() and not orphan.is_symlink():
         shutil.rmtree(orphan)
-  require(shutil.disk_usage(CACHE).free >= 6 * 1024**3, "less than 6 GiB free for build cache")
+  require(shutil.disk_usage(CACHE).free >= 6 * 1024**3, "less than 6 GiB free for build cache", error=TransientUpdateError)
   require(not any(p.is_symlink() for p in BIN.rglob("*")), "symlink in installed packages")
   shutil.copytree(BIN, stage / BIN, copy_function=os.link, symlinks=True)
   write(stage / "build.json", {"openpilot": {"git_commit": head}})
@@ -327,7 +379,7 @@ def prepare(head, mode):
   refresh(stage, groups, selected)
   verify(stage, groups, selected)
   clean(head)
-  require(before == receipts(groups), "installed bundles changed")
+  require(before == receipts(groups), "installed bundles changed", error=TransientUpdateError)
   write(stage / "ready.json", {"head": head, "mode": mode, "before": before,
                               "old_inode": BIN.stat().st_ino, "bin_inode": (stage / BIN).stat().st_ino,
                               "after": receipts(groups, stage),
@@ -335,6 +387,7 @@ def prepare(head, mode):
   if pending.exists():
     shutil.rmtree(pending)
   stage.rename(pending)
+  (CACHE / FAILED_STATE.name).unlink(missing_ok=True)
   print(f"Rust: {len(selected)} binaries verified for next startup")
 
 
@@ -357,6 +410,7 @@ def activate(mode):
   try:
     require(set(rt.runtime_binaries()) == {name for group in groups.values() for name in group}, "activation failed")
     write(CACHE / "last.json", {"head": head, "receipts": receipts(groups)})
+    (CACHE / FAILED_STATE.name).unlink(missing_ok=True)
   except Exception:
     if not swapped:
       exchange(BIN, pending / BIN)
@@ -387,10 +441,35 @@ def main():
     raise ValueError("expected prepare HEAD or activate")
 
 
-if __name__ == "__main__":
+def cli() -> int:
   try:
     main()
+    return 0
   except RepoBusyError:
-    sys.exit(75)
+    return EXIT_LOCK_BUSY
+  except TransientUpdateError as e:
+    print(f"Rust update deferred (transient): {e}", file=sys.stderr, flush=True)
+    return EXIT_TRANSIENT
+  except subprocess.CalledProcessError as e:
+    print(f"Rust update deferred: {e}", file=sys.stderr, flush=True)
+    if e.returncode == EXIT_LOCK_BUSY:
+      return EXIT_LOCK_BUSY
+    if e.returncode == EXIT_TRANSIENT:
+      return EXIT_TRANSIENT
+    return e.returncode if e.returncode and e.returncode > 0 else EXIT_DETERMINISTIC
+  except subprocess.TimeoutExpired as e:
+    print(f"Rust update deferred (transient): {e}", file=sys.stderr, flush=True)
+    return EXIT_TRANSIENT
+  except DeterministicUpdateError as e:
+    print(f"Rust update deferred (deterministic): {e}", file=sys.stderr, flush=True)
+    return EXIT_DETERMINISTIC
+  except OSError as e:
+    print(f"Rust update deferred (transient): {e}", file=sys.stderr, flush=True)
+    return EXIT_TRANSIENT
   except Exception as e:
-    sys.exit(f"Rust update deferred: {e}")
+    print(f"Rust update deferred: {e}", file=sys.stderr, flush=True)
+    return EXIT_DETERMINISTIC
+
+
+if __name__ == "__main__":
+  sys.exit(cli())
