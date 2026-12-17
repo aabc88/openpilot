@@ -1797,7 +1797,7 @@ impl DesireHelper {
             && blinker == 2
             && matches!(self.atc_type.as_str(), "fork right" | "atc right");
         let target_idx = usize::from(blinker == 2);
-        let atc_inputs_clear = ((!self.ev4_enabled && right_atc_lane_change) || city_pre_lane_move)
+        let atc_inputs_clear = (right_atc_lane_change || city_pre_lane_move)
             && !hold_route_lane
             && side.is_some_and(|side| {
                 self.lane_change_state == State::PreLaneChange
@@ -1832,7 +1832,8 @@ impl DesireHelper {
                     && target_front_clear(input, target_idx)
             });
         // Only known white/blue dashed and inner-dashed lines qualify for continuous retry.
-        let atc_dashed_clear = atc_inputs_clear
+        let atc_dashed_clear = (!self.ev4_enabled || city_pre_lane_move)
+            && atc_inputs_clear
             && side.is_some_and(|side| matches!(side.lane_line_info_raw, 10 | 15 | 30 | 35));
         if !(0.0..=0.15).contains(&(now - self.atc_dashed_time)) {
             self.atc_dashed_count = 0;
@@ -2172,12 +2173,29 @@ impl DesireHelper {
                                 && self.ev4.unverified_lamp == blinker;
                             let in_tunnel = input.ev4.as_ref().is_some_and(|r| r.prohibited);
                             // A new lane can trigger ATC, but must pass the current LaneLineCheck policy.
+                            let atc_geometry_release =
+                                atc_only && auto_trigger && side.lane_change_available_geom;
                             let line_release = (ramp_ready
                                 || ((atc_requested && driver_enabled && !unverified)
-                                    || (atc_only && auto_trigger && side.lane_change_available_geom))
+                                    || atc_geometry_release)
                                     && clear)
                                 && !in_tunnel;
-                            if atc_only && (last_lane(side) || stock_last_lane) {
+                            // A fresh opening can also admit a repeat after a confirmed crossing. Keep
+                            // dashed confirmation separate and never count a remote command as an opening.
+                            let atc_repeat_ready = atc_dashed_ready
+                                || (right_atc_lane_change
+                                    && !atc_pre_lane_move
+                                    && atc_geometry_release
+                                    && atc_inputs_clear
+                                    && self.carrot_lane_change_count == 0
+                                    && !matches!(side.lane_line_info_mod, 0 | 5));
+                            if atc_only
+                                && (last_lane(side)
+                                    || (stock_last_lane
+                                        && !(self.next_lane_change
+                                            && (side.lane_available_trigger
+                                                || side.lane_appeared))))
+                            {
                                 self.auto_lane_change_enable = true;
                             }
                             if !enabled
@@ -2209,7 +2227,7 @@ impl DesireHelper {
                                     } else if self.config.need_torque > 0
                                         || in_tunnel
                                         || (self.next_lane_change
-                                            && !(atc_auto || atc_dashed_ready))
+                                            && !(atc_auto || atc_repeat_ready))
                                     {
                                         torque
                                     } else if unverified {
@@ -2536,7 +2554,10 @@ impl DesireHelper {
                                 self.next_lane_change =
                                     !(driver_enabled && self.queued_lane_change == blinker);
                                 self.atc_repeat_crossed = self.crossing.since >= 0.0;
-
+                                if right_atc_lane_change {
+                                    // Re-arm only at the new last lane. The previous opening may still be visible.
+                                    self.auto_lane_change_enable = false;
+                                }
                                 self.queued_wait = 0.0;
                             } else {
                                 self.lane_change_state = State::Off;
@@ -4876,6 +4897,29 @@ mod atc_lane_line_check_tests {
             self.input.model.lane_lines[3] = vec![5.4; N];
             self.input.model.road_edges[1] = vec![8.0; N];
         }
+
+        fn finish_right_atc(&mut self, crossed: bool) {
+            assert_eq!(self.helper.lane_change_state, State::Starting);
+            if crossed {
+                self.input.model.lane_lines[2][0] = 0.3;
+                self.step(1);
+                self.input.model.lane_lines[2][0] = 2.1;
+                self.step(1);
+                self.input.model.lane_lines[2][0] = 1.8;
+            }
+            let prev_prob = self.input.lane_change_prob;
+            self.input.lane_change_prob = 0.0;
+            for _ in 0..50 {
+                if self.step(1) == State::PreLaneChange {
+                    break;
+                }
+            }
+            self.input.lane_change_prob = prev_prob;
+            assert_eq!(self.helper.lane_change_state, State::PreLaneChange);
+            assert!(self.helper.next_lane_change);
+            assert_eq!(self.helper.atc_repeat_crossed, crossed);
+            assert!(!self.helper.atc_lane_change);
+        }
     }
 
     fn manjong_exits(xd: f64) -> Vec<Exit> {
@@ -4921,84 +4965,168 @@ mod atc_lane_line_check_tests {
 
     #[test]
     fn atc_new_lane_obeys_lane_line_check() {
-        for mode in [0, 1, 2] {
-            for line in [11, 14, 2, 21] {
-                let mut drive = AtcDrive::new(false);
-                drive.open_right_lane(mode, line);
-                let allowed = mode == 0 && line != 21;
-                assert_eq!(
-                    drive.step(10),
-                    if allowed {
-                        State::Starting
-                    } else {
-                        State::PreLaneChange
-                    },
-                    "mode={mode}, line={line}"
-                );
-                assert!(drive.helper.right.lane_available_trigger);
-                assert!(!drive.input.car.steering_pressed);
+        for repeat in [false, true] {
+            for mode in [0, 1, 2] {
+                for line in [11, 14, 2, 21] {
+                    let mut drive = AtcDrive::new(false);
+                    if repeat {
+                        drive.input.car.right_lane_line = 10;
+                        assert_eq!(drive.step(10), State::Starting);
+                        drive.finish_right_atc(true);
+                    }
+                    drive.open_right_lane(mode, line);
+                    let allowed = mode == 0 && line != 21;
+                    assert_eq!(
+                        drive.step(10),
+                        if allowed {
+                            State::Starting
+                        } else {
+                            State::PreLaneChange
+                        },
+                        "repeat={repeat}, mode={mode}, line={line}"
+                    );
+                    assert!(drive.helper.right.lane_available_trigger);
+                    assert!(!drive.input.car.steering_pressed);
+                    assert_eq!(
+                        drive.helper.atc_lane_change, allowed,
+                        "repeat={repeat}, mode={mode}, line={line}"
+                    );
+                }
             }
         }
     }
 
     #[test]
+    fn new_lane_repeat_needs_crossing() {
+        let mut drive = AtcDrive::new(false);
+        drive.open_right_lane(0, 11);
+        assert_eq!(drive.step(10), State::Starting);
+        drive.finish_right_atc(false);
+        drive.open_right_lane(0, 11);
+        assert_eq!(drive.step(15), State::PreLaneChange);
+        assert!(drive.helper.right.lane_available_trigger);
+    }
+
+    #[test]
+    fn repeat_cannot_reuse_previous_opening() {
+        let mut drive = AtcDrive::new(false);
+        drive.open_right_lane(0, 11);
+        drive.input.model.road_edges[1] = vec![5.6; N];
+        assert_eq!(drive.step(10), State::Starting);
+        drive.finish_right_atc(true);
+        assert!(drive.helper.right.lane_appeared);
+        assert_eq!(drive.step(20), State::PreLaneChange);
+        drive.open_right_lane(0, 11);
+        assert_eq!(drive.step(10), State::Starting);
+    }
+
+    #[test]
+    fn repeat_cannot_reuse_previous_opening_with_stock_navi_last_lane() {
+        let mut drive = AtcDrive::new(true);
+        drive.input.ev4.as_mut().unwrap().controlled = true;
+        drive.open_right_lane_from(0, 14, 14);
+        drive.input.model.road_edges[1] = vec![5.6; N];
+        assert_eq!(drive.step(10), State::Starting);
+        {
+            let r = drive.input.ev4.as_mut().unwrap();
+            r.lane = 3;
+            r.count = 3;
+        }
+        drive.finish_right_atc(true);
+        assert!(drive.helper.right.lane_appeared);
+        assert_eq!(drive.step(20), State::PreLaneChange);
+        assert!(!drive.helper.auto_lane_change_enable);
+        drive.open_right_lane_from(0, 14, 14);
+        assert_eq!(drive.step(10), State::Starting);
+    }
+
+    #[test]
+    fn repeat_opening_keeps_dashed_confirmation() {
+        let mut drive = AtcDrive::new(false);
+        drive.open_right_lane(0, 11);
+        assert_eq!(drive.step(10), State::Starting);
+        drive.finish_right_atc(true);
+        drive.open_right_lane(1, 10);
+        assert_eq!(drive.step(11), State::PreLaneChange);
+        assert_eq!(drive.step(1), State::Starting);
+    }
+
+    #[test]
     fn atc_new_lane_still_requires_clear_inputs() {
-        for block in [
-            "stale_line",
-            "rear",
-            "rear_missing",
-            "bsd",
-            "bsd_raw",
-            "radar",
-            "inputs",
-            "front_gap",
-            "earlier_exit",
-            "torque_setting",
-            "gear",
-            "steer_fault",
-            "can",
-        ] {
-            let ev4 = block == "earlier_exit";
-            let mut drive = AtcDrive::new(ev4);
-            if ev4 {
-                let r = drive.input.ev4.as_mut().unwrap();
-                r.controlled = true;
-                r.lane = 2;
-                r.count = 3;
-                drive.input.navigation.x_dist_to_turn = 528.0;
-                drive.open_right_lane_from(0, 14, 14);
-                drive.input.ev4.as_mut().unwrap().exits = manjong_exits(528.0);
-            } else {
-                drive.open_right_lane(0, 11);
+        for repeat in [false, true] {
+            for block in [
+                "stale_line",
+                "rear",
+                "rear_missing",
+                "bsd",
+                "bsd_raw",
+                "radar",
+                "inputs",
+                "front_gap",
+                "earlier_exit",
+                "torque_setting",
+                "gear",
+                "steer_fault",
+                "can",
+            ] {
+                let ev4 = block == "earlier_exit";
+                let mut drive = AtcDrive::new(ev4);
+                if ev4 {
+                    let r = drive.input.ev4.as_mut().unwrap();
+                    r.controlled = true;
+                    r.lane = 2;
+                    r.count = 3;
+                    drive.input.navigation.x_dist_to_turn = 528.0;
+                }
+                if repeat {
+                    drive.input.car.right_lane_line = 10;
+                    // EV4 retains the 1 s solid_until hold from the fixture's initial yellow line.
+                    assert_eq!(
+                        drive.step(if ev4 { 25 } else { 10 }),
+                        State::Starting,
+                        "block={block}"
+                    );
+                    drive.finish_right_atc(true);
+                }
+                if ev4 {
+                    drive.open_right_lane_from(0, 14, 14);
+                    drive.input.ev4.as_mut().unwrap().exits = manjong_exits(528.0);
+                } else {
+                    drive.open_right_lane(0, 11);
+                }
+                drive.stale_line = block == "stale_line";
+                if let Some(r) = drive.input.ev4.as_mut() {
+                    r.rear_block[1] = block == "rear";
+                    r.rear_available = block != "rear_missing";
+                    r.oem_blind[1] = block == "bsd";
+                    r.radar_valid = block != "radar";
+                }
+                drive.input.car.right_blindspot = block == "bsd_raw";
+                drive.input.indicator.valid = block != "inputs";
+                if block == "front_gap" {
+                    drive.input.objects[1].push(Lead {
+                        status: true,
+                        d_rel: 32.0,
+                        v_rel: Some(-10.0),
+                        v_lead: Some(10.0),
+                        radar_track_id: -1,
+                    });
+                } else if block == "torque_setting" {
+                    drive.config.need_torque = 1;
+                    drive.helper.config.need_torque = 1;
+                } else if block == "gear" {
+                    drive.input.car.drive = false;
+                } else if block == "steer_fault" {
+                    drive.input.car.steer_fault_temporary = true;
+                } else if block == "can" {
+                    drive.input.car.can_valid = false;
+                }
+                assert_eq!(
+                    drive.step(15),
+                    State::PreLaneChange,
+                    "repeat={repeat}, block={block}"
+                );
             }
-            drive.stale_line = block == "stale_line";
-            if let Some(r) = drive.input.ev4.as_mut() {
-                r.rear_block[1] = block == "rear";
-                r.rear_available = block != "rear_missing";
-                r.oem_blind[1] = block == "bsd";
-                r.radar_valid = block != "radar";
-            }
-            drive.input.car.right_blindspot = block == "bsd_raw";
-            drive.input.indicator.valid = block != "inputs";
-            if block == "front_gap" {
-                drive.input.objects[1].push(Lead {
-                    status: true,
-                    d_rel: 32.0,
-                    v_rel: Some(-10.0),
-                    v_lead: Some(10.0),
-                    radar_track_id: -1,
-                });
-            } else if block == "torque_setting" {
-                drive.config.need_torque = 1;
-                drive.helper.config.need_torque = 1;
-            } else if block == "gear" {
-                drive.input.car.drive = false;
-            } else if block == "steer_fault" {
-                drive.input.car.steer_fault_temporary = true;
-            } else if block == "can" {
-                drive.input.car.can_valid = false;
-            }
-            assert_eq!(drive.step(15), State::PreLaneChange, "block={block}");
         }
     }
 
@@ -5070,6 +5198,39 @@ mod atc_lane_line_check_tests {
             assert_eq!(
                 drive.step(10),
                 expected,
+                "mode={mode}, closed={closed_line}, open={open_line}"
+            );
+        }
+    }
+
+    #[test]
+    fn ev4_repeat_opening_obeys_lane_line_check_and_solid_hold() {
+        for (mode, closed_line, open_line, expected) in [
+            (0, 14, 14, State::Starting),
+            (0, 14, 21, State::PreLaneChange),
+            (0, 11, 11, State::PreLaneChange), // EV4 keeps the 1 s solid_until hold
+            (1, 14, 14, State::PreLaneChange),
+            (2, 14, 14, State::PreLaneChange),
+            (1, 11, 10, State::PreLaneChange), // EV4 dashed repeat keeps solid_until hold
+        ] {
+            let mut drive = AtcDrive::new(true);
+            drive.input.ev4.as_mut().unwrap().controlled = true;
+            drive.open_right_lane_from(0, 14, 14);
+            assert_eq!(drive.step(10), State::Starting);
+            drive.finish_right_atc(true);
+            drive.open_right_lane_from(mode, closed_line, open_line);
+            assert_eq!(
+                drive.step(10),
+                expected,
+                "mode={mode}, closed={closed_line}, open={open_line}"
+            );
+            assert_eq!(
+                drive.helper.atc_dashed_count, 0,
+                "mode={mode}, closed={closed_line}, open={open_line}"
+            );
+            assert_eq!(
+                drive.helper.atc_lane_change,
+                expected == State::Starting,
                 "mode={mode}, closed={closed_line}, open={open_line}"
             );
         }

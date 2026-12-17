@@ -39,7 +39,6 @@ from openpilot.selfdrive.ssikssik.route_speed import (
 )
 from openpilot.selfdrive.ssikssik.speed_calib import GpsSpeedCalib
 from openpilot.selfdrive.ssikssik.curve_speed import VisionCurveSpeed, curve_speed
-from openpilot.selfdrive.ssikssik.ssikssik_navi_control import SsikssikNaviControl, parse_ssikssik_navi_control_sm
 from openpilot.selfdrive.ssikssik.web_upload import (
   DEFAULT_WEB_UPLOAD_URL,
   create_web_upload_session_sync,
@@ -421,8 +420,7 @@ class SsikssikMan:
         self.sm.update(0)
         if self.sm.updated['navRouteNavd']:
           self.route_source.mapbox = route_coordinates(self.sm['navRouteNavd'].coordinates) if self.sm.valid['navRouteNavd'] else ()
-        ssikssik_navi_service_active = self.sm.alive['carrotNavi'] and self.sm.valid['carrotNavi']
-        ssikssik_navi = parse_ssikssik_navi_control_sm(self.sm) if ssikssik_navi_service_active else None
+        ssikssik_navi = self.ssikssik_serv.read_ssikssik_navi(self.sm)
         self._select_navigation_route(ssikssik_navi)
         remote_addr = self.remote_addr
         remote_ip = remote_addr[0] if remote_addr is not None else ""
@@ -431,7 +429,8 @@ class SsikssikMan:
 
         #print("coords=", coords)
         #print("curvatures=", curvatures)
-        self.ssikssik_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed, self.gps_location_service)
+        self.ssikssik_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed,
+                                       self.gps_location_service, ssikssik_navi=ssikssik_navi)
         self.speed_calib.update(self.sm, self.gps_location_service)
 
         now = time.monotonic()

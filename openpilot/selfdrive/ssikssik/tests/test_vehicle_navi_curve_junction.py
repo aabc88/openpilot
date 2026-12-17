@@ -1290,8 +1290,6 @@ def test_vehicle_bump_active_ssikssik_does_not_clobber_stock_navi_instruction(mo
       return bool(self.get_int(key))
 
   monkeypatch.setattr(ssikssik_serv, "Params", _Params)
-  # VehicleNaviRouteDrive changes between the two update_navi() calls below.
-  monkeypatch.setattr(ssikssik_serv, "PARAMS_REFRESH_INTERVAL", 0.0)
   serv = ssikssik_serv.SsikssikServ()
   monkeypatch.setattr(serv, "_update_ssikssik_navi", lambda _sm: False)
   monkeypatch.setattr(serv, "_update_gps", lambda *_args: 0.)

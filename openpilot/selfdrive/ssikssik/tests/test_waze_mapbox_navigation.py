@@ -33,8 +33,6 @@ def navigation(monkeypatch):
       return bool(self.get_int(key))
 
   monkeypatch.setattr(ssikssik_serv, 'Params', Params)
-  # Tests edit settings between update() calls; read them on every call here.
-  monkeypatch.setattr(ssikssik_serv, 'PARAMS_REFRESH_INTERVAL', 0.0)
   serv = ssikssik_serv.SsikssikServ()
   monkeypatch.setattr(serv, '_update_gps', lambda *_: 0.)
 
@@ -986,44 +984,56 @@ def test_city_lookahead_respects_active_distance(navigation, separate):
 
 def test_navigation_settings_are_reread_at_most_once_per_interval(navigation, monkeypatch):
   serv, _sm, values, update = navigation
-  monkeypatch.setattr(ssikssik_serv, 'PARAMS_REFRESH_INTERVAL', 1.0)
+  directory = NS(st_dev=1, st_ino=2, st_mtime_ns=3)
   now = [1000.0]
-  monkeypatch.setattr(ssikssik_serv.time, 'monotonic', lambda: now[0])
-  serv._params_refresh_time = now[0]
+  monkeypatch.setattr(serv.params, 'get_param_path', lambda: '/params', raising=False)
+  monkeypatch.setattr(ssikssik_serv, 'os', NS(stat=lambda _path: directory))
+  monkeypatch.setattr(ssikssik_serv, 'time', NS(monotonic=lambda: now[0]))
   reads = []
   update_params = serv.update_params
   monkeypatch.setattr(serv, 'update_params', lambda: (reads.append(now[0]), update_params())[1])
 
+  # First update records the directory stamp and schedules the 0.5 s fallback.
+  update()
+  assert reads == [1000.0]
+
   values['AutoTurnControlSpeedTurn'] = 45
-  for i in range(20):  # 20 Hz for 0.95 s: the old value stays in use
+  for i in range(1, 10):  # 20 Hz for 0.45 s with unchanged directory: old value stays in use
     now[0] = 1000.0 + i * 0.05
     update()
-  assert reads == [] and serv.autoTurnControlSpeedTurn == 30
-  now[0] = 1001.0  # 1.0 s after the last read
+  assert reads == [1000.0] and serv.autoTurnControlSpeedTurn == 30
+  now[0] = 1000.5  # 0.5 s periodic fallback after the last read
   update()
-  assert reads == [1001.0] and serv.autoTurnControlSpeedTurn == 45
-  now[0] = 1001.5
+  assert reads == [1000.0, 1000.5] and serv.autoTurnControlSpeedTurn == 45
+  now[0] = 1000.75
   update()
-  assert reads == [1001.0]
+  assert reads == [1000.0, 1000.5]
 
-  # A read that raises does not advance the refresh time, so the next call reads again.
+  # A directory change triggers an immediate refresh before the 0.5 s fallback.
+  values['AutoTurnControlSpeedTurn'] = 55
+  directory.st_mtime_ns += 1
+  now[0] = 1000.8
+  update()
+  assert reads == [1000.0, 1000.5, 1000.8] and serv.autoTurnControlSpeedTurn == 55
+
+  # A read that raises does not advance the stamp or refresh time, so the next call reads again.
   values['IsMetric'] = 'bad'
-  now[0] = 1002.5
+  now[0] = 1001.3
   with pytest.raises(ValueError):
     update()
   values['IsMetric'] = 1
-  now[0] = 1002.55
+  now[0] = 1001.35
   update()
-  assert reads == [1001.0, 1002.5, 1002.55]
+  assert reads == [1000.0, 1000.5, 1000.8, 1001.3, 1001.35]
+
   # A clock that jumps backwards also forces a fresh read.
   now[0] -= 10.0
   update()
   assert reads[-1] == now[0]
 
 
-def test_waze_conversion_uses_the_current_unit_setting(navigation, monkeypatch):
+def test_waze_conversion_uses_the_current_unit_setting(navigation):
   serv, _sm, values, _update = navigation
-  monkeypatch.setattr(ssikssik_serv, 'PARAMS_REFRESH_INTERVAL', 1.0)
   assert serv.is_metric
   # Switch to imperial without a settings refresh: Waze values are converted
   # once and kept, so they must not use the cached metric setting.

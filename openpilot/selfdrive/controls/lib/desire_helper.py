@@ -2827,10 +2827,22 @@ class DesireHelper:
             in_tunnel = bool(getattr(carstate, "naviTunnel", False) or getattr(carstate, "naviRoundabout", False))
             if in_tunnel:
               atc_line_release = False
+            # A fresh opening can also admit a repeat after a confirmed crossing. Keep
+            # dashed confirmation separate and never count a remote command as an opening.
+            atc_repeat_ready = atc_dashed_ready or (
+              right_atc_lane_change and not new_automatic_move and
+              not (city_atc_auto and not city_dashed_ok) and
+              atc_geometry_release and atc_inputs_clear and self.ssikssik_lane_change_count == 0 and
+              side.lane_line_info_mod not in (0, 5)
+            )
 
             # Arm automatic ATC only after this side has actually become the last lane.
             # Keep it latched so a newly appearing lane can start the maneuver later.
-            if atc_lane_change_only and (self._is_last_lane(side) or self._navi_confirms_last_lane(carstate, side)):
+            if atc_lane_change_only and (
+              self._is_last_lane(side) or
+              (self._navi_confirms_last_lane(carstate, side) and
+               not (self.next_lane_change and (side.lane_available_trigger or side.lane_appeared)))
+            ):
               self.auto_lane_change_enable = True
 
             if not desire_enabled or below_lane_change_speed:
@@ -2865,7 +2877,7 @@ class DesireHelper:
                 elif rear_far_active:
                   if torque_applied:
                     can_start = True
-                elif self.laneChangeNeedTorque > 0 or (self.next_lane_change and not atc_dashed_ready) or in_tunnel:
+                elif self.laneChangeNeedTorque > 0 or (self.next_lane_change and not atc_repeat_ready) or in_tunnel:
                   if torque_applied:
                     can_start = True
                 elif driver_enabled and getattr(self, "atc_unverified_lamp", BLINKER_NONE) == blinker_state:
@@ -3030,6 +3042,9 @@ class DesireHelper:
               # made during finishing (same side as the lamp) is an explicit request and does not.
               self.next_lane_change = not (driver_enabled and self.queued_lane_change == blinker_state)
               self.atc_repeat_crossed = crossed
+              if right_atc_lane_change:
+                # Re-arm only at the new last lane. The previous opening may still be visible.
+                self.auto_lane_change_enable = False
               self.queued_wait = 0.0
             else:
               self.lane_change_state = LaneChangeState.off

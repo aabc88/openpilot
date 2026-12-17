@@ -22,11 +22,9 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.ssikssik.deceleration_source import deceleration_candidates
 from openpilot.selfdrive.ssikssik.gps_sources import GPSSources
 from openpilot.selfdrive.ssikssik.signal_road_policy import ROAD_TIMEOUT, navi_motorway
-from openpilot.selfdrive.ssikssik.ssikssik_navi_control import SsikssikNaviControl, atc_recommended_lanes, parse_ssikssik_navi_control_sm
+from openpilot.selfdrive.ssikssik.ssikssik_navi_control import SsikssikNaviControl, atc_recommended_lanes, parse_ssikssik_navi_control
 from openpilot.selfdrive.ssikssik.speed_calib import camera_target_kph
 from openpilot.selfdrive.navigation.vehicle_navi_route import read_ramp_status, read_turn_status, turn_side
-
-PARAMS_REFRESH_INTERVAL = 1.0  # s; how long a changed navigation setting may wait
 
 STOCK_ROUNDABOUT_GUIDANCE = {
   0x43: ("right", {"ko": "회전교차로 출구", "en": "Roundabout exit", "zh": "环岛出口"}),
@@ -180,6 +178,9 @@ def atc_city_turn_speed(angle_deg, turn_speed, road_speed, approach_kph):
     target = min(target, road_speed)
   return max(turn_speed, target)
 SCHOOL_ZONE_GAS_OVERRIDE_TIMEOUT_S = 3.0
+
+
+_NOT_READ = object()
 
 
 class SsikssikServ:
@@ -351,20 +352,26 @@ class SsikssikServ:
     # 规则：main_ko -> 韩语；main_zh-CHS -> 中文；其他 -> 英文
     self.lang = "en"
 
+    self._params_stamp = None
+    self._params_refresh_at = 0.
     self.update_params()
-    self._params_refresh_time = time.monotonic()
 
-  def _refresh_params(self, now: float) -> None:
-    # update_navi runs at 20 Hz. Re-reading ~36 settings on every call cost
-    # about a third of this thread's CPU on the device, so they are now re-read
-    # at most once per PARAMS_REFRESH_INTERVAL. Guidance already received keeps
-    # the values it was processed with until the next guidance arrives. A read
-    # that raises leaves the timestamp alone, so the next call reads again.
-    last = getattr(self, "_params_refresh_time", None)
-    if last is not None and 0.0 <= now - last < PARAMS_REFRESH_INTERVAL:
+  def _refresh_params(self):
+    # Params replaces files by rename. Watch the directory, including removals
+    # and prefix changes, and periodically catch any in-place edits as well.
+    try:
+      directory = os.stat(self.params.get_param_path())
+    except (AttributeError, OSError):
+      self._params_stamp = None
+      self.update_params()
       return
-    self.update_params()
-    self._params_refresh_time = now
+    stamp = (directory.st_dev, directory.st_ino, directory.st_mtime_ns)
+    now = time.monotonic()
+    refresh_at = getattr(self, "_params_refresh_at", 0.)
+    if stamp != getattr(self, "_params_stamp", None) or now >= refresh_at or now + 0.5 < refresh_at:
+      self.update_params()
+      self._params_stamp = stamp
+      self._params_refresh_at = now + 0.5
 
   def update_params(self):
     self.is_ev4 = self.params.get("CarName") == "KIA_EV4"
@@ -1396,7 +1403,16 @@ class SsikssikServ:
     if not next_changed:
       self.xDistToTurnNext = old_next_dist
 
-  def _update_ssikssik_navi(self, sm):
+  def read_ssikssik_navi(self, sm):
+    # A live message can span many 20 Hz ticks. Only reuse the decoded
+    # snapshot while its source is valid, never just because a route ID matches.
+    if not sm.alive['carrotNavi'] or not sm.valid['carrotNavi']:
+      return None
+    if not sm.updated['carrotNavi']:
+      return self.ssikssik_navi_control
+    return parse_ssikssik_navi_control(sm['carrotNavi'])
+
+  def _update_ssikssik_navi(self, sm, navi=_NOT_READ):
     service_active = sm.alive['carrotNavi'] and sm.valid['carrotNavi']
     if service_active and not sm.updated['carrotNavi']:
       if self.ssikssik_navi_active and self.ssikssik_navi_has_control:
@@ -1404,7 +1420,8 @@ class SsikssikServ:
         self.active_sdi_count = self.active_sdi_count_max
       return self.ssikssik_navi_active and self.ssikssik_navi_has_control
 
-    navi = parse_ssikssik_navi_control_sm(sm) if service_active else None
+    if navi is _NOT_READ:
+      navi = self.read_ssikssik_navi(sm)
     was_active = self.ssikssik_navi_active
     self.ssikssik_navi_active = navi is not None
     if navi is None:
@@ -2159,7 +2176,7 @@ class SsikssikServ:
       return
     self.active_kisa_count = 100
     # Waze values are converted once and then kept, so read the unit setting
-    # now rather than use the value cached up to PARAMS_REFRESH_INTERVAL ago.
+    # now rather than use a cached value from the periodic params refresh.
     # Use a local copy: the navigation thread may rewrite self.is_metric meanwhile.
     is_metric = self.params.get_bool("IsMetric")
     self.is_metric = is_metric
@@ -2199,11 +2216,14 @@ class SsikssikServ:
         self.xSpdDist = distance
         self.xSpdType = xSpdType
 
-  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service):
+  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *, ssikssik_navi=_NOT_READ):
 
     self.debugText = ""
-    self._refresh_params(time.monotonic())
-    ssikssik_navi_active = self._update_ssikssik_navi(sm)
+    self._refresh_params()
+    if ssikssik_navi is _NOT_READ:
+      ssikssik_navi_active = self._update_ssikssik_navi(sm)
+    else:
+      ssikssik_navi_active = self._update_ssikssik_navi(sm, ssikssik_navi)
     if sm.alive['carState'] and sm.alive['selfdriveState']:
       CS = sm['carState']
       v_ego = CS.vEgo
