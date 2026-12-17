@@ -200,6 +200,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ClusterHudDebug", {PERSISTENT, INT, "0"}},
     {"ClusterHudBrightness", {PERSISTENT, INT, "0"}},
     {"ClusterHudBrightnessSource", {PERSISTENT, INT, "0"}},
+    {"ClusterHudVehicleBrightnessScale", {PERSISTENT, INT, "100"}},
     {"ClusterHudAutoBrightnessMin", {PERSISTENT, INT, "1"}},
     {"ClusterHudAutoBrightnessMax", {PERSISTENT, INT, "100"}},
     {"ClusterHudOrientation", {PERSISTENT, INT, "0"}},

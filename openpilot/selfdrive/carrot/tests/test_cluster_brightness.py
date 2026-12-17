@@ -126,6 +126,49 @@ def test_vehicle_light_switches_independently_and_reverts_when_stale(hud):
   assert theme.read(source, noon) == "light"
 
 
+def test_vehicle_brightness_scale_reloads_before_limits(hud):
+  source, params, reader = hud
+  source.sm["carState"] = SimpleNamespace(stockAmbientLevel=256, stockAmbientDark=True)
+  source.sm.valid["carState"] = source.sm.alive["carState"] = True
+  params["ClusterHudBrightnessSource"] = 1
+
+  def resolve():
+    return resolved_usb_brightness(reader.read(), source, reader=reader, fallback=65)
+
+  assert resolve() == 30  # Existing devices have no scale stored.
+  for scale, expected in ((10, 3), (70, 21), (100, 30), (125, 38), (150, 45), (200, 60), (0, 30), (201, 30)):
+    params["ClusterHudVehicleBrightnessScale"] = scale
+    assert resolve() == expected
+  params.update(ClusterHudAutoBrightnessMin=25, ClusterHudAutoBrightnessMax=42, ClusterHudVehicleBrightnessScale=70)
+  assert resolve() == 25
+  params["ClusterHudVehicleBrightnessScale"] = 150
+  assert resolve() == 42
+  assert source.ambient_light() == (30, True)
+
+
+def test_vehicle_brightness_scale_never_multiplies_other_sources(hud):
+  source, params, reader = hud
+  source.sm["carState"] = SimpleNamespace(stockAmbientLevel=500, stockAmbientDark=False)
+  source.sm.valid["carState"] = source.sm.alive["carState"] = True
+  params["ClusterHudVehicleBrightnessScale"] = 150
+
+  def resolve(fallback=65):
+    return resolved_usb_brightness(reader.read(), source, reader=reader, fallback=fallback)
+
+  assert resolve() == 37
+  params.update(ClusterHudBrightnessSource=1, ClusterHudBrightness=55)
+  assert resolve() == 55
+  params["ClusterHudBrightness"] = 0
+  assert resolve() == 100
+  source.sm["deviceState"].started = False
+  assert resolve() == 0
+  source.sm["deviceState"].started = True
+  source.sm.valid["carState"] = False
+  assert resolve() == 37
+  source.sm.valid["deviceState"] = False
+  assert resolve(resolve()) == 65
+
+
 def test_ambient_sensor_holds_short_changes_and_resets_on_loss():
   sensor = HudAmbientLight()
   assert sensor.sample(256, True, 0) == (30, True)

@@ -485,8 +485,12 @@ values 1–100 and CLI overrides bypass the automatic limits.
 The K8 HEV PE display profile reads the 8-byte LIGHT_SENSOR message on
 bus 0. Levels from 256 to 500 map to 30–100% using a square-root curve.
 Higher valid samples saturate at 100%. A 0.8 s filter and a two-point
-deadband reduce USB updates. Samples older than 500 ms are discarded.
-When unavailable, the HUD uses `deviceState.screenBrightnessPercent`.
+deadband reduce USB updates. `ClusterHudVehicleBrightnessScale` (10–200%,
+default 100%) multiplies the filtered target before rounding and applying
+the automatic limits. The HUD reloads the scale every 100 ms while using
+the sensor. After 500 ms without a valid sample, the HUD falls back to
+`deviceState.screenBrightnessPercent`. Scaling never applies to fallback
+values or the day/night signal.
 
 `ClusterHudTheme` selects schedule (0), dark (1), light (2) or the vehicle
 sensor (3). The sensor follows IS_DARK after a stable change for two seconds,

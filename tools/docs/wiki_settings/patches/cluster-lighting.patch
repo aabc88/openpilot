@@ -61,7 +61,7 @@
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### 동작
 +
-+차량 조도센서는 K8 하이브리드 PE에서 센서값을 30~100%의 목표 밝기로 환산합니다. 신호가 0.5초 넘게 끊기면 본체 밝기를 사용합니다.
++K8 하이브리드 PE에서는 센서값을 30~100%의 밝기로 환산한 뒤 차량 조도센서 밝기 배율을 적용합니다. 신호가 0.5초 넘게 끊기면 본체 밝기를 사용합니다.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->
@@ -133,7 +133,7 @@
 +<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
 +### Behavior
 +
-+On K8 Hybrid PE the vehicle sensor maps to a target of 30–100%. The HUD uses device brightness if the sensor signal is lost for more than 0.5 seconds.
++On the K8 Hybrid PE the HUD maps the sensor reading to a 30–100% target, then applies Vehicle Sensor Brightness Scale. The HUD uses device brightness if the sensor signal is lost for more than 0.5 seconds.
 +<!-- CARROT:SECTION:END BEHAVIOR -->
 +
 +<!-- CARROT:SECTION:BEGIN USAGE -->
@@ -250,3 +250,39 @@
 +Select Schedule and tap the time. The same schedule applies if the vehicle sensor signal is lost.
 +<!-- CARROT:SECTION:END USAGE -->
  <!-- CARROT:MANUAL:END ClusterHudNightStart -->
+--- a/KO-차량-조도센서-밝기-배율.md
++++ b/KO-차량-조도센서-밝기-배율.md
+@@ -30,3 +30,14 @@
+ <!-- CARROT:MANUAL:BEGIN ClusterHudVehicleBrightnessScale -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="23a00e8230af1f6ac47853d9c220ccb69dbaee6a289ef089df17ce6c5d70bd27" reviewed-at="2026-12-17T23:17:35+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### 동작
++
++배율을 높이면 같은 조도에서 HUD가 밝아지고 낮추면 어두워집니다. 화면 밝기가 최저값이나 최고값에 도달하면 배율을 바꿔도 밝기가 같을 수 있습니다.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### 사용
++
++자동 밝기 기준에서 차량 조도센서를 선택하고 배율을 조절합니다. 센서 신호가 끊겨 본체 밝기를 따라갈 때는 배율을 적용하지 않습니다.
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END ClusterHudVehicleBrightnessScale -->
+--- a/EN-Vehicle-Sensor-Brightness-Scale.md
++++ b/EN-Vehicle-Sensor-Brightness-Scale.md
+@@ -30,3 +30,14 @@
+ <!-- CARROT:MANUAL:BEGIN ClusterHudVehicleBrightnessScale -->
+-<!-- CARROT:REVIEW reviewed-for="" -->
++<!-- CARROT:REVIEW reviewed-for="23a00e8230af1f6ac47853d9c220ccb69dbaee6a289ef089df17ce6c5d70bd27" reviewed-at="2026-12-17T23:17:35+09:00" -->
++<!-- CARROT:SECTION:BEGIN BEHAVIOR -->
++### Behavior
++
++A higher scale makes the HUD brighter in the same light. A lower scale dims it. The brightness can stay the same if it has reached the minimum or maximum.
++<!-- CARROT:SECTION:END BEHAVIOR -->
++
++<!-- CARROT:SECTION:BEGIN USAGE -->
++### Usage
++
++Select Vehicle light sensor as the automatic source and adjust the scale. If the sensor signal drops out, the HUD uses device brightness without scaling.
++<!-- CARROT:SECTION:END USAGE -->
+ <!-- CARROT:MANUAL:END ClusterHudVehicleBrightnessScale -->

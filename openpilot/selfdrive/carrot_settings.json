@@ -684,6 +684,7 @@
                 "ClusterHud",
                 "ClusterHudBrightness",
                 "ClusterHudBrightnessSource",
+                "ClusterHudVehicleBrightnessScale",
                 "ClusterHudAutoBrightnessMin",
                 "ClusterHudAutoBrightnessMax",
                 "ClusterHudOrientation",
@@ -5209,6 +5210,23 @@
           "车载光线传感器"
         ]
       }
+    },
+    {
+      "group": "외부 HUD",
+      "name": "ClusterHudVehicleBrightnessScale",
+      "title": "차량 조도센서 밝기 배율",
+      "descr": "외부 HUD 밝기가 0이고 차량 조도센서를 사용할 때만 적용합니다. 100%는 기존 밝기입니다. 센서 밝기가 40%일 때 배율을 150%로 설정하면 60%가 됩니다. 최저·최고값은 배율 적용 후에 반영합니다.",
+      "egroup": "CLUSTER HUD",
+      "etitle": "Vehicle Sensor Brightness Scale",
+      "edescr": "Applies only when External HUD Brightness is 0 and the vehicle light sensor is active. At 100% the level stays unchanged. At 150% a sensor target of 40% becomes 60%. The minimum and maximum apply after scaling.",
+      "cgroup": "外部 HUD",
+      "ctitle": "车载光线传感器亮度倍率",
+      "cdescr": "仅在外部 HUD 亮度为 0 且使用车载光线传感器时生效。100% 保持原亮度。倍率为 150% 时，传感器计算的 40% 亮度会变为 60%。调整后再应用亮度上下限。",
+      "min": 10,
+      "max": 200,
+      "default": 100,
+      "unit": 1,
+      "display_unit": "percent"
     },
     {
       "group": "외부 HUD",

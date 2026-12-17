@@ -430,7 +430,7 @@ Jetson HUD에는 `jetSON` 아래에 Jetson 내부 센서의 최고 온도가 표
 | 정보 표시 | `ShowDebugUI`, `ShowTpms`, `ShowDateTime`, `ShowPathEnd`, `ShowDeviceState`, `ShowLaneInfo`, `ShowRadarInfo`, `ShowRouteInfo`, `ShowPlotMode` | 주행 화면의 디버그, 타이어, 시간, 차선, 레이더와 경로 정보 |
 | 경로 표시 | `ShowPathMode`, `ShowPathColor`, `ShowPathColorCruiseOff`, `ShowPathModeLane`, `ShowPathColorLane` | 레인리스·레인모드·크루즈 OFF 상태의 경로 모양과 색상 |
 | 밝기·주행화면 | `ShowCustomBrightness`, `ShowModelView`, `ShowCameraWithCluster` | 주행 중 밝기, 카메라·모델 표시 조합과 외부 HUD 연결 중 본체 카메라 표시 |
-| 외부 HUD·기본 | `ClusterHud`, `ClusterHudBrightness`, `ClusterHudBrightnessSource`, `ClusterHudAutoBrightnessMin`, `ClusterHudAutoBrightnessMax`, `ClusterHudOrientation`, `ClusterHudMirror`, `ClusterHudTheme`, `ClusterHudDayStart`, `ClusterHudNightStart`, `ClusterNaviMapTheme`, `ClusterNaviMapType`, `ClusterNaviMapFps` | TURZX 외부 HUD, 밝기와 자동 조절 범위, 화면 회전, 미러링과 지도 테마 |
+| 외부 HUD·기본 | `ClusterHud`, `ClusterHudBrightness`, `ClusterHudBrightnessSource`, `ClusterHudVehicleBrightnessScale`, `ClusterHudAutoBrightnessMin`, `ClusterHudAutoBrightnessMax`, `ClusterHudOrientation`, `ClusterHudMirror`, `ClusterHudTheme`, `ClusterHudDayStart`, `ClusterHudNightStart`, `ClusterNaviMapTheme`, `ClusterNaviMapType`, `ClusterNaviMapFps` | TURZX 외부 HUD, 조도센서 배율과 자동 밝기 범위, 화면 회전, 미러링과 지도 테마 |
 | 외부 HUD·화면·카메라 | `ClusterHudEncoder`, `ClusterHudScreenMode`, `ClusterHudSurroundFps`, `ClusterHudPanelLayout`, `ClusterHudCameraViewMode` | 인코더와 화면·카메라·좌우 패널 구성 |
 | 외부 HUD·레이더 표시 | `ClusterHudRadarInfo`, `ClusterHudRadarDisplay`, `ClusterHudRadarSourceColor` | 외부 HUD의 레이더 정보와 색상 |
 | 외부 HUD·디버그 | `ClusterHudDebug` | 진단 정보 |
@@ -461,7 +461,9 @@ Onroad에서는 본체 UI가 CPU 6번, 외부 HUD가 CPU 7번을 일반 스케�
 
 **화면 표시 → 외부 HUD → 기본**에서 **외부 HUD 밝기**(`ClusterHudBrightness`)를 `0`으로 두면 자동 밝기가 켜집니다. **자동 밝기 기준**에서 기본인 **콤마 본체**를 선택하면 본체 화면 밝기를 따라갑니다. **자동 밝기 최저값**(`ClusterHudAutoBrightnessMin`, 기본 1%)과 **자동 밝기 최고값**(`ClusterHudAutoBrightnessMax`, 기본 100%)은 1%씩 조절합니다. 예를 들어 20~70%로 설정하면 본체가 10%일 때 HUD는 20%, 45%일 때 45%, 90%일 때 70%가 됩니다. 최저값이 최고값을 넘으면 최고값을 우선합니다. 외부 HUD 밝기를 `1~100`으로 선택하면 자동 범위와 관계없이 그 밝기로 고정합니다.
 
-**차량 조도센서**를 밝기 기준으로 고르면 K8 하이브리드 PE의 센서값으로 30~100%의 목표 밝기를 계산해 부드럽게 조절합니다. 두 기준 모두 최저·최고 설정을 따릅니다. 센서 정보가 0.5초 넘게 끊기면 본체 밝기로 돌아갑니다. 자동 밝기는 처음에 설정 범위 안에서 30%로 시작하고, 사용할 수 있는 밝기 정보가 없으면 범위 안에서 직전 밝기를 유지합니다.
+**차량 조도센서**를 밝기 기준으로 고르면 K8 하이브리드 PE의 센서값으로 30~100%의 밝기를 계산해 부드럽게 조절합니다. **차량 조도센서 밝기 배율**(`ClusterHudVehicleBrightnessScale`)은 10~200%에서 1%씩 조절할 수 있습니다. 기본 100%는 기존 밝기를 유지합니다. 센서로 계산한 밝기가 30%일 때 배율을 70%로 낮추면 21%, 150%로 높이면 45%가 됩니다. 최저·최고값은 배율을 적용한 뒤에 반영합니다.
+
+자동 밝기는 설정 범위 안에서 30%로 시작합니다. 센서 정보가 0.5초 넘게 끊기면 본체 밝기를 사용하고, 본체 밝기도 없으면 직전 밝기를 유지합니다. 이때도 최저·최고값은 지키며 배율은 적용하지 않습니다. 주야간 테마는 배율과 무관합니다.
 
 **외부 HUD 테마**는 밝기와 별개로 화면 색상을 정합니다. **시간 자동**(`0`)은 콤마 현지 시각을 사용합니다. **주간 시작 시각**(기본 07:30)과 **야간 시작 시각**(기본 16:50)을 눌러 분 단위로 바꾸면 약 1초 안에 적용됩니다. 주간 시작을 더 늦은 시각으로 정하면 주간 구간이 자정을 넘습니다. 두 시각이 같으면 기본 시간표를 사용합니다.
 

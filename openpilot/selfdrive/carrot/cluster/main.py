@@ -41,6 +41,7 @@ from cluster_config import (
     CLUSTER_SCREEN_MODE_PARAM,
     CLUSTER_SURROUND_FPS_PARAM,
     CLUSTER_THEME_PARAM,
+    CLUSTER_VEHICLE_BRIGHTNESS_SCALE_PARAM,
     DEFAULT_DAY_START,
     DEFAULT_NIGHT_START,
     DESIGN_HEIGHT,
@@ -375,6 +376,15 @@ class ClusterHudBrightnessParamReader:
     def use_vehicle_sensor(self) -> bool:
         return self._read_percent(CLUSTER_BRIGHTNESS_SOURCE_PARAM, 0) == 1
 
+    def read_vehicle_scale(self) -> int:
+        if self._params is None:
+            return 100
+        try:
+            scale = self._params.get_int(CLUSTER_VEHICLE_BRIGHTNESS_SCALE_PARAM)
+            return scale if 10 <= scale <= 200 else 100
+        except Exception:
+            return 100
+
 
 class ClusterHudOrientationParamReader:
     def __init__(self) -> None:
@@ -639,13 +649,14 @@ def resolved_usb_brightness(
     if live_source is not None:
         if live_source.onroad_state() is False:
             return 0
-        if reader.use_vehicle_sensor():
-            ambient = live_source.ambient_light()
-            if ambient is not None:
-                return min(upper, max(lower, ambient[0]))
-        device_brightness = live_source.screen_brightness_percent()
-        if device_brightness is not None:
-            target = device_brightness
+        ambient = live_source.ambient_light() if reader.use_vehicle_sensor() else None
+        if ambient is not None:
+            # Scale the filtered sensor target once, never the last USB output.
+            target = (ambient[0] * reader.read_vehicle_scale() + 50) // 100
+        else:
+            device_brightness = live_source.screen_brightness_percent()
+            if device_brightness is not None:
+                target = device_brightness
     return min(upper, max(lower, target))
 
 

@@ -440,7 +440,7 @@ With `CarrotVisionEnabled` on, the external HUD and web camera view can be used 
 | Information | `ShowDebugUI`, `ShowTpms`, `ShowDateTime`, `ShowPathEnd`, `ShowDeviceState`, `ShowLaneInfo`, `ShowRadarInfo`, `ShowRouteInfo`, `ShowPlotMode` | Debug, tire, time, lane, radar, and route information |
 | Path | `ShowPathMode`, `ShowPathColor`, `ShowPathColorCruiseOff`, `ShowPathModeLane`, `ShowPathColorLane` | Path shape and color by driving state |
 | Brightness/on-road view | `ShowCustomBrightness`, `ShowModelView`, `ShowCameraWithCluster` | Brightness, camera/model composition, and the on-device camera while the external HUD is connected |
-| External HUD | `ClusterHud`, `ClusterHudBrightness`, `ClusterHudBrightnessSource`, `ClusterHudAutoBrightnessMin`, `ClusterHudAutoBrightnessMax`, `ClusterHudOrientation`, `ClusterHudTheme`, `ClusterHudDayStart`, `ClusterHudNightStart`, and related `ClusterHud*` settings | Supported TURZX HUD layout, live brightness and automatic limits, screen rotation, camera, radar, and encoder options |
+| External HUD | `ClusterHud`, `ClusterHudBrightness`, `ClusterHudBrightnessSource`, `ClusterHudVehicleBrightnessScale`, `ClusterHudAutoBrightnessMin`, `ClusterHudAutoBrightnessMax`, `ClusterHudOrientation`, `ClusterHudTheme`, `ClusterHudDayStart`, `ClusterHudNightStart`, and related `ClusterHud*` settings | Supported TURZX HUD layout, brightness, sensor scaling and automatic limits, screen rotation, camera, radar, and encoder options |
 
 For RAV4 2022 with the ARS display stream, `ShowRadarInfo=3` on the standard device
 driving screen also shows adjacent-lane objects separately from control leads. Modes 1/2
@@ -469,7 +469,9 @@ An APN label remaining in the `ShowRouteInfo` description refers to route-input 
 
 Under **External HUD → Basic**, set **External HUD Brightness** (`ClusterHudBrightness`) to `0` to enable automatic brightness. The default **Auto Brightness Source** follows the comma device screen. Adjust **Minimum Auto Brightness** (`ClusterHudAutoBrightnessMin`, default 1%) and **Maximum Auto Brightness** (`ClusterHudAutoBrightnessMax`, default 100%) in steps of one percentage point. With limits of 20–70%, device levels of 10%, 45% and 90% give HUD levels of 20%, 45% and 70%. The maximum takes priority if the limits cross. Fixed brightness settings from `1` to `100` bypass these limits.
 
-Select **Vehicle light sensor** as the brightness source to use a smoothed 30–100% target from the K8 Hybrid PE sensor. Both sources respect your minimum and maximum. If the sensor stops reporting for over 0.5 seconds, the HUD follows the device screen. Automatic brightness starts at 30% within the selected limits and holds the previous level within those limits if all brightness data is unavailable.
+Select **Vehicle light sensor** to use the K8 Hybrid PE sensor’s smoothed 30–100% target. Adjust **Vehicle Sensor Brightness Scale** (`ClusterHudVehicleBrightnessScale`) from 10% to 200% in steps of one percentage point. The default of 100% preserves the original brightness. For a 30% target, a scale of 70% gives 21% and a scale of 150% gives 45%. The minimum and maximum apply after scaling.
+
+Automatic brightness starts at 30% within the selected limits. If the sensor stops reporting for over 0.5 seconds, the HUD follows the device screen. If both sources are unavailable, it holds the previous brightness. These fallback levels respect the limits and skip scaling. The scale has no effect on the day or night theme.
 
 **External HUD Theme** controls colors independently. **Schedule** (`0`) uses the device's local clock. Tap **Day Start Time** (default 07:30) or **Night Start Time** (default 16:50) to set the time to the minute. Changes take effect in about one second. A later day start creates a light interval across midnight. Equal times use the default schedule.
 

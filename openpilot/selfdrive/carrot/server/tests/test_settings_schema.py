@@ -647,6 +647,9 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   brightness = by_name["ClusterHudBrightness"]
   assert (brightness["min"], brightness["max"], brightness["default"]) == (0, 100, 0)
   assert "live_update" not in brightness
+  scale = by_name["ClusterHudVehicleBrightnessScale"]
+  assert (scale["min"], scale["max"], scale["default"], scale["unit"], scale["display_unit"]) == (10, 200, 100, 1, "percent")
+  assert '{"ClusterHudVehicleBrightnessScale", {PERSISTENT, INT, "100"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   for key, default in (("ClusterHudAutoBrightnessMin", 1), ("ClusterHudAutoBrightnessMax", 100)):
     limit = by_name[key]
     assert (limit["min"], limit["max"], limit["default"], limit["unit"]) == (1, 100, default, 1)
@@ -680,10 +683,11 @@ def test_external_hud_brightness_and_orientation_use_catalog_controls(settings, 
   hud = next(group for group in display["groups"] if group["id"] == "DISP_HUD")
   basic = next(group for group in hud["groups"] if group["id"] == "HUD_BASIC")
   screen = next(group for group in hud["groups"] if group["id"] == "HUD_SCREEN")
-  assert basic["params"][:6] == [
+  assert basic["params"][:7] == [
     "ClusterHud",
     "ClusterHudBrightness",
     "ClusterHudBrightnessSource",
+    "ClusterHudVehicleBrightnessScale",
     "ClusterHudAutoBrightnessMin",
     "ClusterHudAutoBrightnessMax",
     "ClusterHudOrientation",
