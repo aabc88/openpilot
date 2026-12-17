@@ -265,6 +265,15 @@ def test_uncertain_lane_is_marked_in_the_hud_only(readouts):
   assert "~2차로" not in readouts(replace(state, external_nav_active=True), drive_time=1.)[0]
 
 
+def test_extra_lane_is_labeled_as_a_lower_bound_only_for_estimated_lanes(readouts, monkeypatch):
+  from cluster_surround_lines import LaneHint
+  monkeypatch.setattr(LaneHint, "update", lambda *args: 3)
+  state = replace(standby_state(), gear_text="D", onroad=True, stock_lanes=StockLanes(2, 2, estimated=True))
+  assert {"~3차로", "3차로 이상"} <= readouts(state, drive_time=2.)[0].keys()
+  confirmed = replace(state, stock_lanes=StockLanes(2, 2))
+  assert {"2차로", "총 2차로"} <= readouts(confirmed, drive_time=2.)[0].keys()
+
+
 @pytest.mark.parametrize("left,right,expected", [(24, 10, 1), (21, 10, 1), (10, 18, 3), (10, 13, 3), (10, 10, 0),
                                                 (21, 11, 0), (24, 13, 0), (11, 10, 0), (10, 11, 0)])
 def test_display_only_boundary_position(left, right, expected):

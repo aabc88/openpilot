@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cluster"))
 
 from cluster_config import YELLOW
 from cluster_live import standby_state
-from cluster_models import LaneMarking
+from cluster_models import LaneMarking, RadarPoint
 from cluster_stock_guidance import StockLanes
 from cluster_surround_lines import LaneHint, StoppedRoadLines
 import cluster_surround_signals as signals
@@ -161,3 +161,94 @@ def test_near_yellow_centerline_precedes_opposing_pavement_at_low_speed():
   assert LaneHint().update(state, StockLanes(3), 1.) == 1
   for line in (replace(center, visible=False), replace(center, offset=-1.5), replace(center, style="dashed")):
     assert LaneHint().update(replace(state, lanes=(line,)), StockLanes(3), 1.) == 2
+
+
+@pytest.mark.parametrize("fps", [5, 15, 30, 60])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_lane_change_shortens_confirmation_only_after_crossing(fps, direction):
+  hint, lanes = LaneHint(), StockLanes(3)
+  before = replace(_state(), left_signal=direction < 0, right_signal=direction > 0,
+                   lane_change_phase="changing", lane_change="left" if direction < 0 else "right",
+                   camera_lane_center_offset_m=-direction * 1.1)
+  after = replace(before, camera_lane_center_offset_m=direction * .6, lane_change_phase="idle",
+                  left_road_edge_distance_m=3. + direction * 3., right_road_edge_distance_m=3. - direction * 3.)
+  assert hint.update(before, lanes, 0.) == 2
+  assert hint.update(after, lanes, 1 / fps) == 2
+  for i in range(1, fps + 1):
+    value = hint.update(after, lanes, (i + 1) / fps)
+    if value != 2:
+      break
+  assert value == 2 + direction and .15 <= i / fps <= .15 + 1 / fps
+
+
+@pytest.mark.parametrize("overrides", [
+  dict(right_signal=False), dict(left_signal=True), dict(lane_change="left"),
+  dict(lane_change_phase="preparing"), dict(camera_lane_center_offset_m=-.2),
+])
+def test_signal_alone_hazards_and_unconfirmed_crossings_keep_normal_filter(overrides):
+  hint, lanes = LaneHint(), StockLanes(3)
+  state = replace(_state(), lane_change_phase="changing", lane_change="right",
+                  right_signal=True, camera_lane_center_offset_m=-1.)
+  assert hint.update(replace(state, **overrides), lanes, 0.) == 2
+  after = replace(_state(6., 0.), right_signal=True, camera_lane_center_offset_m=.65)
+  for t in (.1, .35, .6):
+    assert hint.update(after, lanes, t) == 2
+  assert hint.update(after, lanes, .8) == 3
+
+
+def _queue(*rows):
+  points = tuple(RadarPoint(str(i), 12., -3. * row, "cornerRadar", absolute_speed_kph=speed, valid=1)
+                 for i, (row, speed) in enumerate(rows))
+  return replace(_state(6., .7), speed_kph=10., extra_left_lane_visible=True, radar_points=points)
+
+
+def test_extra_row_requires_vision_and_multiple_moving_rows_then_holds_a_short_queue_gap():
+  hint, lanes = LaneHint(), StockLanes(2, 2, estimated=True)
+  state = _queue((1., 14.), (2., 7.))
+  for t in (0., .2, .4, .6):
+    assert hint.update(state, lanes, t) == 0
+  assert hint.update(state, lanes, .7) == 3
+  assert lanes == StockLanes(2, 2, estimated=True)
+  for i in range(8, 41):
+    assert hint.update(_queue((1., 1.)), lanes, i / 10) == 3
+  assert hint.update(state, None, 4.1) == 0
+  assert hint.update(_queue(), lanes, 4.2) == 3
+  for i in range(43, 49):
+    result = hint.update(_queue(), lanes, i / 10)
+  assert result == 0
+  for i in range(50, 60):
+    assert hint.update(state, StockLanes(2, 2), i / 10) == 0
+  assert hint.update(state, lanes, 6.) == 0
+
+
+def test_extra_lane_rejects_shoulder_oncoming_parked_and_one_wandering_track():
+  traffic = _queue((1., 12.), (2., 7.))
+  for state in (_queue(), _queue((1., 12.), (2., -12.)), _queue((1., 12.), (2., 0.)),
+                _queue((1.4, 11.), (1.6, 11.)), _queue((2., 12.)),
+                replace(traffic, extra_left_lane_visible=False), replace(traffic, speed_kph=0.),
+                replace(traffic, steering_angle_deg=45.), replace(traffic, left_road_edge_distance_m=3.)):
+    hint = LaneHint()
+    for i in range(20):
+      assert hint.update(state, StockLanes(2, 2, estimated=True), i / 10) == 0
+
+
+@pytest.mark.parametrize("invalid", [
+  dict(object_kind="person"), dict(object_kind="cone"), dict(lateral_speed_mps=-3.),
+  dict(valid=0), dict(motion_consistent=False), dict(promotion_held=True), dict(absolute_speed_kph=float("nan")),
+])
+def test_invalid_or_crossing_targets_cannot_create_a_row(invalid):
+  state = _queue((1., 12.), (2., 12.))
+  near, far = state.radar_points
+  state = replace(state, radar_points=(near, replace(far, **invalid)))
+  assert not LaneHint._traffic_rows(state, 2)[0]
+
+
+def test_turn_pocket_never_persists_across_map_changes_or_a_direct_reading():
+  hint, lanes = LaneHint(), StockLanes(4)
+  state = replace(_queue((1., 10.), (2., 14.), (3., 16.)), right_road_edge_distance_m=3.)
+  for i in range(10):
+    value = hint.update(state, lanes, i / 10)
+  assert value == 4
+  assert hint.update(state, StockLanes(4, 3), 1.) == 0
+  assert hint.update(state, lanes, 1.1) == 3
+  assert hint.update(state, StockLanes(2), 1.2) == 2

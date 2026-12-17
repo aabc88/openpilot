@@ -337,21 +337,26 @@ class LaneStrip:
         if self.lanes is lanes and self.korean == korean and hint == self.hint:
             return
         self.lanes, self.korean, self.hint = lanes, korean, hint
-        current = lanes.current or hint
-        if not 1 <= current <= lanes.total:
+        current = hint or lanes.current
+        if not 1 <= current < 15:
             self.position = "---"
-        elif hint and not lanes.current:
+        elif hint:
             self.position = f"~{current}차로" if korean else f"Lane ~{current}"
         else:
             self.position = f"{current}차로" if korean else f"Lane {current}"
-        self.total = f"총 {lanes.total}차로" if korean else f"of {lanes.total}"
+        if hint > lanes.total:
+            self.total = f"{hint}차로 이상" if korean else f"of {hint}+"
+        else:
+            self.total = f"총 {lanes.total}차로" if korean else f"of {lanes.total}"
 
 
 def _draw_stock_lanes(renderer: ClusterUiRenderer, lanes: StockLanes, dark: bool, text, muted, hint: int = 0) -> None:
     """The highlighted slot is the ego lane, never a turn instruction."""
-    count, current = lanes.total, lanes.current or hint
-    if not 1 <= count < 15:
+    if not 1 <= lanes.total < 15:
         return
+    if (lanes.current and not lanes.estimated) or not 1 <= hint <= min(14, lanes.total + 1):
+        hint = 0
+    count, current = max(lanes.total, hint), hint or lanes.current
     strip = renderer._lane_strip
     if strip is None or strip.dark != dark:
         renderer._lane_strip = strip = LaneStrip(dark, muted)
@@ -359,7 +364,7 @@ def _draw_stock_lanes(renderer: ClusterUiRenderer, lanes: StockLanes, dark: bool
     cx, y = 505., 345.
     size = 23
     split = cx + (renderer._measure_text(strip.position, size)[0] - renderer._measure_text(strip.total, size)[0]) / 2
-    ink = strip.accent if 1 <= lanes.current <= count else muted
+    ink = strip.accent if not hint and 1 <= lanes.current <= count else muted
     renderer._draw_text(strip.position, split - 11, y - 28, size, ink, anchor="right")
     renderer._draw_text(strip.total, split + 11, y - 28, size, text)
     rl.draw_rectangle(int(split), int(y - 37), 2, 18, strip.divider)
