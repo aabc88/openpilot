@@ -1705,6 +1705,7 @@ def surround_path_strips(
     lane_width_m: float,
     blockers: tuple[PathBlocker, ...],
     theme: ClusterTheme,
+    frame: cluster_road.SurroundFrame | None = None,
 ) -> tuple[MeshStrip, ...]:
     points = tuple(point for point in model_path_centerline(state, lane_width_m, blockers)
                    if point.y <= PATH_START_M + 20.0)
@@ -1715,7 +1716,7 @@ def surround_path_strips(
     # The route accent reads the center back from the edges. Keep its double
     # precision, including near the thresholds used to stop at a boundary.
     if not cluster_camera_view_is_road_camera(state.camera_view_mode) and not state.stock_route_can_follow_path:
-        data = cluster_road.tapered_path(points, width_m, taper_factor)
+        data = cluster_road.tapered_path(points, width_m, taper_factor, frame)
         if data is not None:
             return (MeshStrip(PackedSide(data, 0), PackedSide(data, 12), color),)
     strip = strip_from_centerline(points, width_m, color)
@@ -4000,6 +4001,28 @@ def cluster_scene_state_key(state: ClusterUiState) -> tuple[object, ...]:
     return tuple(getattr(state, field) for field in SCENE_STATE_FIELDS)
 
 
+def _can_reuse_stopped_lines(state, held, start, end, scale):
+    """Only skip building meshes when the two layout-presence bits cannot change."""
+    if not held.road_edges or not held.lane_markings or MODEL_LINE_RENDER_POINT_LIMIT or ROAD_EDGE_MODEL_POINT_LIMIT:
+        return False
+
+    def spans(points):
+        # Two in-range samples spanning a full dash period guarantee a visible
+        # segment. Rebuild normally for disappearing, clipped or very short lines.
+        first = None
+        for point in points:
+            y = EGO_FORWARD_M + point.forward_m * scale
+            if start <= y <= end:
+                if first is None:
+                    first = y
+                elif y - first >= LANE_DASH_LENGTH_M + LANE_DASH_GAP_M:
+                    return True
+        return False
+
+    return ((spans(state.left_road_edge_points) or spans(state.right_road_edge_points))
+            and any(line.visible and spans(line.model_points) for line in state.lanes))
+
+
 def build_cluster_scene(
     state: ClusterUiState,
     profile_add: ProfileAdd | None = None,
@@ -4007,6 +4030,7 @@ def build_cluster_scene(
     theme: ClusterTheme = LIGHT_CLUSTER_THEME,
     *,
     surround: bool = False,
+    road_frame: cluster_road.SurroundFrame | None = None,
 ) -> ClusterScene:
     profile_stage = profile_scene_start(profile_add)
     lane_width_m = max(2.4, min(4.6, state.lane_width_m or DEFAULT_LANE_WIDTH_M))
@@ -4108,7 +4132,10 @@ def build_cluster_scene(
     lane_offset_ms = 0.0
     lane_collect_ms = 0.0
     bsd_marking_offsets = () if surround else bsd_lane_marking_offsets(state)
-    for marking in state.lanes:
+    frozen = road_frame.reusable if surround and road_frame is not None else None
+    if frozen is not None and not _can_reuse_stopped_lines(state, frozen, road_start_m, road_end_m, longitudinal_scale):
+        frozen = None
+    for marking in (() if frozen is not None else state.lanes):
         if not marking.visible:
             continue
         marking_color = lane_marking_color_for_state(marking, bsd_marking_offsets)
@@ -4171,7 +4198,7 @@ def build_cluster_scene(
     profile_scene_add_elapsed(profile_add, "scene.build.lane_markings.offset", lane_offset_ms)
     profile_scene_add_elapsed(profile_add, "scene.build.lane_markings.collect", lane_collect_ms)
     profile_merge = profile_scene_start(profile_add)
-    lane_markings = merge_mesh_strips_by_style(lane_strips)
+    lane_markings = frozen.lane_markings if frozen is not None else merge_mesh_strips_by_style(lane_strips)
     profile_scene_add(profile_add, "scene.build.lane_markings.merge", profile_merge)
     profile_scene_add(profile_add, "scene.build.lane_markings", profile_stage)
 
@@ -4309,16 +4336,19 @@ def build_cluster_scene(
 
     profile_stage = profile_scene_start(profile_add)
     profile_geometry = profile_scene_start(profile_add)
-    road_edges_raw = road_edge_strips(state, route_mode, lane_width_m, road_start_m, road_end_m, theme, profile_add)
+    road_edges_raw = () if frozen is not None else road_edge_strips(
+        state, route_mode, lane_width_m, road_start_m, road_end_m, theme, profile_add)
     profile_scene_add(profile_add, "scene.build.road_edges.geometry", profile_geometry)
     profile_merge = profile_scene_start(profile_add)
-    road_edges = merge_mesh_strips_by_style(road_edges_raw)
+    road_edges = frozen.road_edges if frozen is not None else merge_mesh_strips_by_style(road_edges_raw)
     profile_scene_add(profile_add, "scene.build.road_edges.merge", profile_merge)
     profile_scene_add(profile_add, "scene.build.road_edges", profile_stage)
 
     profile_stage = profile_scene_start(profile_add)
     if surround:
-        planned_path = surround_path_strips(state, lane_width_m, blockers, theme)
+        if road_frame is not None:
+            road_frame.layout(lane_markings, road_edges)
+        planned_path = surround_path_strips(state, lane_width_m, blockers, theme, road_frame)
     else:
         planned_path = planned_path_strips(state, lane_width_m, blockers, theme, profile_add)
     profile_scene_add(profile_add, "scene.build.planned_path", profile_stage)

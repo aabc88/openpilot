@@ -28,6 +28,7 @@ from openpilot.selfdrive.carrot.lead_brake_lights import BrakeDisplayReader
 from cluster_gles_dmabuf import DirectNv12DmabufError, create_tici_nv12_dmabuf_pool
 from cluster_gles_readback import DirectNv12ReadbackError, create_tici_direct_readback
 import cluster_effects
+import cluster_road
 from cluster_sedan import draw_sedan_batch
 from cluster_display import (
     CLUSTER_LANGUAGE_KO,
@@ -128,7 +129,9 @@ from cluster_surround_fork import ForkRoad
 from cluster_surround_lead_start import LeadStartCue, draw_lead_start_badge, draw_lead_start_glow
 from cluster_surround_lines import LaneHint, StoppedRoadLines
 from cluster_system_monitor import SystemStats, SystemStatsSampler
-from cluster_surround_hud import SURROUND_LIGHT_MUTED_TEXT, LaneStrip, TurnEdgePulse, draw_surround_hud
+from cluster_surround_hud import (
+    SURROUND_LIGHT_MUTED_TEXT, LaneStrip, TurnEdgePulse, draw_surround_hud, surround_lanes, surround_lights,
+)
 from cluster_surround_maneuver import ManeuverRoad
 from cluster_surround_signals import SurroundSignals
 from cluster_vehicle_models import K8_EGO_SCALE, SURROUND_OBJECT_SIZES, ego_model_name
@@ -1334,6 +1337,8 @@ class ClusterUiRenderer:
     _other_vehicle_paint = ()
     _vehicle_shaders = ()
     _k8_vehicle_model = None
+    _road_filters = None
+    _road_frame = None
     _cutin_hold = None
     panel_layout = CLUSTER_PANEL_LAYOUT_DRIVING_LEFT
 
@@ -1455,6 +1460,8 @@ class ClusterUiRenderer:
         self._surround_signals = SurroundSignals()
         self._stopped_road_lines = StoppedRoadLines()
         self._lane_hint = LaneHint()
+        self._road_filters = cluster_road.SurroundFrame.create()
+        self._road_frame = None
         self._surround_cue_frame_time: float | None = None
         self._lead_start_cue = LeadStartCue()
         self._lead_start_age: float | None = None
@@ -1728,6 +1735,9 @@ class ClusterUiRenderer:
             self._nav_model_texture = None
         self._system_stats.close()
         self._surround_signals.close()
+        self._road_frame = None
+        if self._road_filters is not None:
+            self._road_filters.reset()
         self._stopped_road_lines.reset()
         self._lane_hint.reset()
         if not self._window_open:
@@ -2025,8 +2035,11 @@ class ClusterUiRenderer:
         surround = not (park_screen or reverse_screen) and self._effective_screen_mode(state) == CLUSTER_SCREEN_MODE_SURROUND
         surround_drive = surround and state.onroad and gear in ("D", "B", "L", "1", "2", "3", "4", "5", "6", "7", "8")
         self._surround_cue_frame_time = now if surround_drive else None
+        self._road_frame = None
         self._lead_start_age = self._lead_start_cue.update(state, now, enabled=surround_drive)
         if not surround_drive:
+            if self._road_filters is not None:
+                self._road_filters.reset()
             self._surround_blindspot_cue.reset()
             self._turn_edge_pulse.reset()
             self._surround_signals.reset()
@@ -2887,7 +2900,16 @@ class ClusterUiRenderer:
         else:
             self._fork_road = None
         scene_state = projection.approach(state) if projection else state
+        frame = self._road_filters
+        self._road_frame = None
+        if frame is not None and surround and self._surround_cue_frame_time is not None:
+            if frame.begin(state, surround_lanes(state), self._surround_cue_frame_time,
+                           surround_lights(self, state, signal_lights), theme.is_dark,
+                           cluster_camera_view_is_road_camera(state.camera_view_mode)):
+                self._road_frame = frame
         scene = self._scene_for_state(scene_state, self._highlight_lane_lit(state, signal_lights), theme, surround=surround)
+        if self._road_frame is not None:
+            self._road_frame = frame.finish(scene)
         if projection:
             # Animate only the current frame. Never retain a route in the scene cache.
             scene = projection.draw(scene, theme.is_dark)
@@ -2928,7 +2950,9 @@ class ClusterUiRenderer:
     ) -> ClusterScene:
         cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, clean_ui_enabled())
         if surround:
-            cache_key = (*cache_key, surround, state.lfa_active)
+            # A stationary snapshot must not be returned on the first live frame.
+            held = self._road_frame.reusable if self._road_frame is not None else None
+            cache_key = (*cache_key, surround, state.lfa_active, id(held))
         if ego_model_name(state.car_fingerprint) == "k8":
             k8_available = self._k8_vehicle_model is not None
             cache_key = (*cache_key, k8_available)
@@ -2942,6 +2966,7 @@ class ClusterUiRenderer:
             highlight_lane_lit=highlight_lane_lit,
             theme=theme,
             surround=surround,
+            road_frame=self._road_frame,
         )
         self._scene_cache_key = cache_key
         self._scene_cache = scene
@@ -4676,7 +4701,8 @@ class ClusterUiRenderer:
             profile_stage = self._profile_start()
             held = None
             if surround_theme is not None and self._surround_cue_frame_time is not None:
-                held = self._stopped_road_lines.update(state, scene, self._surround_cue_frame_time, surround_theme.is_dark)
+                held = (self._road_frame.held if self._road_frame is not None else
+                        self._stopped_road_lines.update(state, scene, self._surround_cue_frame_time, surround_theme.is_dark))
             lines = held or scene
             # The scene origin also follows the estimated lane center. Cancel
             # its motion only for held lines, leaving the path and traffic live.

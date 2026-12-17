@@ -26,6 +26,8 @@ def test_device_library_is_bundled():
   assert int.from_bytes(data[18:20], "little") == 183
   assert b"cluster_road_v1\0" in data
   assert b"cluster_path_v1\0" in data
+  assert b"cluster_frame_v1\0" in data
+  assert b"cluster_frame_size_v1\0" in data
   assert b"rust_eh_personality" not in data
 
 

@@ -335,8 +335,17 @@ line. The same library packs the tapered path on screen 8. If the stock
 navigation overlay needs to read its edges, it keeps double precision in
 Python.
 
+On screen 8, `native/surround.rs` is compiled into the same road library.
+Each renderer owns one state buffer. The lane hint, stationary line snapshot
+decision and turn/hazard animation clock advance together with the tapered
+path, or once without vertices when the path is cached or computed in Python.
+While stopped the renderer can reuse a snapshot if the visible layout is
+unchanged and both meshes are still present. Traffic and the path remain live.
+These values only affect the display. The GPU shader still draws the lights.
+An older library without the frame ABI keeps the Python filters.
+
 Screen 8 uses a separate ARM64 effects library for the ground, soft vehicle
-shadows, K8 lamps and reflected light. Python owns the colors, lamp timing
+shadows, K8 lamps and reflected light. Python owns the colors, K8 body lamp timing
 and the raylib batch state. Rust transforms cached artwork and emits the
 triangles in the original blend order. The renderer falls back to Python
 if the library or its callbacks are unavailable. These helpers only affect

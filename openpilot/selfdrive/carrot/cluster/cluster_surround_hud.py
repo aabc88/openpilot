@@ -406,6 +406,16 @@ def _draw_stock_lanes(renderer: ClusterUiRenderer, lanes: StockLanes, dark: bool
                 rl.draw_line_ex(a, b, 1.7, strip.line)
 
 
+def surround_lights(renderer, state, signal_lights):
+    if state.rear_lamps is not None and ego_model_name(state.car_fingerprint) == "k8":
+        return state.rear_lamps[:2]
+    return renderer._turn_signal_lights(state) if signal_lights is None else signal_lights
+
+
+def surround_lanes(state):
+    return state.stock_lanes if not state.external_nav_active and state.gear_text not in ("P", "R", "N") else None
+
+
 def draw_surround_hud(
     renderer: ClusterUiRenderer,
     state: ClusterUiState,
@@ -422,15 +432,17 @@ def draw_surround_hud(
     draw = renderer._draw_text
     measure = renderer._measure_text
     show_turn = state.stock_turn is not None and not state.external_nav_active
-    lanes = state.stock_lanes if not state.external_nav_active and state.gear_text not in ("P", "R", "N") else None
+    lanes = surround_lanes(state)
+    frame = renderer._road_frame
     _draw_side_shading(dark)
     # Draw behind the readouts so the text, limits and blind-spot warnings stay clear.
     if renderer._surround_cue_frame_time is not None:
-        if state.rear_lamps is not None and ego_model_name(state.car_fingerprint) == "k8":
-            lights = state.rear_lamps[:2]
+        lights = surround_lights(renderer, state, signal_lights)
+        if frame is not None:
+            renderer._surround_signals.sides = frame.sides
+            age, level = frame.age, frame.level
         else:
-            lights = renderer._turn_signal_lights(state) if signal_lights is None else signal_lights
-        age, level = renderer._surround_signals.update(renderer._surround_cue_frame_time, lights)
+            age, level = renderer._surround_signals.update(renderer._surround_cue_frame_time, lights)
         if not renderer._window_open or not renderer._surround_signals.draw(renderer.width, renderer.height, dark, age, level):
             left, right = renderer._turn_edge_pulse.update(renderer._surround_cue_frame_time, lights)
             _draw_turn_edge(False, left, dark)
@@ -478,7 +490,7 @@ def draw_surround_hud(
 
     if show_turn:
         _draw_stock_turn(renderer, state.stock_turn, dark, text)
-    hint = renderer._lane_hint.update(state, lanes, renderer._surround_cue_frame_time)
+    hint = frame.hint if frame is not None else renderer._lane_hint.update(state, lanes, renderer._surround_cue_frame_time)
     if lanes is not None:
         _draw_stock_lanes(renderer, lanes, dark, text, muted, hint)
     _draw_assist(renderer, state, assist, muted)
