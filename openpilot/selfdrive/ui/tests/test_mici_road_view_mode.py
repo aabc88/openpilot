@@ -109,7 +109,7 @@ def test_render_combinations_preserve_alerts_and_cluster_preference(screen, mode
   view._wayon_driver_renderer.draw_onroad.assert_called_once_with(view.rect, False)
 
 
-@pytest.mark.parametrize("height", (37, 68))
+@pytest.mark.parametrize("height", (40, 74))
 def test_corner_badges_leave_space_for_obd_readings(screen, height):
   view, _, _ = screen
   view._hud_renderer.draw_corner_badges.return_value = height

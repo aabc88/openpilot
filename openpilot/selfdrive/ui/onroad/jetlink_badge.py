@@ -1,6 +1,6 @@
 import pyray as rl
 
-BADGE_SCALE = 0.90
+BADGE_SCALE = 1.0
 
 JETLINK_COLORS = {
   'joining': rl.Color(255, 255, 0, 230),
@@ -12,7 +12,7 @@ JETLINK_COLORS = {
 
 
 def draw_jetlink_badge(wordmark: rl.Texture, color: rl.Color, right: float, bottom: float, opacity: float = 1.) -> rl.Rectangle:
-  # 4x Wanted Sans on 246 x 87 canvases: SemiBold for jetSON, Bold for vNAVI and NAVI.
+  # 4x Wanted Sans Bold on 246 x 87 canvases for jetSON, vNAVI and NAVI.
   wordmark_scale = 0.25 * BADGE_SCALE
   scale = 0.85 * BADGE_SCALE
   pad_x, pad_y = 10 * scale, 5 * scale

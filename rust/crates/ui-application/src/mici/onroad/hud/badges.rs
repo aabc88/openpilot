@@ -16,7 +16,7 @@ use openpilot_ui_framework::{
     Error,
 };
 
-pub(crate) const BADGE_SCALE: f64 = 0.90;
+pub(crate) const BADGE_SCALE: f64 = 1.0;
 pub(crate) const VNAVI_COLOR: u32 = color(199, 125, 255, 230);
 pub(crate) const NAVI_COLOR: u32 = color(244, 172, 54, 230);
 
@@ -314,10 +314,10 @@ mod tests {
 
     #[test]
     fn wordmarks_stack_from_the_bottom_right() {
-        // 246 x 87 canvases at 0.225, padding 7.65 x 3.825.
+        // 246 x 87 canvases at 0.25, padding 8.5 x 4.25.
         let bounds = wordmark_bounds((246., 87.), 528., 232.);
-        let width = 246. * 0.225 + 15.3;
-        let height = 87. * 0.225 + 7.65;
+        let width = 246. * 0.25 + 17.0;
+        let height = 87. * 0.25 + 8.5;
         assert!((f64::from(bounds.width) - width).abs() < 1e-4);
         assert!((f64::from(bounds.height) - height).abs() < 1e-4);
         assert!((f64::from(bounds.x) - (528. - width)).abs() < 1e-4);
@@ -328,14 +328,11 @@ mod tests {
             width: 536.,
             height: 240.,
         };
-        // One badge: ceil(240 - 204.775 + 1) = 37.
-        assert_eq!(reserved_height(view, Some(240. - 8. - height)), 37.);
-        // A second badge 4 px above the first.
+        // One badge: ceil(240 - 201.75 + 1) = 40.
+        assert_eq!(reserved_height(view, Some(240. - 8. - height)), 40.);
+        // A second badge 4 px above the first: ceil(240 - 167.5 + 1) = 74.
         let second = 240. - 8. - height - 4. - height;
-        assert_eq!(
-            reserved_height(view, Some(second)),
-            (240. - second + 1.).ceil()
-        );
+        assert_eq!(reserved_height(view, Some(second)), 74.);
         assert_eq!(reserved_height(view, None), 0.);
         assert_eq!(faded(NAVI_COLOR, 0.5), color(244, 172, 54, 115));
         assert_eq!(faded(NAVI_COLOR, 1.), NAVI_COLOR);
