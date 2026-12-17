@@ -45,6 +45,14 @@
 - [검증 목록](../openpilot/system/manager/rust_runtime.py)의 `C4_APPLY_SCHEMA` 핀 12개 중 미변경 2개(`ipc`, `recording`)는 `3c1fc8eb92`와 비트 단위로 일치했고, 코드가 바뀐 10개(`decoder`, `support`, `guidance`, `obd`, `ccnc`, `xiaoge`, `receiver`, `buttons`, `webrtc`, `webcam`)를 갱신했다(`C4_PREV_APPLY_SCHEMA`·`C4_TIMING_SCHEMA` 보존). 이어 `1ba670a05e`의 `web-upload` 기본 URL(`logs.ssikssik.synology.me`)·`archiveTag` 정렬은 `openpilot-tombstoned`(`support` 번들 1건)에만 영향을 주었으며, `support` 9개 실행 파일 재빌드·`ldd -r` 검증 후 `support` 핀(`3b970d54736f...`)을 갱신했다.
 - 31개 실행 파일 전체 `ldd -r` 의존성 검사와 `20.8-ssikssik-bt2` 모의 29개(+자식 실행기 2개) 개별 분리·복원(`0`·`8`·`9`·`17`·`27`·`28` → 29) 및 회귀 시험 104건·카탈로그 검사를 통과했다. 콤마 4 단독전원 실기 재시험과 운영 경로 전환은 별도다.
 
+## 2026년 12월 17일 후속 전 도메인 패리티 반영·혼합 31개 ARM64 핀 갱신 (`c0fef8f8c4f5`)
+
+메시지 스키마 해시(`C4_APPLY_SCHEMA`, `44aff85e7601543ccb8275a11d37486396b4ce948909ac8953b6f146c4e25352`)는 유지한 채, `4684b5c6ca`(오프로드 업데이터 `libx264` 스테이징) 및 `2f4110eec2`~`c0fef8f8c4f5`(전 도메인 패리티: `locationd`·`ublox` 정수 나노초, `navd` 토큰 마스킹·압축 해제 상한, `carrot-navi`, `xiaoge` HTTP 400, `bridge` `EINTR`, `webrtc` 등)을 반영해 `ubuntu-24.04-arm` 오프라인 환경(`ssikssik-gcc.sha256`과 동일한 `gcc-13 13.3.0-6ubuntu2~24.04.2`·`libc6-dev 2.39-0ubuntu8.13`·`binutils 2.42-4ubuntu2.12`·고정 `libx264-164` `86f6821f...`, [Actions #49964236088](https://github.com/ssikssik/ssikssik-pilot/actions/runs/49964236088))에서 경로 정규화 옵션(`SSIKSSIK_UPDATE_OUT`)으로 8개 빌드 구성을 재실행했다(31개 실행 파일).
+
+- [검증 목록](../openpilot/system/manager/rust_runtime.py)의 `C4_APPLY_SCHEMA` 핀 12개 중 미변경 `obd`·`ccnc`·`buttons` 3종은 기존(`1ba670a05e`)과 비트 단위로 일치했고, 나머지 9종(`decoder`, `support`, `guidance`, `xiaoge`, `receiver`, `ipc`, `recording`, `webrtc`, `webcam`)을 갱신했다(`C4_PREV_APPLY_SCHEMA`·`C4_TIMING_SCHEMA` 보존).
+- 별도 3회 대조 시험([Actions #49966715591](https://github.com/ssikssik/ssikssik-pilot/actions/runs/49966715591))에서 `4684b5c6ca`의 `ssikssik_stage_x264`(`mktemp -d .x264.XXXXXXXX`) 유무 및 서로 다른 `CARGO_TARGET_DIR`에 관계없이 `openpilot-loggerd`(`recording`)·`openpilot-webcam`(`webcam`) 4회 독립 빌드(`#49964236088` + `#49966715591` run1/run2/run3)의 ELF 바이너리와 번들 핀이 비트 단위로 100% 동일함(`/ssikssik/target/`·`.x264.` 문자열 잔존 0건)을 확인했다.
+- 31개 실행 파일 전체 `ldd -r` 의존성 검사, `20.8-ssikssik-bt2` 모의 29개(+자식 실행기 2개) 개별 분리·복원(`0`·`8`·`9`·`17`·`27`·`28` → 29), [카탈로그 검사](tools/ssikssik_catalog.py) 및 런타임·업데이터 Python 회귀 시험(`126 passed, 2 skipped, 52 subtests`)을 통과했다. 이는 Linux ARM64 오프라인 검증이며 최신 빌드 기준 콤마 4 단독전원 실기 재시험과 운영 경로 전환은 별도다.
+
 ## 기동 조건과 장애 범위
 
 Linux aarch64, 지원하는 C4 20.8 계열에서 기본 묶음부터 차례로 확인한다. 디코더부터는 bt2와 승인된 메시지가 필요하다. 주행은 매니저의 `started` 상태를 뜻한다. [매니저의 제외 목록](../openpilot/system/manager/manager.py)과 `BLOCK`이 추가로 적용된다. 기존 경로는 `loggerd`와 `bridge`가 네이티브이고 나머지는 Python이다.
