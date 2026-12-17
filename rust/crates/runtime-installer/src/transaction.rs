@@ -51,6 +51,7 @@ pub struct StageOptions {
     detach: bool,
     ff_only: bool,
     offline: Option<(PathBuf, PathBuf)>,
+    reuse_roots: Vec<PathBuf>,
     reserve: u64,
 }
 impl StageOptions {
@@ -65,6 +66,7 @@ impl StageOptions {
         let mut ff_only = false;
         let mut archive = None;
         let mut descriptor = None;
+        let mut reuse_roots = Vec::new();
         let mut reserve = super::DEFAULT_RESERVE;
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -78,8 +80,9 @@ impl StageOptions {
                 Some("--ff-only") if !ff_only => ff_only = true,
                 Some("--archive") if archive.is_none() => archive = Some(PathBuf::from(super::value(&mut args)?)),
                 Some("--descriptor") if descriptor.is_none() => descriptor = Some(PathBuf::from(super::value(&mut args)?)),
+                Some("--reuse-from") => reuse_roots.push(PathBuf::from(super::value(&mut args)?)),
                 Some("--reserve-bytes") => reserve = text(super::value(&mut args)?)?.parse().map_err(|_| invalid("invalid reserve"))?,
-                _ => return Err(invalid("usage: openpilot-runtime-install --stage-update --root ROOT --target REV [--source CHECKOUT] [--staging PATH] [--params-root PATH] [--branch NAME | --detach] [--archive PATH --descriptor PATH] [--reserve-bytes BYTES]")),
+                _ => return Err(invalid("usage: openpilot-runtime-install --stage-update --root ROOT --target REV [--source CHECKOUT] [--staging PATH] [--params-root PATH] [--branch NAME | --detach] [--archive PATH --descriptor PATH] [--reuse-from PATH]... [--reserve-bytes BYTES]")),
             }
         }
         if detach && branch.is_some() {
@@ -104,6 +107,7 @@ impl StageOptions {
             detach,
             ff_only,
             offline,
+            reuse_roots,
             reserve,
         })
     }
@@ -683,11 +687,17 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
             }
         })
     });
+    let mut reuse_roots = options.reuse_roots;
+    reuse_roots.push(root.clone());
+    if finalized.is_dir() {
+        reuse_roots.push(finalized.clone());
+    }
     super::run(
         &Options {
             root: candidate.clone(),
             check: false,
             offline,
+            reuse_roots,
             reserve_bytes: options.reserve,
         },
         download,
@@ -781,11 +791,14 @@ pub fn adopt(options: StageOptions, download: &impl super::Download) -> Result<S
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => return Err(error.into()),
     }
+    let mut reuse_roots = options.reuse_roots;
+    reuse_roots.push(root.clone());
     super::run(
         &Options {
             root: candidate.clone(),
             check: false,
             offline: options.offline,
+            reuse_roots,
             reserve_bytes: options.reserve,
         },
         download,
@@ -943,8 +956,31 @@ pub fn activate(root: &Path, staging: &Path, _params: &Path) -> Result<bool> {
         return Err(invalid("native update backup is missing"));
     }
     fs::remove_file(journal)?;
+    prune_old_backups(staging, &backup)?;
     sync_directory(staging)?;
     Ok(true)
+}
+
+fn prune_old_backups(staging: &Path, keep: &Path) -> Result<()> {
+    let keep_name = keep.file_name();
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if Some(name.as_os_str()) == keep_name {
+            continue;
+        }
+        let is_old_backup = name.to_str().is_some_and(|s| {
+            s.strip_prefix("old_openpilot.").is_some_and(|nonce| {
+                !nonce.is_empty()
+                    && nonce.len() <= 32
+                    && nonce.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        });
+        if is_old_backup && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1051,7 +1087,7 @@ mod tests {
         let archive_bytes = builder.into_inner().unwrap().finish().unwrap();
         let archive_sha256 = format!("{:x}", Sha256::digest(&archive_bytes));
         let archive_name = format!("openpilot-rust-{sha}-aarch64.tar.gz");
-        let descriptor = identity::Descriptor {
+        let descriptor = identity::Descriptor::V1(identity::DescriptorV1 {
             schema: 1,
             source_commit: sha.to_owned(),
             architecture: "aarch64".into(),
@@ -1063,7 +1099,7 @@ mod tests {
                 bytes: archive_bytes.len() as u64,
                 unpacked_bytes,
             },
-        };
+        });
         let archive_path = dir.join(archive_name);
         let descriptor_path = dir.join(format!("runtime-release-{sha}.json"));
         fs::write(&archive_path, &archive_bytes).unwrap();
@@ -1124,6 +1160,7 @@ mod tests {
                 detach: false,
                 ff_only: true,
                 offline: Some(pkg.clone()),
+                reuse_roots: Vec::new(),
                 reserve: 0,
             },
             &NoDownload,
@@ -1297,6 +1334,7 @@ mod tests {
                 detach: false,
                 ff_only: true,
                 offline: Some(pkg_v2),
+                reuse_roots: Vec::new(),
                 reserve: 0,
             },
             &NoDownload,
@@ -1323,6 +1361,7 @@ mod tests {
                 detach: false,
                 ff_only: true,
                 offline: Some(pkg_div),
+                reuse_roots: Vec::new(),
                 reserve: 0,
             },
             &NoDownload,
@@ -1370,6 +1409,7 @@ mod tests {
                 detach: false,
                 ff_only: false,
                 offline: Some(pkg.clone()),
+                reuse_roots: Vec::new(),
                 reserve: 0,
             },
             &NoDownload,
@@ -1402,6 +1442,7 @@ mod tests {
                 detach: false,
                 ff_only: false,
                 offline: Some(pkg),
+                reuse_roots: Vec::new(),
                 reserve: 0,
             },
             &NoDownload,
@@ -1462,5 +1503,486 @@ mod tests {
             resolve_staging_from(None, None, None, root),
             PathBuf::from("/data/safe_staging")
         );
+    }
+
+    struct MapDownload {
+        assets: std::collections::BTreeMap<String, Vec<u8>>,
+        requested: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MapDownload {
+        fn new() -> Self {
+            Self {
+                assets: std::collections::BTreeMap::new(),
+                requested: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn put(&mut self, url: impl Into<String>, bytes: Vec<u8>) {
+            self.assets.insert(url.into(), bytes);
+        }
+        fn take_requested(&self) -> Vec<String> {
+            std::mem::take(&mut *self.requested.lock().unwrap())
+        }
+    }
+
+    impl crate::Download for MapDownload {
+        fn download(&self, url: &str, destination: &Path, max_bytes: u64) -> Result<()> {
+            self.requested.lock().unwrap().push(url.to_owned());
+            let Some(bytes) = self.assets.get(url) else {
+                return Err(invalid(format!("missing mock release asset: {url}")));
+            };
+            if bytes.len() as u64 > max_bytes {
+                return Err(invalid("mock asset exceeds max_bytes"));
+            }
+            fs::write(destination, bytes)?;
+            Ok(())
+        }
+    }
+
+    fn build_tar_gz(
+        regulars: &[(String, Vec<u8>, u32)],
+        symlinks: &[(String, String)],
+    ) -> (Vec<u8>, u64) {
+        use flate2::{write::GzEncoder, Compression};
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut unpacked_bytes = 0_u64;
+        for (path, data, mode) in regulars {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(data.len() as u64);
+            header.set_mode(*mode);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            builder.append_data(&mut header, path, data.as_slice()).unwrap();
+            unpacked_bytes += data.len() as u64;
+        }
+        for (path, target) in symlinks {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_cksum();
+            builder.append_link(&mut header, path, target).unwrap();
+        }
+        let gz = builder.into_inner().unwrap().finish().unwrap();
+        (gz, unpacked_bytes)
+    }
+
+    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_v2_release(
+        dl: &mut MapDownload,
+        sha: &str,
+        companions_tag: &str,
+        bin_tag_for: impl Fn(&str) -> String,
+        dbc_content: &[u8],
+        lib_content: &[u8],
+    ) {
+        use sha2::{Digest, Sha256};
+
+        let mut comp_regulars = vec![
+            (
+                "rust/bin/usbgpu-assets/model.bin".to_owned(),
+                b"gpu-shared-model-bytes".to_vec(),
+                0o644_u32,
+            ),
+            (
+                "rust/bin/lib/libfoo.so.1.0".to_owned(),
+                lib_content.to_vec(),
+                0o644_u32,
+            ),
+        ];
+        comp_regulars.sort_by(|a, b| a.0.cmp(&b.0));
+        let comp_symlinks = vec![(
+            "rust/bin/lib/libfoo.so.1".to_owned(),
+            "libfoo.so.1.0".to_owned(),
+        )];
+        let (comp_gz, comp_unpacked) = build_tar_gz(&comp_regulars, &comp_symlinks);
+        let comp_name = format!("{companions_tag}-aarch64.tar.gz");
+        let comp_sha = format!("{:x}", Sha256::digest(&comp_gz));
+
+        let mut bin_regulars = Vec::new();
+        let mut delta_files = std::collections::BTreeMap::new();
+        let base = format!(
+            "https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-{sha}"
+        );
+        for name in identity::REQUIRED {
+            let rel = format!("rust/bin/{name}");
+            let mut data = valid_aarch64_elf(format!("{}-{name}", bin_tag_for(name)).as_bytes());
+            // Pad slightly with deterministic pseudorandom-like bytes so gzip differs cleanly.
+            for i in 0..512_u32 {
+                data.extend_from_slice(&(i.wrapping_mul(2654435761) ^ (name.len() as u32)).to_le_bytes());
+            }
+            let sha256 = format!("{:x}", Sha256::digest(&data));
+            let gz = gzip_bytes(&data);
+            let gz_sha256 = format!("{:x}", Sha256::digest(&gz));
+            let asset = format!("bin-{name}.gz");
+            dl.put(format!("{base}/{asset}"), gz.clone());
+            delta_files.insert(
+                PathBuf::from(&rel),
+                identity::DeltaAsset {
+                    asset,
+                    sha256,
+                    gz_sha256,
+                    gz_bytes: gz.len() as u64,
+                    bytes: data.len() as u64,
+                    executable: true,
+                },
+            );
+            bin_regulars.push((rel, data, 0o755_u32));
+        }
+
+        let meta_regulars = vec![(
+            "rust/bin/radarcan-dbc/hyundai.dbc".to_owned(),
+            dbc_content.to_vec(),
+            0o644_u32,
+        )];
+        let (meta_gz, meta_unpacked) = build_tar_gz(&meta_regulars, &[]);
+        let meta_name = format!("openpilot-metadata-{sha}-aarch64.tar.gz");
+        let meta_sha = format!("{:x}", Sha256::digest(&meta_gz));
+
+        let mut all_bin_regulars = bin_regulars.clone();
+        all_bin_regulars.extend(meta_regulars.clone());
+        all_bin_regulars.sort_by(|a, b| a.0.cmp(&b.0));
+        let (bins_gz, bins_unpacked) = build_tar_gz(&all_bin_regulars, &[]);
+        let bins_name = format!("openpilot-binaries-{sha}-aarch64.tar.gz");
+        let bins_sha = format!("{:x}", Sha256::digest(&bins_gz));
+
+        let mut manifest_files = Vec::new();
+        for (path, data, mode) in comp_regulars
+            .iter()
+            .chain(all_bin_regulars.iter())
+        {
+            manifest_files.push(serde_json::json!({
+                "path": path,
+                "sha256": format!("{:x}", Sha256::digest(data)),
+                "executable": (mode & 0o111) != 0,
+            }));
+        }
+        manifest_files.push(serde_json::json!({
+            "path": "rust/bin/lib/libfoo.so.1",
+            "sha256": format!("{:x}", Sha256::digest(lib_content)),
+            "executable": false,
+        }));
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "source_commit": sha,
+            "agnos_version": "20.8",
+            "files": manifest_files,
+        }))
+        .unwrap();
+        let manifest_sha256 = format!("{:x}", Sha256::digest(&manifest_bytes));
+        let unpacked_bytes = comp_unpacked + bins_unpacked;
+
+        let descriptor = identity::Descriptor::V2(identity::DescriptorV2 {
+            schema: 2,
+            source_commit: sha.to_owned(),
+            architecture: "aarch64".into(),
+            agnos_version: "20.8".into(),
+            manifest_sha256,
+            manifest_bytes: manifest_bytes.len() as u64,
+            unpacked_bytes,
+            bundles: identity::Bundles {
+                companions: identity::BundleArchive {
+                    release_tag: companions_tag.to_owned(),
+                    name: comp_name.clone(),
+                    sha256: comp_sha,
+                    bytes: comp_gz.len() as u64,
+                    unpacked_bytes: comp_unpacked,
+                },
+                binaries: identity::BundleArchive {
+                    release_tag: format!("runtime-{sha}"),
+                    name: bins_name.clone(),
+                    sha256: bins_sha,
+                    bytes: bins_gz.len() as u64,
+                    unpacked_bytes: bins_unpacked,
+                },
+                metadata: Some(identity::BundleArchive {
+                    release_tag: format!("runtime-{sha}"),
+                    name: meta_name.clone(),
+                    sha256: meta_sha,
+                    bytes: meta_gz.len() as u64,
+                    unpacked_bytes: meta_unpacked,
+                }),
+            },
+            delta_files,
+        });
+        dl.put(
+            format!("https://github.com/ssikssik/ssikssik-pilot/releases/download/{companions_tag}/{comp_name}"),
+            comp_gz,
+        );
+        dl.put(format!("{base}/{bins_name}"), bins_gz);
+        dl.put(format!("{base}/{meta_name}"), meta_gz);
+        dl.put(format!("{base}/runtime-manifest.json"), manifest_bytes);
+        dl.put(
+            format!("{base}/runtime-release.json"),
+            serde_json::to_vec(&descriptor).unwrap(),
+        );
+    }
+
+    #[test]
+    fn schema_v2_incremental_reuses_hardlinks_fetches_only_changed_delta_and_prunes_old_backups() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("openpilot");
+        let source = temp.path().join("source");
+        let staging = temp.path().join("safe_staging");
+        let params = temp.path().join("params");
+        fs::create_dir_all(&params).unwrap();
+
+        let v1 = init_repo(&root);
+        output(
+            git_command(temp.path())
+                .args(["clone", "--no-hardlinks", "--dissociate", "--"])
+                .arg(&root)
+                .arg(&source),
+        )
+        .unwrap();
+        git(&source, &["config", "user.name", "Test"]).unwrap();
+        git(&source, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&source, &["config", "commit.gpgsign", "false"]).unwrap();
+
+        let lib_elf = valid_aarch64_elf(b"libfoo-v1");
+        let mut dl = MapDownload::new();
+        publish_v2_release(
+            &mut dl,
+            &v1,
+            "runtime-companions-1111222233334444",
+            |_| "v1".into(),
+            b"BO_ 100 MSG: 8 XXX\n",
+            &lib_elf,
+        );
+
+        // 1. Fresh install on v1 downloads companions + binaries bundles.
+        crate::run(
+            &Options {
+                root: root.clone(),
+                check: false,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve_bytes: 0,
+            },
+            &dl,
+        )
+        .unwrap();
+        let reqs_v1 = dl.take_requested();
+        assert!(reqs_v1.iter().any(|u| u.contains("runtime-companions-1111222233334444")));
+        assert!(reqs_v1.iter().any(|u| u.contains("openpilot-binaries-")));
+        assert!(root.join("rust/bin/lib/libfoo.so.1").symlink_metadata().unwrap().file_type().is_symlink());
+        let shared_ino = fs::metadata(root.join("rust/bin/usbgpu-assets/model.bin"))
+            .unwrap()
+            .ino();
+        let unchanged_bin_ino = fs::metadata(root.join("rust/bin/openpilot-manager"))
+            .unwrap()
+            .ino();
+
+        // 2. v2 changes ONLY 1 binary (openpilot-carrot-server): must reuse companions + 15 binaries
+        //    via hardlink and download ONLY runtime-release.json, runtime-manifest.json, bin-openpilot-carrot-server.gz!
+        let v2 = commit_file(&source, "README.md", "v2\n", "v2");
+        publish_v2_release(
+            &mut dl,
+            &v2,
+            "runtime-companions-1111222233334444",
+            |name| if name == "openpilot-carrot-server" { "v2".into() } else { "v1".into() },
+            b"BO_ 100 MSG: 8 XXX\n",
+            &lib_elf,
+        );
+        prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source.clone()),
+                target: v2.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+            },
+            &dl,
+        )
+        .unwrap();
+        let reqs_v2 = dl.take_requested();
+        assert_eq!(reqs_v2.len(), 3, "expected release+manifest+1 delta, got {reqs_v2:?}");
+        assert!(reqs_v2[2].ends_with("/bin-openpilot-carrot-server.gz"));
+        assert!(!reqs_v2.iter().any(|u| u.contains("companions")));
+        assert!(!reqs_v2.iter().any(|u| u.contains("openpilot-binaries-")));
+
+        assert!(activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v2);
+        assert_eq!(
+            fs::metadata(root.join("rust/bin/usbgpu-assets/model.bin")).unwrap().ino(),
+            shared_ino,
+            "companion file should be reused via hardlink"
+        );
+        assert_eq!(
+            fs::metadata(root.join("rust/bin/openpilot-manager")).unwrap().ino(),
+            unchanged_bin_ino,
+            "unchanged binary should be reused via hardlink"
+        );
+        assert!(root.join("rust/bin/lib/libfoo.so.1").symlink_metadata().unwrap().file_type().is_symlink());
+
+        // 3. v3 changes ONLY a DBC file: must download ONLY openpilot-metadata-*.tar.gz (0 companions, 0 binaries)!
+        let v3 = commit_file(&source, "README.md", "v3\n", "v3");
+        publish_v2_release(
+            &mut dl,
+            &v3,
+            "runtime-companions-1111222233334444",
+            |name| if name == "openpilot-carrot-server" { "v2".into() } else { "v1".into() },
+            b"BO_ 100 MSG: 8 UPDATED_DBC\n",
+            &lib_elf,
+        );
+        prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source.clone()),
+                target: v3.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+            },
+            &dl,
+        )
+        .unwrap();
+        let reqs_v3 = dl.take_requested();
+        assert_eq!(reqs_v3.len(), 3, "expected release+manifest+metadata, got {reqs_v3:?}");
+        assert!(reqs_v3[2].contains("openpilot-metadata-"));
+        assert!(activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v3);
+
+        // Verify older old_openpilot.* backup from v1->v2 was pruned, leaving only 1 backup (v2).
+        let backups: Vec<_> = fs::read_dir(&staging)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("old_openpilot."))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly 1 retained rollback backup");
+        assert_eq!(checkout_sha(&backups[0].path()).unwrap(), v2);
+
+        // 4. v4 changes ALL 16 binaries: automatically selects binaries bundle (still 0 companions!).
+        let v4 = commit_file(&source, "README.md", "v4\n", "v4");
+        publish_v2_release(
+            &mut dl,
+            &v4,
+            "runtime-companions-1111222233334444",
+            |_| "v4-all".into(),
+            b"BO_ 100 MSG: 8 UPDATED_DBC\n",
+            &lib_elf,
+        );
+        prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source.clone()),
+                target: v4.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+            },
+            &dl,
+        )
+        .unwrap();
+        let reqs_v4 = dl.take_requested();
+        assert_eq!(reqs_v4.len(), 3, "expected release+manifest+binaries bundle, got {reqs_v4:?}");
+        assert!(reqs_v4[2].contains("openpilot-binaries-"));
+        assert!(!reqs_v4.iter().any(|u| u.contains("companions")));
+    }
+
+    #[test]
+    fn schema_v2_rejects_tampered_delta_without_touching_active_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("openpilot");
+        let source = temp.path().join("source");
+        let staging = temp.path().join("safe_staging");
+
+        let v1 = init_repo(&root);
+        output(
+            git_command(temp.path())
+                .args(["clone", "--no-hardlinks", "--dissociate", "--"])
+                .arg(&root)
+                .arg(&source),
+        )
+        .unwrap();
+        git(&source, &["config", "user.name", "Test"]).unwrap();
+        git(&source, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&source, &["config", "commit.gpgsign", "false"]).unwrap();
+
+        let lib_elf = valid_aarch64_elf(b"libfoo-v1");
+        let mut dl = MapDownload::new();
+        publish_v2_release(
+            &mut dl,
+            &v1,
+            "runtime-companions-aaaa222233334444",
+            |_| "v1".into(),
+            b"BO_ 100 MSG: 8 XXX\n",
+            &lib_elf,
+        );
+        crate::run(
+            &Options {
+                root: root.clone(),
+                check: false,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve_bytes: 0,
+            },
+            &dl,
+        )
+        .unwrap();
+
+        let v2 = commit_file(&source, "README.md", "v2\n", "v2");
+        publish_v2_release(
+            &mut dl,
+            &v2,
+            "runtime-companions-aaaa222233334444",
+            |name| if name == "openpilot-carrot-server" { "v2".into() } else { "v1".into() },
+            b"BO_ 100 MSG: 8 XXX\n",
+            &lib_elf,
+        );
+        let tampered_url = format!(
+            "https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-{v2}/bin-openpilot-carrot-server.gz"
+        );
+        let orig = dl.assets.get(&tampered_url).unwrap().clone();
+        let mut bad = orig;
+        bad[0] ^= 0xff;
+        dl.put(tampered_url, bad);
+
+        let err = prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source),
+                target: v2,
+                staging: Some(staging),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+            },
+            &dl,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "got {err}");
+        assert_eq!(checkout_sha(&root).unwrap(), v1);
     }
 }

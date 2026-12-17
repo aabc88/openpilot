@@ -55,7 +55,8 @@ pub(crate) fn activate(
         .ok_or_else(|| invalid("invalid staging directory"))?;
     let name = format!(
         "gen-{}-{}-{suffix}",
-        descriptor.source_commit, descriptor.archive.sha256
+        descriptor.source_commit(),
+        descriptor.generation_hash()
     );
     if !valid_name(&name) {
         return Err(invalid("invalid generation name"));
@@ -102,7 +103,7 @@ fn cleanup_completed(root: &Path) -> Result<()> {
     }
     let generation = active_generation(root)?;
     let descriptor: Descriptor = identity::read_json(&generation.join(".runtime-release.json"))?;
-    descriptor.validate(&descriptor.source_commit)?;
+    descriptor.validate(descriptor.source_commit())?;
     let manifest = identity::verify_generation(&generation, &descriptor)?;
     identity::verify_files(root, &manifest)?;
     for entry in fs::read_dir(&rollback)? {
@@ -149,7 +150,7 @@ fn finish(root: &Path, journal: &Journal) -> Result<()> {
         return Err(invalid("journal generation is not a real directory"));
     }
     let descriptor: Descriptor = identity::read_json(&generation.join(".runtime-release.json"))?;
-    descriptor.validate(&descriptor.source_commit)?;
+    descriptor.validate(descriptor.source_commit())?;
     let manifest = identity::verify_generation(&generation, &descriptor)?;
     let rollback = real_directory(root, Path::new("rust/.runtime-install-rollback"))?;
     clean_source_temps(&rollback)?;

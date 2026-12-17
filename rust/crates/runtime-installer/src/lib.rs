@@ -4,13 +4,17 @@ mod identity;
 pub mod transaction;
 mod transport;
 
-use identity::{Descriptor, Manifest, MAX_JSON_BYTES};
+use identity::{BundleArchive, Descriptor, DescriptorV1, DescriptorV2, Manifest, MAX_JSON_BYTES};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    path::{Path, PathBuf},
+    os::unix::fs::{symlink, PermissionsExt},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 pub use transport::{CurlDownload, Download};
+
+const DELTA_MAX_FILES: usize = 24;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -28,6 +32,7 @@ pub struct Options {
     pub root: PathBuf,
     pub check: bool,
     pub offline: Option<(PathBuf, PathBuf)>,
+    pub reuse_roots: Vec<PathBuf>,
     pub reserve_bytes: u64,
 }
 const DEFAULT_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
@@ -39,6 +44,7 @@ impl Options {
         let mut root = None;
         let mut archive = None;
         let mut descriptor = None;
+        let mut reuse_roots = Vec::new();
         let mut check = false;
         let mut reserve_bytes = DEFAULT_RESERVE;
         while let Some(arg) = args.next() {
@@ -46,9 +52,10 @@ impl Options {
                 Some("--root") if root.is_none() => root = Some(PathBuf::from(value(&mut args)?)),
                 Some("--archive") if archive.is_none() => archive = Some(PathBuf::from(value(&mut args)?)),
                 Some("--descriptor") if descriptor.is_none() => descriptor = Some(PathBuf::from(value(&mut args)?)),
+                Some("--reuse-from") => reuse_roots.push(PathBuf::from(value(&mut args)?)),
                 Some("--reserve-bytes") => reserve_bytes = value(&mut args)?.to_str().ok_or_else(|| invalid("invalid reserve"))?.parse().map_err(|_| invalid("invalid reserve"))?,
                 Some("--check") if !check => check = true,
-                _ => return Err(invalid("usage: openpilot-runtime-install --root ROOT [--check | --archive PATH --descriptor PATH] [--reserve-bytes BYTES]")),
+                _ => return Err(invalid("usage: openpilot-runtime-install --root ROOT [--check | --archive PATH --descriptor PATH] [--reuse-from PATH]... [--reserve-bytes BYTES]")),
             }
         }
         let offline = match (archive, descriptor) {
@@ -64,6 +71,7 @@ impl Options {
             root: root.ok_or_else(|| invalid("--root is required"))?,
             check,
             offline,
+            reuse_roots,
             reserve_bytes,
         })
     }
@@ -106,7 +114,6 @@ pub fn run(options: &Options, download: &impl Download) -> Result<()> {
         .prefix(".pending-")
         .tempdir_in(&packages)?;
     let descriptor_path = staging.path().join(".runtime-release.json");
-    let archive_path = staging.path().join(CACHED_ARCHIVE);
     let base =
         format!("https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-{sha}");
     match &options.offline {
@@ -119,6 +126,50 @@ pub fn run(options: &Options, download: &impl Download) -> Result<()> {
     }
     let descriptor: Descriptor = identity::read_json(&descriptor_path)?;
     descriptor.validate(&sha)?;
+    match &descriptor {
+        Descriptor::V1(v1) => install_v1(
+            &root,
+            staging.path(),
+            &base,
+            v1,
+            options,
+            download,
+        )?,
+        Descriptor::V2(v2) => {
+            if options.offline.is_some() {
+                return Err(invalid(
+                    "schema 2 runtime releases do not use --archive offline mode",
+                ));
+            }
+            let mut reuse_roots = options.reuse_roots.clone();
+            reuse_roots.push(root.clone());
+            install_v2(
+                &root,
+                &packages,
+                staging.path(),
+                &base,
+                &sha,
+                v2,
+                &reuse_roots,
+                options.reserve_bytes,
+                download,
+            )?;
+        }
+    }
+    identity::verify_generation(staging.path(), &descriptor)?;
+    activation::activate(&root, staging, &descriptor)?;
+    check_installed(&root, &sha)
+}
+
+fn install_v1(
+    root: &Path,
+    staging: &Path,
+    base: &str,
+    descriptor: &DescriptorV1,
+    options: &Options,
+    download: &impl Download,
+) -> Result<()> {
+    let archive_path = staging.join(CACHED_ARCHIVE);
     let source_growth = descriptor.archive.unpacked_bytes.min(128 * 1024 * 1024);
     let growth = descriptor
         .archive
@@ -126,7 +177,7 @@ pub fn run(options: &Options, download: &impl Download) -> Result<()> {
         .checked_add(descriptor.archive.unpacked_bytes)
         .and_then(|n| n.checked_add(source_growth))
         .ok_or_else(|| invalid("package size overflow"))?;
-    ensure_space(&root, options.reserve_bytes, growth)?;
+    ensure_space(root, options.reserve_bytes, growth)?;
     match &options.offline {
         Some((archive, _)) => copy_bounded(archive, &archive_path, descriptor.archive.bytes)?,
         None => download.download(
@@ -140,13 +191,323 @@ pub fn run(options: &Options, download: &impl Download) -> Result<()> {
     {
         return Err(invalid("archive bytes or SHA-256 mismatch"));
     }
-    archive::extract(&archive_path, staging.path(), &descriptor)?;
     // Keep exactly this generation's verified compressed package for offline
     // repair. The space reservation above already includes these bytes; normal
     // generation cleanup also retires the cache with its owning generation.
-    identity::verify_generation(staging.path(), &descriptor)?;
-    activation::activate(&root, staging, &descriptor)?;
-    check_installed(&root, &sha)
+    archive::extract(&archive_path, staging, descriptor)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_v2(
+    root: &Path,
+    packages: &Path,
+    staging: &Path,
+    base: &str,
+    sha: &str,
+    descriptor: &DescriptorV2,
+    reuse_roots: &[PathBuf],
+    reserve_bytes: u64,
+    download: &impl Download,
+) -> Result<()> {
+    archive::real_directory(staging, Path::new("rust"))?;
+    let manifest_path = staging.join("rust/runtime-manifest.json");
+    download.download(
+        &format!("{base}/runtime-manifest.json"),
+        &manifest_path,
+        descriptor.manifest_bytes,
+    )?;
+    if fs::metadata(&manifest_path)?.len() != descriptor.manifest_bytes
+        || identity::digest(&manifest_path)? != descriptor.manifest_sha256
+    {
+        return Err(invalid("runtime manifest bytes or SHA-256 mismatch"));
+    }
+    let manifest: Manifest = identity::read_json(&manifest_path)?;
+    manifest.validate(sha)?;
+
+    let placed = reuse_matching_files(staging, &manifest, reuse_roots)?;
+    let mut missing_companions = Vec::new();
+    let mut missing_delta = Vec::new();
+    let mut missing_metadata = Vec::new();
+    for artifact in &manifest.files {
+        if placed.contains(&artifact.path) {
+            continue;
+        }
+        if let Some(delta) = descriptor.delta_files.get(&artifact.path) {
+            if delta.sha256 != artifact.sha256 || delta.executable != artifact.executable {
+                return Err(invalid(format!(
+                    "delta asset metadata disagrees with manifest: {}",
+                    artifact.path.display()
+                )));
+            }
+            missing_delta.push((artifact, delta));
+        } else if identity::is_metadata_artifact(&artifact.path) {
+            missing_metadata.push(artifact);
+        } else {
+            missing_companions.push(artifact);
+        }
+    }
+
+    let need_companions = !missing_companions.is_empty();
+    let delta_gz_total: u64 = missing_delta
+        .iter()
+        .try_fold(0_u64, |acc, (_, delta)| acc.checked_add(delta.gz_bytes))
+        .ok_or_else(|| invalid("delta archive size overflow"))?;
+    let delta_unpacked_total: u64 = missing_delta
+        .iter()
+        .try_fold(0_u64, |acc, (_, delta)| acc.checked_add(delta.bytes))
+        .ok_or_else(|| invalid("delta unpacked size overflow"))?;
+    let metadata_bundle = if !missing_metadata.is_empty() {
+        descriptor.bundles.metadata.as_ref()
+    } else {
+        None
+    };
+    let delta_combined_bytes = delta_gz_total
+        .checked_add(metadata_bundle.map_or(0, |b| b.bytes))
+        .ok_or_else(|| invalid("delta download size overflow"))?;
+    let binaries_threshold = descriptor.bundles.binaries.bytes / 4 * 3;
+    let use_delta = !missing_delta.is_empty()
+        && missing_delta.len() <= DELTA_MAX_FILES
+        && (missing_metadata.is_empty() || metadata_bundle.is_some())
+        && delta_combined_bytes < binaries_threshold;
+    let use_metadata_only =
+        missing_delta.is_empty() && !missing_metadata.is_empty() && metadata_bundle.is_some();
+    let need_binaries_bundle =
+        (!missing_delta.is_empty() || !missing_metadata.is_empty()) && !use_delta && !use_metadata_only;
+    let need_metadata_bundle = (use_delta || use_metadata_only) && !missing_metadata.is_empty();
+
+    let max_temp_archive = [
+        need_companions.then_some(descriptor.bundles.companions.bytes),
+        need_binaries_bundle.then_some(descriptor.bundles.binaries.bytes),
+        need_metadata_bundle
+            .then(|| metadata_bundle.map_or(0, |b| b.bytes)),
+        use_delta.then(|| {
+            missing_delta
+                .iter()
+                .map(|(_, d)| d.gz_bytes)
+                .max()
+                .unwrap_or(0)
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0);
+    let unpack_growth = (if need_companions {
+        descriptor.bundles.companions.unpacked_bytes
+    } else {
+        0
+    })
+    .checked_add(if need_binaries_bundle {
+        descriptor.bundles.binaries.unpacked_bytes
+    } else {
+        0
+    })
+    .and_then(|n| {
+        n.checked_add(if need_metadata_bundle {
+            metadata_bundle.map_or(0, |b| b.unpacked_bytes)
+        } else {
+            0
+        })
+    })
+    .and_then(|n| {
+        n.checked_add(if use_delta { delta_unpacked_total } else { 0 })
+    })
+    .ok_or_else(|| invalid("v2 unpack size overflow"))?;
+    let source_growth = descriptor.unpacked_bytes.min(128 * 1024 * 1024);
+    let growth = max_temp_archive
+        .checked_add(unpack_growth)
+        .and_then(|n| n.checked_add(source_growth))
+        .ok_or_else(|| invalid("v2 space requirement overflow"))?;
+    ensure_space(root, reserve_bytes, growth)?;
+
+    let dl_dir = tempfile::Builder::new()
+        .prefix(".pending-")
+        .tempdir_in(packages)?;
+    let mut downloaded_bytes = descriptor.manifest_bytes;
+    let mut downloaded_assets = 1_usize;
+
+    let download_bundle = |bundle: &BundleArchive,
+                           downloaded_bytes: &mut u64,
+                           downloaded_assets: &mut usize|
+     -> Result<()> {
+        let dl_file = dl_dir.path().join(&bundle.name);
+        download.download(&bundle.url(), &dl_file, bundle.bytes)?;
+        if fs::metadata(&dl_file)?.len() != bundle.bytes
+            || identity::digest(&dl_file)? != bundle.sha256
+        {
+            return Err(invalid(format!(
+                "bundle bytes or SHA-256 mismatch: {}",
+                bundle.name
+            )));
+        }
+        archive::extract_bundle(&dl_file, staging, bundle.unpacked_bytes, true)?;
+        fs::remove_file(&dl_file)?;
+        *downloaded_bytes = downloaded_bytes.saturating_add(bundle.bytes);
+        *downloaded_assets += 1;
+        Ok(())
+    };
+
+    if need_companions {
+        download_bundle(
+            &descriptor.bundles.companions,
+            &mut downloaded_bytes,
+            &mut downloaded_assets,
+        )?;
+    }
+    if need_binaries_bundle {
+        download_bundle(
+            &descriptor.bundles.binaries,
+            &mut downloaded_bytes,
+            &mut downloaded_assets,
+        )?;
+    } else {
+        if use_delta {
+            for (artifact, delta) in &missing_delta {
+                let dl_file = dl_dir.path().join(&delta.asset);
+                let url = format!("{base}/{}", delta.asset);
+                download.download(&url, &dl_file, delta.gz_bytes)?;
+                if fs::metadata(&dl_file)?.len() != delta.gz_bytes
+                    || identity::digest(&dl_file)? != delta.gz_sha256
+                {
+                    return Err(invalid(format!(
+                        "delta asset bytes or SHA-256 mismatch: {}",
+                        delta.asset
+                    )));
+                }
+                let parent = artifact
+                    .path
+                    .parent()
+                    .ok_or_else(|| invalid("delta artifact has no parent"))?;
+                archive::real_directory(staging, parent)?;
+                archive::extract_gzip_file(
+                    &dl_file,
+                    &staging.join(&artifact.path),
+                    delta.bytes,
+                    &delta.sha256,
+                    delta.executable,
+                )?;
+                fs::remove_file(&dl_file)?;
+                downloaded_bytes = downloaded_bytes.saturating_add(delta.gz_bytes);
+                downloaded_assets += 1;
+            }
+        }
+        if need_metadata_bundle {
+            let bundle = metadata_bundle
+                .ok_or_else(|| invalid("missing metadata bundle descriptor"))?;
+            download_bundle(bundle, &mut downloaded_bytes, &mut downloaded_assets)?;
+        }
+    }
+    println!(
+        "Runtime incremental update: reused {}/{} files locally; downloaded {} bytes across {} asset(s)",
+        placed.len(),
+        manifest.files.len(),
+        downloaded_bytes,
+        downloaded_assets
+    );
+    Ok(())
+}
+
+fn reuse_matching_files(
+    staging: &Path,
+    manifest: &Manifest,
+    reuse_roots: &[PathBuf],
+) -> Result<BTreeSet<PathBuf>> {
+    let mut roots = Vec::new();
+    for candidate in reuse_roots {
+        if let Ok(canon) = candidate.canonicalize() {
+            if canon.is_dir() && !roots.contains(&canon) {
+                roots.push(canon);
+            }
+        }
+    }
+    let mut placed = BTreeSet::new();
+    if roots.is_empty() {
+        return Ok(placed);
+    }
+
+    // Pass 1: reuse verified regular files (preferring same-filesystem hard links).
+    for artifact in &manifest.files {
+        for reuse_root in &roots {
+            let src = reuse_root.join(&artifact.path);
+            let Ok(meta) = fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if !meta.is_file() || meta.permissions().mode() & 0o6000 != 0 {
+                continue;
+            }
+            let Some(src_parent_canon) = src.parent().and_then(|p| p.canonicalize().ok()) else {
+                continue;
+            };
+            if !src_parent_canon.starts_with(reuse_root) {
+                continue;
+            }
+            if identity::digest(&src).ok().as_deref() != Some(artifact.sha256.as_str()) {
+                continue;
+            }
+            if identity::verify_elf(&src, artifact.executable).is_err() {
+                continue;
+            }
+            let parent = artifact
+                .path
+                .parent()
+                .ok_or_else(|| invalid("artifact has no parent"))?;
+            archive::real_directory(staging, parent)?;
+            let dst = staging.join(&artifact.path);
+            let mode_matches = (meta.permissions().mode() & 0o111 != 0) == artifact.executable;
+            if !mode_matches || fs::hard_link(&src, &dst).is_err() {
+                copy_bounded(&src, &dst, meta.len())?;
+                fs::set_permissions(
+                    &dst,
+                    fs::Permissions::from_mode(if artifact.executable { 0o755 } else { 0o644 }),
+                )?;
+            }
+            placed.insert(artifact.path.clone());
+            break;
+        }
+    }
+
+    // Pass 2: reuse sibling symlinks inside rust/bin whose target is already placed.
+    for artifact in &manifest.files {
+        if placed.contains(&artifact.path) || !artifact.path.starts_with("rust/bin") {
+            continue;
+        }
+        let Some(parent) = artifact.path.parent() else {
+            continue;
+        };
+        for reuse_root in &roots {
+            let src = reuse_root.join(&artifact.path);
+            let Ok(meta) = fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(target) = fs::read_link(&src) else {
+                continue;
+            };
+            let mut comps = target.components();
+            let Some(Component::Normal(file_name)) = comps.next() else {
+                continue;
+            };
+            if comps.next().is_some() {
+                continue;
+            }
+            let sibling_rel = parent.join(file_name);
+            if !placed.contains(&sibling_rel) {
+                continue;
+            }
+            let staged_target = staging.join(&sibling_rel);
+            if identity::digest(&staged_target).ok().as_deref() != Some(artifact.sha256.as_str()) {
+                continue;
+            }
+            archive::real_directory(staging, parent)?;
+            symlink(&target, staging.join(&artifact.path))?;
+            placed.insert(artifact.path.clone());
+            break;
+        }
+    }
+
+    Ok(placed)
 }
 
 /// Only reuse a complete, regular, exact-source archive; active executables may
@@ -163,13 +524,16 @@ pub(crate) fn repair_package(root: &Path, sha: &str) -> Option<(PathBuf, PathBuf
         }
         let descriptor: Descriptor = identity::read_json(&descriptor_path)?;
         descriptor.validate(sha)?;
-        let expected_prefix = format!("gen-{sha}-{}-", descriptor.archive.sha256);
+        let Descriptor::V1(v1) = descriptor else {
+            return Err(invalid("v2 runtime uses incremental local reuse for repair"));
+        };
+        let expected_prefix = format!("gen-{sha}-{}-", v1.archive.sha256);
         if !generation
             .file_name()
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.starts_with(&expected_prefix))
-            || fs::metadata(&archive_path)?.len() != descriptor.archive.bytes
-            || identity::digest(&archive_path)? != descriptor.archive.sha256
+            || fs::metadata(&archive_path)?.len() != v1.archive.bytes
+            || identity::digest(&archive_path)? != v1.archive.sha256
         {
             return Err(invalid("offline repair cache identity or digest mismatch"));
         }

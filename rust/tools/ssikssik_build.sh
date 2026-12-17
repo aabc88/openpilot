@@ -9,8 +9,10 @@ mode=${1:-services}
 case "$mode" in
   runtime)
     [[ $# == 2 && ( $2 == cd210 || $2 == cheddar || $2 == dtr6 || $2 == springbock ) ]] || { echo "usage: $0 runtime cd210|cheddar|dtr6|springbock" >&2; exit 2; } ;;
+  release-pack)
+    shift ;;
   services|support|guidance|offline|offline-test|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|support|guidance|offline|offline-test|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock]" >&2; exit 2 ;;
+  *) echo "usage: $0 [services|support|guidance|offline|offline-test|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock|release-pack ...]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -68,7 +70,7 @@ cleanup_x264() {
     x264_stage=""
   fi
 }
-if [[ $mode == offline || $mode == offline-test ]]; then
+if [[ $mode == offline || $mode == offline-test || $mode == release-pack ]]; then
   x264_required=1
   if [[ $mode == offline && -n ${SSIKSSIK_UPDATE_OUT:-} ]]; then
     if ! ssikssik_offline_needs_x264 "${SSIKSSIK_UPDATE_BINS:-}"; then
@@ -173,7 +175,7 @@ case $mode in
     [[ ${args[0]} == -p && ${#bins[@]} -gt 0 ]]
     for bin in "${bins[@]}"; do args+=(--bin "$bin"); done
     args+=(--example ssikssik_media) ;;
-  all|verify|runtime)
+  all|verify|runtime|release-pack)
     mapfile -t args < <(python3 -c 'import json; args=json.load(open("rust/ci/runtime/build-args.json")); print(*args[args.index("-p"):],sep="\n")')
     [[ ${args[0]} == -p ]] ;;
   test)
@@ -196,7 +198,7 @@ ssikssik_cargo() {
     -j "${CARGO_BUILD_JOBS:-4}" "$@"
 }
 dest="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release"
-if [[ $mode == verify || $mode == runtime ]]; then
+if [[ $mode == verify || $mode == runtime || $mode == release-pack ]]; then
   # The upstream eGPU package test uses descriptors only, never weights.
   fixtures="$store/egpu-test"
   if [[ -d device-inputs/usbgpu-models ]]; then
@@ -221,6 +223,11 @@ if [[ $mode == verify || $mode == runtime ]]; then
     ssikssik_cargo build "${args[@]}" --bin offline-qcom-compile -p openpilot-manager-catalog --example ssikssik_plan --example ssikssik_runtime
     export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
     exec python3 rust/tools/ssikssik_runtime.py "$dest" --model "$2" --base "$base"
+  fi
+  if [[ $mode == release-pack ]]; then
+    ssikssik_cargo build "${args[@]}"
+    export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+    exec python3 rust/tools/ssikssik_release_pack.py "$dest" --base "$base" "$@"
   fi
   # Test in the build directory. Never replace a selected runtime during verification.
   export OPENCV_TEST_LANE_MODEL="$root/openpilot/selfdrive/ssikssik/xiaoge/assets/lane.onnx"

@@ -77,6 +77,9 @@ impl Paths {
         if env::var_os("CARROT_WEB_EXTERNAL").is_none() {
             env::set_var("CARROT_WEB_EXTERNAL", "1");
         }
+        if env::var_os("USBGPU_NATIVE_WORKER").is_none() {
+            env::set_var("USBGPU_NATIVE_WORKER", "1");
+        }
         let mut directories = vec![self.repository.join("rust/bin")];
         directories.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
         env::set_var(

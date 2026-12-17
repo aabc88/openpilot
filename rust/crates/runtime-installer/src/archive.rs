@@ -1,8 +1,9 @@
 use crate::{
-    identity::{self, Descriptor, MAX_JSON_BYTES},
+    identity::{self, DescriptorV1, MAX_JSON_BYTES},
     invalid, Result,
 };
 use flate2::read::MultiGzDecoder;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
@@ -48,11 +49,18 @@ struct Extensions {
     link: Option<PathBuf>,
 }
 
-pub(crate) fn extract(archive: &Path, root: &Path, descriptor: &Descriptor) -> Result<()> {
+pub(crate) fn extract(archive: &Path, root: &Path, descriptor: &DescriptorV1) -> Result<()> {
+    extract_bundle(archive, root, descriptor.archive.unpacked_bytes, false)
+}
+
+pub(crate) fn extract_bundle(
+    archive: &Path,
+    root: &Path,
+    expected_unpacked_bytes: u64,
+    allow_existing: bool,
+) -> Result<()> {
     let overhead = 32 * 1024 * 1024;
-    let limit = descriptor
-        .archive
-        .unpacked_bytes
+    let limit = expected_unpacked_bytes
         .checked_add(overhead)
         .ok_or_else(|| invalid("archive size overflow"))?;
     let decoder = MultiGzDecoder::new(File::open(archive)?);
@@ -87,7 +95,7 @@ pub(crate) fn extract(archive: &Path, root: &Path, descriptor: &Descriptor) -> R
             bytes = bytes
                 .checked_add(size)
                 .ok_or_else(|| invalid("archive bytes overflow"))?;
-            if bytes > descriptor.archive.unpacked_bytes
+            if bytes > expected_unpacked_bytes
                 || (path == Path::new("rust/runtime-manifest.json") && size > MAX_JSON_BYTES)
             {
                 return Err(invalid("archive exceeds unpacked byte bound"));
@@ -96,20 +104,39 @@ pub(crate) fn extract(archive: &Path, root: &Path, descriptor: &Descriptor) -> R
             if mode & 0o6000 != 0 {
                 return Err(invalid("privileged archive mode forbidden"));
             }
-            let parent = path
-                .parent()
-                .ok_or_else(|| invalid("member has no parent"))?;
-            real_directory(root, parent)?;
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(root.join(&path))?;
-            if std::io::copy(&mut entry, &mut file)? != size {
-                return Err(invalid("truncated archive member"));
+            let target_path = root.join(&path);
+            let skip_existing = allow_existing
+                && (path == Path::new("rust/runtime-manifest.json")
+                    || match fs::symlink_metadata(&target_path) {
+                        Ok(metadata) if metadata.is_file() => true,
+                        Ok(_) => {
+                            return Err(invalid(
+                                "existing target conflicts with archive regular file",
+                            ))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(e.into()),
+                    });
+            if skip_existing {
+                if std::io::copy(&mut entry, &mut std::io::sink())? != size {
+                    return Err(invalid("truncated archive member"));
+                }
+            } else {
+                let parent = path
+                    .parent()
+                    .ok_or_else(|| invalid("member has no parent"))?;
+                real_directory(root, parent)?;
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&target_path)?;
+                if std::io::copy(&mut entry, &mut file)? != size {
+                    return Err(invalid("truncated archive member"));
+                }
+                file.flush()?;
+                file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+                file.sync_all()?;
             }
-            file.flush()?;
-            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
-            file.sync_all()?;
         } else if kind.is_symlink() && allowed && path.starts_with("rust/bin") {
             if entry.size() != 0 {
                 return Err(invalid("symlink carries data"));
@@ -132,7 +159,7 @@ pub(crate) fn extract(archive: &Path, root: &Path, descriptor: &Descriptor) -> R
     }
     if extensions.path.is_some()
         || extensions.link.is_some()
-        || bytes != descriptor.archive.unpacked_bytes
+        || bytes != expected_unpacked_bytes
     {
         return Err(invalid("incomplete archive or unpacked size mismatch"));
     }
@@ -151,12 +178,29 @@ pub(crate) fn extract(archive: &Path, root: &Path, descriptor: &Descriptor) -> R
         return Err(invalid("archive exceeds total decompressed limit"));
     }
     for (path, target, destination) in &links {
-        if !seen.contains(destination) {
+        let dest_exists = seen.contains(destination)
+            || (allow_existing
+                && fs::symlink_metadata(root.join(destination)).is_ok_and(|m| m.is_file()));
+        if !dest_exists {
             return Err(invalid("link target absent from archive"));
         }
         let parent = path.parent().ok_or_else(|| invalid("link has no parent"))?;
         real_directory(root, parent)?;
-        symlink(target, root.join(path))?;
+        let link_path = root.join(path);
+        if allow_existing {
+            match fs::symlink_metadata(&link_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if fs::read_link(&link_path)? == *target {
+                        continue;
+                    }
+                    return Err(invalid("existing symlink conflicts with archive symlink"));
+                }
+                Ok(_) => return Err(invalid("existing path conflicts with archive symlink")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        symlink(target, &link_path)?;
     }
     for (path, _, _) in links {
         let resolved = root.join(path).canonicalize()?;
@@ -165,6 +209,49 @@ pub(crate) fn extract(archive: &Path, root: &Path, descriptor: &Descriptor) -> R
         }
     }
     Ok(())
+}
+
+pub(crate) fn extract_gzip_file(
+    gz_path: &Path,
+    dest: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    executable: bool,
+) -> Result<()> {
+    let mut decoder = MultiGzDecoder::new(File::open(gz_path)?);
+    let mut file = OpenOptions::new().create_new(true).write(true).open(dest)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 65536];
+    let mut total = 0_u64;
+    loop {
+        let n = decoder.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| invalid("delta file size overflow"))?;
+        if total > expected_bytes {
+            return Err(invalid("delta file exceeds declared uncompressed size"));
+        }
+        hasher.update(&buffer[..n]);
+        file.write_all(&buffer[..n])?;
+    }
+    if total != expected_bytes {
+        return Err(invalid("delta file uncompressed size mismatch"));
+    }
+    let actual_sha256 = format!("{:x}", hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        return Err(invalid("delta file uncompressed SHA-256 mismatch"));
+    }
+    file.flush()?;
+    file.set_permissions(fs::Permissions::from_mode(if executable {
+        0o755
+    } else {
+        0o644
+    }))?;
+    file.sync_all()?;
+    identity::verify_elf(dest, executable)
 }
 
 fn directory_allowed(path: &Path) -> bool {
@@ -275,8 +362,8 @@ mod tests {
     use crate::identity::Archive;
     use flate2::{write::GzEncoder, Compression};
 
-    fn make_descriptor(sha: &str, archive_bytes: &[u8], unpacked_bytes: u64) -> Descriptor {
-        Descriptor {
+    fn make_descriptor(sha: &str, archive_bytes: &[u8], unpacked_bytes: u64) -> DescriptorV1 {
+        DescriptorV1 {
             schema: 1,
             source_commit: sha.to_owned(),
             architecture: "aarch64".into(),

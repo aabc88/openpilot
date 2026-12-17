@@ -2,7 +2,7 @@ use crate::{invalid, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
     os::unix::fs::PermissionsExt,
@@ -11,6 +11,8 @@ use std::{
 
 pub(crate) const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub(crate) const MAX_DELTA_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_DELTA_FILES: usize = 500;
 pub(crate) const SOURCE_ASSETS: [&str; 19] = [
     "openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf",
     "openpilot/selfdrive/assets/icons_mici/ssikssik_cruse_gap_trimmed.png",
@@ -51,9 +53,46 @@ pub(crate) const REQUIRED: [&str; 16] = [
     "openpilot-usbgpu-probe",
 ];
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Descriptor {
+    V1(DescriptorV1),
+    V2(DescriptorV2),
+}
+
+impl Descriptor {
+    pub fn source_commit(&self) -> &str {
+        match self {
+            Self::V1(v1) => &v1.source_commit,
+            Self::V2(v2) => &v2.source_commit,
+        }
+    }
+
+    pub fn manifest_sha256(&self) -> &str {
+        match self {
+            Self::V1(v1) => &v1.manifest_sha256,
+            Self::V2(v2) => &v2.manifest_sha256,
+        }
+    }
+
+    pub fn generation_hash(&self) -> &str {
+        match self {
+            Self::V1(v1) => &v1.archive.sha256,
+            Self::V2(v2) => &v2.manifest_sha256,
+        }
+    }
+
+    pub fn validate(&self, sha: &str) -> Result<()> {
+        match self {
+            Self::V1(v1) => v1.validate(sha),
+            Self::V2(v2) => v2.validate(sha),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Descriptor {
+pub(crate) struct DescriptorV1 {
     pub schema: u32,
     pub source_commit: String,
     pub architecture: String,
@@ -61,7 +100,7 @@ pub(crate) struct Descriptor {
     pub manifest_sha256: String,
     pub archive: Archive,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Archive {
     pub name: String,
@@ -69,7 +108,7 @@ pub(crate) struct Archive {
     pub bytes: u64,
     pub unpacked_bytes: u64,
 }
-impl Descriptor {
+impl DescriptorV1 {
     pub fn validate(&self, sha: &str) -> Result<()> {
         if self.schema != 1
             || self.source_commit != sha
@@ -87,6 +126,140 @@ impl Descriptor {
             return Err(invalid(
                 "invalid runtime release identity, schema, archive name or size",
             ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DescriptorV2 {
+    pub schema: u32,
+    pub source_commit: String,
+    pub architecture: String,
+    pub agnos_version: String,
+    pub manifest_sha256: String,
+    pub manifest_bytes: u64,
+    pub unpacked_bytes: u64,
+    pub bundles: Bundles,
+    #[serde(default)]
+    pub delta_files: BTreeMap<PathBuf, DeltaAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Bundles {
+    pub companions: BundleArchive,
+    pub binaries: BundleArchive,
+    #[serde(default)]
+    pub metadata: Option<BundleArchive>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BundleArchive {
+    pub release_tag: String,
+    pub name: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub unpacked_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeltaAsset {
+    pub asset: String,
+    pub sha256: String,
+    pub gz_sha256: String,
+    pub gz_bytes: u64,
+    pub bytes: u64,
+    pub executable: bool,
+}
+
+pub(crate) fn safe_token(value: &str, max_len: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+impl BundleArchive {
+    pub fn validate(&self) -> Result<()> {
+        if !self.release_tag.starts_with("runtime-")
+            || !safe_token(&self.release_tag, 128)
+            || !safe_token(&self.name, 160)
+            || !self.name.ends_with(".tar.gz")
+            || !hex(&self.sha256, 64)
+            || self.bytes == 0
+            || self.bytes > MAX_UNPACKED_BYTES
+            || self.unpacked_bytes == 0
+            || self.unpacked_bytes > MAX_UNPACKED_BYTES
+        {
+            return Err(invalid("invalid runtime bundle archive descriptor"));
+        }
+        Ok(())
+    }
+
+    pub fn url(&self) -> String {
+        format!(
+            "https://github.com/ssikssik/ssikssik-pilot/releases/download/{}/{}",
+            self.release_tag, self.name
+        )
+    }
+}
+
+impl DescriptorV2 {
+    pub fn validate(&self, sha: &str) -> Result<()> {
+        if self.schema != 2
+            || self.source_commit != sha
+            || !hex(sha, 40)
+            || self.architecture != "aarch64"
+            || self.agnos_version != "20.8"
+            || !hex(&self.manifest_sha256, 64)
+            || self.manifest_bytes == 0
+            || self.manifest_bytes > MAX_JSON_BYTES
+            || self.unpacked_bytes == 0
+            || self.unpacked_bytes > MAX_UNPACKED_BYTES
+            || self.delta_files.len() > MAX_DELTA_FILES
+        {
+            return Err(invalid(
+                "invalid v2 runtime release identity, schema, manifest or size",
+            ));
+        }
+        self.bundles.companions.validate()?;
+        self.bundles.binaries.validate()?;
+        if let Some(metadata) = &self.bundles.metadata {
+            metadata.validate()?;
+        }
+        let expected_tag = format!("runtime-{sha}");
+        if self.bundles.binaries.release_tag != expected_tag {
+            return Err(invalid("binaries bundle tag must match source commit"));
+        }
+        if let Some(metadata) = &self.bundles.metadata {
+            if metadata.release_tag != expected_tag {
+                return Err(invalid("metadata bundle tag must match source commit"));
+            }
+        }
+        for (path, asset) in &self.delta_files {
+            if !allowed_artifact(path)
+                || !path.starts_with("rust/bin")
+                || is_metadata_artifact(path)
+                || !safe_token(&asset.asset, 160)
+                || !asset.asset.ends_with(".gz")
+                || !hex(&asset.sha256, 64)
+                || !hex(&asset.gz_sha256, 64)
+                || asset.bytes == 0
+                || asset.bytes > MAX_DELTA_FILE_BYTES
+                || asset.gz_bytes == 0
+                || asset.gz_bytes > asset.bytes.saturating_add(1024 * 1024)
+            {
+                return Err(invalid(format!(
+                    "invalid delta asset descriptor: {}",
+                    path.display()
+                )));
+            }
         }
         Ok(())
     }
@@ -161,6 +334,9 @@ pub(crate) fn hex(value: &str, length: usize) -> bool {
 pub(crate) fn source_asset(path: &Path) -> bool {
     SOURCE_ASSETS.iter().any(|asset| Path::new(asset) == path)
 }
+pub(crate) fn is_metadata_artifact(path: &Path) -> bool {
+    path.starts_with("rust/bin/radarcan-dbc") || source_asset(path)
+}
 pub(crate) fn clean_path(path: &Path) -> bool {
     !path.as_os_str().is_empty()
         && path.as_os_str().len() <= 4096
@@ -205,11 +381,11 @@ pub(crate) fn verify_generation(root: &Path, descriptor: &Descriptor) -> Result<
             "generation manifest and descriptor must be regular files",
         ));
     }
-    if digest(&path)? != descriptor.manifest_sha256 {
+    if digest(&path)? != descriptor.manifest_sha256() {
         return Err(invalid("sealed manifest digest mismatch"));
     }
     let manifest: Manifest = read_json(&path)?;
-    manifest.validate(&descriptor.source_commit)?;
+    manifest.validate(descriptor.source_commit())?;
     verify_files(root, &manifest)?;
     let mut source_bytes = 0_u64;
     for artifact in manifest.files.iter().filter(|f| source_asset(&f.path)) {
@@ -270,7 +446,7 @@ pub(crate) fn verify_files(root: &Path, manifest: &Manifest) -> Result<()> {
     }
     verify_tree(&root, Path::new("rust/bin"), &expected)
 }
-fn verify_elf(path: &Path, executable: bool) -> Result<()> {
+pub(crate) fn verify_elf(path: &Path, executable: bool) -> Result<()> {
     let mut bytes = [0; 64];
     let n = File::open(path)?.read(&mut bytes)?;
     if (executable || bytes[..4] == *b"\x7fELF")
