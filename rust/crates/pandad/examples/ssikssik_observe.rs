@@ -96,6 +96,55 @@ fn verify(reader: &impl Reader, signed: &[u8]) -> Result<()> {
     check(reader).map(|_| ())
 }
 
+const DRAIN_MAX_READS: usize = 32;
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn drain_stale_rx(reader: &impl Reader) -> Result<(u64, u64)> {
+    // Panda's can_rx_q ring buffer retains older frames (including pre-SILENT
+    // forwarded/TX echo frames with src=128..131) on overflow until a reader
+    // pops 0x81. Once check() has already verified NoOutput/Silent mode, drain
+    // the bounded pre-silent backlog read-only before starting the 30s window.
+    let mut decoder = Decoder::new(0);
+    let mut bytes = [0; RECEIVE_SIZE];
+    let mut drained_frames = 0_u64;
+    let mut drained_echoes = 0_u64;
+    let start = Instant::now();
+    for _ in 0..DRAIN_MAX_READS {
+        let n = reader.frames(&mut bytes)?;
+        let mut frames = vec![];
+        let data = bytes.get(..n).ok_or("invalid transfer size")?;
+        if !decoder.push(data, &mut frames)? {
+            return Err("invalid CAN checksum".into());
+        }
+        let mut echoes_in_chunk = 0_u64;
+        for frame in frames {
+            drained_frames += 1;
+            if matches!(frame.src, 0..=3) {
+                continue;
+            }
+            if matches!(frame.src, 128..=131) {
+                echoes_in_chunk += 1;
+                drained_echoes += 1;
+            } else {
+                return Err(format!(
+                    "unexpected bus during pre-observation drain (src={}, addr={:#x})",
+                    frame.src, frame.address
+                )
+                .into());
+            }
+        }
+        if decoder.remaining().is_empty()
+            && (n == 0 || (n < RECEIVE_SIZE && echoes_in_chunk == 0))
+        {
+            return Ok((drained_frames, drained_echoes));
+        }
+        if start.elapsed() >= DRAIN_TIMEOUT {
+            break;
+        }
+    }
+    Err("persistent transmitted CAN echo or backlog during pre-observation drain".into())
+}
+
 fn sample(reader: &impl Reader, decoder: &mut Decoder, counts: &mut [u64; 4]) -> Result<()> {
     let mut bytes = [0; RECEIVE_SIZE];
     let n = reader.frames(&mut bytes)?;
@@ -105,9 +154,12 @@ fn sample(reader: &impl Reader, decoder: &mut Decoder, counts: &mut [u64; 4]) ->
         return Err("invalid CAN checksum".into());
     }
     for frame in frames {
-        let count = counts
-            .get_mut(usize::try_from(frame.src)?)
-            .ok_or("unexpected bus or transmitted CAN echo")?;
+        let count = counts.get_mut(usize::try_from(frame.src)?).ok_or_else(|| {
+            format!(
+                "unexpected bus or transmitted CAN echo (src={}, addr={:#x})",
+                frame.src, frame.address
+            )
+        })?;
         *count += 1;
     }
     Ok(())
@@ -236,6 +288,17 @@ fn main() -> Result<()> {
     };
     let reader = factory.connect(serial)?;
     verify(&reader, &signed)?;
+    let initial_health = check(&reader)?;
+    if !matches!(initial_health.harness_status, 1 | 2) {
+        return Err("no connected vehicle harness".into());
+    }
+    let (drained_frames, drained_echoes) = drain_stale_rx(&reader)?;
+    if drained_frames > 0 {
+        eprintln!(
+            "pre-window drain: {drained_frames} buffered frames ({drained_echoes} pre-silent echoes)"
+        );
+    }
+    require_idle()?;
     let mut previous_health = check(&reader)?;
     if !matches!(previous_health.harness_status, 1 | 2) {
         return Err("no connected vehicle harness".into());
@@ -494,5 +557,34 @@ mod tests {
         }
         sample(&Fake(0, 0, [0; 6]), &mut decoder, &mut counts).unwrap();
         assert_eq!(counts, [1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn drains_pre_silent_fifo_echoes_and_rejects_persistent_echoes() {
+        use std::cell::Cell;
+        struct Seq(Vec<Vec<u8>>, Cell<usize>);
+        impl Reader for Seq {
+            fn status(&self, _request: u8, _out: &mut [u8]) -> Result<()> {
+                Ok(())
+            }
+            fn frames(&self, out: &mut [u8]) -> Result<usize> {
+                let i = self.1.get();
+                self.1.set(i + 1);
+                let chunk = self.0.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                out[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }
+        }
+        // First read has a stale pre-silent echo (src=128); second read has clean bus-0 RX.
+        let seq = Seq(
+            vec![vec![0, 2, 0, 0, 0, 2], vec![0, 0, 0, 0, 0, 0]],
+            Cell::new(0),
+        );
+        assert_eq!(drain_stale_rx(&seq).unwrap(), (2, 1));
+        assert_eq!(seq.1.get(), 2);
+
+        // Persistent echoes that never clear fail closed.
+        let persistent = Fake(0, 0, [0, 2, 0, 0, 0, 2]);
+        assert!(drain_stale_rx(&persistent).is_err());
     }
 }
