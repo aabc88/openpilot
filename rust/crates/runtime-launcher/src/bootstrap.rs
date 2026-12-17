@@ -354,3 +354,53 @@ pub fn main() -> Result<(), Error> {
     wait(&stopped);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_git_repo(dir: &std::path::Path) -> String {
+        for args in [
+            &["init", "--quiet"][..],
+            &["config", "user.name", "Test"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            assert!(Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());
+        }
+        fs::write(dir.join("README.md"), "v1\n").unwrap();
+        assert!(Command::new("git").arg("-C").arg(dir).args(["add", "README.md"]).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(dir).args(["commit", "--quiet", "-m", "v1"]).status().unwrap().success());
+        let out = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "HEAD"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn needs_device_build_respects_script_pending_marker_and_head_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let sha1 = init_git_repo(repo);
+        fs::create_dir_all(repo.join("rust/tools")).unwrap();
+
+        // Without ssikssik_device_build.sh, never triggers even if marker exists.
+        fs::write(repo.join("rust/.device-build-pending"), format!("{sha1}\n")).unwrap();
+        assert!(!needs_device_build(repo));
+
+        // With script + pending marker -> triggers.
+        fs::write(repo.join("rust/tools/ssikssik_device_build.sh"), "#!/usr/bin/env bash\n").unwrap();
+        assert!(needs_device_build(repo));
+        fs::remove_file(repo.join("rust/.device-build-pending")).unwrap();
+
+        // Packaged checkout (no .device-built, no .device-build-pending) -> does not trigger.
+        assert!(!needs_device_build(repo));
+
+        // Device-built checkout matching HEAD -> does not trigger.
+        fs::write(repo.join("rust/.device-built"), format!("{sha1}\n")).unwrap();
+        assert!(!needs_device_build(repo));
+
+        // Advancing HEAD while .device-built still records sha1 -> triggers incremental rebuild.
+        fs::write(repo.join("README.md"), "v2\n").unwrap();
+        assert!(Command::new("git").arg("-C").arg(repo).args(["commit", "--quiet", "-am", "v2"]).status().unwrap().success());
+        assert!(needs_device_build(repo));
+    }
+}

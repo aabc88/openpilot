@@ -89,12 +89,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          retry_gh() {
+            local attempt delay=5
+            for attempt in 1 2 3 4 5; do
+              if "$@"; then
+                return 0
+              fi
+              if (( attempt == 5 )); then
+                return 1
+              fi
+              echo "gh command failed (attempt ${attempt}/5); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
           COMP_TAG="$(cat "$RELEASE_OUT/companions-tag.txt")"
           COMP_ARCHIVE="$RELEASE_OUT/openpilot-companions-${COMP_TAG#runtime-companions-}-aarch64.tar.gz"
           if [[ -f "$COMP_ARCHIVE" && -f "$RELEASE_OUT/companions-meta.json" ]]; then
             echo "Publishing shared companions release ${COMP_TAG}..."
             if ! gh release view "$COMP_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-              gh release create "$COMP_TAG" \
+              retry_gh gh release create "$COMP_TAG" \
                 --repo "${{ github.repository }}" \
                 --prerelease \
                 --target "${{ github.sha }}" \
@@ -102,10 +116,10 @@ jobs:
                 --notes "100% Rust ARM64 런타임 공용 에셋(모델·eGPU·공유 라이브러리). 해시가 같으면 기기에서 재다운로드 없이 로컬 재사용됩니다." \
                 "$COMP_ARCHIVE"
             else
-              gh release upload "$COMP_TAG" "$COMP_ARCHIVE" --clobber --repo "${{ github.repository }}"
+              retry_gh gh release upload "$COMP_TAG" "$COMP_ARCHIVE" --clobber --repo "${{ github.repository }}"
             fi
             # Upload metadata JSON last so future CI runs only reuse once archive is live.
-            gh release upload "$COMP_TAG" "$RELEASE_OUT/companions-meta.json" --clobber --repo "${{ github.repository }}"
+            retry_gh gh release upload "$COMP_TAG" "$RELEASE_OUT/companions-meta.json" --clobber --repo "${{ github.repository }}"
           else
             echo "Reusing already-published shared companions release ${COMP_TAG}."
           fi
@@ -115,6 +129,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          retry_gh() {
+            local attempt delay=5
+            for attempt in 1 2 3 4 5; do
+              if "$@"; then
+                return 0
+              fi
+              if (( attempt == 5 )); then
+                return 1
+              fi
+              echo "gh command failed (attempt ${attempt}/5); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
           SHA="${{ github.sha }}"
           SHORT_SHA="${SHA:0:10}"
           TAG="runtime-${SHA}"
@@ -122,7 +150,7 @@ jobs:
           COMMIT_MSG="$(git log -1 --pretty=%s "$SHA")"
 
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" \
+            retry_gh gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --prerelease \
               --target "$SHA" \
@@ -135,7 +163,7 @@ jobs:
           fi
 
           # Upload payload assets first; publish runtime-release.json last so clients never see a partial release.
-          gh release upload "$TAG" \
+          retry_gh gh release upload "$TAG" \
             "$RELEASE_OUT/runtime-manifest.json" \
             "$RELEASE_OUT/openpilot-binaries-${SHA}-aarch64.tar.gz" \
             "$RELEASE_OUT/openpilot-metadata-${SHA}-aarch64.tar.gz" \
@@ -143,7 +171,7 @@ jobs:
             --clobber \
             --repo "${{ github.repository }}"
 
-          gh release upload "$TAG" \
+          retry_gh gh release upload "$TAG" \
             "$RELEASE_OUT/runtime-release.json" \
             --clobber \
             --repo "${{ github.repository }}"
