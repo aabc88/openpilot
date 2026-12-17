@@ -6,6 +6,16 @@ pub const LANE_CHANGE_ACCEL_SCALE: f64 = 1.5;
 pub const LANE_CHANGE_ACCEL_MAX: f64 = 1.2;
 pub const LANE_CHANGE_ACCEL_RISE_S: f64 = 0.5;
 pub const LANE_CHANGE_ACCEL_FALL_S: f64 = 1.5;
+pub const COMFORT_BRAKE_DEFAULT: f64 = 2.4;
+pub const COMFORT_BRAKE_MIN: f64 = 1.0;
+pub const COMFORT_BRAKE_MAX: f64 = 5.0;
+
+pub fn read_comfort_brake(parameters: &mut impl Parameters) -> Result<f64, Error> {
+    match parameters.optional_float("ComfortBrake")? {
+        Some(raw) if raw.is_finite() => Ok((raw * 0.1).clamp(COMFORT_BRAKE_MIN, COMFORT_BRAKE_MAX)),
+        _ => Ok(COMFORT_BRAKE_DEFAULT),
+    }
+}
 
 pub fn ramp_lane_change_accel_scale(scale: f64, boost: bool, dt: f64) -> f64 {
     if boost {
@@ -34,6 +44,7 @@ pub struct Config {
     pub lane_change_fast_accel: bool,
     pub lane_change_ignore_lead: bool,
     pub cruise_maximum: [f64; 7],
+    pub comfort_brake: f64,
     pub stop_distance: f64,
     pub eco_over_speed: i32,
     pub navigation_decel: f64,
@@ -42,6 +53,7 @@ pub struct Config {
     pub stop_go_assist: i32,
     pub stop_go_stop_strength: i32,
     pub stop_go_start_strength: i32,
+    pub paddle_signal_priority: bool,
     pub vehicle_navi_junction_assist: bool,
 }
 
@@ -57,6 +69,7 @@ impl Default for Config {
             lane_change_fast_accel: false,
             lane_change_ignore_lead: true,
             cruise_maximum: [1.6, 1.6, 1.2, 1., 0.8, 0.7, 0.6],
+            comfort_brake: COMFORT_BRAKE_DEFAULT,
             stop_distance: 6.,
             eco_over_speed: 2,
             navigation_decel: 1.5,
@@ -65,6 +78,7 @@ impl Default for Config {
             stop_go_assist: 0,
             stop_go_stop_strength: 5,
             stop_go_start_strength: 5,
+            paddle_signal_priority: true,
             vehicle_navi_junction_assist: false,
         }
     }
@@ -150,6 +164,7 @@ impl CarrotPlanner {
                 }
             }
             40 => {
+                self.config.comfort_brake = read_comfort_brake(parameters)?;
                 let stop = parameters.float("StopDistanceCarrot")? / 100.;
                 if stop.is_finite() && stop > 0. {
                     self.config.stop_distance = stop;
@@ -175,6 +190,8 @@ impl CarrotPlanner {
                 if let Some(raw) = parameters.optional_integer("StopGoStartStrength")? {
                     self.config.stop_go_start_strength = raw.clamp(0, 10);
                 }
+                self.config.paddle_signal_priority =
+                    parameters.integer_or_default("PaddleSignalPriority", 1)? > 0;
                 self.config.vehicle_navi_junction_assist =
                     parameters.integer("VehicleNaviJunctionAssist").unwrap_or(0) > 0;
             }
@@ -451,6 +468,71 @@ mod tests {
         assert_eq!(planner.config.traffic_light_mode, 2);
         assert_eq!(planner.config.stop_go_stop_strength, 5);
         assert_eq!(planner.config.stop_go_start_strength, 5);
+        assert_eq!(planner.config.comfort_brake, COMFORT_BRAKE_DEFAULT);
+        assert!(planner.config.paddle_signal_priority);
+        Ok(())
+    }
+
+    #[test]
+    fn comfort_brake_and_paddle_priority_read_defaults_clamp_and_refresh_at_frame_40()
+    -> Result<(), Error> {
+        struct OptionParams {
+            comfort_brake: Option<f64>,
+            paddle_priority: Option<i32>,
+        }
+        impl Parameters for OptionParams {
+            fn integer(&mut self, _: &'static str) -> Result<i32, Error> {
+                Ok(0)
+            }
+            fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+                Ok(0.)
+            }
+            fn optional_integer(&mut self, key: &'static str) -> Result<Option<i32>, Error> {
+                Ok(match key {
+                    "PaddleSignalPriority" => self.paddle_priority,
+                    _ => None,
+                })
+            }
+            fn optional_float(&mut self, key: &'static str) -> Result<Option<f64>, Error> {
+                Ok(match key {
+                    "ComfortBrake" => self.comfort_brake,
+                    _ => None,
+                })
+            }
+        }
+
+        let mut params = OptionParams {
+            comfort_brake: None,
+            paddle_priority: None,
+        };
+        let mut planner = CarrotPlanner::new(&mut params)?;
+        assert_eq!(planner.config.comfort_brake, 2.4);
+        assert!(planner.config.paddle_signal_priority);
+
+        for (raw, expected) in [
+            (Some(18.), 1.8),
+            (Some(5.), 1.0),
+            (Some(0.), 1.0),
+            (Some(80.), 5.0),
+            (Some(f64::NAN), 2.4),
+            (Some(f64::INFINITY), 2.4),
+            (None, 2.4),
+        ] {
+            params.comfort_brake = raw;
+            planner.params_count = 39;
+            planner.parameters_update(&mut params)?;
+            assert!((planner.config.comfort_brake - expected).abs() < 1e-12);
+        }
+
+        params.paddle_priority = Some(0);
+        planner.params_count = 39;
+        planner.parameters_update(&mut params)?;
+        assert!(!planner.config.paddle_signal_priority);
+
+        params.paddle_priority = None;
+        planner.params_count = 39;
+        planner.parameters_update(&mut params)?;
+        assert!(planner.config.paddle_signal_priority);
         Ok(())
     }
 }

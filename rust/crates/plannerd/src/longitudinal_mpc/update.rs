@@ -10,6 +10,44 @@ use openpilot_control_policy::math::{interp, maximum};
 pub(super) const LC_BOOST_A_CHANGE_FACTOR: f64 = 0.15;
 pub(super) const LC_BOOST_JERK_FACTOR: f64 = 0.35;
 pub(super) const LC_BOOST_SPEED_ERROR: f64 = 0.5;
+pub(super) const NAVI_DECEL_A_CHANGE_FACTOR: f64 = 0.15;
+pub(super) const NAVI_DECEL_JERK_FACTOR: f64 = 0.35;
+pub(super) const NAVI_DECEL_OBSTACLE_COST_FACTOR: f64 = 3.5;
+pub(super) const NAVI_DECEL_SPEED_ERROR: f64 = 0.25;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NaviDecelBoostInput {
+    pub mode: PlannerMode,
+    pub reset: bool,
+    pub lane_change_boost: bool,
+    pub navi_decel_active: bool,
+    pub source: MpcSource,
+    pub speed_excess: f64,
+}
+
+pub(super) fn apply_navi_decel_boost(
+    input: NaviDecelBoostInput,
+    a_change_factor: f64,
+    jerk_factor: f64,
+    obstacle_cost_factor: f64,
+) -> (bool, f64, f64, f64) {
+    let active = input.mode == PlannerMode::Acc
+        && !input.reset
+        && !input.lane_change_boost
+        && input.navi_decel_active
+        && input.source == MpcSource::Cruise
+        && input.speed_excess > NAVI_DECEL_SPEED_ERROR;
+    if active {
+        (
+            true,
+            a_change_factor.min(NAVI_DECEL_A_CHANGE_FACTOR),
+            jerk_factor.min(NAVI_DECEL_JERK_FACTOR),
+            obstacle_cost_factor.max(NAVI_DECEL_OBSTACLE_COST_FACTOR),
+        )
+    } else {
+        (false, a_change_factor, jerk_factor, obstacle_cost_factor)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LaneChangeBoostInput {
@@ -161,7 +199,31 @@ impl LongitudinalMpc {
                 request.a_change_cost_factor,
                 request.jerk_cost_factor,
             );
+        let base_obstacle_cost_factor = if close_brake {
+            lead_close_brake::obstacle_cost_factor(self.close_extra)
+        } else {
+            1.0
+        };
+        let (
+            navi_decel_boost,
+            response_a_change_factor,
+            response_jerk_factor,
+            obstacle_cost_factor,
+        ) = apply_navi_decel_boost(
+            NaviDecelBoostInput {
+                mode,
+                reset: input.reset,
+                lane_change_boost,
+                navi_decel_active: input.carrot.navi_decel_active,
+                source: self.source,
+                speed_excess: speed - cruise,
+            },
+            response_a_change_factor,
+            response_jerk_factor,
+            base_obstacle_cost_factor,
+        );
         self.lane_change_boost = lane_change_boost;
+        self.navi_decel_boost = navi_decel_boost;
         self.response_active = request.active;
         self.response_level = if request.active { request.level } else { 0 };
         self.set_weights(Weights {
@@ -179,11 +241,7 @@ impl LongitudinalMpc {
                 response_a_change_factor
             },
             jerk_cost_factor: response_jerk_factor,
-            obstacle_cost_factor: if close_brake {
-                lead_close_brake::obstacle_cost_factor(self.close_extra)
-            } else {
-                1.0
-            },
+            obstacle_cost_factor,
         })?;
         let comfort_reliefs = self.gaps(
             &input,
@@ -359,8 +417,10 @@ impl LongitudinalMpc {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_lane_change_boost, reset_warning, LaneChangeBoostInput, MpcSource, PlannerMode,
-        LC_BOOST_A_CHANGE_FACTOR, LC_BOOST_JERK_FACTOR, LC_BOOST_SPEED_ERROR,
+        apply_lane_change_boost, apply_navi_decel_boost, reset_warning, LaneChangeBoostInput,
+        MpcSource, NaviDecelBoostInput, PlannerMode, LC_BOOST_A_CHANGE_FACTOR,
+        LC_BOOST_JERK_FACTOR, LC_BOOST_SPEED_ERROR, NAVI_DECEL_A_CHANGE_FACTOR,
+        NAVI_DECEL_JERK_FACTOR, NAVI_DECEL_OBSTACLE_COST_FACTOR, NAVI_DECEL_SPEED_ERROR,
     };
 
     #[test]
@@ -448,6 +508,71 @@ mod tests {
             },
         ] {
             assert_eq!(apply_lane_change_boost(blocked, 0.8, 0.9), (false, 0.8, 0.9));
+        }
+    }
+
+    #[test]
+    fn navi_decel_boost_sharpens_cruise_tracking_only_while_slowing() {
+        let base = NaviDecelBoostInput {
+            mode: PlannerMode::Acc,
+            reset: false,
+            lane_change_boost: false,
+            navi_decel_active: true,
+            source: MpcSource::Cruise,
+            speed_excess: NAVI_DECEL_SPEED_ERROR + 1.0,
+        };
+        assert_eq!(
+            apply_navi_decel_boost(base, 1.0, 1.0, 1.0),
+            (
+                true,
+                NAVI_DECEL_A_CHANGE_FACTOR,
+                NAVI_DECEL_JERK_FACTOR,
+                NAVI_DECEL_OBSTACLE_COST_FACTOR,
+            )
+        );
+        // Preserves stricter a_change/jerk factors and larger existing obstacle weights.
+        assert_eq!(
+            apply_navi_decel_boost(base, 0.10, 0.20, 4.5),
+            (true, 0.10, 0.20, 4.5)
+        );
+        for blocked in [
+            NaviDecelBoostInput {
+                mode: PlannerMode::Blended,
+                ..base
+            },
+            NaviDecelBoostInput {
+                reset: true,
+                ..base
+            },
+            NaviDecelBoostInput {
+                lane_change_boost: true,
+                ..base
+            },
+            NaviDecelBoostInput {
+                navi_decel_active: false,
+                ..base
+            },
+            NaviDecelBoostInput {
+                source: MpcSource::Lead0,
+                ..base
+            },
+            NaviDecelBoostInput {
+                source: MpcSource::Lead1,
+                ..base
+            },
+            NaviDecelBoostInput {
+                source: MpcSource::E2e,
+                ..base
+            },
+            NaviDecelBoostInput {
+                speed_excess: NAVI_DECEL_SPEED_ERROR,
+                ..base
+            },
+        ] {
+            assert_eq!(
+                apply_navi_decel_boost(blocked, 0.8, 0.9, 1.2),
+                (false, 0.8, 0.9, 1.2)
+            );
         }
     }
 }

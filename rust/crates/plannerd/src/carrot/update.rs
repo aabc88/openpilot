@@ -7,6 +7,9 @@ use crate::{
 };
 use openpilot_control_policy::math::{maximum, minimum};
 
+const PADDLE_HINT_DECEL: f64 = 0.6; // m/s^2
+const PADDLE_HINT_MIN_SPEED: f64 = 30. / 3.6; // m/s
+
 impl CarrotPlanner {
     pub fn update(
         &mut self,
@@ -90,6 +93,24 @@ impl CarrotPlanner {
         }
         self.comfort_brake = 2.5 * self.driving_mode.comfort_brake_factor();
         [self.safe_factor, self.follow_factor] = self.driving_mode.factors();
+        // Paddle stop request: card publishes vCruise 0 while active. Latch it until
+        // standstill, pedal override, or card cancel so it survives light hand-off.
+        if self.config.paddle_signal_priority && cruise_kph == 0. && input.car.v_ego > 1. {
+            self.paddle_stop = true;
+        } else if input.car.v_ego < 0.3
+            || input.car.gas_pressed
+            || input.car.brake_pressed
+            || !self.stopping()
+            || !input.car.paddle_stop_active
+        {
+            self.paddle_stop = false;
+        }
+        let paddle_hint = self.paddle_stop && cruise_kph == 0.;
+        if paddle_hint {
+            self.traffic_starting_count = 0;
+        }
+        let paddle_moving_lead =
+            self.paddle_stop && input.traffic_lead() && input.radar.lead_one.v_lead > 1.;
         let cruise_kph = self.eco_control(input.car.v_ego_cluster * 3.6, cruise_kph);
         let (cruise_kph, atc_active) = self.navigation(input, navigation, cruise_kph, clock);
         self.atc_active = atc_active;
@@ -110,7 +131,7 @@ impl CarrotPlanner {
             self.stop_sign_count = 0;
             self.start_sign_count = 0;
         } else {
-            self.check_stopping(input, cruise, resumed)?;
+            self.check_stopping(input, cruise, resumed, paddle_moving_lead)?;
         }
         let detect = self.driving_mode != DrivingMode::High && self.config.traffic_light_mode != 0;
         if !detect {
@@ -123,8 +144,10 @@ impl CarrotPlanner {
             && !self.signal_detection_suspended
             && self.stop_distance < 300.
             && self.traffic_state != TrafficState::Red
-            && (slow_roll || self.start_sign_count < super::traffic::GREEN_RELEASE_FRAMES);
-        let stop_hold = slow_roll || hold_line;
+            && (slow_roll
+                || self.paddle_stop
+                || self.start_sign_count < super::traffic::GREEN_RELEASE_FRAMES);
+        let stop_hold = self.paddle_stop || slow_roll || hold_line;
         let position = *input
             .model
             .position
@@ -172,7 +195,7 @@ impl CarrotPlanner {
                 &mut cruise,
                 [stop_raw, stop_rl],
                 &mut stop_model,
-                (previous_traffic, stop_hold),
+                (previous_traffic, stop_hold, paddle_moving_lead),
                 clock,
             )?;
         }
@@ -239,6 +262,18 @@ impl CarrotPlanner {
         self.traffic_stop_model_lead_offset = self
             .matcher
             .update_frame(&observation, self.model_updated)?;
+        if paddle_hint && !self.stopping() {
+            let hint = minimum(self.paddle_hint_v, input.car.v_ego);
+            let step = if self.model_updated {
+                PADDLE_HINT_DECEL * 0.05
+            } else {
+                0.
+            };
+            self.paddle_hint_v = maximum(hint - step, minimum(hint, PADDLE_HINT_MIN_SPEED));
+            cruise = self.paddle_hint_v;
+        } else {
+            self.paddle_hint_v = 1e3;
+        }
         if self.stopping() && stop < 300. {
             let soft = maximum(stop - 1., 0.);
             cruise = minimum(cruise, maximum(0., 2. * self.comfort_brake * soft).sqrt());

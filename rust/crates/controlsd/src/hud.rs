@@ -166,34 +166,41 @@ fn navigation(
     if input.frame % 100 == 0 {
         controls.turn_speed = params.integer("AutoTurnControlSpeedTurn")?;
     }
-    let turn = carrot.turn_speed.abs();
-    let (kind, speed) = if turn > 0. && turn < 120. && turn < input.car.speed * 3.6 - 3. {
-        (1, integer(carrot.turn_speed)?)
-    } else if matches!(
-        carrot.turn_type.as_str(),
-        "turn left" | "turn right" | "atc left" | "atc right"
-    ) {
-        (2, controls.turn_speed)
-    } else if matches!(carrot.turn_type.as_str(), "fork left" | "fork right")
-        && carrot.road_limit > 0.
-    {
-        (3, integer(carrot.road_limit)?)
-    } else if carrot.turn_info == 5 && carrot.turn_distance > 0. && carrot.turn_distance < 500. {
-        (4, controls.turn_speed)
-    } else if matches!(
-        carrot.sdi.as_str(),
-        "병목지점" | "Bottleneck point" | "瓶颈路段"
-    ) {
-        (5, 0)
-    } else if carrot.desired_source == "road" && carrot.desired > 0. && carrot.desired < 200. {
-        (8, integer(carrot.road_limit)?)
-    } else {
-        (0, 0)
-    };
+    let (kind, speed) = navigation_event(input, controls.turn_speed)?;
     hud.set_lead_limiting(false);
     hud.set_navi_event_type(kind);
     hud.set_navi_event_speed(narrow(speed)?);
     Ok(())
+}
+
+fn navigation_event(input: &Inputs, turn_speed: i32) -> Result<(i16, i32), Error> {
+    let carrot = &input.carrot;
+    let turn = carrot.turn_speed.abs();
+    if turn > 0. && turn < 120. && turn < input.car.speed * 3.6 - 3. {
+        Ok((1, integer(carrot.turn_speed)?))
+    } else if matches!(
+        carrot.turn_type.as_str(),
+        "turn left" | "turn right" | "atc left" | "atc right"
+    ) {
+        Ok((2, turn_speed))
+    } else if matches!(
+        carrot.turn_type.as_str(),
+        "fork" | "fork left" | "fork right"
+    ) && carrot.road_limit > 0.
+    {
+        Ok((3, integer(carrot.road_limit)?))
+    } else if carrot.turn_info == 5 && carrot.turn_distance > 0. && carrot.turn_distance < 500. {
+        Ok((4, turn_speed))
+    } else if matches!(
+        carrot.sdi.as_str(),
+        "병목지점" | "Bottleneck point" | "瓶颈路段"
+    ) {
+        Ok((5, 0))
+    } else if carrot.desired_source == "road" && carrot.desired > 0. && carrot.desired < 200. {
+        Ok((8, integer(carrot.road_limit)?))
+    } else {
+        Ok((0, 0))
+    }
 }
 fn integer(value: f64) -> Result<i32, Error> {
     if !value.is_finite()
@@ -213,7 +220,7 @@ fn narrow(value: i32) -> Result<i16, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::lat_hud_state_step;
+    use super::{lat_hud_state_step, navigation_event, Inputs};
 
     #[test]
     fn lat_hud_state_matches_python_0_1_3_4_states() {
@@ -228,5 +235,17 @@ mod tests {
         assert_eq!(lat_hud_state_step(&mut frames, true, 3.5, true), 4);
         assert_eq!(lat_hud_state_step(&mut frames, true, 2.0, false), 1);
         assert_eq!(frames, 0);
+    }
+
+    #[test]
+    fn vw_meb_navi_event_type_3_matches_fork_variants() {
+        for turn_type in ["fork", "fork left", "fork right"] {
+            let mut input = Inputs::default();
+            input.carrot.turn_type = turn_type.into();
+            input.carrot.road_limit = 80.;
+            assert_eq!(navigation_event(&input, 35).unwrap(), (3, 80), "{turn_type}");
+            input.carrot.road_limit = 0.;
+            assert_eq!(navigation_event(&input, 35).unwrap(), (0, 0), "{turn_type}");
+        }
     }
 }

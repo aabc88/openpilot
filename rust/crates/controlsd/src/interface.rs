@@ -16,10 +16,18 @@ use std::{collections::BTreeMap, fs, path::Path};
 pub struct ControlInterface {
     pub identity: Identity,
     pub flux: Option<Flux>,
+    pub flux_model_id: Option<String>,
     pub nano: Option<Nano>,
     pub use_nnff: bool,
     pub use_nnff_lite: bool,
     pub numerics: Numerics,
+}
+fn extract_flux_model_id(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()?
+        .get("current_date_and_time")?
+        .as_str()
+        .map(str::to_owned)
 }
 impl ControlInterface {
     pub fn new(
@@ -48,14 +56,16 @@ impl ControlInterface {
         if !files.iter().any(|file| file.ends_with(".json")) {
             return Err(Error::Contract("empty torque model directory"));
         }
-        let flux = similarity::select(&files, &config.fingerprint, &config.firmware)
-            .map(|file| {
-                Ok::<_, Error>(Flux::decode(
-                    &fs::read(assets.join("lat_models").join(file))?,
-                    &numerics,
-                )?)
-            })
-            .transpose()?;
+        let (flux, flux_model_id) =
+            match similarity::select(&files, &config.fingerprint, &config.firmware) {
+                Some(file) => {
+                    let bytes = fs::read(assets.join("lat_models").join(file))?;
+                    let flux = Flux::decode(&bytes, &numerics)?;
+                    let model_id = extract_flux_model_id(&bytes);
+                    (Some(flux), model_id)
+                }
+                None => (None, None),
+            };
         let use_nnff = !neural.contains_key(&config.fingerprint)
             && flux.is_some()
             && params.boolean("NNFF")?;
@@ -75,6 +85,7 @@ impl ControlInterface {
         Ok(Self {
             identity,
             flux,
+            flux_model_id,
             nano,
             use_nnff,
             use_nnff_lite,
@@ -177,4 +188,23 @@ fn constructor_parameters(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_flux_model_id;
+
+    #[test]
+    fn extract_flux_model_id_reads_current_date_and_time_or_none() {
+        let gv80 = br#"{"input_size":18,"current_date_and_time":"2026-12-08_GV80_PURE_V4_ALL88_ROLL_+1.81DEG_TQ_-0.0180"}"#;
+        assert_eq!(
+            extract_flux_model_id(gv80).as_deref(),
+            Some("2026-12-08_GV80_PURE_V4_ALL88_ROLL_+1.81DEG_TQ_-0.0180")
+        );
+        assert_eq!(extract_flux_model_id(br#"{"input_size":18}"#), None);
+        assert_eq!(
+            extract_flux_model_id(br#"{"current_date_and_time":null}"#),
+            None
+        );
+    }
 }

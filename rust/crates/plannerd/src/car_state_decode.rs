@@ -18,6 +18,7 @@ pub fn state(value: car_state::Reader<'_>) -> CarState {
         left_blindspot: value.get_left_blindspot(),
         right_blindspot: value.get_right_blindspot(),
         soft_hold_active: i32::from(value.get_soft_hold_active()),
+        paddle_stop_active: value.get_paddle_stop_active(),
         carrot_cruise: i32::from(value.get_carrot_cruise()),
         use_lane_line_speed: f64::from(value.get_use_lane_line_speed()),
         v_cruise: f64::from(value.get_v_cruise()),

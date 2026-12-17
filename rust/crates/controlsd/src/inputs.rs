@@ -227,6 +227,7 @@ pub struct Inputs {
     pub output_angle: f64,
     pub output_curvature: f64,
     pub delay: f64,
+    pub delay_estimated: bool,
     pub override_long: bool,
     pub vehicle_fault: bool,
     pub distracted: bool,

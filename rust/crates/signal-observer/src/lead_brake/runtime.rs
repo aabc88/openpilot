@@ -144,6 +144,21 @@ impl Runtime {
         Ok(())
     }
 }
+fn vision_lead_fields(
+    first: Option<(f32, Option<f32>, Option<f32>)>,
+) -> Result<(f64, f64, f64), Error> {
+    match first {
+        None => Ok((0.0, f64::from(f32::NAN), f64::from(f32::NAN))),
+        Some((prob, Some(x0), Some(y0))) => {
+            Ok((f64::from(prob), f64::from(x0), f64::from(y0)))
+        }
+        Some((prob, _, _)) if f64::from(prob) < 0.8 => {
+            Ok((f64::from(prob), f64::from(f32::NAN), f64::from(f32::NAN)))
+        }
+        Some(_) => Err("brake vision position absent".into()),
+    }
+}
+
 fn context(sub: &SubMaster) -> Result<Context, Error> {
     macro_rules! read {
         ($name:literal,$variant:ident) => {
@@ -157,15 +172,19 @@ fn context(sub: &SubMaster) -> Result<Context, Error> {
     let lead = radar.get_lead_one()?;
     let model = read!("modelV2", ModelV2);
     let leads = model.get_leads_v3()?;
-    if leads.is_empty() {
-        return Err("brake vision lead absent".into());
-    }
-    let vision = leads.get(0);
-    let x = vision.get_x()?;
-    let y = vision.get_y()?;
-    if x.is_empty() || y.is_empty() {
-        return Err("brake vision position absent".into());
-    }
+    let first = if leads.is_empty() {
+        None
+    } else {
+        let vision = leads.get(0);
+        let x = vision.get_x()?;
+        let y = vision.get_y()?;
+        Some((
+            vision.get_prob(),
+            (!x.is_empty()).then(|| x.get(0)),
+            (!y.is_empty()).then(|| y.get(0)),
+        ))
+    };
+    let (probability, vision_x, vision_y) = vision_lead_fields(first)?;
     let car = read!("carState", CarState);
     let calibration = read!("liveCalibration", LiveCalibration);
     let rpy = calibration.get_rpy_calib()?;
@@ -179,9 +198,9 @@ fn context(sub: &SubMaster) -> Result<Context, Error> {
         id: i64::from(lead.get_radar_track_id()),
         distance: f64::from(lead.get_d_rel()),
         lateral: -f64::from(lead.get_y_rel()),
-        probability: f64::from(vision.get_prob()),
-        vision_x: f64::from(x.get(0)),
-        vision_y: f64::from(y.get(0)),
+        probability,
+        vision_x,
+        vision_y,
         yaw: f64::from(car.get_yaw_rate()),
         steer: f64::from(car.get_steering_angle_deg()),
         speed: f64::from(car.get_v_ego()),
@@ -282,5 +301,45 @@ mod tests {
         );
         assert!(worker.session.is_empty());
         assert!(worker.subscriber.is_none());
+    }
+
+    #[test]
+    fn empty_leads_v3_defaults_to_zero_prob_and_classifies_as_no_matched_lead() {
+        let (prob, vx, vy) = vision_lead_fields(None).unwrap();
+        assert_eq!(prob, 0.0);
+        assert!(vx.is_nan() && vy.is_nan());
+
+        let ctx = Context {
+            lead: true,
+            radar: true,
+            id: 7,
+            distance: 10.,
+            lateral: 0.,
+            probability: prob,
+            vision_x: vx,
+            vision_y: vy,
+            yaw: 0.,
+            steer: 0.,
+            speed: 5.,
+            calibrated: true,
+            height: 1.286,
+            rpy: [0.; 3],
+        };
+        let rgb = Rgb {
+            width: 0,
+            height: 0,
+            data: vec![],
+        };
+        let mut detector = Detector::default();
+        let out = detector.process(&rgb, 1.0, &ctx).unwrap();
+        assert_eq!(out["state"], "unknown");
+        assert_eq!(out["reason"], "no_matched_lead");
+
+        // High-probability vision lead missing x/y still errors as invalid_context.
+        assert!(vision_lead_fields(Some((0.95, None, Some(0.0)))).is_err());
+        let (ok_prob, ok_x, ok_y) = vision_lead_fields(Some((0.9, Some(11.5), Some(-0.2)))).unwrap();
+        assert!((ok_prob - 0.9).abs() < 1e-6);
+        assert!((ok_x - 11.5).abs() < 1e-6);
+        assert!((ok_y - (-0.2)).abs() < 1e-6);
     }
 }

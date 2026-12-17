@@ -16,6 +16,7 @@ impl CarrotPlanner {
         input: &Input<'_>,
         cruise: f64,
         resumed: bool,
+        paddle_moving_lead: bool,
     ) -> Result<(), Error> {
         let velocities = &input.model.velocity.x;
         let last_v = *velocities
@@ -38,7 +39,7 @@ impl CarrotPlanner {
         let stop = if speed_kph < 1. {
             model_x < 20. && model_v < 10.
         } else if speed_kph < 82. {
-            let distance = if input.traffic_lead() {
+            let distance = if input.traffic_lead() && !paddle_moving_lead {
                 input.radar.lead_one.d_rel
             } else {
                 1000.
@@ -84,7 +85,7 @@ impl CarrotPlanner {
         cruise: &mut f64,
         stop: [f64; 2],
         stop_model: &mut f64,
-        (previous_traffic, stop_hold): (TrafficState, bool),
+        (previous_traffic, stop_hold, paddle_moving_lead): (TrafficState, bool, bool),
         clock: &mut impl FnMut() -> f64,
     ) -> Result<(), Error> {
         let [stop_raw, stop_rl] = stop;
@@ -128,7 +129,7 @@ impl CarrotPlanner {
                     if car.gas_pressed {
                         self.x_state = XState::E2eCruise;
                         self.traffic_starting_count = 200;
-                    } else if follow {
+                    } else if follow && !paddle_moving_lead {
                         self.x_state = XState::Lead;
                     } else if self.traffic_state == TrafficState::Green
                         && self.start_sign_count >= GREEN_RELEASE_FRAMES
@@ -137,20 +138,20 @@ impl CarrotPlanner {
                         self.add_signal_event(EventName::TrafficSignGreen, clock);
                         self.x_state = XState::E2eCruise;
                     } else {
-                        self.comfort_brake = minimum(self.comfort_brake, 2.4 * 0.9);
+                        self.comfort_brake =
+                            minimum(self.comfort_brake, self.config.comfort_brake * 0.9);
                         let ratio = interp(car.v_ego * 3.6, &[0., 100.], &[1., 0.7])?;
                         let stop = stop_rl * interp(stop_rl, &[0., 50.], &[1., ratio])?;
                         if stop_hold {
-                            // Refine the line at low speed only if both the
-                            // filtered decision and the raw model plan a stop.
+                            // Refine the line only if the raw model still plans a stop.
                             let v = &input.model.velocity.x;
                             let planned_stop = match (v.first(), v.last()) {
                                 (Some(first), Some(last)) => *last < maximum(3., first * 0.7),
                                 _ => false,
                             };
                             let update = self.model_updated
-                                && car.v_ego < 3.
-                                && self.traffic_state == TrafficState::Red
+                                && (self.paddle_stop
+                                    || (car.v_ego < 3. && self.traffic_state == TrafficState::Red))
                                 && planned_stop;
                             if update && self.actual_stop_distance > 10. {
                                 if let Some(&x) = input.model.position.x.get(31) {
@@ -195,7 +196,9 @@ impl CarrotPlanner {
                     if self.model_updated {
                         self.traffic_starting_count = self.traffic_starting_count.saturating_sub(1);
                     }
-                    if lead_present {
+                    if lead_present
+                        && !(paddle_moving_lead && self.traffic_state == TrafficState::Red)
+                    {
                         self.x_state = XState::Lead;
                     } else if self.traffic_state == TrafficState::Red
                         && entry_allowed(car.steering_angle_deg)
@@ -273,7 +276,7 @@ mod tests {
                     &mut cruise,
                     [35., 35.],
                     &mut stop_model,
-                    (TrafficState::Red, false),
+                    (TrafficState::Red, false, false),
                     &mut || 100.,
                 )
                 .unwrap();
@@ -309,7 +312,7 @@ mod tests {
                 &mut cruise,
                 [35., 35.],
                 &mut stop_model,
-                (TrafficState::Red, false),
+                (TrafficState::Red, false, false),
                 &mut || 100.,
             )
             .unwrap();

@@ -53,7 +53,7 @@ impl Longitudinal {
         config: &Config,
         params: &mut impl Parameters,
     ) -> Result<(), Error> {
-        if config.brand == "hyundai" && !ray_pedal_control(config) {
+        if (config.brand == "hyundai" && !ray_pedal_control(config)) || config.brand == "toyota" {
             return Ok(());
         }
         if config.long_gains.p.x.len() == 1 && config.long_gains.i.x.len() == 1 {
@@ -69,6 +69,10 @@ impl Longitudinal {
         let ray = ray_pedal_control(config);
         let gains = if config.brand == "hyundai" && !ray {
             Gains::constants(1., 0., 1.)
+        } else if config.brand == "toyota" {
+            // Toyota's CarController closes the acceleration loop at the PCM send rate;
+            // pass the planner target through without double acceleration PID feedback.
+            Gains::constants(0., 0., 1.)
         } else {
             config.long_gains.clone()
         };
@@ -155,11 +159,7 @@ impl Longitudinal {
         // speed loop while SCC ignores acceleration under a held paddle.
         let active = active && !input.car.paddle_pause;
         let ev4 = config.fingerprint == "KIA_EV4" && config.openpilot_long;
-        let (cap, held) = if ev4 {
-            self.propulsion.limit(active, input, self.last)
-        } else {
-            (f64::INFINITY, false)
-        };
+        let (cap, held) = self.propulsion.limit_for(ev4, active, input, self.last);
         let previous = self.state;
         self.transition(config, active, input);
         let response_ready = self.response.update(
@@ -257,7 +257,9 @@ impl Longitudinal {
     }
 }
 
-// EV4 propulsion caps only limit positive requests. All counters use DT_CTRL.
+// Propulsion caps only limit positive requests. Gas-release and queue guards
+// are EV4-only; the lane-change curve cap applies to all vehicles. All counters
+// use DT_CTRL.
 #[derive(Default)]
 struct Propulsion {
     arm: u8,
@@ -267,7 +269,22 @@ struct Propulsion {
     curve: u8,
 }
 impl Propulsion {
+    #[cfg(test)]
     fn limit(&mut self, active: bool, s: &Inputs, last: f64) -> (f64, bool) {
+        self.limit_for(true, active, s, last)
+    }
+
+    fn limit_for(&mut self, ev4: bool, active: bool, s: &Inputs, last: f64) -> (f64, bool) {
+        let (mut cap, held) = if ev4 {
+            self.ev4_guards(active, s, last)
+        } else {
+            (f64::INFINITY, false)
+        };
+        cap = cap.min(self.curve_cap(active, s));
+        (cap, held)
+    }
+
+    fn ev4_guards(&mut self, active: bool, s: &Inputs, last: f64) -> (f64, bool) {
         let cs = &s.car;
         let l = &s.radar.lead;
         let v = cs.speed;
@@ -310,13 +327,18 @@ impl Propulsion {
         } else {
             self.queue = 0;
         }
-        let mut cap = if self.blocked {
+        let cap = if self.blocked {
             0.
         } else if self.queue == 25 {
             (last - 0.01).max(0.)
         } else {
             f64::INFINITY
         };
+        (cap, self.blocked)
+    }
+
+    fn curve_cap(&mut self, active: bool, s: &Inputs) -> f64 {
+        let cs = &s.car;
         if !active {
             self.curve = 0;
         } else if s.model.lane_change && s.model_checks {
@@ -333,10 +355,10 @@ impl Propulsion {
                 } else {
                     1.
                 };
-                cap = cap.min((curve * (1. / 3.6) * ratio - v).max(0.));
+                return (curve * (1. / 3.6) * ratio - cs.speed).max(0.);
             }
         }
-        (cap, self.blocked)
+        f64::INFINITY
     }
 }
 
@@ -516,6 +538,138 @@ mod tests {
         assert_eq!(eligible_relief(true, &input, 1.), 0.);
         input.model_checks = true;
         assert!(eligible_relief(true, &input, 1.) > 0.);
+    }
+
+    struct StubParams {
+        kp: f64,
+        ki: f64,
+        kf: f64,
+    }
+
+    impl Parameters for StubParams {
+        fn integer(&mut self, _: &'static str) -> Result<i32, Error> {
+            Ok(0)
+        }
+        fn float(&mut self, key: &'static str) -> Result<f64, Error> {
+            Ok(match key {
+                "StoppingAccel" => -50.,
+                "LongTuningKpV" => self.kp,
+                "LongTuningKiV" => self.ki,
+                "LongTuningKf" => self.kf,
+                _ => 0.,
+            })
+        }
+        fn boolean(&mut self, _: &'static str) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn string(&mut self, _: &'static str) -> Result<Option<String>, Error> {
+            Ok(None)
+        }
+        fn put_integer(&mut self, _: &'static str, _: i32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn put_boolean(&mut self, _: &'static str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn make_config(brand: &str, fingerprint: &str, openpilot_long: bool) -> Config {
+        use openpilot_cereal::car_capnp::car_params;
+        let mut message = capnp::message::Builder::new_default();
+        let mut cp = message.init_root::<car_params::Builder<'_>>();
+        cp.set_brand(brand);
+        cp.set_car_fingerprint(fingerprint);
+        cp.set_openpilot_longitudinal_control(openpilot_long);
+        let mut long = cp.init_longitudinal_tuning();
+        long.reborrow().init_kp_b_p(1).set(0, 0.);
+        long.reborrow().init_kp_v(1).set(0, 2.5);
+        long.reborrow().init_ki_b_p(1).set(0, 0.);
+        long.reborrow().init_ki_v(1).set(0, 0.5);
+        long.set_kf(0.5);
+        Config::decode(&capnp::serialize::write_message_to_words(&message)).unwrap()
+    }
+
+    #[test]
+    fn toyota_initializes_feedforward_only_gains_and_ignores_tuning_refresh() {
+        let config = make_config("toyota", "TOYOTA_RAV4_TSS2", true);
+        let mut params = StubParams {
+            kp: 150.,
+            ki: 300.,
+            kf: 80.,
+        };
+        let mut control = Longitudinal::new(&config, &mut params).unwrap();
+        assert_eq!(control.pid.gains.p.y, [0.]);
+        assert_eq!(control.pid.gains.i.y, [0.]);
+        assert_eq!(control.pid.gains.f, 1.);
+
+        let mut input = Inputs::default();
+        input.car.speed = 15.;
+        input.car.accel = -0.4;
+        input.longitudinal.acceleration = 0.6;
+        input.longitudinal.speed = 16.;
+        // Run past reads == 10 so refresh_tuning executes.
+        for _ in 0..12 {
+            let [accel, target, _] = control
+                .update(&config, &mut params, true, &input, [-3., 2.])
+                .unwrap();
+            assert!((accel - 0.6).abs() < 1e-12);
+            assert_eq!(target, 0.6);
+        }
+        assert_eq!(control.pid.gains.p.y, [0.]);
+        assert_eq!(control.pid.gains.i.y, [0.]);
+        assert_eq!(control.pid.gains.f, 1.);
+    }
+
+    #[test]
+    fn lane_change_curve_propulsion_cap_applies_to_non_ev4_without_ev4_guards() {
+        let mut params = StubParams {
+            kp: 100.,
+            ki: 0.,
+            kf: 100.,
+        };
+        let non_ev4 = make_config("hyundai", "KIA_K8_HEV_1ST_GEN", true);
+        let ev4 = make_config("hyundai", "KIA_EV4", true);
+
+        // 1. Lane-change curve cap applies to non-EV4 vehicles too.
+        let mut k8 = Longitudinal::new(&non_ev4, &mut params).unwrap();
+        let mut s = Inputs::default();
+        s.car.speed = 20.;
+        s.longitudinal.speed = 22.;
+        s.longitudinal.acceleration = 1.0;
+        s.longitudinal.jerk = 0.5;
+        s.model_checks = true;
+        s.model.lane_change = true;
+        s.carrot_fresh = true;
+        s.carrot.desired_source = "vturn".into();
+        s.carrot.desired = 72.; // 20.0 m/s -> cap == 0.0
+        let [accel, target, jerk] = k8.update(&non_ev4, &mut params, true, &s, [-3., 2.]).unwrap();
+        assert_eq!(accel, 0.);
+        assert_eq!(target, 0.);
+        assert_eq!(jerk, 0.);
+        // Post-lane-change hold stays active for 150 ticks on non-EV4.
+        s.model.lane_change = false;
+        let [accel, target, jerk] = k8.update(&non_ev4, &mut params, true, &s, [-3., 2.]).unwrap();
+        assert_eq!((accel, target, jerk), (0., 0., 0.));
+
+        // 2. EV4-only gas-release lead guard stays strictly on EV4.
+        let mut k8_guard = Longitudinal::new(&non_ev4, &mut params).unwrap();
+        let mut ev4_guard = Longitudinal::new(&ev4, &mut params).unwrap();
+        let mut g = Inputs::default();
+        g.car.speed = 15.;
+        g.longitudinal.speed = 16.;
+        g.longitudinal.acceleration = 0.8;
+        g.radar_current = true;
+        g.radar.lead.status = true;
+        g.radar.lead.radar = true;
+        g.radar.lead.distance = 5.;
+        g.car.gas = true;
+        let _ = k8_guard.update(&non_ev4, &mut params, true, &g, [-3., 2.]).unwrap();
+        let _ = ev4_guard.update(&ev4, &mut params, true, &g, [-3., 2.]).unwrap();
+        g.car.gas = false;
+        let k8_out = k8_guard.update(&non_ev4, &mut params, true, &g, [-3., 2.]).unwrap();
+        let ev4_out = ev4_guard.update(&ev4, &mut params, true, &g, [-3., 2.]).unwrap();
+        assert!(k8_out[0] > 0.);
+        assert_eq!(ev4_out[0], 0.);
     }
 }
 

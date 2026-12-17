@@ -52,6 +52,7 @@ pub struct Navigation {
     pub x_turn_info: i32,
     pub x_dist_to_turn: f64,
     pub desired_speed: f64,
+    pub desired_source: String,
     pub vehicle_navi_junction_type: u8,
     pub vehicle_navi_junction_distance: i32,
 }
@@ -131,6 +132,9 @@ pub struct CarrotPlanner {
     pub distance_to_turn: f64,
     pub atc_type: String,
     pub atc_active: bool,
+    pub navi_decel_active: bool,
+    pub paddle_stop: bool,
+    pub paddle_hint_v: f64,
     stop_x_rate_limited: Option<f64>,
     matcher: TrafficStopModelLeadMatcher,
     pub traffic_stop_model_lead_offset: f64,
@@ -167,6 +171,7 @@ impl CarrotPlanner {
                 ..Default::default()
             },
             automatic_mode: parameters.integer("MyDrivingModeAuto")?,
+            comfort_brake: config::read_comfort_brake(parameters)?,
             ..Config::default()
         };
         Ok(Self {
@@ -224,6 +229,9 @@ impl CarrotPlanner {
             distance_to_turn: 0.,
             atc_type: String::new(),
             atc_active: false,
+            navi_decel_active: false,
+            paddle_stop: false,
+            paddle_hint_v: 1e3,
             stop_x_rate_limited: None,
             matcher: TrafficStopModelLeadMatcher::default(),
             traffic_stop_model_lead_offset: 0.,
@@ -366,6 +374,9 @@ mod signal_refresh_tests {
         fn float(&mut self, _: &'static str) -> Result<f64, Error> {
             Ok(0.)
         }
+        fn optional_float(&mut self, _: &'static str) -> Result<Option<f64>, Error> {
+            Ok(None)
+        }
     }
     #[test]
     fn lead_mutes_only_signal_notices_without_consuming_cooldown() {
@@ -479,11 +490,15 @@ mod stop_release_tests {
             Ok(match key {
                 "MyDrivingMode" => 3,
                 "TrafficLightDetectMode" => 2,
+                "PaddleSignalPriority" => 1,
                 _ => 0,
             })
         }
         fn float(&mut self, _: &'static str) -> Result<f64, Error> {
             Ok(0.)
+        }
+        fn optional_float(&mut self, _: &'static str) -> Result<Option<f64>, Error> {
+            Ok(None)
         }
     }
 
@@ -918,7 +933,7 @@ mod stop_release_tests {
                     &mut cruise,
                     [50., 50.],
                     &mut stop_model,
-                    (TrafficState::Red, hold),
+                    (TrafficState::Red, hold, false),
                     &mut || 100.,
                 )
                 .unwrap();
@@ -956,6 +971,193 @@ mod stop_release_tests {
         }
         assert_eq!(planner.x_state, XState::E2eStop);
         assert!((planner.comfort_brake - 2.4 * 0.9).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn comfort_brake_param_applies_to_e2e_stop_cap() -> Result<(), Error> {
+        struct CustomComfort(Option<f64>);
+        impl Parameters for CustomComfort {
+            fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+                Ok(match key {
+                    "MyDrivingMode" => 3,
+                    "TrafficLightDetectMode" => 2,
+                    _ => 0,
+                })
+            }
+            fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+                Ok(0.)
+            }
+            fn optional_float(&mut self, key: &'static str) -> Result<Option<f64>, Error> {
+                Ok(if key == "ComfortBrake" { self.0 } else { None })
+            }
+        }
+        let car = CarState {
+            v_ego: 11.,
+            ..CarState::default()
+        };
+        let radar = Radar::default();
+        let mut red = Model::default();
+        red.position.x = vec![25.; 33];
+        red.position.y = vec![0.; 33];
+        red.velocity.x = vec![11., 0.];
+
+        let mut low_params = CustomComfort(Some(18.));
+        let mut planner = CarrotPlanner::new(&mut low_params)?;
+        let mut input = observation(&car, &red, &radar);
+        for _ in 0..3 {
+            input.model_ns += 50_000_000;
+            planner.update(
+                &input,
+                80.,
+                PlannerMode::Acc,
+                &mut low_params,
+                &mut || 100.,
+                &mut || 100.,
+            )?;
+        }
+        assert_eq!(planner.x_state, XState::E2eStop);
+        assert!((planner.comfort_brake - 1.8 * 0.9).abs() < 1e-9);
+
+        // ComfortBrake=30 -> 3.0 * 0.9 = 2.7, capped by mode_comfort_brake (2.5).
+        let mut high_params = CustomComfort(Some(30.));
+        let mut planner_high = CarrotPlanner::new(&mut high_params)?;
+        let mut input = observation(&car, &red, &radar);
+        for _ in 0..3 {
+            input.model_ns += 50_000_000;
+            planner_high.update(
+                &input,
+                80.,
+                PlannerMode::Acc,
+                &mut high_params,
+                &mut || 100.,
+                &mut || 100.,
+            )?;
+        }
+        assert_eq!(planner_high.x_state, XState::E2eStop);
+        assert!((planner_high.comfort_brake - 2.5).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn paddle_stop_takes_light_behind_moving_lead_survives_flicker_and_cancels() -> Result<(), Error>
+    {
+        let mut red = Model::default();
+        red.position.x = vec![40.; 33];
+        red.position.y = vec![0.; 33];
+        red.velocity.x = vec![10.; 33];
+        red.velocity.x[1..].fill(0.);
+        let mut go = red.clone();
+        go.position.x = (0..33).map(|i| 140. * i as f64 / 32.).collect();
+        go.velocity.x = vec![10.; 33];
+        go.velocity.x[1..].fill(15.);
+
+        let mut car = CarState {
+            v_ego: 10.,
+            paddle_stop_active: true,
+            ..CarState::default()
+        };
+        let mut radar = Radar::default();
+        radar.lead_one.status = true;
+        radar.lead_one.d_rel = 30.;
+        radar.lead_one.v_lead = 8.;
+
+        // 1. Moving lead yields to light during paddle stop (vCruise=0).
+        let mut planner = CarrotPlanner::new(&mut Settings)?;
+        let mut ns = 0_u64;
+        let run = |planner: &mut CarrotPlanner,
+                   car: &CarState,
+                   model: &Model,
+                   radar: &Radar,
+                   cruise_kph: f64,
+                   ns: &mut u64,
+                   n: usize|
+         -> Result<(), Error> {
+            for _ in 0..n {
+                *ns += 50_000_000;
+                let mut input = observation(car, model, radar);
+                input.model_ns = *ns;
+                input.radar_ns = *ns;
+                input.mode_checks = true;
+                planner.update(
+                    &input,
+                    cruise_kph,
+                    PlannerMode::Acc,
+                    &mut Settings,
+                    &mut || 100.,
+                    &mut || 100.,
+                )?;
+            }
+            Ok(())
+        };
+        run(&mut planner, &car, &red, &radar, 0., &mut ns, 20)?;
+        assert_eq!(planner.traffic_state, TrafficState::Red);
+        assert_eq!(planner.x_state, XState::E2eStop);
+        assert!(planner.paddle_stop);
+        assert_eq!(planner.paddle_hint_v, 1e3);
+
+        // 2. Green flicker after hand-off (vCruise restored to 80) keeps stop & does not jump to 140 m.
+        let before = planner.stop_distance;
+        run(&mut planner, &car, &go, &radar, 80., &mut ns, 25)?;
+        assert_eq!(planner.traffic_state, TrafficState::Green);
+        assert_eq!(planner.x_state, XState::E2eStop);
+        assert!(planner.stop_distance <= before && planner.stop_distance < 300.);
+
+        // 3. Card dropping paddleStopActive (+ paddle cancel) releases latch and green exits stop.
+        car.paddle_stop_active = false;
+        run(&mut planner, &car, &go, &radar, 80., &mut ns, 25)?;
+        assert!(!planner.paddle_stop);
+        assert_ne!(planner.x_state, XState::E2eStop);
+
+        // 4. Stopped lead (vLead <= 1.0) is still followed even during paddle stop.
+        radar.lead_one.v_lead = 0.;
+        car.paddle_stop_active = true;
+        let mut stopped_lead = CarrotPlanner::new(&mut Settings)?;
+        let mut ns2 = 0;
+        run(&mut stopped_lead, &car, &red, &radar, 0., &mut ns2, 20)?;
+        assert_eq!(stopped_lead.x_state, XState::Lead);
+
+        // 5. Paddle hint before light is seen eases down at 0.6 m/s^2 to 30 km/h floor.
+        let open_car = CarState {
+            v_ego: 16.7,
+            paddle_stop_active: true,
+            ..CarState::default()
+        };
+        let empty_radar = Radar::default();
+        let mut hint_planner = CarrotPlanner::new(&mut Settings)?;
+        let mut ns3 = 0;
+        run(&mut hint_planner, &open_car, &go, &empty_radar, 0., &mut ns3, 20)?;
+        assert!(!hint_planner.stopping());
+        assert!((hint_planner.cruise_speed - (16.7 - 0.6)).abs() < 0.05);
+        run(&mut hint_planner, &open_car, &go, &empty_radar, 0., &mut ns3, 400)?;
+        assert!((hint_planner.cruise_speed - 30. / 3.6).abs() < 1e-3);
+
+        // 6. PaddleSignalPriority=false disables paddle latch & hint (keeps v_cruise == 0).
+        let mut off_planner = CarrotPlanner::new(&mut Settings)?;
+        off_planner.config.paddle_signal_priority = false;
+        let mut ns4 = 0;
+        run(&mut off_planner, &open_car, &go, &empty_radar, 0., &mut ns4, 10)?;
+        assert!(!off_planner.paddle_stop);
+        assert_eq!(off_planner.cruise_speed, 0.);
+
+        // 7. Paddle after gas cancels the 10 s red-ignore counter.
+        let mut after_gas = CarrotPlanner::new(&mut Settings)?;
+        let mut ns5 = 0;
+        let mut gas_car = CarState {
+            v_ego: 10.,
+            paddle_stop_active: false,
+            ..CarState::default()
+        };
+        run(&mut after_gas, &gas_car, &red, &empty_radar, 80., &mut ns5, 5)?;
+        assert_eq!(after_gas.x_state, XState::E2eStop);
+        gas_car.gas_pressed = true;
+        run(&mut after_gas, &gas_car, &red, &empty_radar, 80., &mut ns5, 1)?;
+        gas_car.gas_pressed = false;
+        run(&mut after_gas, &gas_car, &red, &empty_radar, 80., &mut ns5, 5)?;
+        assert_eq!(after_gas.x_state, XState::E2eCruise);
+        gas_car.paddle_stop_active = true;
+        run(&mut after_gas, &gas_car, &red, &empty_radar, 0., &mut ns5, 1)?;
+        assert_eq!(after_gas.x_state, XState::E2eStop);
         Ok(())
     }
 }

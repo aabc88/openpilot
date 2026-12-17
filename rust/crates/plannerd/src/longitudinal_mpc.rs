@@ -76,6 +76,7 @@ pub struct LongitudinalMpc {
     pub gap_margins: [[f64; 2]; 13],
     pub close_extra: f64,
     pub lane_change_boost: bool,
+    pub navi_decel_boost: bool,
     pub status: bool,
     pub crash_count: u64,
     pub solution_status: i32,
@@ -120,6 +121,7 @@ impl LongitudinalMpc {
             gap_margins: [[0.; 2]; 13],
             close_extra: 0.,
             lane_change_boost: false,
+            navi_decel_boost: false,
             status: false,
             crash_count: 0,
             solution_status: 0,
@@ -170,6 +172,7 @@ impl LongitudinalMpc {
         self.gap_states = std::array::from_fn(|_| LeadGapState::default());
         self.gap_margins = [[0.; 2]; 13];
         self.lane_change_boost = false;
+        self.navi_decel_boost = false;
         self.initial = [0.; 3];
         self.set_weights(Weights::default())
     }

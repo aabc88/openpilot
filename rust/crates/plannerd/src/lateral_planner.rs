@@ -1,11 +1,9 @@
 use crate::{
     car_state::CarState,
-    lane_model_speed::LaneModelSpeedGuard,
-    lane_planner::{LanePathInput, LanePlanner},
+    lane_planner::LanePlanner,
     lateral_mpc::{LateralInput, LateralMpc},
     model::{Model, Trajectory},
     parameters::Parameters,
-    path_geometry::yaw_from_path,
     Error,
 };
 use openpilot_cereal::log_capnp::Desire;
@@ -14,6 +12,19 @@ use std::path::Path;
 
 mod output;
 pub use output::Output;
+
+pub const PATH_COST: f64 = 2.0;
+pub const LATERAL_MOTION_COST: f64 = 0.07;
+pub const LATERAL_ACCEL_COST: f64 = 1.0;
+pub const LATERAL_JERK_COST: f64 = 0.01;
+pub const STEERING_RATE_COST: f64 = 7.0;
+pub const LATERAL_MPC_WEIGHTS: [f64; 5] = [
+    PATH_COST,
+    LATERAL_MOTION_COST,
+    LATERAL_ACCEL_COST,
+    LATERAL_JERK_COST,
+    STEERING_RATE_COST,
+];
 
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 pub struct Vehicle {
@@ -46,9 +57,7 @@ pub struct LateralPlanner {
     pub lane: LanePlanner,
     params_countdown: i32,
     pub lanes_active: bool,
-    lane_speed: f64,
     path_offset: f64,
-    lane_mode: bool,
     pub yaw: [f64; 33],
     pub yaw_rate: [f64; 33],
     pub times: Vec<f64>,
@@ -56,8 +65,6 @@ pub struct LateralPlanner {
     pub mpc: LateralMpc,
     pub initial: [f64; 4],
     pub curve_speed: f64,
-    model_speed_guard: LaneModelSpeedGuard,
-    laneless_only: bool,
     weights: [f64; 5],
 }
 
@@ -71,6 +78,19 @@ fn columns(value: &Trajectory) -> Result<[[f64; 3]; 33], Error> {
     let y = array(&value.y)?;
     let z = array(&value.z)?;
     Ok(std::array::from_fn(|i| [x[i], y[i], z[i]]))
+}
+
+fn refresh_periodic_params(
+    params_countdown: &mut i32,
+    path_offset: &mut f64,
+    parameters: &mut impl Parameters,
+) -> Result<(), Error> {
+    *params_countdown -= 1;
+    if *params_countdown <= 0 {
+        *params_countdown = 10;
+        *path_offset = f64::from(parameters.integer("PathOffset")?) * 0.01;
+    }
+    Ok(())
 }
 
 fn record_solution(
@@ -103,7 +123,6 @@ impl LateralPlanner {
             vehicle.center_to_front * vehicle.mass,
             vehicle.wheelbase * vehicle.tire_stiffness_rear,
         )?;
-        let lane_speed = f64::from(parameters.integer("UseLaneLineSpeed")?);
         let path_offset = f64::from(parameters.integer("PathOffset")?) * 0.01;
         let mut mpc = LateralMpc::load(directory)?;
         mpc.reset([0.; 4])?;
@@ -125,9 +144,7 @@ impl LateralPlanner {
             lane: LanePlanner::default(),
             params_countdown: 0,
             lanes_active: false,
-            lane_speed,
             path_offset,
-            lane_mode: false,
             yaw: [0.; 33],
             yaw_rate: [0.; 33],
             times: (0..33).map(f64::from).collect(),
@@ -135,19 +152,13 @@ impl LateralPlanner {
             mpc,
             initial: [0.; 4],
             curve_speed: 0.,
-            model_speed_guard: LaneModelSpeedGuard::new(20),
-            laneless_only: true,
-            weights: [1., 0.11, 0., 0.04, 700.],
+            weights: LATERAL_MPC_WEIGHTS,
         })
     }
 
     pub(crate) fn interrupt_model(&mut self) {
         self.lanes_active = false;
-        self.lane_mode = false;
-        self.laneless_only = true;
         self.lane.clear_observation();
-        self.model_speed_guard
-            .update(self.ego_speed, f64::NAN, f64::NAN);
     }
 
     pub fn update(
@@ -163,24 +174,8 @@ impl LateralPlanner {
                 self.geometry.wheelbase * self.geometry.stiffness_rear,
             )?;
         }
-        self.params_countdown -= 1;
-        if self.params_countdown <= 0 {
-            self.params_countdown = 10;
-            self.lane_speed = input.car.use_lane_line_speed;
-            self.path_offset = f64::from(parameters.integer("PathOffset")?) * 0.01;
-            let weights = [
-                parameters.float("LatMpcPathCost")? * 0.01,
-                parameters.float("LatMpcMotionCost")? * 0.01,
-                parameters.float("LatMpcAccelCost")? * 0.01,
-                parameters.float("LatMpcJerkCost")? * 0.01,
-                parameters.float("LatMpcSteeringRateCost")?,
-            ];
-            if weights.iter().all(|w| w.is_finite() && *w >= 0.) {
-                self.weights = weights;
-            }
-        }
+        refresh_periodic_params(&mut self.params_countdown, &mut self.path_offset, parameters)?;
         let speed = maximum(input.car.v_ego, 1.);
-        let speed_kph = speed * 3.6;
         self.ego_speed = speed;
         self.curve_speed = input.curve_speed;
         let model = input.model;
@@ -195,43 +190,21 @@ impl LateralPlanner {
         self.planned_speed = columns(&model.velocity)?
             .map(|[x, y, z]| clip((x * x + y * y + z * z).sqrt(), 1., f64::INFINITY));
         self.ego_speed = self.planned_speed[0];
-        self.laneless_only = !self.model_speed_guard.update(
-            input.car.v_ego,
-            model.velocity.x[0],
-            model.velocity.x[32],
-        );
         self.lane.parse_model(model)?;
-        if self.lane_speed == 0. || self.laneless_only {
-            self.lane_mode = false;
-        } else if speed_kph >= self.lane_speed + 2. {
-            self.lane_mode = true;
-        } else if speed_kph < self.lane_speed - 2. {
-            self.lane_mode = false;
-        }
-        self.lanes_active = self.lane.apply(
-            LanePathInput {
-                speed,
-                times: &self.times,
-                curve_speed: self.curve_speed,
-                lane_mode: self.lane_mode,
-                change_multiplier: if model.meta.desire != Desire::None || input.atc_active {
-                    0.
-                } else {
-                    1.
-                },
-                side_widths: [model.meta.lane_width_left, model.meta.lane_width_right],
-            },
-            parameters,
-            &mut self.path,
-        )?;
-        if self.lanes_active {
-            let yaw = yaw_from_path(&self.path, &self.planned_speed)?;
-            self.yaw = yaw.yaw;
-            self.yaw_rate = yaw.rate;
-        }
+        self.lane.lane_change_multiplier = if model.meta.desire != Desire::None || input.atc_active
+        {
+            0.
+        } else {
+            1.
+        };
+        self.lane.side_widths = [model.meta.lane_width_left, model.meta.lane_width_right];
+        self.lane.update_lane_geometry(speed)?;
         for point in &mut self.path {
             point[1] += self.path_offset;
         }
+        self.lane
+            .apply_min_distance_clamp(&mut self.path, speed, parameters)?;
+        self.lanes_active = false;
         self.mpc.set_weights(self.weights)?;
         self.y = self.path.map(|row| row[1]);
         let params = self.planned_speed.map(|speed| {
@@ -287,7 +260,10 @@ impl LateralPlanner {
 
 #[cfg(test)]
 mod tests {
-    use super::record_solution;
+    use super::{
+        output::format_debug_text, record_solution, refresh_periodic_params, LanePlanner,
+        Parameters, Error, LATERAL_MPC_WEIGHTS,
+    };
 
     #[test]
     fn solver_failures_count_before_reset_and_a_healthy_solve_recovers() {
@@ -318,5 +294,37 @@ mod tests {
         let cost = f64::NAN;
         assert!(record_solution(&mut count, 0, cost, &states, &controls));
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn lateral_mpc_weights_match_python_and_refresh_ignores_removed_legacy_keys() {
+        struct PathOffsetOnly(i32);
+        impl Parameters for PathOffsetOnly {
+            fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+                assert_eq!(key, "PathOffset");
+                Ok(self.0)
+            }
+            fn float(&mut self, key: &'static str) -> Result<f64, Error> {
+                panic!("legacy float param {key} must not be read");
+            }
+        }
+        assert_eq!(LATERAL_MPC_WEIGHTS, [2.0, 0.07, 1.0, 0.01, 7.0]);
+        let mut countdown = 0;
+        let mut path_offset = 0.0;
+        let mut params = PathOffsetOnly(15);
+        refresh_periodic_params(&mut countdown, &mut path_offset, &mut params).unwrap();
+        assert_eq!(countdown, 10);
+        assert!((path_offset - 0.15).abs() < 1e-12);
+    }
+
+    #[test]
+    fn lateral_debug_text_matches_python_format_with_and_without_clamp() {
+        let mut lane = LanePlanner::default();
+        lane.side_widths = [3.4, 3.6];
+        lane.lane_width = 3.2;
+        assert_eq!(format_debug_text(&lane), "3.4m | 3.2m | 3.6m");
+        lane.clamp_max_correction = 0.12;
+        lane.clamp_sides = "L".into();
+        assert_eq!(format_debug_text(&lane), "3.4m | 3.2m | 3.6m | clamp=L12cm");
     }
 }

@@ -343,4 +343,15 @@ mod tests {
         assert_eq!(budget.admit(true, "s", 2.3, 2.3), Admission::Skip);
         assert_eq!(budget.admit(true, "next", 2.31, 2.31), Admission::Work);
     }
+    #[test]
+    fn empty_vision_lead_classifies_as_no_matched_lead() {
+        let mut detector = Detector::default();
+        let mut ctx = context();
+        ctx.probability = 0.0;
+        ctx.vision_x = f64::NAN;
+        ctx.vision_y = f64::NAN;
+        let out = detector.process(&image(false), 1., &ctx).unwrap();
+        assert_eq!(out["state"], "unknown");
+        assert_eq!(out["reason"], "no_matched_lead");
+    }
 }

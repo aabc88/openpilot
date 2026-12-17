@@ -136,11 +136,19 @@ impl Lateral {
                 set_scale(torque, live.factor, live.offset, live.friction);
             }
         }
+        if input.delay_estimated {
+            if let Some(neural) = &mut self.neural {
+                neural.update_live_delay(input.delay);
+            }
+        }
     }
     pub(crate) fn refresh(&mut self, params: &mut impl Parameters) -> Result<(), Error> {
         self.frame += 1;
         if !self.frame.is_multiple_of(10) {
             return Ok(());
+        }
+        if let Some(neural) = &mut self.neural {
+            neural.refresh_delay(params)?;
         }
         let custom = params.integer("LateralTorqueCustom")?;
         let torque = self
@@ -395,5 +403,68 @@ mod tests {
             let kept = (torque.factor, torque.offset, torque.friction);
             assert_eq!(kept, (3., 0.25, 0.75));
         }
+    }
+
+    #[test]
+    fn live_delay_and_periodic_refresh_update_nnff_jerk_time() -> Result<(), Error> {
+        use openpilot_cereal::car_capnp::car_params;
+        struct DelayAndTorqueParams {
+            delay_cs: f64,
+        }
+        impl Parameters for DelayAndTorqueParams {
+            fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+                assert_eq!(key, "LateralTorqueCustom");
+                Ok(0)
+            }
+            fn float(&mut self, key: &'static str) -> Result<f64, Error> {
+                assert_eq!(key, "SteerActuatorDelay");
+                Ok(self.delay_cs)
+            }
+            fn boolean(&mut self, _: &'static str) -> Result<bool, Error> {
+                unreachable!()
+            }
+            fn string(&mut self, _: &'static str) -> Result<Option<String>, Error> {
+                unreachable!()
+            }
+            fn put_integer(&mut self, _: &'static str, _: i32) -> Result<(), Error> {
+                unreachable!()
+            }
+            fn put_boolean(&mut self, _: &'static str, _: bool) -> Result<(), Error> {
+                unreachable!()
+            }
+        }
+        let mut msg = capnp::message::Builder::new_default();
+        msg.init_root::<car_params::Builder<'_>>()
+            .set_steer_actuator_delay(0.2);
+        let config = Config::decode(&capnp::serialize::write_message_to_words(&msg))?;
+        let mut params = DelayAndTorqueParams { delay_cs: 0. };
+        let mut lateral = controller();
+        lateral.neural = Some(Neural::with_flags(&config, true, false, None, &mut params)?);
+        let expected_init = f64::from(0.2_f32) + 0.3;
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - expected_init).abs() < 1e-12);
+
+        let mut input = Inputs::default();
+        input.delay = 0.35;
+        input.delay_estimated = false;
+        lateral.live(&input);
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - expected_init).abs() < 1e-12);
+
+        input.delay_estimated = true;
+        lateral.live(&input);
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.65).abs() < 1e-12);
+
+        // Refresh on every 10th frame (frame starts at 9 -> 10).
+        params.delay_cs = 28.;
+        lateral.refresh(&mut params)?;
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.58).abs() < 1e-12);
+
+        // Non-multiple-of-10 frames do not re-read SteerActuatorDelay.
+        params.delay_cs = 0.;
+        lateral.refresh(&mut params)?;
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.58).abs() < 1e-12);
+        lateral.frame = 19;
+        lateral.refresh(&mut params)?;
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.65).abs() < 1e-12);
+        Ok(())
     }
 }

@@ -14,8 +14,8 @@ pub trait Parameters {
     fn boolean(&mut self, key: &'static str) -> Result<bool, Error> {
         Ok(self.integer(key)? != 0)
     }
-    fn integer_or_default(&mut self, key: &'static str, _default: i32) -> Result<i32, Error> {
-        self.integer(key)
+    fn integer_or_default(&mut self, key: &'static str, default: i32) -> Result<i32, Error> {
+        Ok(self.optional_integer(key)?.unwrap_or(default))
     }
     fn boolean_or_default(&mut self, key: &'static str, _default: bool) -> Result<bool, Error> {
         self.boolean(key)

@@ -15,6 +15,7 @@ impl CarrotPlanner {
             self.active_carrot = 0;
             self.distance_to_turn = 0.;
             self.atc_type.clear();
+            self.navi_decel_active = false;
             return (cruise, false);
         };
         let traffic = if self.signal_detection_suspended {
@@ -50,6 +51,12 @@ impl CarrotPlanner {
             && 0. < self.distance_to_turn
             && self.distance_to_turn < 100.;
         self.atc_type.clone_from(&navigation.atc_type);
+        self.navi_decel_active = matches!(
+            navigation.desired_source.as_str(),
+            "hda" | "hda_bump" | "cam" | "bump" | "hda_section" | "section" | "school"
+        ) && navigation.desired_speed <= cruise
+            && !input.car.gas_pressed
+            && !input.car.standstill;
         (minimum(cruise, navigation.desired_speed), active)
     }
 
@@ -144,5 +151,83 @@ mod tests {
                 "active_carrot={active_carrot} x_turn_info={x_turn_info} dist={dist}"
             );
         }
+    }
+
+    #[test]
+    fn navi_decel_active_tracks_speed_cap_sources_and_overrides() {
+        let mut planner = CarrotPlanner::new(&mut Settings).unwrap();
+        let model = Model::default();
+        let radar = Radar::default();
+        let run = |planner: &mut CarrotPlanner,
+                   car: &CarState,
+                   nav: Option<&Navigation>,
+                   cruise: f64| {
+            let input = Input {
+                car,
+                model: &model,
+                radar: &radar,
+                personality: Personality::Standard,
+                navigation: nav,
+                navigation_receive_time: None,
+                mode_checks: false,
+                lane_valid: false,
+                model_ns: 0,
+                radar_ns: 0,
+                car_ns: 0,
+                live_tracks_ns: 0,
+                sensors_valid: false,
+                pose_ns: 0,
+                pose_valid: false,
+                yaw_rate: 0.,
+            };
+            planner.navigation(&input, nav, cruise, &mut || 100.)
+        };
+
+        let mut car = CarState::default();
+        for source in [
+            "hda",
+            "hda_bump",
+            "cam",
+            "bump",
+            "hda_section",
+            "section",
+            "school",
+        ] {
+            let nav = Navigation {
+                desired_speed: 60.,
+                desired_source: source.into(),
+                ..Navigation::default()
+            };
+            let _ = run(&mut planner, &car, Some(&nav), 80.);
+            assert!(planner.navi_decel_active, "{source}");
+        }
+        // Non-cap sources or higher desired speed do not activate navi_decel_active.
+        for (source, desired) in [("road", 60.), ("vturn", 60.), ("cam", 90.)] {
+            let nav = Navigation {
+                desired_speed: desired,
+                desired_source: source.into(),
+                ..Navigation::default()
+            };
+            let _ = run(&mut planner, &car, Some(&nav), 80.);
+            assert!(!planner.navi_decel_active, "{source}/{desired}");
+        }
+        // Gas override, standstill, or missing navigation clears navi_decel_active.
+        let cam = Navigation {
+            desired_speed: 60.,
+            desired_source: "cam".into(),
+            ..Navigation::default()
+        };
+        car.gas_pressed = true;
+        let _ = run(&mut planner, &car, Some(&cam), 80.);
+        assert!(!planner.navi_decel_active);
+        car.gas_pressed = false;
+        car.standstill = true;
+        let _ = run(&mut planner, &car, Some(&cam), 80.);
+        assert!(!planner.navi_decel_active);
+        car.standstill = false;
+        let _ = run(&mut planner, &car, Some(&cam), 80.);
+        assert!(planner.navi_decel_active);
+        let _ = run(&mut planner, &car, None, 80.);
+        assert!(!planner.navi_decel_active);
     }
 }
