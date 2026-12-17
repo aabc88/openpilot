@@ -333,8 +333,32 @@ pub(crate) fn hex(value: &str, length: usize) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+const SOURCE_ASSET_RULES: [(&str, &[&str]); 7] = [
+    ("openpilot/selfdrive/assets/fonts", &["ttf", "otf", "ttc"]),
+    ("openpilot/selfdrive/assets", &["png", "svg", "webp", "jpg", "jpeg"]),
+    ("openpilot/selfdrive/ssikssik/cluster/assets", &["png", "svg", "webp"]),
+    ("openpilot/selfdrive/ssikssik/web/assets", &["png", "svg", "webp"]),
+    ("openpilot/selfdrive/ssikssik/xiaoge/assets", &["onnx", "json", "bin"]),
+    ("openpilot/selfdrive/ssikssik/lane_type/assets", &["onnx", "json", "bin"]),
+    ("panda/board/obj", &["bin", "signed"]),
+];
+
 pub(crate) fn source_asset(path: &Path) -> bool {
-    SOURCE_ASSETS.iter().any(|asset| Path::new(asset) == path)
+    if !clean_path(path) {
+        return false;
+    }
+    if SOURCE_ASSETS.iter().any(|asset| Path::new(asset) == path) {
+        return true;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    SOURCE_ASSET_RULES.iter().any(|(prefix, exts)| {
+        let prefix = Path::new(prefix);
+        path.starts_with(prefix)
+            && path != prefix
+            && exts.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    })
 }
 pub(crate) fn is_metadata_artifact(path: &Path) -> bool {
     path.starts_with("rust/bin/radarcan-dbc") || source_asset(path)
@@ -577,5 +601,35 @@ mod tests {
         fs::write(&launch, &x86_elf).unwrap();
         manifest.files[0].sha256 = format!("{:x}", Sha256::digest(&x86_elf));
         assert!(verify_files(temp.path(), &manifest).is_err());
+    }
+
+    #[test]
+    fn source_asset_allows_safe_asset_prefixes_and_rejects_scripts_and_traversal() {
+        // Existing pinned assets and new forward-compatible assets under safe prefixes.
+        for path in [
+            "openpilot/selfdrive/assets/fonts/Pretendard-SemiBold.ttf",
+            "openpilot/selfdrive/assets/fonts/wanted/WantedSans-Bold.otf",
+            "openpilot/selfdrive/assets/icons_mici/onroad/new_badge.png",
+            "openpilot/selfdrive/ssikssik/web/assets/new_icon.svg",
+            "openpilot/selfdrive/ssikssik/xiaoge/assets/future_model.onnx",
+            "openpilot/selfdrive/ssikssik/lane_type/assets/lane_strip_v5.json",
+            "panda/board/obj/panda_future.bin.signed",
+        ] {
+            assert!(source_asset(Path::new(path)), "expected allowed: {path}");
+            assert!(allowed_artifact(Path::new(path)), "expected allowed_artifact: {path}");
+        }
+        // Scripts, source code, shared libs, arbitrary paths, and path traversal remain rejected.
+        for bad in [
+            "openpilot/selfdrive/assets/fonts/evil.py",
+            "openpilot/selfdrive/assets/evil.sh",
+            "openpilot/selfdrive/assets/evil.so",
+            "openpilot/selfdrive/assets/fonts/../evil.png",
+            "openpilot/selfdrive/manager/manager.py",
+            "launch_openpilot.sh",
+            "panda/board/obj/evil.py",
+            "openpilot/selfdrive/assets/fonts",
+        ] {
+            assert!(!source_asset(Path::new(bad)), "expected rejected: {bad}");
+        }
     }
 }
