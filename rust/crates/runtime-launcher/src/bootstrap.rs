@@ -109,6 +109,7 @@ fn ready(
         .repository
         .join("rust/runtime-manifest.json")
         .try_exists()?
+        || paths.repository.join("rust/.device-built").try_exists()?
     {
         check_services(paths)?;
     }

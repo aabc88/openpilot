@@ -196,7 +196,40 @@ if (( avail_mb < min_free_mb )); then
   fail "Insufficient free space in $store: ${avail_mb} MiB available (need >= ${min_free_mb} MiB)"
 fi
 
+PANDA_FIRMWARE_FILES=(
+  bootstub.panda.bin
+  bootstub.panda_h7.bin
+  panda.bin.signed
+  panda_h7.bin.signed
+  panda_tesla_wake.bin.signed
+  panda_h7_tesla_wake.bin.signed
+)
+
+ensure_panda_firmware() {
+  local fw dst src
+  mkdir -p "$root/panda/board/obj" || fail "Could not create panda/board/obj"
+  for fw in "${PANDA_FIRMWARE_FILES[@]}"; do
+    dst="$root/panda/board/obj/$fw"
+    if [[ -f $dst && ! -L $dst && -s $dst ]]; then
+      continue
+    fi
+    src="$root/rust/.runtime-active/panda/board/obj/$fw"
+    if [[ -f $src && ! -L $src && -s $src ]]; then
+      rm -f "$dst"
+      cp -l "$src" "$dst" 2>/dev/null || cp "$src" "$dst" || fail "Could not copy Panda firmware $fw"
+      chmod 644 "$dst" 2>/dev/null || true
+    fi
+    if [[ ! -f $dst || -L $dst || ! -s $dst ]]; then
+      fail "Missing Panda firmware artifact: panda/board/obj/$fw (install verified CI runtime release)"
+    fi
+  done
+}
+
 start_ui
+
+if [[ $setup_only == 0 ]]; then
+  ensure_panda_firmware
+fi
 
 # Bring offline CPUs 4-7 online and lift the onroad 1689 MHz cap during offroad compiles.
 if [[ -f /AGNOS ]]; then
@@ -466,6 +499,15 @@ if [[ -L "$root/rust/bin" ]]; then
         fail "Could not install DBC $name"
     done
   fi
+  ensure_panda_firmware
+  if [[ ${#selected_bins[@]} == 0 && -x "$staging_bin/openpilot-manager" ]]; then
+    status "Verifying installed native services and artifacts"
+    if ! LD_LIBRARY_PATH="$staging_bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+         "$staging_bin/openpilot-manager" --check-services --root "$root" --bin-dir "$staging_bin" >> "$log" 2>&1; then
+      rm -rf -- "$staging_bin"
+      fail "Native service verification failed after build (see $log)"
+    fi
+  fi
   rm -f "$root/rust/bin" && mv -T "$staging_bin" "$root/rust/bin" ||
     fail "Could not activate materialized rust/bin"
 else
@@ -484,6 +526,14 @@ else
         mv -f "$root/rust/bin/radarcan-dbc/.$name.tmp" "$root/rust/bin/radarcan-dbc/$name" ||
         fail "Could not install DBC $name"
     done
+  fi
+  ensure_panda_firmware
+  if [[ ${#selected_bins[@]} == 0 && -x "$root/rust/bin/openpilot-manager" ]]; then
+    status "Verifying installed native services and artifacts"
+    if ! LD_LIBRARY_PATH="$root/rust/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+         "$root/rust/bin/openpilot-manager" --check-services --root "$root" >> "$log" 2>&1; then
+      fail "Native service verification failed after build (see $log)"
+    fi
   fi
 fi
 

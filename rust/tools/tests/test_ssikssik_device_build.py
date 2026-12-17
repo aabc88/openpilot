@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import stat
 import subprocess
 import unittest
@@ -61,10 +62,11 @@ class TestOnDeviceBuildScripts(unittest.TestCase):
       # Tampered x264 in rust/bin/lib must be rejected when required=1.
       bad_x264 = root / "rust/bin/lib/libx264.so.164"
       bad_x264.write_bytes(b"not-a-valid-x264-library")
+      q_toolchain = shlex.quote(str(TOOLCHAIN))
       cmd = (
-        f"set -euo pipefail; source {TOOLCHAIN}; "
-        f"SSIKSSIK_SYSTEM_X264={tmp}/nonexistent "
-        f"ssikssik_stage_x264 {sdk} {root} {store} 1"
+        f"set -euo pipefail; source {q_toolchain}; "
+        f"SSIKSSIK_SYSTEM_X264={shlex.quote(str(tmp / 'nonexistent'))} "
+        f"ssikssik_stage_x264 {shlex.quote(str(sdk))} {shlex.quote(str(root))} {shlex.quote(str(store))} 1"
       )
       res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
       self.assertNotEqual(res.returncode, 0)
@@ -75,10 +77,10 @@ class TestOnDeviceBuildScripts(unittest.TestCase):
       digest = hashlib.sha256(payload).hexdigest()
       bad_x264.write_bytes(payload)
       cmd_ok = (
-        f"set -euo pipefail; source {TOOLCHAIN}; "
+        f"set -euo pipefail; source {q_toolchain}; "
         f"SSIKSSIK_X264_SHA256={digest}; "
-        f"SSIKSSIK_SYSTEM_X264={tmp}/nonexistent "
-        f"ssikssik_stage_x264 {sdk} {root} {store} 1; "
+        f"SSIKSSIK_SYSTEM_X264={shlex.quote(str(tmp / 'nonexistent'))} "
+        f"ssikssik_stage_x264 {shlex.quote(str(sdk))} {shlex.quote(str(root))} {shlex.quote(str(store))} 1; "
         f"echo STAGE=$SSIKSSIK_X264_STAGE_DIR; "
         f"rm -rf -- \"$SSIKSSIK_X264_STAGE_DIR\""
       )
@@ -106,6 +108,25 @@ class TestOnDeviceBuildScripts(unittest.TestCase):
       res = subprocess.run([str(copy_launch), "--check-services"], capture_output=True, text=True)
       self.assertNotEqual(res.returncode, 0)
       self.assertIn("100% Rust runtime is not installed", res.stderr)
+
+  def test_device_build_guards_panda_firmware_and_checks_services_before_commit(self) -> None:
+    text = DEVICE_BUILD.read_text(encoding="utf-8")
+    for fw in (
+      "bootstub.panda.bin",
+      "bootstub.panda_h7.bin",
+      "panda.bin.signed",
+      "panda_h7.bin.signed",
+      "panda_tesla_wake.bin.signed",
+      "panda_h7_tesla_wake.bin.signed",
+    ):
+      self.assertIn(fw, text)
+    # Service verification and Panda firmware check must happen before writing .device-built
+    # or removing .runtime-packages.
+    check_pos = text.index("--check-services")
+    commit_pos = text.index('echo "$head" > "$stamp"')
+    cleanup_pos = text.index('rm -rf "$root/rust/.runtime-packages"')
+    self.assertLess(check_pos, commit_pos)
+    self.assertLess(check_pos, cleanup_pos)
 
 
 if __name__ == "__main__":

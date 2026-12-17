@@ -165,17 +165,21 @@ pub fn run(
     if env.prepare_only {
         return Ok(());
     }
-    let result = manager_thread(params, runtime, env);
-    let result = match result {
-        Ok(()) => Ok(()),
-        Err(Error::Interrupted) => Err(Error::Interrupted),
-        Err(error) => runtime.capture_exception(&error),
+    let manager_error = match manager_thread(params, runtime, env) {
+        Ok(()) => None,
+        Err(Error::Interrupted) => Some(Error::Interrupted),
+        Err(error) => {
+            runtime.capture_exception(&error)?;
+            Some(error)
+        }
     };
     // Source cleanup is two complete ordered passes, including disabled entries.
     runtime.stop(false)?;
     runtime.stop(true)?;
     runtime.cleanup_finished()?;
-    result?;
+    if matches!(manager_error, Some(Error::Interrupted)) {
+        return Err(Error::Interrupted);
+    }
     let action = if params.boolean("DoUninstall")? {
         Some(ExitAction::Uninstall)
     } else if params.boolean("DoReboot")? {
@@ -187,6 +191,10 @@ pub fn run(
     };
     if let Some(action) = action {
         runtime.exit(action)?;
+        return Ok(());
+    }
+    if let Some(error) = manager_error {
+        return Err(error);
     }
     Ok(())
 }
@@ -319,5 +327,89 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn fatal_manager_thread_error_reports_stops_and_returns_err() {
+        struct FailingRuntime {
+            memory_root: PathBuf,
+            captured: Vec<String>,
+            stops: Vec<bool>,
+            cleaned: bool,
+            exited: bool,
+        }
+        impl Runtime for FailingRuntime {
+            fn start(&mut self) -> Result<(), Error> {
+                Err(Error::Unavailable("pandad".into()))
+            }
+            fn cleanup_finished(&mut self) -> Result<(), Error> {
+                self.cleaned = true;
+                Ok(())
+            }
+            fn poll(&mut self) -> Result<Input, Error> {
+                unreachable!()
+            }
+            fn initial_not_car(&self) -> Result<bool, Error> {
+                Ok(false)
+            }
+            fn stop_monitoring(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn memory_params_root(&self) -> &std::path::Path {
+                &self.memory_root
+            }
+            fn xiaoge_ready(&mut self, _: bool, _: bool) -> Result<bool, Error> {
+                Ok(false)
+            }
+            fn ensure_running(&mut self, _: bool, _: bool, _: &[String]) -> Result<(), Error> {
+                Ok(())
+            }
+            fn states(&mut self) -> Result<Vec<ProcessState>, Error> {
+                Ok(Vec::new())
+            }
+            fn publish(&mut self, _: &[ProcessState]) -> Result<(), Error> {
+                Ok(())
+            }
+            fn watchdog(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn timestamp(&mut self) -> String {
+                "2026-12-18 00:00:00.000000".into()
+            }
+            fn log_running(&mut self, _: &[ProcessState], _: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn warning(&mut self, _: &str) -> Result<(), Error> {
+                Ok(())
+            }
+            fn stop(&mut self, block: bool) -> Result<(), Error> {
+                self.stops.push(block);
+                Ok(())
+            }
+            fn capture_exception(&mut self, error: &Error) -> Result<(), Error> {
+                self.captured.push(error.to_string());
+                Ok(())
+            }
+            fn exit(&mut self, _: ExitAction) -> Result<(), Error> {
+                self.exited = true;
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let params = Params::open(&root.path().join("params"), "d").unwrap();
+        let mut runtime = FailingRuntime {
+            memory_root: root.path().join("memory_params"),
+            captured: Vec::new(),
+            stops: Vec::new(),
+            cleaned: false,
+            exited: false,
+        };
+        let err = run(&params, &mut runtime, &Environment::default()).unwrap_err();
+        assert!(matches!(err, Error::Unavailable(ref name) if name == "pandad"));
+        assert_eq!(runtime.captured, vec!["native daemon unavailable: pandad"]);
+        assert_eq!(runtime.stops, vec![false, true]);
+        assert!(runtime.cleaned);
+        assert!(!runtime.exited);
     }
 }

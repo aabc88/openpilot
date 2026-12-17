@@ -284,6 +284,19 @@ fn verify_device_build_pending(root: &Path, ready: &Ready) -> Result<()> {
     if !root.join("rust/bin/openpilot-launch").is_file() {
         return Err(invalid("staged on-device build bootstrap launcher is missing"));
     }
+    for rel in identity::PANDA_FIRMWARE_ASSETS {
+        let path = root.join(rel);
+        let meta = fs::symlink_metadata(&path).map_err(|_| {
+            invalid(format!(
+                "staged on-device build is missing required Panda firmware: {rel}"
+            ))
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(invalid(format!(
+                "staged on-device build has invalid Panda firmware: {rel}"
+            )));
+        }
+    }
     Ok(())
 }
 fn verify(root: &Path, ready: &Ready) -> Result<()> {
@@ -312,10 +325,35 @@ fn hardlink_tree(src: &Path, dst: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn stage_device_build_fallback(root: &Path, candidate: &Path, target: &str) -> Result<()> {
+fn stage_device_build_fallback(
+    root: &Path,
+    candidate: &Path,
+    previous: &str,
+    target: &str,
+) -> Result<()> {
     if !candidate.join(DEVICE_BUILD_SCRIPT).is_file() {
         return Err(invalid(
             "target checkout lacks rust/tools/ssikssik_device_build.sh for on-device build",
+        ));
+    }
+    // AGNOS devices do not carry arm-none-eabi-gcc to rebuild Panda firmware.
+    // Refuse on-device fallback when Panda firmware or safety C sources changed
+    // between the active checkout and target so we wait for the CI release.
+    let firmware_diff = git(
+        candidate,
+        &[
+            "diff",
+            "--name-only",
+            previous,
+            target,
+            "--",
+            "panda/board",
+            "opendbc_repo/opendbc/safety",
+        ],
+    )?;
+    if !firmware_diff.trim().is_empty() {
+        return Err(invalid(
+            "target modifies Panda firmware sources; wait for CI runtime release",
         ));
     }
     let src_bin = root
@@ -326,6 +364,19 @@ fn stage_device_build_fallback(root: &Path, candidate: &Path, target: &str) -> R
         return Err(invalid(
             "active runtime lacks openpilot-launch for on-device build seed",
         ));
+    }
+    for rel in identity::PANDA_FIRMWARE_ASSETS {
+        let src = root.join(rel);
+        let meta = fs::symlink_metadata(&src).map_err(|_| {
+            invalid(format!(
+                "active runtime lacks required Panda firmware for on-device build seed: {rel}"
+            ))
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(invalid(format!(
+                "active runtime has invalid Panda firmware for on-device build seed: {rel}"
+            )));
+        }
     }
     for leftover in [
         "rust/.runtime-packages",
@@ -345,6 +396,18 @@ fn stage_device_build_fallback(root: &Path, candidate: &Path, target: &str) -> R
         }
     }
     hardlink_tree(&src_bin, &candidate.join("rust/bin"))?;
+    for rel in identity::PANDA_FIRMWARE_ASSETS {
+        let src = root.join(rel);
+        let dst = candidate.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(&dst).is_ok() {
+            fs::remove_file(&dst)?;
+        }
+        link_or_copy(&src, &dst)?;
+    }
+    sync_directory(&candidate.join("panda/board/obj"))?;
     let mut pending = File::create(candidate.join(DEVICE_BUILD_PENDING))?;
     writeln!(pending, "{target}")?;
     pending.sync_all()?;
@@ -938,7 +1001,7 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
     let allow_fallback = offline.is_none()
         && std::env::var("SSIKSSIK_DISABLE_DEVICE_BUILD_FALLBACK").as_deref() != Ok("1");
     let device_build = if force_device_build && offline.is_none() {
-        stage_device_build_fallback(&root, &candidate, &target)?;
+        stage_device_build_fallback(&root, &candidate, &previous, &target)?;
         println!(
             "Staged source for on-device Rust build ({target}); will compile automatically on reboot."
         );
@@ -960,7 +1023,7 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
                     && candidate.join(DEVICE_BUILD_SCRIPT).is_file()
                     && root.join("rust/bin").exists() =>
             {
-                stage_device_build_fallback(&root, &candidate, &target)?;
+                stage_device_build_fallback(&root, &candidate, &previous, &target)?;
                 println!(
                     "CI runtime release not yet published for {target}; staged source for on-device Rust build on next reboot."
                 );
@@ -2468,6 +2531,11 @@ mod tests {
             &NoDownload,
         )
         .unwrap();
+        for rel in identity::PANDA_FIRMWARE_ASSETS {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("fw-{rel}")).unwrap();
+        }
 
         output(
             git_command(temp.path())
@@ -2481,11 +2549,12 @@ mod tests {
         git(&source, &["config", "commit.gpgsign", "false"]).unwrap();
         let v2 = commit_file(&source, "README.md", "v2\n", "v2");
 
-        // HTTP 404 (CI release not yet published) stages an on-device build checkout cleanly.
+        // HTTP 404 (CI release not yet published) stages an on-device build checkout cleanly
+        // AND preserves all 6 Panda firmware artifacts required by pandad.
         let staged = prepare(
             StageOptions {
                 root: root.clone(),
-                source: Some(source),
+                source: Some(source.clone()),
                 target: v2.clone(),
                 staging: Some(staging.clone()),
                 _params: None,
@@ -2511,8 +2580,39 @@ mod tests {
             v2
         );
         assert!(finalized.join("rust/bin/openpilot-launch").is_file());
-        // Boot activation swaps the pending device-build checkout cleanly into root.
+        for rel in identity::PANDA_FIRMWARE_ASSETS {
+            assert_eq!(
+                fs::read_to_string(finalized.join(rel)).unwrap(),
+                format!("fw-{rel}")
+            );
+        }
+
+        // If a Panda firmware artifact is missing from finalized, activate must reject it without touching root.
+        fs::remove_file(finalized.join("panda/board/obj/panda.bin.signed")).unwrap();
         let params = temp.path().join("params");
+        assert!(!activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v1);
+
+        // Re-stage v2 cleanly and verify boot activation swaps it into root with Panda firmware intact.
+        let staged = prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source.clone()),
+                target: v2.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+                device_build: false,
+            },
+            &NotFoundDownload,
+        )
+        .unwrap();
+        assert_eq!(staged, v2);
         assert!(activate(&root, &staging, &params).unwrap());
         assert_eq!(checkout_sha(&root).unwrap(), v2);
         assert_eq!(
@@ -2521,5 +2621,62 @@ mod tests {
                 .trim(),
             v2
         );
+        for rel in identity::PANDA_FIRMWARE_ASSETS {
+            assert_eq!(
+                fs::read_to_string(root.join(rel)).unwrap(),
+                format!("fw-{rel}")
+            );
+        }
+
+        // Active runtime missing Panda firmware must refuse on-device fallback even for README-only updates.
+        let saved_fw = fs::read(root.join("panda/board/obj/panda.bin.signed")).unwrap();
+        fs::remove_file(root.join("panda/board/obj/panda.bin.signed")).unwrap();
+        let v3 = commit_file(&source, "README.md", "v3\n", "v3");
+        let err = prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source.clone()),
+                target: v3,
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+                device_build: false,
+            },
+            &NotFoundDownload,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("active runtime lacks required Panda firmware"),
+            "{err}"
+        );
+        fs::write(root.join("panda/board/obj/panda.bin.signed"), &saved_fw).unwrap();
+
+        // A target modifying Panda firmware / safety sources must refuse on-device fallback.
+        fs::create_dir_all(source.join("panda/board")).unwrap();
+        let v4 = commit_file(&source, "panda/board/main.c", "// changed\n", "panda change");
+        let err = prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source),
+                target: v4,
+                staging: Some(staging),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+                device_build: false,
+            },
+            &NotFoundDownload,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Panda firmware sources"), "{err}");
     }
 }

@@ -13,6 +13,14 @@ pub(crate) const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub(crate) const MAX_DELTA_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_DELTA_FILES: usize = 500;
+pub(crate) const PANDA_FIRMWARE_ASSETS: [&str; 6] = [
+    "panda/board/obj/bootstub.panda.bin",
+    "panda/board/obj/bootstub.panda_h7.bin",
+    "panda/board/obj/panda.bin.signed",
+    "panda/board/obj/panda_h7.bin.signed",
+    "panda/board/obj/panda_tesla_wake.bin.signed",
+    "panda/board/obj/panda_h7_tesla_wake.bin.signed",
+];
 pub(crate) const SOURCE_ASSETS: [&str; 21] = [
     "openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf",
     "openpilot/selfdrive/assets/fonts/Pretendard-SemiBold.ttf",
@@ -29,12 +37,12 @@ pub(crate) const SOURCE_ASSETS: [&str; 21] = [
     "openpilot/selfdrive/ssikssik/web/assets/alert_police.svg",
     "openpilot/selfdrive/ssikssik/xiaoge/assets/lane.onnx",
     "openpilot/selfdrive/ssikssik/xiaoge/assets/v_asm_model.onnx",
-    "panda/board/obj/bootstub.panda.bin",
-    "panda/board/obj/bootstub.panda_h7.bin",
-    "panda/board/obj/panda.bin.signed",
-    "panda/board/obj/panda_h7.bin.signed",
-    "panda/board/obj/panda_tesla_wake.bin.signed",
-    "panda/board/obj/panda_h7_tesla_wake.bin.signed",
+    PANDA_FIRMWARE_ASSETS[0],
+    PANDA_FIRMWARE_ASSETS[1],
+    PANDA_FIRMWARE_ASSETS[2],
+    PANDA_FIRMWARE_ASSETS[3],
+    PANDA_FIRMWARE_ASSETS[4],
+    PANDA_FIRMWARE_ASSETS[5],
 ];
 pub(crate) const REQUIRED: [&str; 16] = [
     "openpilot-launch",
