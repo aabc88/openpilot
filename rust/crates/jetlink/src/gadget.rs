@@ -47,6 +47,18 @@ trait Platform {
     fn own_udc(&self, path: &Path, uid: u32) -> Result<(), Error>;
 }
 struct Linux;
+fn mount_command(kind: &str, source: &str, path: &Path, options: Option<&str>) -> Command {
+    let mut command = Command::new("mount");
+    // Run from / so util-linux mount(8) never canonicalizes a FunctionFS instance
+    // name like "jetlink" against a checkout entry (e.g. /data/openpilot/jetlink).
+    command.current_dir("/").args(["-t", kind]);
+    if let Some(options) = options {
+        command.args(["-o", options]);
+    }
+    command.arg(source).arg(path);
+    command
+}
+
 impl Platform for Linux {
     fn mounted(&self, path: &Path) -> Result<bool, Error> {
         Ok(Command::new("mountpoint")
@@ -62,12 +74,10 @@ impl Platform for Linux {
         path: &Path,
         options: Option<&str>,
     ) -> Result<(), Error> {
-        let mut command = Command::new("mount");
-        command.args(["-t", kind]);
-        if let Some(options) = options {
-            command.args(["-o", options]);
-        }
-        if !command.arg(source).arg(path).status()?.success() {
+        if !mount_command(kind, source, path, options)
+            .status()?
+            .success()
+        {
             return Err(Error::Contract("USB mount failed"));
         }
         Ok(())
@@ -374,5 +384,27 @@ mod tests {
         assert!(setup(&paths, &os).is_err());
         assert!(!paths.config.join("usb_gadget/jetlink").exists());
         assert!(os.calls.borrow().is_empty());
+    }
+    #[test]
+    fn mount_command_runs_from_root_to_avoid_checkout_symlink_resolution() {
+        let cmd = mount_command(
+            "functionfs",
+            NAME,
+            Path::new(FFS_MOUNT),
+            Some("uid=1000,gid=1000"),
+        );
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "-t",
+                "functionfs",
+                "-o",
+                "uid=1000,gid=1000",
+                "jetlink",
+                "/dev/ffs-jetlink"
+            ]
+        );
     }
 }

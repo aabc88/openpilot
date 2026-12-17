@@ -413,7 +413,7 @@ cmd_gadget() {
   # returning False.
   uid=$(id -u "$OPENPILOT_USER")
   gid=$(id -g "$OPENPILOT_USER")
-  mountpoint -q "$FFS_MOUNT" || mount -t functionfs -o "uid=$uid,gid=$gid" "$FFS_NAME" "$FFS_MOUNT" ||
+  mountpoint -q "$FFS_MOUNT" || (cd / && mount -t functionfs -o "uid=$uid,gid=$gid" "$FFS_NAME" "$FFS_MOUNT") ||
     fail "could not mount functionfs at $FFS_MOUNT"
 
   # the check that proves the chain: ep0 is what the owner opens to write the
