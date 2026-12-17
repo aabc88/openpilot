@@ -69,11 +69,12 @@ impl Runtime {
                     });
                 }
             });
+            let target_fps = f64::from(app.target_fps());
             let preview = crate::mici::onroad::driver_camera::Preview::with_camera(
                 context.clone(),
                 &mut app.canvas,
                 camera,
-                20.0,
+                target_fps,
                 true,
             )?;
             let onboarding = crate::mici::layouts::onboarding::Onboarding::with_preview(
@@ -170,7 +171,7 @@ impl Runtime {
                 )?;
                 let models = {
                     let ui = context.ui.borrow();
-                    if input.now - ui.param_update_time > 5.0 {
+                    if input.now - ui.param_update_time > 2.5 && ui.param_update_phase == 1 {
                         (context.model_status)()?
                     } else {
                         state::ModelStatus {

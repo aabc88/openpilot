@@ -70,11 +70,15 @@ impl Application {
             &config.assets,
         )?;
         renderer.set_title(&config.title);
-        renderer.set_target_fps(if std::env::var("OFFSCREEN").as_deref() == Ok("1") {
-            0
-        } else {
-            config.fps
-        });
+        // The C4 DRM backend waits for vblank on page flip. A second 60 fps timer can miss the next refresh.
+        let display_paced = config.graphics.display_paced(config.fps);
+        renderer.set_target_fps(
+            if std::env::var("OFFSCREEN").as_deref() == Ok("1") || display_paced {
+                0
+            } else {
+                config.fps
+            },
+        );
         let diagnostics = Diagnostics::new(&mut renderer, config.diagnostics, config.fps)?;
         let startup_exit = diagnostics.startup_profile(started.elapsed());
         let board_input = if config.graphics.pc || startup_exit {
@@ -122,6 +126,9 @@ impl Application {
     }
     pub fn target_fps(&self) -> i32 {
         self.target_fps
+    }
+    pub fn display_paced(&self) -> bool {
+        self.canvas.renderer.config.display_paced(self.target_fps)
     }
     pub fn frame_count(&self) -> u64 {
         self.diagnostics.frames

@@ -207,8 +207,6 @@ impl Effects {
                 }
                 Action::Updater(UpdaterAction::Reboot) => hardware.reboot()?,
                 Action::Updater(action @ (UpdaterAction::Check | UpdaterAction::Download)) => {
-                    let sm = context.messages.borrow();
-                    let manager = messages::manager_state(&sm.state)?;
                     let request = match action {
                         UpdaterAction::Check => crate::services::updater::Request::Check,
                         UpdaterAction::Download => crate::services::updater::Request::Download,
@@ -216,8 +214,28 @@ impl Effects {
                             return Err(Error::Contract("reboot already handled"));
                         }
                     };
-                    let outcome = crate::services::updater::send(manager, &self.updater, request)
-                        .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+                    let outcome = {
+                        let sm = context.messages.borrow();
+                        if sm.state.topic("managerState").is_ok() {
+                            let manager = messages::manager_state(&sm.state)?;
+                            crate::services::updater::send(manager, &self.updater, request)
+                                .map_err(|error| Error::Io(std::io::Error::other(error)))?
+                        } else {
+                            drop(sm);
+                            let mut one_shot =
+                                openpilot_messaging::runtime::SubMaster::for_runtime(
+                                    &["managerState"],
+                                    Default::default(),
+                                )
+                                .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+                            one_shot
+                                .update(std::time::Duration::from_millis(200))
+                                .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+                            let manager = messages::manager_state(&one_shot.state)?;
+                            crate::services::updater::send(manager, &self.updater, request)
+                                .map_err(|error| Error::Io(std::io::Error::other(error)))?
+                        }
+                    };
                     if let crate::services::updater::Outcome::Unavailable(reason) = outcome {
                         openpilot_startup_ui::logging::emit(
                             openpilot_logging::record::Level::Warning,

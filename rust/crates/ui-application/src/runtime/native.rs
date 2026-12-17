@@ -77,7 +77,7 @@ impl Runtime {
                 big: graphics.large_viewport,
                 pc: graphics.pc,
                 mici: device_type == "mici",
-                target_fps: 20,
+                target_fps: app.target_fps(),
             }))),
             params,
             memory,

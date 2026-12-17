@@ -36,6 +36,8 @@ pub struct UiState {
     pub realtime: TimedCache<RealtimeParams>,
     pub slow: SlowParams,
     pub param_update_time: f64,
+    #[serde(skip)]
+    pub param_update_phase: u8,
     pub engaged: bool,
     engaged_previous: bool,
     started_previous: bool,
@@ -62,6 +64,7 @@ impl UiState {
             realtime,
             slow,
             param_update_time: now,
+            param_update_phase: 0,
             engaged: false,
             engaged_previous: false,
             started_previous: false,
@@ -139,8 +142,10 @@ impl UiState {
             transitions.push(Transition::Offroad);
             self.started_previous = self.started;
         }
-        if input.now - self.param_update_time > 5.0 {
-            self.slow.refresh(params, models)?;
+        if input.now - self.param_update_time > 2.5 {
+            self.slow
+                .refresh_phase(params, models, Some(self.param_update_phase))?;
+            self.param_update_phase ^= 1;
             self.param_update_time = input.now;
         }
         Ok(transitions)

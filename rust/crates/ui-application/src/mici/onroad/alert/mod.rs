@@ -76,6 +76,12 @@ fn stopped(state: &State, now: f64, session: i64) -> Option<(Stop, bool)> {
     Some((stop, gear == Some(GearShifter::Park)))
 }
 
+const ROBOT_FACE_ALLOWED_NORMAL_ALERTS: &[&str] = &[
+    "autoOvertake/warning",
+    "autoOvertakeReturn/warning",
+    "keepRightLane/warning",
+];
+
 #[derive(Default)]
 struct Presentation {
     alert: Option<Alert>,
@@ -89,10 +95,15 @@ impl Presentation {
             return Self::default();
         }
         // Wayon keeps the camera visible in Park, retaining vehicle alerts.
-        Self {
-            alert,
-            timer: timer.filter(|_| !parked),
-        }
+        let timer = timer.filter(|_| !parked);
+        // Robot face conveys routine normal notices; keep prompts, critical alerts,
+        // and overtake / keep-right warnings.
+        let alert = alert.filter(|alert| {
+            !(mode == 3
+                && alert.status == 0
+                && !ROBOT_FACE_ALLOWED_NORMAL_ALERTS.contains(&alert.alert_type.as_str()))
+        });
+        Self { alert, timer }
     }
 }
 
@@ -118,6 +129,7 @@ pub struct Alerts {
     timer_renderer: paint::TimerRenderer,
     title: UnifiedLabel,
     subtitle: UnifiedLabel,
+    text_layout_cache: Option<(paint::TextLayoutKey, (f64, f64))>,
     y: Bounce,
     alpha: Filter,
     timer: f64,
@@ -130,13 +142,11 @@ impl Alerts {
         let mut title = UnifiedLabel::new("");
         title.size = 48.0;
         title.font = Font::Display;
-        title.line_height = 0.86;
-        title.letter_spacing = -0.02;
+        title.elide = false;
         let mut subtitle = UnifiedLabel::new("");
         subtitle.size = 16.0;
         subtitle.font = Font::Regular;
-        subtitle.line_height = 0.86;
-        subtitle.letter_spacing = 0.025;
+        subtitle.elide = false;
         let icons = icons::load(canvas)?;
         let status_icons = [
             crate::paint::texture(canvas, "icons/parking.png", (74, 74))?,
@@ -156,6 +166,7 @@ impl Alerts {
             timer_renderer: paint::TimerRenderer::new(status_icons),
             title,
             subtitle,
+            text_layout_cache: None,
             y: Bounce::new(0.0, 0.1, fps, 2.0),
             alpha: Filter::new(0.0, 0.05, fps),
             timer: 0.0,
@@ -205,9 +216,13 @@ impl Alerts {
             crate::params::typed::integer_value(self.context.params.as_ref(), "NewUi", true)
                 .map(|value| new_ui_mode(value.as_deref()))
         });
+        let had_alert = alert.is_some();
         let view =
             Presentation::select(alert, timer, mode, sample.is_some_and(|(_, parked)| parked));
-        if timer.is_some() && (view.timer.is_some() || view.alert.is_none()) {
+        if view.timer.is_some()
+            || (timer.is_some() && view.alert.is_none())
+            || (had_alert && view.alert.is_none())
+        {
             self.previous = None;
         }
         Ok(view)
@@ -237,6 +252,7 @@ impl Alerts {
         self.pending = None;
         self.status = Timers::default();
         self.previous = None;
+        self.text_layout_cache = None;
         self.alpha.x = 0.;
     }
 }
@@ -254,6 +270,15 @@ impl Widget for Alerts {
             None => self.presentation()?,
         };
         let visible = presentation.alert.is_some() || presentation.timer.is_some();
+        if !visible && self.alpha.x <= 0.01 && self.previous.is_none() {
+            let target_y = f64::from(self.state.rect.y) - 50.0;
+            self.alpha.x = 0.0;
+            if self.y.position.x != target_y {
+                self.y.position.x = target_y;
+                self.y.velocity.x = 0.0;
+            }
+            return Ok(RenderResult::Bool(false));
+        }
         self.y
             .update(f64::from(self.state.rect.y) - if visible { 0.0 } else { 50.0 });
         self.alpha.update(f64::from(visible));
@@ -423,5 +448,124 @@ mod tests {
                 critical
             );
         }
+    }
+
+    #[test]
+    fn robot_face_filters_normal_alerts_except_overtake_and_keep_right_warnings() {
+        let normal = |alert_type: &str| {
+            Some(Alert {
+                text1: "Notice".into(),
+                status: 0,
+                alert_type: alert_type.into(),
+                ..Default::default()
+            })
+        };
+        // Routine normal notices are hidden in robot mode (3) but kept in Wayon (1) and Clock (2).
+        assert!(Presentation::select(normal("preLaneChangeLeft/warning"), None, 3, false)
+            .alert
+            .is_none());
+        assert!(Presentation::select(normal("preLaneChangeLeft/warning"), None, 1, false)
+            .alert
+            .is_some());
+        assert!(Presentation::select(normal("preLaneChangeLeft/warning"), None, 2, false)
+            .alert
+            .is_some());
+
+        // Allowed normal alerts still display in robot mode (3).
+        for allowed in ROBOT_FACE_ALLOWED_NORMAL_ALERTS {
+            let alert = normal(allowed);
+            assert_eq!(
+                Presentation::select(alert.clone(), None, 3, false).alert,
+                alert
+            );
+        }
+
+        // User prompts (status 1) and critical alerts (status 2) are never filtered.
+        for status in [1, 2] {
+            let prompt = Some(Alert {
+                text1: "Take Control".into(),
+                status,
+                alert_type: "steerRequired/warning".into(),
+                ..Default::default()
+            });
+            assert_eq!(
+                Presentation::select(prompt.clone(), None, 3, false).alert,
+                prompt
+            );
+        }
+    }
+
+    #[test]
+    fn mici_alert_icons_background_heights_and_casing_match_python() {
+        use openpilot_ui_framework::geometry::Rect;
+
+        // Blind-spot icons (134px) and turn-signal icons (104px) reserve their own width + margin + 18px.
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 536.0,
+            height: 240.0,
+        };
+        let turn_left = icons::alert_text_rect(rect, 0.0, Some((Side::Left, 104.0, 2.0)));
+        assert_eq!((turn_left.x, turn_left.width), (124.0, 394.0));
+        let blind_left = icons::alert_text_rect(rect, 0.0, Some((Side::Left, 134.0, 8.0)));
+        assert_eq!((blind_left.x, blind_left.width), (160.0, 358.0));
+        let blind_right = icons::alert_text_rect(rect, 0.0, Some((Side::Right, 134.0, 8.0)));
+        assert_eq!((blind_right.x, blind_right.width), (18.0, 358.0));
+        let none = icons::alert_text_rect(rect, 0.0, None);
+        assert_eq!((none.x, none.width), (18.0, 500.0));
+
+        // All 5 previously missing alert types resolve the expected icon kind and background height.
+        assert_eq!(
+            icons::event_icon_kind("autoOvertake/warning"),
+            icons::EventIcon::TurnLeft
+        );
+        assert_eq!(
+            icons::event_icon_kind("autoOvertakeReturn/warning"),
+            icons::EventIcon::TurnRight
+        );
+        assert_eq!(
+            icons::event_icon_kind("keepRightLane/warning"),
+            icons::EventIcon::TurnRight
+        );
+        assert_eq!(
+            icons::event_icon_kind("laneChangeFastCar/warning"),
+            icons::EventIcon::BlindSpot
+        );
+        for small in [
+            "preLaneChangeLeft/warning",
+            "preLaneChangeRight/warning",
+            "laneChange/warning",
+            "autoOvertake/warning",
+            "autoOvertakeReturn/warning",
+            "keepRightLane/warning",
+            "clampSteerActive/warning",
+        ] {
+            assert_eq!(paint::background_height(small, 240.0), 140.0);
+        }
+        for medium in ["laneChangeBlocked/warning", "laneChangeFastCar/warning"] {
+            assert_eq!(paint::background_height(medium, 240.0), 200.0);
+        }
+        assert_eq!(paint::background_height("canError/immediateDisable", 240.0), 240.0);
+
+        // Font sizing matches Python alert_presentation.font_sizes defaults (without lowercasing text).
+        assert_eq!(
+            paint::font_sizes("unknownEvent", "warning", "TAKE CONTROL", "JetLink Active", false),
+            (82, 40)
+        );
+        assert_eq!(
+            paint::font_sizes("unknownEvent", "warning", "TAKE CONTROL", "JetLink Active", true),
+            (72, 40)
+        );
+        assert_eq!(
+            paint::font_sizes(
+                "unknownEvent",
+                "warning",
+                "This Title Exceeds Sixteen Chars",
+                "Subtitle With More Than Eighteen Chars",
+                false,
+            ),
+            (54, 36)
+        );
     }
 }

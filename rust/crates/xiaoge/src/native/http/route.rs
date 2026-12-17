@@ -60,12 +60,7 @@ pub fn respond(request: Received, shared: &Shared, index: &Path) -> Result<Respo
                     .and_then(|()| Ok(Response::json(200, shared.status()?))),
                 _ => return Ok(Response::error(404)),
             };
-            match result {
-                Err(Error::Policy(crate::Error::Invalid(message))) => {
-                    Response::message(400, message)
-                }
-                result => result,
-            }
+            map_post_result(result)
         }
         "DELETE" => {
             if url.path != "/api/config" {
@@ -75,5 +70,39 @@ pub fn respond(request: Received, shared: &Shared, index: &Path) -> Result<Respo
             Ok(Response::json(200, b"{\"success\": true}".to_vec()))
         }
         _ => Ok(Response::error(501)),
+    }
+}
+
+fn map_post_result(result: Result<Response, Error>) -> Result<Response, Error> {
+    match result {
+        Err(Error::Policy(error)) => Response::message(400, &error.to_string()),
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_errors_map_to_http_400_bad_request() {
+        for (err, expected) in [
+            (crate::Error::Invalid("bad setting"), "bad setting"),
+            (
+                crate::Error::FloatOverflow,
+                "cannot convert float infinity to integer",
+            ),
+            (
+                crate::Error::IntegerFloatOverflow,
+                "int too large to convert to float",
+            ),
+        ] {
+            let response = map_post_result(Err(Error::Policy(err))).unwrap();
+            assert_eq!(response.status, 400);
+            assert_eq!(response.content_type, "application/json");
+            let body = String::from_utf8(response.body).unwrap();
+            assert!(body.contains(expected), "body={body}");
+        }
+        assert!(map_post_result(Err(Error::Contract("internal"))).is_err());
     }
 }

@@ -38,12 +38,14 @@ impl Diagnostics {
         if options.burn_in {
             renderer.burn_in()?;
         }
+        let (clip_fps, record_every) = recording::recording_rates(target_fps, renderer.config.mici);
         let recorder = if options.record {
             Some(Recorder::start(
                 &Encoding {
                     width: scaled_dimensions(renderer)?.0,
                     height: scaled_dimensions(renderer)?.1,
-                    fps: target_fps,
+                    fps: clip_fps,
+                    clip_fps,
                     capture_every: 1,
                     speed: options.record_speed,
                     quality: options.record_quality,
@@ -62,12 +64,16 @@ impl Diagnostics {
             frames: 0,
             record_dir: "/data/media/0/videos".into(),
             record_max_seconds: 60.0,
-            record_every: 3,
+            record_every,
             dynamic_recording: false,
             recorder,
             history: overlay::TouchHistory::default(),
             target_fps,
-            fps_monitor: fps::Monitor::new(target_fps, monotonic_now()),
+            fps_monitor: fps::Monitor::with_display_paced(
+                target_fps,
+                renderer.config.display_paced(target_fps),
+                monotonic_now(),
+            ),
             recording_started: 0.0,
             recording_frames: 0,
             profile_started: Instant::now(),
@@ -105,11 +111,15 @@ impl Diagnostics {
             "{}.mp4",
             chrono::Local::now().format("%Y%m%d-%H%M%S")
         ));
+        let (clip_fps, record_every) =
+            recording::recording_rates(self.target_fps, renderer.config.mici);
+        self.record_every = record_every;
         self.recorder = Some(Recorder::start(
             &Encoding {
                 width: number::integer(renderer.dimensions().0)?,
                 height: number::integer(renderer.dimensions().1)?,
                 fps: self.target_fps,
+                clip_fps,
                 capture_every: self.record_every,
                 speed: 1,
                 quality: 23,
@@ -211,7 +221,7 @@ impl Diagnostics {
         if decision.warning {
             crate::logging::emit(
                 openpilot_logging::record::Level::Warning,
-                format!("FPS dropped below {}: {fps}", self.target_fps),
+                format!("FPS dropped below {}: {fps}", self.fps_monitor.warn_label()),
             );
         }
         if decision.critical {

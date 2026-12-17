@@ -27,6 +27,14 @@ pub fn service<'a>(
     let Reader::Struct(root) = root.into() else {
         return Err(Error::Source("Event must be a struct".into()));
     };
+    let active = root
+        .which()
+        .map_err(|error| Error::Source(error.to_string()))?
+        .and_then(|field| field.get_proto().get_name().ok())
+        .and_then(|name| name.to_str().ok());
+    if active != Some(name) {
+        return Err(Error::Source(format!("event does not contain {name}")));
+    }
     root.get_named(name)
         .map_err(|error| Error::Source(error.to_string()))
 }
@@ -154,7 +162,7 @@ pub fn text(value: Reader<'_>) -> String {
         | Reader::UInt16(_)
         | Reader::UInt32(_)
         | Reader::UInt64(_) => integer(value).to_string(),
-        Reader::Float32(_) | Reader::Float64(_) => number(value, 0.).to_string(),
+        Reader::Float32(_) | Reader::Float64(_) => format_python_float(number(value, 0.)),
         Reader::Struct(_) | Reader::List(_) | Reader::AnyPointer(_) | Reader::Capability(_) => {
             String::new()
         }
@@ -183,4 +191,70 @@ pub fn data(value: Reader<'_>) -> Vec<u8> {
         | Reader::AnyPointer(_)
         | Reader::Capability(_) => Vec::new(),
     }
+}
+
+/// Formats an IEEE-754 float like Python `str(float)` (used by compact `text` specs such as `obdData`).
+pub(crate) fn format_python_float(value: f64) -> String {
+    use std::fmt::Write;
+    if value.is_nan() {
+        return "nan".into();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-inf"
+        } else {
+            "inf"
+        }
+        .into();
+    }
+    let mut out = String::new();
+    if value.is_sign_negative() {
+        out.push('-');
+    }
+    if value == 0. {
+        out.push_str("0.0");
+        return out;
+    }
+    let scientific = format!("{:e}", value.abs());
+    let Some((mantissa, exp_text)) = scientific.split_once('e') else {
+        out.push_str(&scientific);
+        return out;
+    };
+    let Ok(exp) = exp_text.parse::<i32>() else {
+        out.push_str(&scientific);
+        return out;
+    };
+    let digits: String = mantissa.chars().filter(|&ch| ch != '.').collect();
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() {
+        out.push_str("0.0");
+        return out;
+    }
+    if !(-4..16).contains(&exp) {
+        let (first, rest) = significant.split_at(1);
+        out.push_str(first);
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest);
+        }
+        let _ = write!(out, "e{exp:+03}");
+    } else if exp < 0 {
+        out.push_str("0.");
+        if let Ok(zeros) = usize::try_from(-exp - 1) {
+            out.extend(std::iter::repeat_n('0', zeros));
+        }
+        out.push_str(significant);
+    } else if let Ok(int_digits) = usize::try_from(exp + 1) {
+        if int_digits >= significant.len() {
+            out.push_str(significant);
+            out.extend(std::iter::repeat_n('0', int_digits - significant.len()));
+            out.push_str(".0");
+        } else {
+            let (head, tail) = significant.split_at(int_digits);
+            out.push_str(head);
+            out.push('.');
+            out.push_str(tail);
+        }
+    }
+    out
 }

@@ -145,3 +145,45 @@ fn only_live_valid_samples_from_this_drive_can_light_the_indicator() {
         }
     }
 }
+
+#[test]
+fn slow_param_updates_alternate_two_phases_every_two_and_a_half_seconds() {
+    let tmp = tempdir().unwrap();
+    let params = Params::open(tmp.path(), "ui").unwrap();
+    let mut ui = UiState::new(&params, 10.0, ModelStatus::default()).unwrap();
+    assert_eq!(ui.param_update_phase, 0);
+
+    params.put("ShowRadarInfo", b"3").unwrap();
+    params.put_bool("UsbGpuActive", true).unwrap();
+
+    // At +2.5s (not strictly > 2.5s), neither phase has run yet.
+    let mut input = active(1);
+    input.now = 12.5;
+    ui.update(&input, &params, ModelStatus::default()).unwrap();
+    assert_eq!(ui.slow.show_radar_info, 0);
+    assert!(!ui.slow.usbgpu_active);
+
+    // At +2.6s (> 2.5s), phase 0 refreshes display params only; phase 1 waits.
+    input.frame = 2;
+    input.now = 12.6;
+    ui.update(&input, &params, ModelStatus::default()).unwrap();
+    assert_eq!(ui.slow.show_radar_info, 3);
+    assert!(!ui.slow.usbgpu_active);
+    assert_eq!(ui.param_update_phase, 1);
+
+    // At +5.2s (> 2.5s after 12.6), phase 1 refreshes eGPU/model status.
+    input.frame = 3;
+    input.now = 15.2;
+    ui.update(
+        &input,
+        &params,
+        ModelStatus {
+            compiled: true,
+            ..ModelStatus::default()
+        },
+    )
+    .unwrap();
+    assert!(ui.slow.usbgpu_active);
+    assert!(ui.slow.usbgpu_compiled);
+    assert_eq!(ui.param_update_phase, 0);
+}

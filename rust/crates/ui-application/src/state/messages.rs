@@ -2,13 +2,12 @@
 use super::{ControlState, Input, Panda};
 use crate::Error;
 use openpilot_messaging::state::State;
-pub const SERVICES: [&str; 31] = [
+pub const COMMON_SERVICES: [&str; 21] = [
     "modelV2",
     "controlsState",
     "onroadEvents",
     "liveCalibration",
     "radarState",
-    "liveTracks",
     "deviceState",
     "pandaStates",
     "carParams",
@@ -17,28 +16,65 @@ pub const SERVICES: [&str; 31] = [
     "driverStateV2",
     "roadCameraState",
     "wideRoadCameraState",
-    "managerState",
     "selfdriveState",
     "longitudinalPlan",
-    "gpsLocationExternal",
     "carOutput",
     "carControl",
     "liveParameters",
-    "rawAudioData",
     "carrotMan",
     "carrotNavi",
+    "obdData",
+];
+const BIG_ONLY_SERVICES: [&str; 9] = [
+    "liveTracks",
+    "managerState",
+    "gpsLocationExternal",
     "peripheralState",
     "liveDelay",
     "liveTorqueParameters",
     "lateralPlan",
     "customReservedRawData0",
     "customReservedRawData1",
-    "obdData",
 ];
-/// `ui_state.py`: the compact UI alone also reads turn guidance.
+pub const SERVICES: [&str; 30] = [
+    "modelV2",
+    "controlsState",
+    "onroadEvents",
+    "liveCalibration",
+    "radarState",
+    "deviceState",
+    "pandaStates",
+    "carParams",
+    "driverMonitoringState",
+    "carState",
+    "driverStateV2",
+    "roadCameraState",
+    "wideRoadCameraState",
+    "selfdriveState",
+    "longitudinalPlan",
+    "carOutput",
+    "carControl",
+    "liveParameters",
+    "carrotMan",
+    "carrotNavi",
+    "obdData",
+    "liveTracks",
+    "managerState",
+    "gpsLocationExternal",
+    "peripheralState",
+    "liveDelay",
+    "liveTorqueParameters",
+    "lateralPlan",
+    "customReservedRawData0",
+    "customReservedRawData1",
+];
+/// `ui_state.py`: big UI subscribes to 30 services; compact C4 UI subscribes to
+/// 22 (the 21 common services plus `navInstructionCarrot`).
 pub fn services(big: bool) -> Vec<&'static str> {
-    let mut services = SERVICES.to_vec();
-    if !big {
+    let mut services = COMMON_SERVICES.to_vec();
+    if big {
+        services.extend_from_slice(&BIG_ONLY_SERVICES);
+    } else {
         services.push("navInstructionCarrot");
     }
     services

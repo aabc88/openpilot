@@ -20,8 +20,12 @@ impl ModelRenderer {
             return Ok(false);
         }
         self.carrot.active_lane = input.controls.get_active_lane_line();
-        let line = if self.carrot.active_lane && input.valid("lateralPlan")? {
-            Cow::Owned(read_points(input.lateral.get_position()?)?)
+        let line = if self.carrot.active_lane && input.valid("lateralPlan").unwrap_or(false) {
+            if let Some(lateral) = input.lateral {
+                Cow::Owned(read_points(lateral.get_position()?)?)
+            } else {
+                Cow::Borrowed(self.common.path.raw.as_slice())
+            }
         } else {
             Cow::Borrowed(self.common.path.raw.as_slice())
         };

@@ -6,10 +6,64 @@ use crate::{
 use num_traits::ToPrimitive;
 use openpilot_messaging::state::State;
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 
 const BRIGHTNESS_HOLD_S: f64 = 1.0;
 const SCREEN_OFF_TOUCH_WAKE_S: f64 = 5.0;
 const SELFDRIVE_STALE_S: f64 = 1.0;
+const DOOR_WAKE_PATH: &str = "/dev/shm/params/d/OffroadDoorOpen";
+
+/// Matches `offroad_presentation.py:DoorWake`: consume only new closed-to-open
+/// edges from the existing offroad CAN reader.
+struct DoorWake {
+    path: PathBuf,
+    last_open: bool,
+    need_baseline: bool,
+}
+
+impl DoorWake {
+    fn new(path: PathBuf) -> Self {
+        let last_open = Self::read_path(&path).unwrap_or(false);
+        Self {
+            path,
+            last_open,
+            need_baseline: false,
+        }
+    }
+
+    fn read_path(path: &Path) -> Option<bool> {
+        use std::io::Read;
+        let mut buf = Vec::with_capacity(8);
+        std::fs::File::open(path)
+            .ok()?
+            .take(8)
+            .read_to_end(&mut buf)
+            .ok()?;
+        match buf.trim_ascii() {
+            b"0" => Some(false),
+            b"1" => Some(true),
+            _ => None,
+        }
+    }
+
+    fn poll(&mut self, offroad: bool) -> bool {
+        if !offroad {
+            self.need_baseline = true;
+            return false;
+        }
+        if self.need_baseline {
+            self.last_open = Self::read_path(&self.path).unwrap_or(false);
+            self.need_baseline = false;
+            return false;
+        }
+        let Some(opened) = Self::read_path(&self.path) else {
+            return false;
+        };
+        let wake = !self.last_open && opened;
+        self.last_open = opened;
+        wake
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "value")]
@@ -70,9 +124,14 @@ pub struct Device {
     mici: bool,
     default_brightness: i32,
     alpha: f64,
+    #[serde(skip)]
+    door_wake: DoorWake,
 }
 impl Device {
     pub fn new(config: Config) -> Self {
+        Self::with_door_path(config, PathBuf::from(DOOR_WAKE_PATH))
+    }
+    fn with_door_path(config: Config, door_path: PathBuf) -> Self {
         let Config {
             big,
             pc,
@@ -97,6 +156,7 @@ impl Device {
             mici,
             default_brightness: brightness,
             alpha: dt / (2.0 + dt),
+            door_wake: DoorWake::new(door_path),
         }
     }
     pub fn timeout(&self, ignition: bool) -> i32 {
@@ -165,7 +225,8 @@ impl Device {
         let ignition_off = !state.ignition && self.ignition;
         self.ignition = state.ignition;
         let touched = input.left_down || input.left_pressed;
-        if ignition_off || touched {
+        let door_opened = self.door_wake.poll(!state.started && !state.ignition);
+        if ignition_off || door_opened || touched {
             self.reset_timeout(input.now, state.ignition);
             self.brightness_hold_until = input.now + BRIGHTNESS_HOLD_S;
         }
@@ -397,5 +458,77 @@ mod tests {
         assert!((device.brightness_filter - 100.0).abs() < 1e-9);
         device.update(&state, onroad_input(21.0, 21.0, 0, ""));
         assert!(device.brightness_filter < 99.5);
+    }
+
+    #[test]
+    fn offroad_door_wake_consumes_only_new_closed_to_open_edges() {
+        let tmp = tempdir().unwrap();
+        let door_path = tmp.path().join("OffroadDoorOpen");
+        let offroad = ui_state(Some(true), false, false);
+        let onroad = ui_state(Some(true), true, true);
+
+        // Missing file at startup sets baseline to false; first creation with "1" wakes asleep display.
+        let mut device = Device::with_door_path(
+            Config {
+                big: false,
+                pc: false,
+                mici: true,
+                target_fps: 60,
+            },
+            door_path.clone(),
+        );
+        device.update(&offroad, onroad_input(10.0, 0.0, 0, ""));
+        device.update(&offroad, onroad_input(41.0, 0.0, 0, ""));
+        assert!(!device.awake);
+
+        std::fs::write(&door_path, b"1\n").unwrap();
+        let effects = device.update(&offroad, onroad_input(42.0, 0.0, 0, ""));
+        assert!(device.awake);
+        assert!(effects.contains(&Effect::DisplayPower(true)));
+        assert_eq!(device.interaction_time, 72.0);
+        assert_eq!(device.brightness_hold_until, 43.0);
+
+        // Staying "1" does not wake again once timed out; malformed values do not reset edge state.
+        device.update(&offroad, onroad_input(73.0, 0.0, 0, ""));
+        assert!(!device.awake);
+        std::fs::write(&door_path, b"bogus").unwrap();
+        device.update(&offroad, onroad_input(74.0, 0.0, 0, ""));
+        assert!(!device.awake);
+        std::fs::write(&door_path, b"1").unwrap();
+        device.update(&offroad, onroad_input(75.0, 0.0, 0, ""));
+        assert!(!device.awake);
+
+        // Closing ("0") then re-opening ("1") wakes again.
+        std::fs::write(&door_path, b"0").unwrap();
+        device.update(&offroad, onroad_input(76.0, 0.0, 0, ""));
+        assert!(!device.awake);
+        std::fs::write(&door_path, b"1").unwrap();
+        let effects = device.update(&offroad, onroad_input(77.0, 0.0, 0, ""));
+        assert!(device.awake);
+        assert!(effects.contains(&Effect::DisplayPower(true)));
+
+        // Going onroad and returning offroad while already "1" captures a fresh baseline (no spurious wake).
+        device.update(&onroad, onroad_input(80.0, 80.0, 0, ""));
+        device.update(&offroad, onroad_input(81.0, 80.0, 0, ""));
+        device.update(&offroad, onroad_input(112.0, 80.0, 0, ""));
+        assert!(!device.awake);
+        device.update(&offroad, onroad_input(113.0, 80.0, 0, ""));
+        assert!(!device.awake);
+
+        // Pre-existing "1" at startup must not trigger a wake.
+        let mut already_open = Device::with_door_path(
+            Config {
+                big: false,
+                pc: false,
+                mici: true,
+                target_fps: 60,
+            },
+            door_path,
+        );
+        already_open.update(&offroad, onroad_input(10.0, 0.0, 0, ""));
+        already_open.update(&offroad, onroad_input(41.0, 0.0, 0, ""));
+        assert!(!already_open.awake);
+        already_open.update(&offroad, onroad_input(42.0, 0.0, 0, ""));
+        assert!(!already_open.awake);
     }
 }

@@ -11,11 +11,30 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+/// Matches `application.py:_recording_rates(render_fps)`: keep C4 clips at 20 fps
+/// and sample the GPU at the original one-in-three rate for a 20 Hz UI.
+pub fn recording_rates(render_fps: i32, is_mici: bool) -> (i32, u64) {
+    let default_fps = if is_mici { 60 } else { 20 };
+    let render_fps = if render_fps > 0 {
+        render_fps
+    } else {
+        default_fps
+    };
+    let clip_fps = if is_mici {
+        render_fps.min(20)
+    } else {
+        render_fps
+    };
+    let every = (3.0 * f64::from(render_fps) / f64::from(clip_fps)).round_ties_even();
+    (clip_fps, (every as u64).max(1))
+}
+
 #[derive(Clone, Debug)]
 pub struct Encoding {
     pub width: i32,
     pub height: i32,
     pub fps: i32,
+    pub clip_fps: i32,
     pub capture_every: u64,
     pub speed: u32,
     pub quality: u8,
@@ -25,12 +44,12 @@ pub struct Encoding {
 }
 impl Encoding {
     pub fn arguments(&self, output: &Path) -> Result<Vec<String>, Error> {
-        if self.width <= 0 || self.height <= 0 || self.fps <= 0 {
+        if self.width <= 0 || self.height <= 0 || self.fps <= 0 || self.clip_fps <= 0 {
             return Err(Error::Contract(
                 "recording dimensions and fps must be positive",
             ));
         }
-        let output_fps = u32::try_from(self.fps)
+        let output_fps = u32::try_from(self.clip_fps)
             .map_err(|_| Error::Contract("invalid fps"))?
             .checked_mul(self.speed)
             .ok_or(Error::Contract("recording fps overflow"))?;
@@ -272,5 +291,61 @@ impl Drop for Recorder {
         if let Err(error) = self.close() {
             eprintln!("UI recording close: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_rates_matches_python_for_mici_and_non_mici() {
+        assert_eq!(recording_rates(60, true), (20, 9));
+        assert_eq!(recording_rates(20, true), (20, 3));
+        assert_eq!(recording_rates(0, true), (20, 9));
+        assert_eq!(recording_rates(30, true), (20, 4));
+        assert_eq!(recording_rates(15, true), (15, 3));
+        assert_eq!(recording_rates(20, false), (20, 3));
+        assert_eq!(recording_rates(60, false), (60, 3));
+        assert_eq!(recording_rates(0, false), (20, 3));
+    }
+
+    #[test]
+    fn encoding_arguments_keep_c4_clips_at_20_fps_for_cli_and_dynamic_recording() {
+        let (clip_fps, every) = recording_rates(60, true);
+        let dynamic = Encoding {
+            width: 536,
+            height: 240,
+            fps: 60,
+            clip_fps,
+            capture_every: every,
+            speed: 1,
+            quality: 23,
+            bitrate: String::new(),
+            preset: "ultrafast",
+            capacity: 8,
+        };
+        let args = dynamic.arguments(Path::new("/tmp/out.mp4")).unwrap();
+        let rates: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-r")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(rates, vec!["6.66667", "20"]);
+
+        let cli = Encoding {
+            fps: clip_fps,
+            clip_fps,
+            capture_every: 1,
+            speed: 2,
+            ..dynamic
+        };
+        let cli_args = cli.arguments(Path::new("/tmp/cli.mp4")).unwrap();
+        let cli_rates: Vec<&str> = cli_args
+            .windows(2)
+            .filter(|pair| pair[0] == "-r")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(cli_rates, vec!["20", "40"]);
     }
 }

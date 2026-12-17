@@ -69,6 +69,7 @@ impl Renderer {
                 big: false,
                 large_viewport: false,
                 pc: true,
+                mici: false,
                 scale: 1.0,
             },
             dimensions: (

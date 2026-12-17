@@ -9,6 +9,7 @@ pub(super) struct Field {
 pub(super) enum Spec {
     Bool,
     I8,
+    U8,
     I16,
     U16,
     I32,
@@ -68,6 +69,7 @@ fn pack(out: &mut Vec<u8>, value: Reader<'_>, spec: &Spec) -> Result<(), Error> 
                 .unwrap_or(0)
                 .to_le_bytes(),
         ),
+        Spec::U8 => out.push(u8::try_from(integer.clamp(0, 255)).unwrap_or(0)),
         Spec::I16 => out.extend(
             i16::try_from(integer.clamp(-32768, 32767))
                 .unwrap_or(0)
@@ -203,6 +205,7 @@ fn pack_list(out: &mut Vec<u8>, value: Reader<'_>, spec: &Spec) -> Result<(), Er
             }
             Spec::Bool
             | Spec::I8
+            | Spec::U8
             | Spec::I16
             | Spec::U16
             | Spec::I32

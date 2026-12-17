@@ -321,44 +321,24 @@ pub(super) const SERVICES: &[(&str, u8, &[Field])] = &[
                 spec: Spec::Bool,
             },
             Field {
-                path: &["naviOwner"],
-                spec: Spec::Text,
+                path: &["vehicleNaviCurveCurrentSpeed"],
+                spec: Spec::F32,
             },
             Field {
-                path: &["naviSessionId"],
-                spec: Spec::Text,
-            },
-            Field {
-                path: &["naviSequence"],
-                spec: Spec::U64,
-            },
-            Field {
-                path: &["naviOwnerAgeMs"],
-                spec: Spec::I32,
-            },
-            Field {
-                path: &["naviSafetyAgeMs"],
-                spec: Spec::I32,
-            },
-            Field {
-                path: &["naviLifecycle"],
-                spec: Spec::Text,
-            },
-            Field {
-                path: &["naviControlAllowed"],
+                path: &["vehicleNaviCurveIsRamp"],
                 spec: Spec::Bool,
             },
             Field {
-                path: &["naviSafetyRejection"],
-                spec: Spec::Text,
+                path: &["vehicleNaviJunctionType"],
+                spec: Spec::U8,
             },
             Field {
-                path: &["decelProvider"],
-                spec: Spec::Text,
+                path: &["vehicleNaviJunctionSide"],
+                spec: Spec::U8,
             },
             Field {
-                path: &["decelReason"],
-                spec: Spec::Text,
+                path: &["vehicleNaviJunctionDistance"],
+                spec: Spec::I32,
             },
         ],
     ),
@@ -2224,6 +2204,49 @@ pub(super) const SERVICES: &[(&str, u8, &[Field])] = &[
             Field {
                 path: &["timestamp"],
                 spec: Spec::U64,
+            },
+        ],
+    ),
+    (
+        "obdData",
+        22,
+        &[
+            Field {
+                path: &["connected"],
+                spec: Spec::Bool,
+            },
+            Field {
+                path: &["tires"],
+                spec: Spec::StructList(&[
+                    Field {
+                        path: &["pressurePsi"],
+                        spec: Spec::F32,
+                    },
+                    Field {
+                        path: &["temperatureC"],
+                        spec: Spec::F32,
+                    },
+                ]),
+            },
+            Field {
+                path: &["battTempMax"],
+                spec: Spec::Text,
+            },
+            Field {
+                path: &["packVoltage"],
+                spec: Spec::Text,
+            },
+            Field {
+                path: &["packPower"],
+                spec: Spec::Text,
+            },
+            Field {
+                path: &["availDischargePower"],
+                spec: Spec::Text,
+            },
+            Field {
+                path: &["availChargePower"],
+                spec: Spec::Text,
             },
         ],
     ),

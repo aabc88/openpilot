@@ -20,12 +20,12 @@ impl ApplicationConfig {
         )
         .map_err(|error| Error::Io(std::io::Error::other(error)))?;
         Ok(Self {
+            fps: graphics.default_fps(),
             graphics,
             assets: root.join("openpilot/selfdrive/assets"),
             language: translations.language().into(),
             title: title.into(),
             dimensions: None,
-            fps: 20,
             diagnostics: Options::from_environment()?,
         })
     }

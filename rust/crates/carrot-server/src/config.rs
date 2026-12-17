@@ -59,7 +59,7 @@ impl Config {
             training_assets: selfdrive.join("assets/training"),
             settings: settings.into(),
             state: data.join("state"),
-            legacy_state: PathBuf::from("/data/openpilot/openpilot/selfdrive/ssikssik/data/state"),
+            legacy_state: PathBuf::from("/data/openpilot/openpilot/selfdrive/carrot/data/state"),
             params_backup: PathBuf::from("/data/media/params_backup.json"),
         }
     }
@@ -110,5 +110,23 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_legacy_state_points_to_pre_relocation_carrot_path() {
+        let cfg = Config::at(
+            Path::new("/data/openpilot"),
+            Path::new("/data/carrot"),
+            Path::new("/data/openpilot/openpilot/selfdrive/ssikssik_settings.json"),
+        );
+        assert_eq!(
+            cfg.legacy_state,
+            PathBuf::from("/data/openpilot/openpilot/selfdrive/carrot/data/state")
+        );
     }
 }

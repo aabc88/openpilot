@@ -24,10 +24,12 @@ pub(super) struct Compact {
     onroad_delay: Option<f64>,
     setup: bool,
     show_plot_mode: i32,
+    next_onroad_param_check: f64,
+    cached_show_plot_mode: i32,
+    cached_cluster_hud_connected: bool,
     pub in_plot_mode: bool,
     pub settings_in_stack: bool,
     onboarding_in_stack: bool,
-    scroll_home: Rc<Cell<bool>>,
     timeout: Rc<Cell<bool>>,
 }
 impl Compact {
@@ -49,11 +51,13 @@ impl Compact {
         let alerts = WidgetHandle::new(OffroadAlerts::new(context.clone(), canvas)?);
         let settings =
             WidgetHandle::new(Settings::new(context.clone(), canvas, resources)?.navigation());
-        let mut road = Road::with_camera(context.clone(), canvas, recording, camera)?;
-        let scroll_home = Rc::new(Cell::new(false));
-        let request = scroll_home.clone();
-        road.state_mut().click = Some(Box::new(move || request.set(true)));
-        let road = WidgetHandle::new(road);
+        // Like Wayon, road-view taps never navigate to the welcome surface.
+        let road = WidgetHandle::new(Road::with_camera(
+            context.clone(),
+            canvas,
+            recording,
+            camera,
+        )?);
         let mut robot_face = RobotFace::new_compact(context.clone(), canvas)?;
         robot_face.set_rect(rect);
         let children = [
@@ -96,10 +100,12 @@ impl Compact {
             onroad_delay: None,
             setup: false,
             show_plot_mode: 0,
+            next_onroad_param_check: 0.0,
+            cached_show_plot_mode: 0,
+            cached_cluster_hud_connected: false,
             in_plot_mode: false,
             settings_in_stack: false,
             onboarding_in_stack: false,
-            scroll_home,
             timeout,
         })
     }
@@ -109,7 +115,11 @@ impl Compact {
             self.settings_in_stack || self.onboarding_in_stack,
         )
     }
-    fn scroll(&mut self, index: usize) -> Result<(), Error> {
+    fn scroll(&mut self, mut index: usize) -> Result<(), Error> {
+        if index == 2 && self.in_plot_mode {
+            // Going back to the road while the plot is on means the plot page.
+            index = 3;
+        }
         let plot = index == 3;
         if !plot && self.in_plot_mode {
             return Ok(());
@@ -189,6 +199,7 @@ impl Compact {
         let started = context.ui.borrow().started;
         if started != self.previous_onroad {
             self.previous_onroad = started;
+            self.next_onroad_param_check = 0.0;
             if started {
                 self.onroad_delay = Some(frame.now);
             } else {
@@ -204,8 +215,14 @@ impl Compact {
             self.onroad_delay = None;
         }
         if started {
-            let plot = context.params.integer("ShowPlotMode")?;
-            let connected = context.params.boolean("ClusterHudConnected")?;
+            if frame.monotonic >= self.next_onroad_param_check {
+                self.cached_show_plot_mode = context.params.integer("ShowPlotMode")?;
+                self.cached_cluster_hud_connected =
+                    context.params.boolean("ClusterHudConnected")?;
+                self.next_onroad_param_check = frame.monotonic + 0.5;
+            }
+            let plot = self.cached_show_plot_mode;
+            let connected = self.cached_cluster_hud_connected;
             sync_road(
                 &self.road,
                 connected,
@@ -221,6 +238,8 @@ impl Compact {
                     self.scroll(2)?;
                 }
             }
+        } else {
+            self.next_onroad_param_check = 0.0;
         }
         let standstill = messages::car_state(&context.messages.borrow().state)?.get_standstill();
         if started && !standstill && self.previous_standstill {
@@ -312,17 +331,12 @@ impl Compact {
             self.setup = true;
         }
         let result = if self.is_robot_face_active() {
-            self.scroll_home.set(false);
             self.robot_face.set_rect(state.rect);
             self.robot_face.state_mut().enabled = state.enabled.get().into();
             self.robot_face.render(frame, draw)?
         } else {
             self.scroller.state.enabled = state.enabled.get().into();
-            let result = self.scroller.render(frame, draw)?;
-            if self.scroll_home.replace(false) {
-                self.scroll(1)?;
-            }
-            result
+            self.scroller.render(frame, draw)?
         };
         crate::indicator_display::draw_b1_badge_state(
             draw,
@@ -564,18 +578,13 @@ mod tests {
     }
 
     fn test_compact_harness(context: &Context) -> TestCompact {
-        let scroll_home = Rc::new(Cell::new(false));
         let child_paints: [Rc<Cell<u32>>; 4] = std::array::from_fn(|_| Rc::new(Cell::new(0)));
         let children: [WidgetHandle; 4] = std::array::from_fn(|index| {
-            let mut widget = StubWidget::tracked(
+            let widget = StubWidget::tracked(
                 child_paints[index].clone(),
                 Rc::new(Cell::new(Rect::default())),
                 Some(SCROLLER_MARKER),
             );
-            if index == 2 {
-                let request = scroll_home.clone();
-                widget.state.click = Some(Box::new(move || request.set(true)));
-            }
             let handle = WidgetHandle::new(widget);
             handle.borrow_mut().unwrap().set_rect(Rect {
                 x: (index as f32) * 536.0,
@@ -626,10 +635,12 @@ mod tests {
                 onroad_delay: None,
                 setup: true,
                 show_plot_mode: 0,
+                next_onroad_param_check: 0.0,
+                cached_show_plot_mode: 0,
+                cached_cluster_hud_connected: false,
                 in_plot_mode: false,
                 settings_in_stack: false,
                 onboarding_in_stack: false,
-                scroll_home,
                 timeout,
             },
             child_paints,
@@ -946,7 +957,6 @@ mod tests {
             harness.compact.robot_face.engine.face_state,
             FaceState::Engaged
         );
-        assert!(!harness.compact.scroll_home.get());
         assert!(!harness.compact.scroller.auto_scrolling());
         let alert_idx = draw
             .ops
@@ -1237,5 +1247,90 @@ mod tests {
                 font: Font::Display,
             }
         );
+    }
+
+    #[test]
+    fn road_tap_never_navigates_to_home_and_plot_scroll_redirects_road_to_plot() {
+        let tmp = tempdir().unwrap();
+        let context = test_context(&tmp);
+        let mut compact = test_compact(&context);
+        let state = root_state();
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+
+        // Scroll to road page (index 2); tapping road never auto-scrolls back to home.
+        compact.scroller.scroll_to(1072.0, false, false, false).unwrap();
+        assert!(!compact.scroller.auto_scrolling());
+        let tap = [
+            MouseEvent {
+                pos: Point { x: 200.0, y: 120.0 },
+                slot: 0,
+                pressed: true,
+                released: false,
+                down: true,
+                time: 10.0,
+            },
+            MouseEvent {
+                pos: Point { x: 200.0, y: 120.0 },
+                slot: 0,
+                pressed: false,
+                released: true,
+                down: false,
+                time: 10.05,
+            },
+        ];
+        let mut draw = Recorder::default();
+        let f = frame_with_events(10.05, &keyboard, &navigation, &tap);
+        compact
+            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .unwrap();
+        assert!(!compact.scroller.auto_scrolling());
+
+        // While in plot mode, scrolling to road (index 2) redirects to plot (index 3)
+        // instead of returning early, while scrolling to home (index 1) stays blocked.
+        compact.in_plot_mode = true;
+        compact.scroll(1).unwrap();
+        assert!(!compact.scroller.auto_scrolling());
+        assert!(compact.in_plot_mode);
+        compact.scroll(2).unwrap();
+        assert!(compact.scroller.auto_scrolling());
+        assert!(compact.in_plot_mode);
+    }
+
+    #[test]
+    fn onroad_plot_and_cluster_params_are_throttled_to_half_second() {
+        let tmp = tempdir().unwrap();
+        let context = test_context(&tmp);
+        let mut compact = test_compact(&context);
+        let root = WidgetHandle::new(StubWidget::default());
+        let onboarding = WidgetHandle::new(StubWidget::default());
+        let stack = NavigationStack::default();
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+
+        context.ui.borrow_mut().started = true;
+        compact.previous_onroad = true;
+        context.params.put_int("ShowPlotMode", 0).unwrap();
+        let f1 = frame(10.0, &keyboard, &navigation);
+        compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f1, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(compact.show_plot_mode, 0);
+
+        // Within 0.5s window, cached values remain active without re-reading params.
+        context.params.put_int("ShowPlotMode", 2).unwrap();
+        let f2 = frame(10.4, &keyboard, &navigation);
+        compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f2, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(compact.show_plot_mode, 0);
+
+        // Once 0.5s elapses, ShowPlotMode refresh takes effect and enters plot mode.
+        let f3 = frame(10.5, &keyboard, &navigation);
+        compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f3, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(compact.show_plot_mode, 2);
+        assert!(compact.in_plot_mode);
     }
 }

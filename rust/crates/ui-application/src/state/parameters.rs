@@ -147,42 +147,59 @@ fn internal_model_badge(bytes: Option<&[u8]>) -> Option<Badge> {
 
 impl SlowParams {
     pub fn refresh(&mut self, params: &impl Read, models: ModelStatus) -> Result<(), Error> {
-        if let Some(bytes) = params.bytes("CarParamsPersistent")? {
-            let car = CarConfig::decode(&bytes)?;
-            self.has_longitudinal_control = if car.alpha_longitudinal_available {
-                params.boolean("AlphaLongitudinalEnabled")?
-            } else {
-                car.openpilot_longitudinal_control
-            };
-            self.car = Some(car);
+        self.refresh_phase(params, models, None)
+    }
+
+    /// Matches `ui_state.py:update_params(phase=...)`: periodic ticks alternate
+    /// phase 0 (vehicle/display params) and phase 1 (eGPU/Jetlink/model badges)
+    /// 2.5 s apart (5 s per group) while startup (`None`) refreshes both.
+    pub fn refresh_phase(
+        &mut self,
+        params: &impl Read,
+        models: ModelStatus,
+        phase: Option<u8>,
+    ) -> Result<(), Error> {
+        if phase.is_none() || phase == Some(0) {
+            if let Some(bytes) = params.bytes("CarParamsPersistent")? {
+                let car = CarConfig::decode(&bytes)?;
+                self.has_longitudinal_control = if car.alpha_longitudinal_available {
+                    params.boolean("AlphaLongitudinalEnabled")?
+                } else {
+                    car.openpilot_longitudinal_control
+                };
+                self.car = Some(car);
+            }
+            self.show_debug_ui = params.integer("ShowDebugUI")?;
+            self.show_date_time = params.integer("ShowDateTime")?;
+            self.show_radar_info = params.integer("ShowRadarInfo")?;
+            self.show_brightness_ratio =
+                f64::from(params.integer("ShowCustomBrightness")?) / 100.0;
+            self.screen_on = read_bool_with_default(params, "ScreenOn", true)?;
+            self.show_model_view = params.integer("ShowModelView")?;
+            self.share_data = params.boolean("ShareData")?;
+            self.show_camera_with_cluster = params.integer("ShowCameraWithCluster")? == 1;
+            // Optional panel spacing: a read failure must not stop the other refreshes.
+            self.obd_ble_dongle = params.boolean("ObdBleDongle").unwrap_or(false);
         }
-        self.show_debug_ui = params.integer("ShowDebugUI")?;
-        self.show_date_time = params.integer("ShowDateTime")?;
-        self.show_radar_info = params.integer("ShowRadarInfo")?;
-        self.show_brightness_ratio = f64::from(params.integer("ShowCustomBrightness")?) / 100.0;
-        self.screen_on = read_bool_with_default(params, "ScreenOn", true)?;
-        self.show_model_view = params.integer("ShowModelView")?;
-        self.share_data = params.boolean("ShareData")?;
-        self.show_camera_with_cluster = params.integer("ShowCameraWithCluster")? == 1;
-        self.usbgpu_present = params.boolean("UsbGpuPresent")?;
-        self.usbgpu_compiled = models.compiled;
-        self.usbgpu_compile_pending = models.compile_pending;
-        self.delivery_badge = models.delivery_badge;
-        self.recovery_badge = models.recovery_badge;
-        // Like the source, no Jetlink badge while its USB link is off: a
-        // stale status file must not keep an old badge.
-        self.jetlink_badge = if params.boolean("SsikssikJetlinkUSB").unwrap_or(false) {
-            models.jetlink_badge
-        } else {
-            None
-        };
-        self.usbgpu_loading = params.boolean("UsbGpuLoading")?;
-        self.usbgpu_active = params.boolean("UsbGpuActive")?;
-        self.usbgpu_startup_failed = params.boolean("UsbGpuStartupFailed")?;
-        // Optional panel spacing: a read failure must not stop the other refreshes.
-        self.obd_ble_dongle = params.boolean("ObdBleDongle").unwrap_or(false);
-        self.internal_model_badge =
-            internal_model_badge(params.bytes("InternalDrivingModelStatus")?.as_deref());
+        if phase.is_none() || phase == Some(1) {
+            self.usbgpu_present = params.boolean("UsbGpuPresent")?;
+            self.usbgpu_compiled = models.compiled;
+            self.usbgpu_compile_pending = models.compile_pending;
+            self.delivery_badge = models.delivery_badge;
+            self.recovery_badge = models.recovery_badge;
+            // Like the source, no Jetlink badge while its USB link is off: a
+            // stale status file must not keep an old badge.
+            self.jetlink_badge = if params.boolean("SsikssikJetlinkUSB").unwrap_or(false) {
+                models.jetlink_badge
+            } else {
+                None
+            };
+            self.usbgpu_loading = params.boolean("UsbGpuLoading")?;
+            self.usbgpu_active = params.boolean("UsbGpuActive")?;
+            self.usbgpu_startup_failed = params.boolean("UsbGpuStartupFailed")?;
+            self.internal_model_badge =
+                internal_model_badge(params.bytes("InternalDrivingModelStatus")?.as_deref());
+        }
         Ok(())
     }
 }

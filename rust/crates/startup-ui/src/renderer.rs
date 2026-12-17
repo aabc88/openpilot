@@ -109,13 +109,15 @@ impl Renderer {
                 0
             },
         )?;
-        surface
-            .pin_mut()
-            .target_fps(if std::env::var("OFFSCREEN").as_deref() == Ok("1") {
+        let default_fps = config.default_fps();
+        surface.pin_mut().target_fps(
+            if std::env::var("OFFSCREEN").as_deref() == Ok("1") || config.display_paced(default_fps)
+            {
                 0
             } else {
-                20
-            });
+                default_fps
+            },
+        );
         if config.scale != 1.0 {
             surface
                 .pin_mut()

@@ -99,6 +99,20 @@ impl Intent {
         self.queued = None;
     }
 
+    pub fn hold_op(&self, source: Option<&Record>, ack: u16, now: f64) -> u8 {
+        let Some(source) =
+            source.filter(|s| s.ok && (0. ..0.20).contains(&(now - s.stamp)) && s.b1_hold)
+        else {
+            return 0;
+        };
+        if let (Some(h), Some(i)) = (source.hold.as_ref(), &self.inflight) {
+            if ack == i.0 && h.id == i.1 && (0. ..300.).contains(&(now - h.time)) {
+                return if h.direction == Side::Left { 4 } else { 5 };
+            }
+        }
+        0
+    }
+
     /// `(op, request id, ttl)`: 1 left tap, 2 right tap, 3 cancel, 4/5 hold.
     pub fn choose(
         &mut self,
@@ -171,12 +185,9 @@ impl Intent {
                 return (op, Some(q.event.id), guard.min(q.until - now));
             }
         }
-        if source.b1_hold {
-            if let (Some(h), Some(i)) = (hold, &self.inflight) {
-                if ack == i.0 && h.id == i.1 && now - h.time < 300. {
-                    return (if h.direction == Side::Left { 4 } else { 5 }, None, guard);
-                }
-            }
+        let held_op = self.hold_op(Some(source), ack, now);
+        if held_op != 0 {
+            return (held_op, None, guard);
         }
         (0, None, guard)
     }
@@ -213,5 +224,44 @@ mod tests {
         assert!(ttl > 0.);
         assert_eq!(intent.choose(Some(&record), "ready", 0, 10.06).0, 0);
         assert_eq!(intent.choose(None, "ready", 0, 10.07).0, 3);
+    }
+
+    #[test]
+    fn hold_op_rejects_negative_and_expired_hold_age() {
+        use openpilot_blink::policy::Hold;
+
+        let mut intent = Intent::new(0.);
+        intent.inflight = Some((7, "h1".into(), 10.));
+        let hold_record = |stamp, hold_time, direction| Record {
+            stamp,
+            ok: true,
+            b1_hold: true,
+            hold: Some(Hold {
+                id: "h1".into(),
+                direction,
+                source: "remote".into(),
+                time: hold_time,
+                device: None,
+            }),
+            ..Record::default()
+        };
+
+        // Negative hold age (hold.time > now) must be rejected in both hold_op and choose.
+        let future = hold_record(10.0, 10.5, Side::Left);
+        assert_eq!(intent.hold_op(Some(&future), 7, 10.05), 0);
+        assert_eq!(intent.choose(Some(&future), "waiting", 7, 10.05).0, 0);
+
+        // Fresh 0 <= age < 300 returns 4 (Left) or 5 (Right).
+        let left = hold_record(10.0, 10.0, Side::Left);
+        assert_eq!(intent.hold_op(Some(&left), 7, 10.0), 4);
+        assert_eq!(intent.choose(Some(&left), "waiting", 7, 10.05).0, 4);
+        let right = hold_record(10.0, 10.0, Side::Right);
+        assert_eq!(intent.hold_op(Some(&right), 7, 10.1), 5);
+
+        // Expired (>= 300s) and stale (>= 0.20s)/negative source stamp are rejected.
+        let expired = hold_record(310.0, 10.0, Side::Left);
+        assert_eq!(intent.hold_op(Some(&expired), 7, 310.0), 0);
+        assert_eq!(intent.hold_op(Some(&left), 7, 10.21), 0);
+        assert_eq!(intent.hold_op(Some(&left), 7, 9.99), 0);
     }
 }

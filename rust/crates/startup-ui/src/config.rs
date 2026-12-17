@@ -3,6 +3,8 @@ pub struct Config {
     pub big: bool,
     pub large_viewport: bool,
     pub pc: bool,
+    #[serde(default)]
+    pub mici: bool,
     pub scale: f32,
 }
 impl Config {
@@ -20,6 +22,7 @@ impl Config {
             big,
             large_viewport,
             pc,
+            mici: device == "mici",
             scale: std::env::var("SCALE")
                 .unwrap_or_else(|_| "1.0".into())
                 .parse()
@@ -43,6 +46,16 @@ impl Config {
         Ok((config, device))
     }
 
+    pub fn default_fps(self) -> i32 {
+        if self.mici {
+            60
+        } else {
+            20
+        }
+    }
+    pub fn display_paced(self, fps: i32) -> bool {
+        self.mici && fps == 60
+    }
     pub fn width(self) -> f32 {
         if self.large_viewport {
             2160.0
@@ -136,4 +149,34 @@ pub struct TextTokens {
     pub button_height: f32,
     pub ip_font: f32,
     pub ip_band: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mici_defaults_to_60_fps_display_paced_and_non_mici_stays_20_fps() {
+        let mici = Config {
+            big: false,
+            large_viewport: false,
+            pc: false,
+            mici: true,
+            scale: 1.0,
+        };
+        assert_eq!(mici.default_fps(), 60);
+        assert!(mici.display_paced(60));
+        assert!(!mici.display_paced(20));
+
+        let tici = Config {
+            big: false,
+            large_viewport: true,
+            pc: false,
+            mici: false,
+            scale: 1.0,
+        };
+        assert_eq!(tici.default_fps(), 20);
+        assert!(!tici.display_paced(60));
+        assert!(!tici.display_paced(20));
+    }
 }

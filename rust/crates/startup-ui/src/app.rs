@@ -57,7 +57,7 @@ pub fn run(kind: Kind) -> Result<(), Error> {
     let mut diagnostics = crate::diagnostics::Diagnostics::new(
         &mut renderer,
         crate::diagnostics::Options::from_environment()?,
-        20,
+        config.default_fps(),
     )?;
     if diagnostics.startup_profile(startup_started.elapsed()) {
         return Ok(());

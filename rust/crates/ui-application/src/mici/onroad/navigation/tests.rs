@@ -282,7 +282,24 @@ fn only_the_compact_ui_subscribes_to_guidance() {
     let big = messages::services(true);
     assert!(compact.contains(&"navInstructionCarrot") && compact.contains(&"obdData"));
     assert!(!big.contains(&"navInstructionCarrot") && big.contains(&"obdData"));
-    assert_eq!(compact.len(), big.len() + 1);
+    assert_eq!(compact.len(), 22);
+    assert_eq!(big.len(), 30);
+    for big_only in [
+        "liveTracks",
+        "managerState",
+        "gpsLocationExternal",
+        "peripheralState",
+        "liveDelay",
+        "liveTorqueParameters",
+        "lateralPlan",
+        "customReservedRawData0",
+        "customReservedRawData1",
+    ] {
+        assert!(!compact.contains(&big_only), "compact should not include {big_only}");
+        assert!(big.contains(&big_only), "big should include {big_only}");
+    }
+    assert!(!compact.contains(&"rawAudioData") && !big.contains(&"rawAudioData"));
+    assert!(State::new(&compact, Default::default()).is_ok());
     assert!(State::new(&big, Default::default()).is_ok());
 }
 

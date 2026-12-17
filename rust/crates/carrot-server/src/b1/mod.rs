@@ -49,14 +49,46 @@ fn read_json(path: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn atomic_json(path: &str, value: &Value) -> std::io::Result<()> {
-    let path = Path::new(path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn atomic_json(path: &str, value: &Value) -> Result<(), openpilot_bluetooth::Error> {
+    openpilot_bluetooth::atomic_json(Path::new(path), value)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BoardReport {
+    nonce: u32,
+    stamp: u32,
+    ack: u16,
+    state: &'static str,
+    sampled: f64,
+}
+
+fn plan_renew_hold(
+    report: Option<BoardReport>,
+    session: Option<u32>,
+    proven_at: f64,
+    intent: &Intent,
+    source: Option<&Record>,
+    now: f64,
+) -> Option<(u32, u32, u8, f64)> {
+    let report = report?;
+    let source = source?;
+    if Some(report.nonce) != session
+        || !matches!(report.state, "ready" | "sending" | "waiting")
+        || !(0. ..0.20).contains(&(now - report.sampled))
+        || !(0. ..1.).contains(&(now - proven_at))
+    {
+        return None;
     }
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, value.to_string())?;
-    std::fs::rename(&temporary, path)
+    let op = intent.hold_op(Some(source), report.ack, now);
+    if op == 0 {
+        return None;
+    }
+    // Sample time is the completed read, so this remains a conservative lower
+    // bound on the board clock. Keep the source's original 350ms expiry.
+    let elapsed_ms = ((now - report.sampled) * 1000.) as u32;
+    let stamp = report.stamp.wrapping_add(elapsed_ms);
+    let ttl = source.stamp + 0.35 - now;
+    Some((report.nonce, stamp, op, ttl))
 }
 
 /// Keep the BLE connection but leave the ATT channel to the parked updater.
@@ -107,6 +139,7 @@ struct Monitor {
     intent: Intent,
     attrs: Option<HashMap<String, String>>,
     session: Option<u32>,
+    board_report: Option<BoardReport>,
     next_start: f64,
     source: Option<Record>,
     params: Option<Params>,
@@ -394,6 +427,7 @@ impl Monitor {
         }
         self.attrs = None;
         self.session = None;
+        self.board_report = None;
         self.intent = Intent::new(monotonic());
         let _ = self.client.close().await;
     }
@@ -456,10 +490,74 @@ impl Monitor {
             .map_err(|e| e.to_string())
     }
 
+    fn external_output_allowed(&self) -> bool {
+        // carrot `external_output_allowed`: the SPAS option and the panda
+        // Kick own their own output; offroad has no control lease.
+        let onroad = self
+            .params
+            .as_ref()
+            .is_some_and(|p| params_flag(p, "IsOnroad"));
+        let spas = self.params.as_ref().is_some_and(|p| {
+            params_flag(p, "CanfdBlinkerControl") || params_flag(p, "CanfdBlinkerKick")
+        });
+        onroad && !spas
+    }
+
+    async fn write_command(
+        &mut self,
+        key: &[u8],
+        nonce: u32,
+        stamp: u32,
+        op: u8,
+        ttl: f64,
+    ) -> Result<(), String> {
+        self.intent.seq = self.intent.seq.wrapping_add(1);
+        if self.intent.seq == 0 {
+            self.intent.seq = 1;
+        }
+        let packet = command(key, nonce, stamp, self.intent.seq, op, ttl);
+        self.write(CONTROL, &packet, TIMEOUT).await?;
+        if self.sent.len() == 6 {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(self.intent.seq);
+        Ok(())
+    }
+
+    async fn renew_hold(&mut self, key: &[u8]) -> Result<u8, String> {
+        let Some(worker) = &self.worker else {
+            return Ok(0);
+        };
+        if self.board_report.is_none()
+            || !self.owner.held
+            || worker.exited()
+            || !self.external_output_allowed()
+        {
+            return Ok(0);
+        }
+        if let Some(latest) = worker.latest() {
+            self.source = Some(latest);
+        }
+        let now = monotonic();
+        let Some((nonce, stamp, op, ttl)) = plan_renew_hold(
+            self.board_report,
+            self.session,
+            self.proven_at,
+            &self.intent,
+            self.source.as_ref(),
+            now,
+        ) else {
+            return Ok(0);
+        };
+        self.write_command(key, nonce, stamp, op, ttl).await?;
+        Ok(op)
+    }
+
     async fn exchange(&mut self, key: &[u8]) -> Result<(), String> {
         if self.params.is_none() {
             self.params = Params::for_runtime().ok();
         }
+        let renewed = self.renew_hold(key).await?;
         // Conservative board-clock sample: GATT latency only shortens the lease.
         let report = self.report(TIMEOUT).await?;
         if report.nonce == 0 || report.version != 2 || usize::from(report.state) >= STATES.len() {
@@ -467,6 +565,13 @@ impl Monitor {
         }
         let state = STATES[usize::from(report.state)];
         let now = monotonic();
+        self.board_report = Some(BoardReport {
+            nonce: report.nonce,
+            stamp: report.stamp,
+            ack: report.ack,
+            state,
+            sampled: now,
+        });
         if self.session != Some(report.nonce) {
             self.stop_source();
             self.session = Some(report.nonce);
@@ -482,16 +587,9 @@ impl Monitor {
             self.proven_at = now;
         }
         let authenticated = now - self.proven_at < 1.;
-        // carrot `external_output_allowed`: the SPAS option and the panda
-        // Kick own their own output; offroad has no control lease.
-        let onroad = self
-            .params
-            .as_ref()
-            .is_some_and(|p| params_flag(p, "IsOnroad"));
-        let spas = self.params.as_ref().is_some_and(|p| {
-            params_flag(p, "CanfdBlinkerControl") || params_flag(p, "CanfdBlinkerKick")
-        });
-        let available = authenticated && !matches!(state, "missing" | "error") && onroad && !spas;
+        let available = authenticated
+            && !matches!(state, "missing" | "error")
+            && self.external_output_allowed();
         let ready = available && (self.owner.held || (state == "ready" && report.lamps == 0));
         let available = self.owner.acquire(ready, now);
         if self
@@ -547,16 +645,10 @@ impl Monitor {
         {
             self.last_signal_at = now;
         }
-        self.intent.seq = self.intent.seq.wrapping_add(1);
-        if self.intent.seq == 0 {
-            self.intent.seq = 1;
+        if renewed == 0 || op != renewed {
+            self.write_command(key, report.nonce, report.stamp, op, ttl)
+                .await?;
         }
-        let packet = command(key, report.nonce, report.stamp, self.intent.seq, op, ttl);
-        self.write(CONTROL, &packet, TIMEOUT).await?;
-        if self.sent.len() == 6 {
-            self.sent.pop_front();
-        }
-        self.sent.push_back(self.intent.seq);
         if let Some(ident) = ident {
             self.last_command = Some(json!({"id": ident, "seq": self.intent.seq, "time": now}));
             self.intent.inflight = Some((self.intent.seq, ident, now));
@@ -848,6 +940,7 @@ pub fn start() -> Arc<Shared> {
                     intent: Intent::new(monotonic()),
                     attrs: None,
                     session: None,
+                    board_report: None,
                     next_start: 0.,
                     source: None,
                     params: None,
@@ -868,4 +961,105 @@ pub fn start() -> Arc<Shared> {
         eprintln!("B1 monitor startup: {error}");
     }
     shared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_blink::{policy::Hold, Side};
+
+    #[test]
+    fn atomic_json_writes_0600_unique_temp_and_replaces_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("b1-monitor.json");
+        let path_str = target.to_str().unwrap();
+
+        atomic_json(path_str, &json!({"address": "AA:BB:CC:DD:EE:FF", "key": "00"})).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(
+            read_json(path_str),
+            json!({"address": "AA:BB:CC:DD:EE:FF", "key": "00"})
+        );
+
+        // Overwriting replaces atomically with 0600 and leaves no stray temp files.
+        atomic_json(path_str, &json!({"address": "AA:BB:CC:DD:EE:FF", "key": "ff"})).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(read_json(path_str)["key"], json!("ff"));
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn plan_renew_hold_renews_active_hold_and_rejects_stale_or_invalid_context() {
+        let mut intent = Intent::new(0.);
+        intent.inflight = Some((12, "hold-1".into(), 100.0));
+        let source = Record {
+            stamp: 100.10,
+            ok: true,
+            b1_hold: true,
+            hold: Some(Hold {
+                id: "hold-1".into(),
+                direction: Side::Left,
+                source: "remote".into(),
+                time: 100.0,
+                device: None,
+            }),
+            ..Record::default()
+        };
+        let report = BoardReport {
+            nonce: 42,
+            stamp: u32::MAX - 10,
+            ack: 12,
+            state: "waiting",
+            sampled: 100.10,
+        };
+
+        // Valid pre-read renewal advances stamp with u32 wraparound and keeps 350ms source expiry.
+        let planned =
+            plan_renew_hold(Some(report), Some(42), 100.0, &intent, Some(&source), 100.15)
+                .unwrap();
+        assert_eq!(planned.0, 42);
+        assert_eq!(planned.1, (u32::MAX - 10).wrapping_add(50));
+        assert_eq!(planned.2, 4);
+        assert!((planned.3 - 0.30).abs() < 1e-9);
+
+        // Right hold produces op 5.
+        let mut right_source = source.clone();
+        right_source.hold.as_mut().unwrap().direction = Side::Right;
+        assert_eq!(
+            plan_renew_hold(
+                Some(report),
+                Some(42),
+                100.0,
+                &intent,
+                Some(&right_source),
+                100.15,
+            )
+            .unwrap()
+            .2,
+            5
+        );
+
+        // Reject wrong session, disallowed state, stale/negative report age, stale/negative proven_at.
+        assert!(plan_renew_hold(Some(report), Some(99), 100.0, &intent, Some(&source), 100.15).is_none());
+        let bad_state = BoardReport { state: "driver_override", ..report };
+        assert!(plan_renew_hold(Some(bad_state), Some(42), 100.0, &intent, Some(&source), 100.15).is_none());
+        assert!(plan_renew_hold(Some(report), Some(42), 100.0, &intent, Some(&source), 100.30).is_none());
+        assert!(plan_renew_hold(Some(report), Some(42), 100.0, &intent, Some(&source), 100.09).is_none());
+        assert!(plan_renew_hold(Some(report), Some(42), 99.10, &intent, Some(&source), 100.15).is_none());
+        assert!(plan_renew_hold(Some(report), Some(42), 100.20, &intent, Some(&source), 100.15).is_none());
+    }
 }

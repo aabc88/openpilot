@@ -102,10 +102,10 @@ fn monitor(
             Ok(frame) if !frame.is_empty() => frame,
             Ok(_) | Err(_) => continue,
         };
-        let address = pair.monitor.recv_bytes(0)?;
-        if address.is_empty() {
-            continue;
-        }
+        let _address = match recv_monitor_second_frame(|| pair.monitor.recv_bytes(0))? {
+            Some(address) => address,
+            None => continue,
+        };
         let event = u16::from_ne_bytes(
             frame
                 .get(..2)
@@ -128,4 +128,48 @@ fn monitor(
         }
     }
     Ok(())
+}
+
+fn recv_monitor_second_frame(
+    mut recv: impl FnMut() -> Result<Vec<u8>, zmq::Error>,
+) -> Result<Option<Vec<u8>>, Error> {
+    for _ in 0..4 {
+        match recv() {
+            Ok(address) if !address.is_empty() => return Ok(Some(address)),
+            Ok(_) => return Ok(None),
+            Err(zmq::Error::EINTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recv_monitor_second_frame_handles_eintr_without_aborting() {
+        let mut calls = 0;
+        let recovered = recv_monitor_second_frame(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(zmq::Error::EINTR)
+            } else {
+                Ok(b"tcp://127.0.0.1:8023".to_vec())
+            }
+        })
+        .unwrap();
+        assert_eq!(recovered.as_deref(), Some(b"tcp://127.0.0.1:8023".as_slice()));
+
+        // Persistent EINTR skips the iteration cleanly instead of aborting.
+        assert_eq!(
+            recv_monitor_second_frame(|| Err(zmq::Error::EINTR)).unwrap(),
+            None
+        );
+
+        // Empty frame skips cleanly; non-EINTR error still propagates.
+        assert_eq!(recv_monitor_second_frame(|| Ok(Vec::new())).unwrap(), None);
+        assert!(recv_monitor_second_frame(|| Err(zmq::Error::ETERM)).is_err());
+    }
 }

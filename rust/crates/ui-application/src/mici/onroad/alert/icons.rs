@@ -14,10 +14,51 @@ use openpilot_ui_framework::{
     text_layout::float,
     Error,
 };
-#[derive(Clone, Copy, PartialEq)]
+const ALERT_MARGIN: f64 = 18.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Side {
     Left,
     Right,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EventIcon {
+    TurnLeft,
+    TurnRight,
+    LaneChange,
+    BlindSpot,
+    None,
+}
+pub(super) fn event_icon_kind(alert_type: &str) -> EventIcon {
+    match alert_type.split('/').next().unwrap_or_default() {
+        "preLaneChangeLeft" | "autoOvertake" => EventIcon::TurnLeft,
+        "preLaneChangeRight" | "autoOvertakeReturn" | "keepRightLane" => EventIcon::TurnRight,
+        "laneChange" => EventIcon::LaneChange,
+        "laneChangeBlocked" | "laneChangeFastCar" => EventIcon::BlindSpot,
+        _ => EventIcon::None,
+    }
+}
+pub(super) fn alert_text_rect(rect: Rect, y: f64, icon: Option<(Side, f64, f64)>) -> Rect {
+    let (x, width) = match icon {
+        Some((Side::Left, icon_width, margin_x)) => (
+            f64::from(rect.x) + icon_width + margin_x + ALERT_MARGIN,
+            f64::from(rect.width) - icon_width - margin_x - 2.0 * ALERT_MARGIN,
+        ),
+        Some((Side::Right, icon_width, margin_x)) => (
+            f64::from(rect.x) + ALERT_MARGIN,
+            f64::from(rect.width) - icon_width - margin_x - 2.0 * ALERT_MARGIN,
+        ),
+        None => (
+            f64::from(rect.x) + ALERT_MARGIN,
+            f64::from(rect.width) - 2.0 * ALERT_MARGIN,
+        ),
+    };
+    Rect {
+        x: float(x),
+        y: float(y),
+        width: float(width),
+        height: rect.height,
+    }
 }
 pub(super) struct Icon {
     texture: Texture,
@@ -61,20 +102,20 @@ impl Alerts {
         let mut texture = None;
         let mut margin = (20.0, 18.0);
         let mut signal = false;
-        match alert.alert_type.split('/').next().unwrap_or_default() {
-            "preLaneChangeLeft" => {
+        match event_icon_kind(&alert.alert_type) {
+            EventIcon::TurnLeft => {
                 side = Some(Side::Left);
                 texture = Some(self.icons[0]);
                 margin = (2.0, 5.0);
                 signal = true;
             }
-            "preLaneChangeRight" => {
+            EventIcon::TurnRight => {
                 side = Some(Side::Right);
                 texture = Some(self.icons[1]);
                 margin = (2.0, 5.0);
                 signal = true;
             }
-            name @ ("laneChange" | "laneChangeBlocked") => {
+            kind @ (EventIcon::LaneChange | EventIcon::BlindSpot) => {
                 let messages = self.context.messages.borrow();
                 let car = messages::car_state(&messages.state)?;
                 side = if car.get_left_blinker() {
@@ -84,7 +125,7 @@ impl Alerts {
                 } else {
                     self.last_side
                 };
-                if name == "laneChange" {
+                if kind == EventIcon::LaneChange {
                     texture = Some(self.icons[usize::from(self.last_side != Some(Side::Left))]);
                     margin = (2.0, 5.0);
                     signal = true;
@@ -93,36 +134,24 @@ impl Alerts {
                     margin = (8.0, 0.0);
                 }
             }
-            _ => self.timer = 0.0,
+            EventIcon::None => self.timer = 0.0,
         }
         self.last_side = side;
-        let rect = self.state.rect;
-        let x = f64::from(rect.x)
-            + if side == Some(Side::Left) {
-                f64::from(self.icons[1].width)
-            } else {
-                18.0
-            };
-        let width = f64::from(rect.width)
-            - 18.0
-            - if side.is_some() {
-                f64::from(self.icons[1].width)
-            } else {
-                0.0
-            };
+        let icon = texture.zip(side).map(|(texture, side)| Icon {
+            texture,
+            side,
+            margin,
+            signal,
+        });
+        let text_rect = alert_text_rect(
+            self.state.rect,
+            self.y.position.x,
+            icon.as_ref()
+                .map(|item| (item.side, f64::from(item.texture.width), item.margin.0)),
+        );
         Ok(Layout {
-            rect: Rect {
-                x: float(x),
-                y: float(self.y.position.x),
-                width: float(width),
-                height: rect.height,
-            },
-            icon: texture.zip(side).map(|(texture, side)| Icon {
-                texture,
-                side,
-                margin,
-                signal,
-            }),
+            rect: text_rect,
+            icon,
         })
     }
     pub(super) fn icon(&mut self, draw: &mut dyn Draw, layout: &Layout) -> Result<(), Error> {

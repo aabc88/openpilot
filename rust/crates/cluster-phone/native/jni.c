@@ -77,16 +77,18 @@ static pthread_once_t stderr_once = PTHREAD_ONCE_INIT;
 jlong FN(nativeCreate)(JNIEnv *env, jclass cls, jstring root, jstring params,
                                          jint width, jint height) {
   (void)cls;
+  if (!env) return 0;
   pthread_once(&stderr_once, stderr_to_logcat);
-  const char *r = (*env)->GetStringUTFChars(env, root, NULL);
-  const char *p = (*env)->GetStringUTFChars(env, params, NULL);
+  const char *r = root ? (*env)->GetStringUTFChars(env, root, NULL) : NULL;
+  const char *p = (r && params) ? (*env)->GetStringUTFChars(env, params, NULL) : NULL;
   __android_log_print(ANDROID_LOG_INFO, "carrot_hud", "renderer opening %dx%d root=%s params=%s", width, height,
                       r ? r : "?", p ? p : "?");
   void *handle = (r && p) ? carrot_hud_new(r, p, width, height) : NULL;
   if (handle) {
     __android_log_write(ANDROID_LOG_INFO, "carrot_hud", "renderer opened");
   } else {
-    __android_log_print(ANDROID_LOG_ERROR, "carrot_hud", "renderer failed: %s", carrot_hud_error());
+    const char *err = carrot_hud_error();
+    __android_log_print(ANDROID_LOG_ERROR, "carrot_hud", "renderer failed: %s", err ? err : "");
   }
   if (r) (*env)->ReleaseStringUTFChars(env, root, r);
   if (p) (*env)->ReleaseStringUTFChars(env, params, p);
@@ -96,6 +98,7 @@ jlong FN(nativeCreate)(JNIEnv *env, jclass cls, jstring root, jstring params,
 jboolean FN(nativeFeed)(JNIEnv *env, jclass cls, jlong handle, jbyteArray data,
                                           jint len) {
   (void)cls;
+  if (!env || !handle || !data) return JNI_FALSE;
   if (len < 0 || len > (*env)->GetArrayLength(env, data)) return JNI_FALSE;
   jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
   if (!bytes) return JNI_FALSE;
@@ -106,6 +109,7 @@ jboolean FN(nativeFeed)(JNIEnv *env, jclass cls, jlong handle, jbyteArray data,
 
 jint FN(nativeNavi)(JNIEnv *env, jclass cls, jlong handle, jbyteArray data, jint len) {
   (void)cls;
+  if (!env || !handle || !data) return -1;
   if (len < 0 || len > (*env)->GetArrayLength(env, data)) return -1;
   jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
   if (!bytes) return -1;
@@ -117,6 +121,7 @@ jint FN(nativeNavi)(JNIEnv *env, jclass cls, jlong handle, jbyteArray data, jint
 jboolean FN(nativeRender)(JNIEnv *env, jclass cls, jlong handle,
                                             jint utc_offset_seconds, jobject buffer) {
   (void)cls;
+  if (!env || !handle || !buffer) return JNI_FALSE;
   uint8_t *out = (uint8_t *)(*env)->GetDirectBufferAddress(env, buffer);
   jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
   if (!out || capacity <= 0) return JNI_FALSE;
@@ -127,11 +132,14 @@ jboolean FN(nativeRender)(JNIEnv *env, jclass cls, jlong handle,
 
 jstring FN(nativeError)(JNIEnv *env, jclass cls) {
   (void)cls;
-  return (*env)->NewStringUTF(env, carrot_hud_error());
+  if (!env) return NULL;
+  const char *err = carrot_hud_error();
+  return (*env)->NewStringUTF(env, err ? err : "");
 }
 
 void FN(nativeDestroy)(JNIEnv *env, jclass cls, jlong handle) {
   (void)env;
   (void)cls;
+  if (!handle) return;
   carrot_hud_free((void *)(intptr_t)handle);
 }
