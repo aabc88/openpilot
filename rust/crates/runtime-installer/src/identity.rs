@@ -13,8 +13,10 @@ pub(crate) const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub(crate) const MAX_DELTA_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_DELTA_FILES: usize = 500;
-pub(crate) const SOURCE_ASSETS: [&str; 19] = [
+pub(crate) const SOURCE_ASSETS: [&str; 21] = [
     "openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf",
+    "openpilot/selfdrive/assets/fonts/Pretendard-SemiBold.ttf",
+    "openpilot/selfdrive/assets/fonts/wanted/WantedSans-SemiBold.ttf",
     "openpilot/selfdrive/assets/icons_mici/ssikssik_cruse_gap_trimmed.png",
     "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_lane.png",
     "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_org.png",

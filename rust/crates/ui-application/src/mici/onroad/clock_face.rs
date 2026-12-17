@@ -75,14 +75,12 @@ const RIGHT_COMPLICATION_X: f64 = 0.200;
 
 const WEEKDAYS: [&str; 7] = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
 
-/// The source draws its glyphs straight from the bold atlas (WantedSans
-/// SemiBold on C4). The Rust renderer has no Wanted Sans, so the clock uses
-/// the language-independent Inter SemiBold atlas, whose 200 px "0" box
-/// (94x125 at y 38, the source's is 95x124 at y 38) carries the same layout.
+/// The source draws its glyphs straight from the C4 WantedSans SemiBold atlas,
+/// whose 200 px "0" box is 95x124 at y 38.
 const FONT: Font = Font::SemiBoldRaw;
 const ATLAS_SIZE: f64 = 200.;
-const ZERO_WIDTH: f64 = 94.;
-const ZERO_HEIGHT: f64 = 125.;
+const ZERO_WIDTH: f64 = 95.;
+const ZERO_HEIGHT: f64 = 124.;
 const ZERO_TOP: f64 = 38.;
 
 /// The wheel icon size on the 240 px C4 panel: max(round(cap * 1.45), 8).

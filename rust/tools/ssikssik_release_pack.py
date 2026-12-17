@@ -24,6 +24,8 @@ LOCAL_MODELS_RELEASE_BASE = (
 # Must stay aligned with rust/crates/runtime-installer/src/identity.rs:SOURCE_ASSETS.
 SOURCE_ASSETS = (
   "openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf",
+  "openpilot/selfdrive/assets/fonts/Pretendard-SemiBold.ttf",
+  "openpilot/selfdrive/assets/fonts/wanted/WantedSans-SemiBold.ttf",
   "openpilot/selfdrive/assets/icons_mici/ssikssik_cruse_gap_trimmed.png",
   "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_lane.png",
   "openpilot/selfdrive/assets/icons_mici/ssikssik_wheel_org.png",
@@ -102,7 +104,7 @@ def ensure_local_models(cache_dir: Path, base_url: str = LOCAL_MODELS_RELEASE_BA
 
 
 def copy_overlay_sources(stage: Path) -> None:
-  """Copy only the 13 tracked SOURCE_ASSETS and DBC files required in the overlay."""
+  """Copy the tracked SOURCE_ASSETS and DBC files required in the overlay."""
   for rel in TRACKED_SOURCE_ASSETS:
     src = ROOT / rel
     dst = stage / rel

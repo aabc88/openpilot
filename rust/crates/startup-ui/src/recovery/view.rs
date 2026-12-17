@@ -61,8 +61,14 @@ impl View {
             );
         }
         let points = chars.into_iter().collect::<Vec<_>>();
+        let wanted = root.join("openpilot/selfdrive/assets/fonts/wanted/WantedSans-SemiBold.ttf");
+        let font_path = if wanted.exists() {
+            wanted
+        } else {
+            root.join("openpilot/selfdrive/assets/fonts/Pretendard-Medium.ttf")
+        };
         let font = renderer.raw_font(
-            &root.join("openpilot/selfdrive/assets/fonts/Pretendard-Medium.ttf"),
+            &font_path,
             (28.0 * scale).round_ties_even() as i32,
             &points,
         )?;

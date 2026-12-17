@@ -191,6 +191,15 @@ FORWARD(Font, LoadFont, (const char *path), (path))
 FORWARD(Font, LoadFontEx,
         (const char *path, int size, const int *points, int count),
         (path, size, points, count))
+FORWARD(GlyphInfo *, LoadFontData,
+        (const unsigned char *data, int data_size, int font_size,
+         const int *points, int count, int type, int *glyph_count),
+        (data, data_size, font_size, points, count, type, glyph_count))
+FORWARD(Image, GenImageFontAtlas,
+        (const GlyphInfo *glyphs, Rectangle **recs, int count, int font_size,
+         int padding, int pack_method),
+        (glyphs, recs, count, font_size, padding, pack_method))
+FORWARD(void, UnloadFontData, (GlyphInfo *glyphs, int count), (glyphs, count))
 FORWARD(void, GenTextureMipmaps, (Texture2D * texture), (texture))
 FORWARD(int, MeasureText, (const char *text, int size), (text, size))
 FORWARD(Vector2, MeasureTextEx,

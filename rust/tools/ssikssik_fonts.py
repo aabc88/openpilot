@@ -1,10 +1,12 @@
-"""Generate the six C4 bitmap fonts in a build directory, outside the checkout."""
+"""Generate the C4 and C3 bitmap fonts in a build directory, outside the checkout."""
 import argparse
 import importlib.util
 from pathlib import Path
 
 FONTS = Path(__file__).resolve().parents[2] / "openpilot/selfdrive/assets/fonts"
-NAMES = ("Inter-Medium", "Inter-Regular", "Inter-Bold", "Inter-SemiBold", "unifont", "KaiGenGothicKR-Bold")
+LEGACY_NAMES = ("Inter-Medium", "Inter-Regular", "Inter-Bold", "Inter-SemiBold", "unifont", "KaiGenGothicKR-Bold")
+WANTED_NAMES = ("WantedSans-SemiBold", "WantedSans-KR-SemiBold")
+NAMES = LEGACY_NAMES + WANTED_NAMES
 
 
 def generate(destination):
@@ -18,13 +20,13 @@ def generate(destination):
   destination.mkdir(parents=True, exist_ok=True)
   base, international = generator._char_sets()
   extended = set(international) | set(range(0x3400, 0x4DC0)) | set(range(0x4E00, 0xA000))
-  sources = {name: FONTS / (name + (".otf" if name == "unifont" else ".ttf")) for name in NAMES}
+  sources = {name: FONTS / (name + (".otf" if name == "unifont" else ".ttf")) for name in LEGACY_NAMES}
   maps = {}
   for name, path in sources.items():
     with TTFont(path) as font:
       maps[name] = set(font.getBestCmap())
   emoji = ImageFont.truetype(str(FONTS / "NotoColorEmoji.ttf"), 109)
-  for name in NAMES:
+  for name in LEGACY_NAMES:
     points = sorted(cp for cp in (extended if name in ("unifont", "KaiGenGothicKR-Bold") else base)
                     if cp >= 32 and cp != 0xfe0f)
     size, padding = {"unifont": (16, 1), "KaiGenGothicKR-Bold": (32, 1)}.get(name, (200, 6))
@@ -80,6 +82,11 @@ def generate(destination):
     finally:
       for glyphs, count in owned:
         rl.unload_font_data(glyphs, count)
+
+  wanted_spec = importlib.util.spec_from_file_location("font_process_wanted", FONTS / "process_wanted.py")
+  wanted = importlib.util.module_from_spec(wanted_spec)
+  wanted_spec.loader.exec_module(wanted)
+  wanted.generate(destination)
 
 
 if __name__ == "__main__":

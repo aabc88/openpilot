@@ -137,6 +137,10 @@ public:
   void camera_texture(uint32_t shader, uint32_t luma, uint32_t chroma, bool external, CameraRect source, CameraRect destination);
   uint32_t font(rust::Str path, int32_t size, rust::Slice<const int32_t> points,
                 bool atlas, bool mipmaps);
+  uint32_t font_with_fill(rust::Str path, rust::Str fill_path, int32_t size,
+                          int32_t padding, rust::Slice<const int32_t> points,
+                          bool atlas, bool mipmaps);
+  rust::Vec<int32_t> font_codepoints(uint32_t font) const;
   Point measure(uint32_t font, rust::Str text, float size, float spacing) const;
   void text(uint32_t font, rust::Str text, Point position, float size,
             float spacing, uint32_t color);

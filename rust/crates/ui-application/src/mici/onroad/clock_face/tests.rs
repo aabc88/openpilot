@@ -376,8 +376,8 @@ fn speed_text_matches_the_source() {
 
 #[test]
 fn numeral_stretch_keeps_the_wide_digit_aspect() {
-    close(numeral_stretch(20.88), 1.1 * 125. / 94.);
-    close(scale_for_cap(12.5), 0.1);
+    close(numeral_stretch(20.88), 1.1 * 124. / 95.);
+    close(scale_for_cap(12.4), 0.1);
 }
 
 #[test]
@@ -427,10 +427,10 @@ fn day_face_draws_marks_numerals_complications_and_sweep() {
     assert_eq!(names, ["12", "3", "6", "9", "36", "km/h", "TUE", "16"]);
     // Numerals: 0.087H cap, centred on their fractions of the face.
     let cap = 0.087 * 240.;
-    let scale = cap / 125.;
+    let scale = cap / 124.;
     let size = 200. * scale;
-    let stretch = 1.1 * 125. / 94.;
-    let top = |cy: f64, scale: f64| cy - (38. + 62.5) * scale;
+    let stretch = 1.1 * 124. / 95.;
+    let top = |cy: f64, scale: f64| cy - (38. + 62.0) * scale;
     let (_, position, numeral_size, numeral_color) = &texts[1];
     let width = 0.5 * size * stretch;
     // Without a native renderer the run starts where the stretched one would.
@@ -443,7 +443,7 @@ fn day_face_draws_marks_numerals_complications_and_sweep() {
     assert_eq!(*numeral_color, color(250, 250, 250, 255));
     // Left complication: wheel, speed, then the smaller unit on the same baseline.
     let cap = 0.054 * 240.;
-    let scale = cap / 125.;
+    let scale = cap / 124.;
     let size = 200. * scale;
     let icon = 19.;
     let total = icon + cap * 0.35 + size + cap * 0.15 + 0.7 * size * 2.;

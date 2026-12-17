@@ -304,6 +304,17 @@ pub mod ffi {
             atlas: bool,
             mipmaps: bool,
         ) -> Result<u32>;
+        fn font_with_fill(
+            self: Pin<&mut Surface>,
+            path: &str,
+            fill_path: &str,
+            size: i32,
+            padding: i32,
+            points: &[i32],
+            atlas: bool,
+            mipmaps: bool,
+        ) -> Result<u32>;
+        fn font_codepoints(self: &Surface, font: u32) -> Result<Vec<i32>>;
         fn measure(self: &Surface, font: u32, text: &str, size: f32, spacing: f32)
             -> Result<Point>;
         fn text(

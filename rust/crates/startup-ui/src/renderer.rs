@@ -50,8 +50,10 @@ pub struct Renderer {
     medium: u32,
     pretendard: u32,
     display: Option<u32>,
+    korean: Option<u32>,
     fallback: bool,
     fonts: HashMap<String, u32>,
+    coverage: HashMap<u32, FontCoverage>,
     comma: Option<u32>,
     track: Option<u32>,
     _thread: PhantomData<Rc<()>>,
@@ -123,57 +125,76 @@ impl Renderer {
                 .pin_mut()
                 .render_target(scaled(dimensions.0)?, scaled(dimensions.1)?)?;
         }
-        let normal_name = if config.big {
-            "Inter-Regular"
-        } else {
-            "Inter-Medium"
-        };
+        let font_root = assets.join("fonts");
         let mut fonts = HashMap::new();
-        let names = if spinner {
-            vec![normal_name, "Pretendard-SemiBold"]
-        } else {
-            vec![
-                normal_name,
-                "Inter-Medium",
-                "Inter-Bold",
-                "Inter-SemiBold",
-                "Pretendard-SemiBold",
-                "unifont",
-                "Inter-Regular",
-                "KaiGenGothicKR-Bold",
-            ]
-        };
-        for name in names {
+        let mut coverage = HashMap::new();
+        for &name in font_names(config.big, spinner) {
             if fonts.contains_key(name) {
                 continue;
             }
-            let source = resolve_font(&assets.join("fonts"), name);
+            let source = resolve_font(&font_root, name);
+            let spec = font_spec(name);
+            let atlas = source.extension().is_some_and(|ext| ext == "fnt");
+            let fill = if !atlas {
+                spec.fill
+                    .map(|file| font_root.join(file))
+                    .filter(|path| path.exists())
+            } else {
+                None
+            };
+            let fill_str = match &fill {
+                Some(path) => path
+                    .to_str()
+                    .ok_or(Error::Contract("font fill path is not UTF-8"))?,
+                None => "",
+            };
             let points = font_points(name);
-            let id = surface.pin_mut().font(
+            let id = surface.pin_mut().font_with_fill(
                 source
                     .to_str()
                     .ok_or(Error::Contract("font path is not UTF-8"))?,
-                if name == "unifont" {
-                    16
-                } else if name == "KaiGenGothicKR-Bold" {
-                    48
-                } else {
-                    200
-                },
+                fill_str,
+                spec.size,
+                spec.padding,
                 &points,
-                source.extension().is_some_and(|ext| ext == "fnt"),
+                atlas,
                 name != "unifont",
             )?;
+            let codepoints = surface.font_codepoints(id)?;
+            coverage.insert(id, FontCoverage::from_codepoints(codepoints));
             fonts.insert(name, id);
         }
         let normal = *fonts
-            .get(normal_name)
+            .get(if config.big {
+                "Inter-Regular"
+            } else {
+                "WantedSans-SemiBold"
+            })
             .ok_or(Error::Contract("normal font missing"))?;
-        let medium = *fonts.get("Inter-Medium").unwrap_or(&normal);
+        let medium = *fonts
+            .get(if config.big {
+                "Inter-Medium"
+            } else {
+                "WantedSans-SemiBold"
+            })
+            .unwrap_or(&normal);
         let pretendard = *fonts
-            .get("Pretendard-SemiBold")
+            .get(if config.big {
+                "Pretendard-SemiBold"
+            } else {
+                "WantedSans-SemiBold"
+            })
             .ok_or(Error::Contract("Pretendard font missing"))?;
-        let display = fonts.get("KaiGenGothicKR-Bold").copied();
+        let display = if config.big {
+            fonts.get("KaiGenGothicKR-Bold").copied()
+        } else {
+            Some(normal)
+        };
+        let korean = if config.big {
+            display
+        } else {
+            fonts.get("WantedSans-KR-SemiBold").copied()
+        };
         let mut renderer = Self {
             texture_releases: Rc::default(),
             resource_releases: Rc::default(),
@@ -186,11 +207,13 @@ impl Renderer {
             medium,
             pretendard,
             display,
+            korean,
             fallback: matches!(language.as_str(), "th" | "zh-CHT" | "zh-CHS" | "ko" | "ja"),
             fonts: fonts
                 .into_iter()
                 .map(|(name, id)| (name.to_owned(), id))
                 .collect(),
+            coverage,
             comma: None,
             track: None,
             _thread: PhantomData,
@@ -209,7 +232,7 @@ mod assets;
 mod fonts;
 mod frame;
 mod paint;
-use fonts::{font_points, resolve_font};
+use fonts::{font_names, font_points, font_spec, resolve_font, FontCoverage};
 use paint::convert;
 
 mod camera;

@@ -6,10 +6,12 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <unordered_set>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -362,19 +364,148 @@ void Surface::pixel_update(uint32_t index,rust::Slice<const uint8_t> rgba) {
 void Surface::ring(Ring ring) {
   DrawRing({ring.center.x, ring.center.y}, ring.inner, ring.outer, ring.start, ring.end, ring.segments, color(ring.color));
 }
+static bool read_file_bytes(const std::string &path,
+                            std::vector<unsigned char> &out) {
+  std::ifstream stream(path, std::ios::binary | std::ios::ate);
+  if (!stream) return false;
+  const auto end = stream.tellg();
+  if (end <= 0) return false;
+  out.resize(size_t(end));
+  stream.seekg(0, std::ios::beg);
+  return bool(stream.read(reinterpret_cast<char *>(out.data()), end));
+}
+
+static ::Font load_font_with_fill(const std::string &path,
+                                  const std::string &fill_path, int32_t size,
+                                  int32_t padding,
+                                  const std::vector<int> &points) {
+  std::vector<unsigned char> primary_bytes;
+  if (points.empty() || !read_file_bytes(path, primary_bytes)) {
+    return LoadFontEx(path.c_str(), size, points.data(), int(points.size()));
+  }
+  int primary_count = 0;
+  ::GlyphInfo *primary = LoadFontData(
+      primary_bytes.data(), int(primary_bytes.size()), size, points.data(),
+      int(points.size()), FONT_DEFAULT, &primary_count);
+  if (!primary || primary_count <= 0) {
+    if (primary) UnloadFontData(primary, primary_count);
+    return LoadFontEx(path.c_str(), size, points.data(), int(points.size()));
+  }
+
+  std::vector<::GlyphInfo> kept;
+  kept.reserve(size_t(primary_count));
+  std::unordered_set<int> found;
+  found.reserve(size_t(primary_count) * 2);
+  for (int i = 0; i < primary_count; ++i) {
+    const auto &g = primary[i];
+    if (g.advanceX > 0 || (g.image.width > 0 && g.image.height > 0)) {
+      if (found.insert(g.value).second) {
+        kept.push_back(g);
+        primary[i].image.data = nullptr;
+      }
+    }
+  }
+  UnloadFontData(primary, primary_count);
+
+  std::vector<int> missing;
+  for (int cp : points) {
+    if (found.find(cp) == found.end()) missing.push_back(cp);
+  }
+  std::vector<unsigned char> fill_bytes;
+  if (!missing.empty() && read_file_bytes(fill_path, fill_bytes)) {
+    int fill_count = 0;
+    ::GlyphInfo *fill = LoadFontData(
+        fill_bytes.data(), int(fill_bytes.size()), size, missing.data(),
+        int(missing.size()), FONT_DEFAULT, &fill_count);
+    if (fill && fill_count > 0) {
+      for (int i = 0; i < fill_count; ++i) {
+        const auto &g = fill[i];
+        if (g.advanceX > 0 || (g.image.width > 0 && g.image.height > 0)) {
+          if (found.insert(g.value).second) {
+            kept.push_back(g);
+            fill[i].image.data = nullptr;
+          }
+        }
+      }
+    }
+    if (fill) UnloadFontData(fill, fill_count);
+  }
+
+  if (kept.empty()) {
+    return LoadFontEx(path.c_str(), size, points.data(), int(points.size()));
+  }
+  auto *merged = static_cast<::GlyphInfo *>(
+      MemAlloc(unsigned(kept.size() * sizeof(::GlyphInfo))));
+  if (!merged) {
+    for (auto &g : kept) UnloadImage(g.image);
+    throw std::runtime_error("font glyph buffer allocation failed");
+  }
+  std::memcpy(merged, kept.data(), kept.size() * sizeof(::GlyphInfo));
+
+  ::Rectangle *recs = nullptr;
+  ::Image atlas = GenImageFontAtlas(merged, &recs, int(kept.size()), size,
+                                    padding > 0 ? padding : 4, 0);
+  if (!atlas.data || !recs) {
+    if (atlas.data) UnloadImage(atlas);
+    if (recs) MemFree(recs);
+    UnloadFontData(merged, int(kept.size()));
+    return LoadFontEx(path.c_str(), size, points.data(), int(points.size()));
+  }
+  ::Font value{};
+  value.baseSize = size;
+  value.glyphCount = int(kept.size());
+  value.glyphPadding = padding > 0 ? padding : 4;
+  value.texture = LoadTextureFromImage(atlas);
+  value.recs = recs;
+  value.glyphs = merged;
+  UnloadImage(atlas);
+  return value;
+}
+
 uint32_t Surface::font(rust::Str path, int32_t size,
                        rust::Slice<const int32_t> points, bool atlas,
                        bool mipmaps) {
+  return font_with_fill(path, "", size, 4, points, atlas, mipmaps);
+}
+
+uint32_t Surface::font_with_fill(rust::Str path, rust::Str fill_path,
+                                 int32_t size, int32_t padding,
+                                 rust::Slice<const int32_t> points, bool atlas,
+                                 bool mipmaps) {
   std::vector<int> owned(points.begin(), points.end());
-  auto value = atlas ? LoadFont(std::string(path).c_str())
-                     : LoadFontEx(std::string(path).c_str(), size, owned.data(),
-                                  owned.size());
+  const std::string path_str(path);
+  const std::string fill_str(fill_path);
+  ::Font value{};
+  if (atlas) {
+    value = LoadFont(path_str.c_str());
+  } else if (!fill_str.empty() &&
+             openpilot_raylib_symbol_available("LoadFontData") &&
+             openpilot_raylib_symbol_available("UnloadFontData") &&
+             openpilot_raylib_symbol_available("GenImageFontAtlas")) {
+    value = load_font_with_fill(path_str, fill_str, size, padding, owned);
+  } else {
+    value = LoadFontEx(path_str.c_str(), size, owned.data(), int(owned.size()));
+  }
   if (mipmaps && value.texture.id) {
     GenTextureMipmaps(&value.texture);
     SetTextureFilter(value.texture, TEXTURE_FILTER_TRILINEAR);
   }
   fonts.push_back(value);
   return fonts.size() - 1;
+}
+
+rust::Vec<int32_t> Surface::font_codepoints(uint32_t font_index) const {
+  const ::Font &value = fonts.at(font_index);
+  rust::Vec<int32_t> out;
+  if (!value.glyphs || !value.recs || value.glyphCount <= 0) return out;
+  out.reserve(size_t(value.glyphCount));
+  for (int i = 0; i < value.glyphCount; ++i) {
+    if (value.glyphs[i].advanceX > 0 ||
+        (value.recs[i].width > 0 && value.recs[i].height > 0)) {
+      out.push_back(value.glyphs[i].value);
+    }
+  }
+  return out;
 }
 Point Surface::measure(uint32_t font, rust::Str text, float size,
                        float spacing) const {

@@ -7,9 +7,11 @@ pub enum Font {
     Medium,
     Pretendard,
     Display,
+    /// C4 Korean Wanted Sans atlas (or KaiGenGothicKR on BIG_UI).
+    Korean,
     Bold,
     SemiBold,
-    /// High-resolution Inter for Latin wordmarks regardless of UI language.
+    /// High-resolution Latin atlas (WantedSans SemiBold on C4, Inter SemiBold on BIG_UI).
     SemiBoldRaw,
     Unifont,
     Regular,

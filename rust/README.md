@@ -151,7 +151,7 @@ SSIKSSIK_SPRINGBOCK_DIR=/path/to/springbock rust/tools/ssikssik_build.sh runtime
 
 ### 콤마 4 글꼴과 화면 진단
 
-빌드용 Python에서 `comma-deps-raylib==6.0.0.1.post103`, `fonttools==4.65.0`, `Pillow==12.3.0`으로 아래처럼 생성합니다. 그림 글자는 단색으로 표시합니다. 입력 폴더로 옮길 때는 생성한 파일 12개를 함께 옮깁니다.
+빌드용 Python에서 `comma-deps-raylib==6.0.0.1.post103`, `fonttools==4.65.0`, `Pillow==12.3.0`으로 아래처럼 생성합니다. C4 화면은 `WantedSans-SemiBold`/`WantedSans-KR-SemiBold`(`Pretendard-SemiBold` 보충 글리프 포함)와 `unifont`를 사용하고, `BIG=1` 화면은 `Inter`/`KaiGenGothicKR-Bold`를 유지합니다. 입력 폴더로 옮길 때는 생성한 파일 16개를 함께 옮깁니다.
 
 ```bash
 python3 rust/tools/ssikssik_fonts.py /tmp/ssikssik-font-atlas

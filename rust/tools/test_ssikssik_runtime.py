@@ -266,7 +266,7 @@ def test_optional_assets_keep_selected_model_and_validate_even_when_not_selected
 def test_precompiled_fonts_reject_corruption_links_and_partial_sets(tmp_path, monkeypatch):
   pins = runtime.PINS / "ssikssik-fonts.sha256"
   names = [line.split()[1] for line in pins.read_text().splitlines()]
-  assert len(names) == 12
+  assert len(names) == 16
   for name in names:
     (tmp_path / name).write_text(name)
   fake = tmp_path / pins.name

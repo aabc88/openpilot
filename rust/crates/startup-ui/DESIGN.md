@@ -31,12 +31,16 @@ font-size distinction and fixed layout even where its spacing is imperfect.
 
 ## Typography and resources
 
-Prefer existing .fnt atlas, then matching .ttf, then .otf, then original missing
-.fnt fallback. Source glyph sets: ASCII32..126 for ordinary fonts, plus Hangul
-AC00..D7A3 and Han4E00..9FFF/3400..4DBF for DISPLAY/UNIFONT. Raster sizes200,
-DISPLAY48, UNIFONT16. Generate mipmaps/trilinear filtering except UNIFONT.
-Spinner loads NORMAL+Pretendard only; TextWindow loads source font weights.
-Font fallback uses DISPLAY only for th/zh-CHT/zh-CHS/ko/ja and if loaded.
+Prefer existing .fnt atlas, then matching .ttf (or `wanted/WantedSans-SemiBold.ttf`
+for `WantedSans-*`), then .otf, then original missing .fnt fallback.
+On C4 (`BIG=0`), all normal text weights use `WantedSans-SemiBold` (200px, filled
+with `Pretendard-SemiBold.ttf` for missing symbols), Korean uses `WantedSans-KR-SemiBold`
+(48px, ASCII + Hangul + `Pretendard-SemiBold.ttf` fill), and `unifont` (16px) handles
+unsupported glyphs via per-string coverage fallback (`[requested, Korean, Unifont]`).
+On `BIG=1`, keep `Inter-*` (200px), `Pretendard-SemiBold` (200px), `KaiGenGothicKR-Bold`
+(48px), and `unifont` (16px) with locale/Hangul fallback to DISPLAY.
+Generate mipmaps/trilinear filtering except UNIFONT.
+Spinner loads `WantedSans-SemiBold` on C4 (`Inter-Regular` + `Pretendard-SemiBold` on BIG).
 Assets and fonts remain original licensed external files; no substituted artwork.
 
 ## States and interaction
