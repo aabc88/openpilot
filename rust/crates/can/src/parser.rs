@@ -64,7 +64,12 @@ impl Parser {
         if self.states.contains_key(&address) {
             return Err(Error::Duplicate(address));
         }
-        let mut state = MessageState::new(message, frequency, now);
+        let first_seen = if self.last_update > 0 {
+            self.last_update
+        } else {
+            now
+        };
+        let mut state = MessageState::new(message, frequency, first_seen);
         state.ignore_counter = ignore_counter;
         self.states.insert(address, state);
         self.order.push(address);
@@ -302,6 +307,24 @@ BO_ 416 SCC_CONTROL: 8 ADRV
         assert!(ignored.can_valid());
         assert_eq!(ignored.states[&416].counter_fail, 0);
         assert_eq!(ignored.signal("SCC_CONTROL", "ACC_ObjDist")?, 30.);
+        Ok(())
+    }
+
+    #[test]
+    fn add_address_uses_last_update_clock_domain_after_packets() -> Result<(), Error> {
+        let dbc = Arc::new(Dbc::parse("counter_test", COUNTER_DBC)?);
+        let boottime_now = 900_000_000_000u64;
+        let monotonic_pkt = 10_000_000_000u64;
+        let mut parser = Parser::new(dbc, 0, boottime_now);
+        parser.update(&[Packet {
+            mono_time: monotonic_pkt,
+            frames: Vec::new(),
+        }])?;
+        assert_eq!(parser.last_update, monotonic_pkt);
+        // Caller passes a different clock domain (e.g. BOOTTIME) when adding dynamically;
+        // MessageState.first_seen must stay in the parser's packet clock domain (last_update).
+        parser.add_address(416, Some(50.), false, boottime_now + 5_000_000_000)?;
+        assert_eq!(parser.states[&416].first_seen, monotonic_pkt);
         Ok(())
     }
 }

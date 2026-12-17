@@ -21,6 +21,8 @@ pub struct NavigationData {
     curve_segment: Option<Values>,
     profile: Option<Values>,
     profile_4b8: Option<Values>,
+    segment_4b5: Option<Values>,
+    position_4de: Option<Values>,
     status: Option<Values>,
     proshort: Option<Values>,
     proshort_4b7: Option<Values>,
@@ -31,6 +33,8 @@ pub struct NavigationData {
     profile_4b8_timestamp: u64,
     position_timestamp: u64,
     segment_timestamp: u64,
+    segment_4b5_timestamp: u64,
+    position_4de_timestamp: u64,
     hda_timestamp: u64,
     status_timestamp: u64,
     proshort_timestamp: u64,
@@ -38,9 +42,14 @@ pub struct NavigationData {
     ramp_timestamp: u64,
     ramp_4b0_timestamp: u64,
     stub_timestamp: u64,
+    position_4b4_raw: Option<[u8; 8]>,
+    segment_4b5_size: usize,
+    position_4de_size: usize,
     proshort_4b7_size: usize,
     ramp_4b0_size: usize,
     blinkers: [bool; 2],
+    v_ego: f64,
+    steering_angle_deg: f64,
     last_update: u64,
     pt_timeout: bool,
     alt_timeout: bool,
@@ -58,6 +67,8 @@ impl NavigationData {
             curve_segment: self.curve_segment.as_ref(),
             profile: self.profile.as_ref(),
             profile_4b8: self.profile_4b8.as_ref(),
+            segment_4b5: self.segment_4b5.as_ref(),
+            position_4de: self.position_4de.as_ref(),
             status: self.status.as_ref(),
             proshort: self.proshort.as_ref(),
             proshort_4b7: self.proshort_4b7.as_ref(),
@@ -68,6 +79,8 @@ impl NavigationData {
             profile_4b8_timestamp: self.profile_4b8_timestamp,
             position_timestamp: self.position_timestamp,
             segment_timestamp: self.segment_timestamp,
+            segment_4b5_timestamp: self.segment_4b5_timestamp,
+            position_4de_timestamp: self.position_4de_timestamp,
             hda_timestamp: self.hda_timestamp,
             status_timestamp: self.status_timestamp,
             proshort_timestamp: self.proshort_timestamp,
@@ -75,9 +88,14 @@ impl NavigationData {
             ramp_timestamp: self.ramp_timestamp,
             ramp_4b0_timestamp: self.ramp_4b0_timestamp,
             stub_timestamp: self.stub_timestamp,
+            position_4b4_raw: self.position_4b4_raw,
+            segment_4b5_size: self.segment_4b5_size,
+            position_4de_size: self.position_4de_size,
             proshort_4b7_size: self.proshort_4b7_size,
             ramp_4b0_size: self.ramp_4b0_size,
             blinkers: self.blinkers,
+            v_ego: self.v_ego,
+            steering_angle_deg: self.steering_angle_deg,
             last_update: self.last_update,
             pt_timeout: self.pt_timeout,
             alt_timeout: self.alt_timeout,
@@ -110,6 +128,8 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
         curve_segment: state.inputs.captured("navi_curve_segment_099")?,
         profile: state.inputs.captured("navi_profile_4be")?,
         profile_4b8: state.inputs.captured("navi_profile_4b8")?,
+        segment_4b5: state.inputs.captured("navi_segment_4b5")?,
+        position_4de: state.inputs.captured("navi_position_4de")?,
         status: state.inputs.captured("navi_status_380")?,
         proshort: match state.inputs.captured("navi_proshort_094")? {
             Some(values) => Some(values),
@@ -139,7 +159,7 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
         position_timestamp: timestamp(
             state,
             Channel::Pt,
-            if state.navigation.ev4 {
+            if wrapped_or_ev4 {
                 "CANFD_NAVI_POSITION_363"
             } else {
                 "NEW_MSG_4B4"
@@ -156,6 +176,16 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
             },
             None,
         ),
+        segment_4b5_timestamp: if wrapped_or_ev4 {
+            0
+        } else {
+            timestamp(state, Channel::Pt, "NEW_MSG_4B5", None)
+        },
+        position_4de_timestamp: if wrapped_or_ev4 {
+            0
+        } else {
+            timestamp(state, Channel::Pt, "NEW_MSG_4DE", None)
+        },
         hda_timestamp: timestamp(
             state,
             Channel::Pt,
@@ -184,6 +214,8 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
         proshort_4b7_timestamp: timestamp(state, Channel::Pt, "NEW_MSG_4B7", None),
         ramp_timestamp: if state.navigation.ev4 {
             ev4_curve_stamp("CANFD_NAVI_RAMP_098", 0x098, 16)
+        } else if state.config.candidate == "GENESIS_GV80_PE" {
+            timestamp(state, Channel::Pt, "NEW_MSG_4DC", None)
         } else {
             timestamp(state, Channel::Pt, "CANFD_NAVI_RAMP_098", None)
         },
@@ -198,9 +230,19 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
             },
             None,
         ),
+        position_4b4_raw: state
+            .inputs
+            .pt
+            .raw
+            .get(&0x4B4)
+            .and_then(|d| d.as_slice().try_into().ok()),
+        segment_4b5_size: state.inputs.pt.raw.get(&0x4B5).map_or(0, Vec::len),
+        position_4de_size: state.inputs.pt.raw.get(&0x4DE).map_or(0, Vec::len),
         proshort_4b7_size: state.inputs.pt.raw.get(&0x4B7).map_or(0, Vec::len),
         ramp_4b0_size: state.inputs.pt.raw.get(&0x4B0).map_or(0, Vec::len),
         blinkers: [false, false],
+        v_ego: 0.0,
+        steering_angle_deg: 0.0,
         last_update: state.inputs.pt.last_update,
         pt_timeout: state.inputs.pt.bus_timeout(),
         alt_timeout: state
@@ -392,15 +434,19 @@ pub fn update(
     canfd: bool,
     accel_rising: bool,
 ) -> Result<(), Error> {
-    let (blinkers, yaw_rate) = {
+    let (blinkers, yaw_rate, v_ego, steering_angle_deg) = {
         let reader = ret.reborrow_as_reader();
         (
             [reader.get_left_blinker(), reader.get_right_blinker()],
             f64::from(reader.get_yaw_rate()),
+            f64::from(reader.get_v_ego()),
+            f64::from(reader.get_steering_angle_deg()),
         )
     };
     let mut data = data(state)?;
     data.blinkers = blinkers;
+    data.v_ego = v_ego;
+    data.steering_angle_deg = steering_angle_deg;
     let input = data.input();
     let changed = state.navigation.refresh(&state.settings)?;
     if canfd && state.navigation.params_counter == 0 {
@@ -437,6 +483,7 @@ pub fn update(
         cluster_ratio: f64::from(ret.reborrow_as_reader().get_v_clu_ratio()),
     };
     let camera = if canfd {
+        let controlled_access = state.navigation.controlled_access(&input);
         let camera = state.navigation_policy.camera(
             &mut state.navigation,
             &output,
@@ -450,6 +497,7 @@ pub fn update(
             &mut output,
             context,
             &state.navigation_config,
+            controlled_access,
         );
         camera
     } else {
@@ -584,6 +632,144 @@ pub fn update(
             ret.set_vehicle_navi_junction_distance(float32(output.curve.junction_distance)?);
             ret.set_vehicle_navi_junction_lane(output.curve.junction_lane);
             ret.set_vehicle_navi_frw_info(output.curve.frw_info);
+
+            if state.navigation.params_counter == 0 {
+                state.navigation.non_ev4.roundabout_hold =
+                    state.settings.get_bool("RoundaboutLaneChangeHold")?;
+                state.navigation.non_ev4.tunnel_hold =
+                    state.settings.get_bool("TunnelLaneChangeHold")?;
+            }
+            let hda = input.hda.filter(|_| {
+                input.hda_timestamp > 0
+                    && input
+                        .last_update
+                        .checked_sub(input.hda_timestamp)
+                        .is_some_and(|v| v <= 2_000_000_000)
+            });
+            let hda_fresh = hda.is_some();
+            let link = hda
+                .and_then(|v| v.get("LinkClass"))
+                .copied()
+                .unwrap_or_default() as u8;
+            let position_recent = input.position_timestamp > 0
+                && input
+                    .last_update
+                    .checked_sub(input.position_timestamp)
+                    .is_some_and(|v| v <= 1_000_000_000);
+            let segment_recent = state.navigation.segment_timestamp > 0
+                && input
+                    .last_update
+                    .checked_sub(state.navigation.segment_timestamp)
+                    .is_some_and(|v| v <= 2_000_000_000);
+            ret.set_vehicle_navi_mainline(hda_fresh && link == 1);
+            ret.set_vehicle_navi_controlled_access_road(
+                hda_fresh
+                    && (link == 1
+                        || (position_recent
+                            && segment_recent
+                            && state.navigation.route_state <= 1
+                            && input.segment.is_some()
+                            && matches!(state.navigation.road_class, 1 | 2))),
+            );
+            let motorway = input.hda.is_some()
+                && input.hda_timestamp > 0
+                && input
+                    .last_update
+                    .checked_sub(input.hda_timestamp)
+                    .is_some_and(|v| v <= 1_000_000_000)
+                && link == 1;
+            let ccnc_162 = state.inputs.captured("ccnc_0x162")?;
+            let sign = ccnc_162
+                .as_ref()
+                .and_then(|v| v.get("SIGNS").copied())
+                .unwrap_or_default() as u8;
+            let alt_navi_arch = state.navigation.is_alt_legacy_navi_arch();
+            let (sign_fresh, legacy_hold) = if state.navigation.gv80_navi {
+                let sign_ts = if ccnc_162.is_some() {
+                    timestamp(state, Channel::Cam, "CCNC_0x162", None)
+                } else {
+                    0
+                };
+                (
+                    sign_ts > 0
+                        && input
+                            .last_update
+                            .checked_sub(sign_ts)
+                            .is_some_and(|v| v <= 150_000_000),
+                    alt_navi_arch && ccnc_162.is_none() && matches!(link, 1 | 2 | 3 | 5),
+                )
+            } else {
+                (true, false)
+            };
+            let non_ev4 = &mut state.navigation.non_ev4;
+            non_ev4.motorway_frames = if motorway {
+                non_ev4.motorway_frames.saturating_add(1)
+            } else {
+                0
+            };
+            ret.set_navi_motorway(non_ev4.motorway_frames >= 300);
+            if sign == 24 && non_ev4.previous_sign != 24 {
+                non_ev4.roundabout_frames = 2000;
+            }
+            non_ev4.previous_sign = sign;
+            non_ev4.roundabout_frames = non_ev4.roundabout_frames.saturating_sub(1);
+            let tunnel_sign = if sign_fresh { sign } else { 0 };
+            non_ev4.tunnel_notice = if tunnel_sign == 16 {
+                6000
+            } else {
+                non_ev4.tunnel_notice.saturating_sub(1)
+            };
+            let tunnel = hda
+                .and_then(|v| v.get("TunnelExist"))
+                .is_some_and(|v| *v > 0.);
+            if !tunnel {
+                non_ev4.tunnel_banned = false;
+            } else if non_ev4.tunnel_notice > 0 {
+                non_ev4.tunnel_banned = true;
+            }
+            ret.set_navi_tunnel(
+                non_ev4.tunnel_hold && (non_ev4.tunnel_banned || (tunnel && legacy_hold)),
+            );
+            ret.set_navi_roundabout(
+                non_ev4.roundabout_hold
+                    && non_ev4.roundabout_frames > 0
+                    && ret.reborrow_as_reader().get_v_ego() < 60. / 3.6,
+            );
+            if let Some(tbt_parser) = state.inputs.navi_tbt.as_ref() {
+                non_ev4.turn.update_tbt_from_parser(
+                    tbt_parser,
+                    false,
+                    link,
+                    odometer,
+                    ret.reborrow(),
+                )?;
+            } else if state.inputs.captures.contains_key("navi_tbt") {
+                non_ev4.turn.update_tbt_from_parser(
+                    &state.inputs.pt,
+                    false,
+                    link,
+                    odometer,
+                    ret.reborrow(),
+                )?;
+            } else {
+                ret.set_vehicle_navi_turn_info(-1);
+                ret.set_vehicle_navi_turn_distance(0.);
+                ret.set_vehicle_navi_turn_next_distance(0.);
+                ret.set_vehicle_navi_turn_display_type(0);
+                ret.set_vehicle_navi_turn_source(0);
+                ret.set_vehicle_navi_stock_tbt_mono_time(0);
+                ret.set_vehicle_navi_turn_distance_unconfirmed(false);
+            }
+            if let Some(tg_dist) = state.navigation.gv80_update_tollgate(hda, hda_fresh) {
+                let reader = ret.reborrow_as_reader();
+                if reader.get_vehicle_navi_turn_info() < 0
+                    && reader.get_vehicle_navi_turn_source() != 1
+                {
+                    ret.set_vehicle_navi_turn_info(6);
+                    ret.set_vehicle_navi_turn_distance(float32(tg_dist.max(0.0))?);
+                    ret.set_vehicle_navi_available(true);
+                }
+            }
         }
     }
     Ok(())
@@ -936,5 +1122,163 @@ mod tests {
         assert_eq!(r3.get_vehicle_navi_curve_route_state(), 2);
         assert!(r3.get_vehicle_navi_curve_is_ramp());
         assert!((f64::from(r3.get_vehicle_navi_curve_distance()) - 170.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn non_ev4_canfd_publishes_motorway_tunnel_roundabout_and_dedicated_0x2a3_tbt() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put_bool("RoundaboutLaneChangeHold", true).unwrap();
+        params.put_bool("TunnelLaneChangeHold", true).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let cfg = CarConfig {
+            candidate: "GENESIS_GV80".into(),
+            flags: f::CANFD,
+            ext_flags: 0,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.955,
+            steer_ratio: 16.,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        let mut state = State::new(
+            cfg,
+            params,
+            CanSetup {
+                path: &path,
+                fingerprints: &[],
+                now_ns: 0,
+            },
+        )
+        .unwrap();
+        state
+            .inputs
+            .captures
+            .insert("hda_info_4a3", (Channel::Pt, "HDA_INFO_4A3"));
+        state
+            .inputs
+            .cam
+            .add("CCNC_0x162", Some(f64::NAN), true, 0)
+            .unwrap();
+        state
+            .inputs
+            .captures
+            .insert("ccnc_0x162", (Channel::Cam, "CCNC_0x162"));
+        let mut packer =
+            openpilot_can::packer::Packer::new(std::sync::Arc::clone(&state.inputs.pt.dbc));
+        let hda_frame = packer
+            .pack(
+                "HDA_INFO_4A3",
+                &[("LinkClass", 1.0), ("TunnelExist", 1.0), ("TollExist", 1.0)],
+                None,
+            )
+            .unwrap();
+        let mut cam_packer =
+            openpilot_can::packer::Packer::new(std::sync::Arc::clone(&state.inputs.cam.dbc));
+        let ccnc_addr = state.inputs.cam.dbc.names["CCNC_0x162"];
+        let ccnc_notice = cam_packer
+            .pack("CCNC_0x162", &[("SIGNS", 16.0), ("COUNTER", 1.0)], None)
+            .unwrap();
+
+        // Feed 0x4A3 + CCNC_0x162 (SIGNS=16 tunnel notice) + dedicated 24-byte 0x2A3 TBT.
+        let now = 1_000_000_000u64;
+        state
+            .inputs
+            .update(&[Packet {
+                mono_time: now,
+                frames: vec![
+                    Frame {
+                        address: 0x4a3,
+                        bus: 0,
+                        data: hda_frame.clone(),
+                    },
+                    Frame {
+                        address: ccnc_addr,
+                        bus: 2,
+                        data: ccnc_notice,
+                    },
+                    ev4_tbt_frame(0x42, 200, 0, 1),
+                ],
+            }])
+            .unwrap();
+        // Pre-seed 299 motorway frames so the next tick confirms motorway (300 frames).
+        state.navigation.non_ev4.motorway_frames = 299;
+
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        ret.set_v_ego(10.0);
+        update(&mut state, ret.reborrow(), false, true, false).unwrap();
+        let r = ret.into_reader();
+        assert!(r.get_navi_motorway());
+        assert!(r.get_vehicle_navi_mainline());
+        assert!(r.get_vehicle_navi_controlled_access_road());
+        assert!(r.get_navi_tunnel());
+        // Dedicated 0x2A3 TBT owns turn output (source=1, turn=4) and is NOT overwritten by TollExist=1.
+        assert_eq!(r.get_vehicle_navi_turn_source(), 1);
+        assert_eq!(r.get_vehicle_navi_turn_info(), 4);
+
+        // Next tick without 0x2A3 (expired after > 2 s) + SIGNS=24 roundabout rise -> TollExist emits turn=6 (~39.9 m) and naviRoundabout=true.
+        let t2 = 4_000_000_000u64;
+        let ccnc_roundabout = cam_packer
+            .pack("CCNC_0x162", &[("SIGNS", 24.0), ("COUNTER", 2.0)], None)
+            .unwrap();
+        state
+            .inputs
+            .update(&[Packet {
+                mono_time: t2,
+                frames: vec![
+                    Frame {
+                        address: 0x4a3,
+                        bus: 0,
+                        data: hda_frame.clone(),
+                    },
+                    Frame {
+                        address: ccnc_addr,
+                        bus: 2,
+                        data: ccnc_roundabout,
+                    },
+                ],
+            }])
+            .unwrap();
+        let mut msg2 = Builder::new_default();
+        let mut ret2 = msg2.init_root::<car_state::Builder>();
+        ret2.set_v_ego(10.0);
+        update(&mut state, ret2.reborrow(), false, true, false).unwrap();
+        let r2 = ret2.into_reader();
+        assert!(r2.get_navi_roundabout());
+        assert_eq!(r2.get_vehicle_navi_turn_info(), 6);
+        assert!((f64::from(r2.get_vehicle_navi_turn_distance()) - 39.9).abs() < 0.05);
+
+        // Passing > 15 m beyond target clears TollExist and enforces 500 m cooldown.
+        state.navigation.total_distance = 60.0;
+        let t3 = 4_100_000_000u64;
+        state
+            .inputs
+            .update(&[Packet {
+                mono_time: t3,
+                frames: vec![Frame {
+                    address: 0x4a3,
+                    bus: 0,
+                    data: hda_frame,
+                }],
+            }])
+            .unwrap();
+        let mut msg3 = Builder::new_default();
+        let mut ret3 = msg3.init_root::<car_state::Builder>();
+        ret3.set_v_ego(10.0);
+        update(&mut state, ret3.reborrow(), false, true, false).unwrap();
+        assert_eq!(ret3.into_reader().get_vehicle_navi_turn_info(), -1);
     }
 }

@@ -6,7 +6,9 @@ use crate::{
 };
 
 pub fn init(state: &mut State, io: &mut impl StartupIo) -> Result<(), Error> {
-    state.settings.put("LongitudinalPersonalityMax", b"4")?;
+    state
+        .param_writes
+        .push(("LongitudinalPersonalityMax".to_owned(), b"4".to_vec()));
     let config = &state.config;
     let bosch_passive = config.ext_flags & f::ext::BOSCH_RADAR != 0
         && setting_int(&state.settings, "EnableRadarTracks")? > 0;
@@ -113,4 +115,85 @@ fn tracks_query(
             .join(", ")
     ));
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        brands::hyundai::{bus::CanBus, config::CarConfig, state::CanSetup},
+        isotp,
+        query::QueryIo,
+    };
+    use openpilot_can::Frame;
+    use openpilot_params::Params;
+    use std::path::Path;
+
+    struct DummyStartupIo;
+    impl QueryIo for DummyStartupIo {
+        fn receive(&mut self, _wait_for_one: bool) -> Result<Vec<Vec<Frame>>, isotp::Error> {
+            Ok(Vec::new())
+        }
+        fn send(&mut self, _frames: &[Frame]) -> Result<(), isotp::Error> {
+            Ok(())
+        }
+        fn sleep(&mut self, _seconds: f64) -> Result<(), isotp::Error> {
+            Ok(())
+        }
+        fn now(&mut self) -> f64 {
+            0.
+        }
+    }
+    impl StartupIo for DummyStartupIo {
+        fn set_obd_multiplexing(&mut self, _enabled: bool) -> Result<(), isotp::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn init_queues_longitudinal_personality_max_as_nonblocking_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let cfg = CarConfig {
+            candidate: "KIA_EV6".into(),
+            flags: f::CANFD | f::CAMERA_SCC,
+            ext_flags: 0,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.9,
+            steer_ratio: 16.,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        let mut state = State::new(
+            cfg,
+            params,
+            CanSetup {
+                path: &path,
+                fingerprints: &[],
+                now_ns: 0,
+            },
+        )
+        .unwrap();
+        let mut io = DummyStartupIo;
+        init(&mut state, &mut io).unwrap();
+        assert_eq!(
+            state.param_writes,
+            vec![("LongitudinalPersonalityMax".to_owned(), b"4".to_vec())]
+        );
+        // Must not have performed a blocking synchronous write on state.settings directly.
+        assert_eq!(state.settings.get("LongitudinalPersonalityMax").unwrap(), None);
+    }
 }

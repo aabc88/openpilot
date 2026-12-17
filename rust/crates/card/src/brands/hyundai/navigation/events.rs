@@ -13,6 +13,13 @@ impl Navigation {
         output.active = false;
         output.section_active = false;
         output.speed = 0.;
+        if !self.ev4 && !self.wrapped {
+            if self.gv80_steer_history.len() == super::gv80::GV80_RESET_STEER_WINDOW_FRAMES {
+                self.gv80_steer_history.pop_front();
+            }
+            self.gv80_steer_history
+                .push_back(input.steering_angle_deg.abs());
+        }
         if self.wrapped {
             self.pv5_section(input)?;
         }
@@ -49,6 +56,10 @@ impl Navigation {
         let section = range > 0. && range <= 255.;
         self.curve.total_distance = self.total_distance;
         self.update_route(input)?;
+        let (position_4de_recent_valid, range_section_active_4de) =
+            self.gv80_update_4de_4b5_4b4(input)?;
+        let alt_navi_arch = self.is_alt_legacy_navi_arch();
+        let section = if alt_navi_arch { false } else { section };
         let curve_reset = self
             .route_reset_timestamp
             .max(self.curve.route_reset_timestamp);
@@ -125,7 +136,7 @@ impl Navigation {
             let timestamp = input.profile_timestamp;
             if timestamp > self.profile_timestamp {
                 self.profile_timestamp = timestamp;
-                self.handle_profile(data, timestamp, output, camera, controlled_access)?;
+                self.handle_profile(data, timestamp, output, camera, controlled_access, false)?;
             }
         }
         // carrot a76e989f: GV80 head units send the same PROLONG profile on 0x4B8.
@@ -133,10 +144,22 @@ impl Navigation {
             let timestamp = input.profile_4b8_timestamp;
             if !self.wrapped && !self.ev4 && timestamp > self.profile_4b8_timestamp {
                 self.profile_4b8_timestamp = timestamp;
-                self.handle_profile(data, timestamp, output, camera, controlled_access)?;
+                self.handle_profile(data, timestamp, output, camera, controlled_access, true)?;
             }
         }
-        if position_seen {
+        if alt_navi_arch && position_4de_recent_valid {
+            if !range_section_active_4de
+                || self.mode == 0
+                || (output.speed_limit > 0. && output.speed_limit <= 30.)
+            {
+                self.clear_speed_zone();
+            } else if output.speed_limit > 30. && output.speed_limit < 255. {
+                self.speed_zone_active = true;
+                self.speed_zone_speed = output.speed_limit;
+            }
+        } else if alt_navi_arch {
+            self.clear_speed_zone();
+        } else if position_seen {
             if !section || self.mode == 0 || (output.speed_limit > 0. && output.speed_limit <= 30.)
             {
                 self.clear_speed_zone();
@@ -206,13 +229,27 @@ impl Navigation {
             self.camera_event = None;
         }
         let bump = self.events.iter().find(|event| {
-            event.target > self.total_distance && event.kind == EventType::Bump && !event.cancelled
+            event.target > self.total_distance
+                && event.kind == EventType::Bump
+                && !event.cancelled
+                && (!alt_navi_arch
+                    || self.gv80_bump_event_allowed(
+                        event,
+                        input.v_ego,
+                        controlled_access,
+                        output.speed_limit,
+                    ))
         });
         if let Some(event) = bump {
             output.bump_distance = event.target - self.total_distance;
         }
         let has_bump = bump.is_some();
-        if self.speed_zone_active && !self.wrapped && !position_seen && !camera {
+        if self.speed_zone_active
+            && !self.wrapped
+            && !position_seen
+            && !position_4de_recent_valid
+            && !camera
+        {
             self.clear_speed_zone();
         }
         if self.school_active
@@ -235,7 +272,7 @@ impl Navigation {
             output.section_active = true;
             output.speed = self.speed_zone_speed;
         }
-        let target = if self.wrapped {
+        let target = if self.wrapped || alt_navi_arch {
             if camera {
                 self.camera_event.clone()
             } else {
@@ -272,8 +309,19 @@ impl Navigation {
         output: &Output,
         camera: bool,
         controlled_access: bool,
+        from_4b8: bool,
     ) -> Result<(), Error> {
         let profile = Profile::decode(data)?;
+        if from_4b8
+            && self.gv80_navi
+            && profile.profile_type == 16
+            && profile.value == 8
+            && (1..=2500).contains(&profile.offset)
+            && (profile.path == 0 || profile.path == self.route_path.unwrap_or(8))
+            && timestamp > self.route_reset_timestamp
+        {
+            self.gv80_tollgate_target = Some(self.total_distance + f64::from(profile.offset));
+        }
         if profile.profile_type == 16 && !self.wrapped && timestamp > self.route_reset_timestamp {
             self.camera_policy.add_preview(
                 profile.value,
@@ -286,7 +334,10 @@ impl Navigation {
                 match kind {
                     EventType::SpeedZone => {
                         if !self.wrapped {
-                            if self.profile_allowed(EventType::Camera, profile) && speed > 30. {
+                            if !self.is_alt_legacy_navi_arch()
+                                && self.profile_allowed(EventType::Camera, profile)
+                                && speed > 30.
+                            {
                                 self.speed_zone_active = true;
                                 self.speed_zone_speed = speed;
                             }
@@ -328,38 +379,11 @@ mod tests {
 
     fn position_input<'a>(position: &'a Values, ts: u64) -> Input<'a> {
         Input {
-            hda: None,
             position: Some(position),
-            segment: None,
-            curve_segment: None,
-            profile: None,
-            profile_4b8: None,
-            status: None,
-            proshort: None,
-            proshort_4b7: None,
-            ramp: None,
-            ramp_4b0: None,
-            stub: None,
-            profile_timestamp: 0,
-            profile_4b8_timestamp: 0,
             position_timestamp: ts,
-            segment_timestamp: 0,
-            hda_timestamp: 0,
-            status_timestamp: 0,
-            proshort_timestamp: 0,
-            proshort_4b7_timestamp: 0,
-            ramp_timestamp: 0,
-            ramp_4b0_timestamp: 0,
-            stub_timestamp: 0,
-            proshort_4b7_size: 0,
-            ramp_4b0_size: 0,
-            blinkers: [false, false],
             last_update: ts,
-            pt_timeout: false,
-            alt_timeout: false,
-            hda_size: 0,
-            status_size: 0,
             metric: true,
+            ..Input::default()
         }
     }
 

@@ -430,6 +430,9 @@ impl Hyundai {
     pub fn commit_state(&mut self, state: car_state::Reader<'_>) -> Result<(), Error> {
         self.state.commit(state)
     }
+    pub fn take_param_writes(&mut self) -> Vec<(String, Vec<u8>)> {
+        std::mem::take(&mut self.state.param_writes)
+    }
     pub fn take_diagnostics(&mut self) -> Vec<String> {
         let mut lines = std::mem::take(&mut self.state.inputs.diagnostics.prints);
         lines.append(&mut self.controller.buttons.diagnostics);

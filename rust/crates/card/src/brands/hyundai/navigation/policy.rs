@@ -137,16 +137,33 @@ impl Policy {
             .bump_speed
             .max(250_f64.min((safe.powf(2.) + 2. * config.decel_rate * decel_dist).sqrt() * 3.6))
     }
-    pub fn bump(&mut self, nav: &mut Navigation, output: &mut Output, c: Context, config: &Config) {
+    pub fn bump(
+        &mut self,
+        nav: &mut Navigation,
+        output: &mut Output,
+        c: Context,
+        config: &Config,
+        controlled_access: bool,
+    ) {
         if nav.wrapped || nav.mode == 0 {
             return;
         }
+        let alt_arch = nav.is_alt_legacy_navi_arch();
         let live: Vec<_> = nav
             .events
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                e.kind == EventType::Bump && e.target > nav.total_distance && !e.cancelled
+                e.kind == EventType::Bump
+                    && e.target > nav.total_distance
+                    && !e.cancelled
+                    && (!alt_arch
+                        || nav.gv80_bump_event_allowed(
+                            e,
+                            c.v_ego,
+                            controlled_access,
+                            output.speed_limit,
+                        ))
             })
             .map(|(i, _)| i)
             .collect();

@@ -161,6 +161,9 @@ impl Card {
         let published = io.monotonic_ns();
         self.diagnostics.stage(6, publish_start, published);
         let initialized = input::initialized(io.subscribers())?;
+        if initialized && !self.initialized_previous {
+            self.diagnostics.reset_pre_init();
+        }
         if !self
             .params
             .get_root_as_reader::<car_params::Reader>()?
@@ -169,6 +172,9 @@ impl Card {
         {
             if !self.initialized_previous {
                 vehicle.init(io)?;
+                for (key, bytes) in vehicle.take_param_writes() {
+                    io.put_nonblocking(&key, &bytes)?;
+                }
                 vehicle.emit_diagnostics(io)?;
                 io.put_nonblocking("ControlsReady", b"1")?;
             }
@@ -284,6 +290,7 @@ impl Card {
                         sent as f64 * 1e-9,
                         copy.get_root_as_reader::<openpilot_cereal::car_capnp::car_control::Reader>()?,
                         state,
+                        vehicle.raw_blinkers(),
                         &can,
                     );
                 }

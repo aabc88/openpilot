@@ -280,14 +280,17 @@ impl<T: Transport> Device<T> {
             if result < 0 {
                 timed_out = request.timeout_ms != 0 && timeout_count > 5;
                 timeout_count = timeout_count.wrapping_add(i32::from(result == -3));
-                let mut state = self.state.lock().expect("SPI state mutex poisoned");
-                let State { protocol, io } = &mut *state;
-                io.yield_now();
+                self.clock.yield_now();
                 if result == -2 {
                     nack_count = nack_count.wrapping_add(1);
                     if nack_count > 3 {
-                        protocol.log(io, 10, format!("NACK sleep {nack_count}"));
-                        io.sleep_us(nack_count.saturating_mul(10).clamp(200, 2000) as u32);
+                        {
+                            let mut state = self.state.lock().expect("SPI state mutex poisoned");
+                            let State { protocol, io } = &mut *state;
+                            protocol.log(io, 10, format!("NACK sleep {nack_count}"));
+                        }
+                        self.clock
+                            .sleep_us(nack_count.saturating_mul(10).clamp(200, 2000) as u32);
                     }
                 }
             }
@@ -341,6 +344,7 @@ mod tests {
         fn now_ns(&self) -> u64 {
             self.0.fetch_add(100_000, Ordering::SeqCst) + 100_000
         }
+        fn sleep_us(&self, _: u32) {}
     }
     #[derive(Default)]
     struct GateState {
@@ -449,5 +453,121 @@ mod tests {
             "clock sampling must not wait for the handle's active transfer"
         );
         assert_eq!(gate.state.lock().unwrap().order, [0, 3, 0x81]);
+    }
+
+    #[test]
+    fn retry_releases_state_mutex_during_yield_and_nack_sleep() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ProbeClock {
+            now: Arc<AtomicU64>,
+            device: Arc<Mutex<Option<Arc<Device<NackThenOkIo>>>>>,
+            yields: Arc<AtomicUsize>,
+            sleeps: Arc<AtomicUsize>,
+            yield_lock_free: Arc<AtomicBool>,
+            sleep_lock_free: Arc<AtomicBool>,
+        }
+        impl Clone for ProbeClock {
+            fn clone(&self) -> Self {
+                Self {
+                    now: Arc::clone(&self.now),
+                    device: Arc::clone(&self.device),
+                    yields: Arc::clone(&self.yields),
+                    sleeps: Arc::clone(&self.sleeps),
+                    yield_lock_free: Arc::clone(&self.yield_lock_free),
+                    sleep_lock_free: Arc::clone(&self.sleep_lock_free),
+                }
+            }
+        }
+        impl Clock for ProbeClock {
+            fn now_ns(&self) -> u64 {
+                self.now.fetch_add(100_000, Ordering::SeqCst) + 100_000
+            }
+            fn yield_now(&self) {
+                self.yields.fetch_add(1, Ordering::SeqCst);
+                if let Some(dev) = self.device.lock().unwrap().as_ref() {
+                    if dev.state.try_lock().is_err() {
+                        self.yield_lock_free.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
+            fn sleep_us(&self, micros: u32) {
+                assert!((200..=2000).contains(&micros));
+                self.sleeps.fetch_add(1, Ordering::SeqCst);
+                if let Some(dev) = self.device.lock().unwrap().as_ref() {
+                    if dev.state.try_lock().is_err() {
+                        self.sleep_lock_free.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        struct NackThenOkIo {
+            clock: ProbeClock,
+            attempts: usize,
+        }
+        impl Io for NackThenOkIo {
+            fn now_ns(&mut self) -> u64 {
+                self.clock.now_ns()
+            }
+            fn log(&mut self, _: u8, _: String) {}
+            fn transfer(&mut self, tx: &mut [u8], rx: &mut [u8], length: usize) -> i32 {
+                rx[..length].fill(0);
+                if length == 1024 && tx[0] == 0x14 {
+                    rx[0] = 0x1f;
+                } else if length == 7 && tx[0] == 0x5a {
+                    self.attempts += 1;
+                } else if length == 1 && tx[0] == 0x11 {
+                    rx[0] = if self.attempts <= 4 { 0x1f } else { 0x79 };
+                } else if length == 3 && tx[0] == 0x13 {
+                    rx[0] = 0x85;
+                } else if length == 1 && tx[0] == 0x13 {
+                    rx[0] = 0x2e;
+                }
+                length as i32
+            }
+        }
+        impl Transport for NackThenOkIo {
+            type Clock = ProbeClock;
+            fn clock(&self) -> Self::Clock {
+                self.clock.clone()
+            }
+            fn file_lock(&mut self) {}
+            fn file_unlock(&mut self) {}
+            fn yield_now(&mut self) {}
+            fn sleep_us(&mut self, _: u32) {}
+            fn close(&mut self) {}
+        }
+
+        let probe_slot: Arc<Mutex<Option<Arc<Device<NackThenOkIo>>>>> = Arc::new(Mutex::new(None));
+        let yields = Arc::new(AtomicUsize::new(0));
+        let sleeps = Arc::new(AtomicUsize::new(0));
+        let yield_lock_free = Arc::new(AtomicBool::new(true));
+        let sleep_lock_free = Arc::new(AtomicBool::new(true));
+        let clock = ProbeClock {
+            now: Arc::new(AtomicU64::new(1_000_000_000)),
+            device: Arc::clone(&probe_slot),
+            yields: Arc::clone(&yields),
+            sleeps: Arc::clone(&sleeps),
+            yield_lock_free: Arc::clone(&yield_lock_free),
+            sleep_lock_free: Arc::clone(&sleep_lock_free),
+        };
+        let device = Arc::new(Device {
+            shared: Arc::new(Shared::default()),
+            clock: clock.clone(),
+            state: Mutex::new(State {
+                protocol: Protocol::default(),
+                io: NackThenOkIo { clock, attempts: 0 },
+            }),
+            serial: "nack-fixture".into(),
+            connected: AtomicBool::new(true),
+            healthy: AtomicBool::new(true),
+        });
+        *probe_slot.lock().unwrap() = Some(Arc::clone(&device));
+        assert_eq!(device.control_write(0xa1, 0, 0, 1).unwrap(), 0);
+        *probe_slot.lock().unwrap() = None;
+        assert_eq!(yields.load(Ordering::SeqCst), 4);
+        assert_eq!(sleeps.load(Ordering::SeqCst), 1);
+        assert!(yield_lock_free.load(Ordering::SeqCst));
+        assert!(sleep_lock_free.load(Ordering::SeqCst));
     }
 }

@@ -110,7 +110,16 @@ impl Navigation {
     }
 
     pub fn add_event(&mut self, kind: EventType, speed: f64, subtype: u8, offset: u32) {
-        let target = self.total_distance + f64::from(offset);
+        let alt_arch = self.is_alt_legacy_navi_arch();
+        let adj_offset = if kind == EventType::Bump
+            && alt_arch
+            && offset >= super::gv80::GV80_BUMP_FAR_OFFSET_THRESHOLD
+        {
+            f64::from(offset) * super::gv80::GV80_BUMP_FAR_OFFSET_SCALE
+        } else {
+            f64::from(offset)
+        };
+        let target = self.total_distance + adj_offset;
         if let Some(event) = self.events.iter_mut().find(|event| {
             event.kind == kind
                 && event.speed == speed
@@ -119,6 +128,9 @@ impl Navigation {
         }) {
             event.target = target;
             return;
+        }
+        if kind == EventType::Bump && alt_arch {
+            self.gv80_record_bump_target(target);
         }
         self.events.push(Event {
             cancelled: false,
@@ -135,15 +147,18 @@ impl Navigation {
 
     pub fn update_route(&mut self, input: &Input<'_>) -> Result<(), Error> {
         if let Some(data) = input.segment {
-            // EV4 wraps padding after sparse route updates. Padding supplies no
-            // new route evidence and must not renew the existing route timeout.
-            let padding = self.ev4
-                && (1..=8).all(|index| {
-                    data.get(format!("BYTE_{index}").as_str())
-                        .copied()
-                        .unwrap_or(0.)
-                        == 255.
-                });
+            // Both legacy 0x4B9 and wrapped 0x099 send all-FF padding after sparse
+            // route updates. Padding supplies no new route evidence and must not
+            // renew the existing route timeout.
+            let padding = (1..=8).all(|index| {
+                data.get(format!("BYTE_{index}").as_str())
+                    .copied()
+                    .unwrap_or(0.)
+                    == 255.
+            });
+            if input.segment_timestamp > 0 && !padding && !self.ev4 && !self.wrapped {
+                self.segment_4b9_seen = true;
+            }
             if input.segment_timestamp > self.segment_timestamp && !padding {
                 self.segment_timestamp = input.segment_timestamp;
                 let segment = Segment::decode(data)?;
@@ -181,7 +196,12 @@ impl Navigation {
             }
         }
         let age = i128::from(input.last_update) - i128::from(self.segment_timestamp);
-        if self.mode >= 2 && self.route_state == 1 && !(0..=2_000_000_000).contains(&age) {
+        let route_owned_by_4b5 = self.is_alt_legacy_navi_arch() && self.segment_4b5_active;
+        if self.mode >= 2
+            && self.route_state == 1
+            && !route_owned_by_4b5
+            && !(0..=2_000_000_000).contains(&age)
+        {
             self.route_state = 0;
             self.route_path = None;
             self.clear_route_filtered();

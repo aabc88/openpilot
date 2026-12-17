@@ -14,6 +14,9 @@ pub(super) fn pt(state: &mut State, input: (&str, &str), now: u64) -> Result<f64
 }
 
 pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> Result<(), Error> {
+    if state.config.candidate == "GENESIS_GV80" {
+        state.spas2 = state.inputs.values(Channel::Pt, "SPAS2").ok();
+    }
     let flags = state.config.flags;
     let observation = state.steering_touch.update_parser(&mut state.inputs.pt)?;
     let mut touch = ret.reborrow().init_steering_touch();

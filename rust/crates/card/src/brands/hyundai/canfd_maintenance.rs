@@ -7,23 +7,37 @@ use super::{
 use openpilot_can::Frame;
 
 pub fn spas(writer: &mut CanWriter, bus: CanBus, blinkers: [bool; 2]) -> Result<Vec<Frame>, Error> {
+    spas_with_template(writer, bus, blinkers, None)
+}
+
+pub fn spas_with_template(
+    writer: &mut CanWriter,
+    bus: CanBus,
+    blinkers: [bool; 2],
+    spas2_template: Option<&Values>,
+) -> Result<Vec<Frame>, Error> {
+    let blink = if blinkers[0] {
+        3.
+    } else if blinkers[1] {
+        4.
+    } else {
+        0.
+    };
+    let mut data = Values::new();
+    if let Some(template) = spas2_template {
+        for (k, &v) in template {
+            if !matches!(&**k, "CHECKSUM" | "COUNTER" | "BYTE18") {
+                data.insert(std::sync::Arc::clone(k), v);
+            }
+        }
+    }
+    data.insert("BLINKER_CONTROL".into(), blink);
+    if spas2_template.is_some() && matches!(blink as i32, 3 | 4) {
+        data.insert("BYTE18".into(), f64::from(0x40));
+    }
     Ok(vec![
         writer.frame("SPAS1", bus.ecan, &Values::new(), None)?,
-        writer.frame(
-            "SPAS2",
-            bus.ecan,
-            &values(&[(
-                "BLINKER_CONTROL",
-                if blinkers[0] {
-                    3.
-                } else if blinkers[1] {
-                    4.
-                } else {
-                    0.
-                },
-            )]),
-            None,
-        )?,
+        writer.frame("SPAS2", bus.ecan, &data, None)?,
     ])
 }
 
@@ -131,4 +145,36 @@ pub fn suppress_lfa(
         ],
     );
     Ok(vec![writer.frame(name, bus.acan, &data, None)?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_can::dbc::Dbc;
+    use std::{path::Path, sync::Arc};
+
+    #[test]
+    fn spas_with_template_preserves_gv80_bytes_and_sets_byte18_when_blinking() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let dbc = Arc::new(Dbc::load(&path).unwrap());
+        let mut writer = CanWriter::from_dbc(dbc);
+        let bus = CanBus {
+            ecan: 0,
+            acan: 1,
+            cam: 2,
+        };
+        let template = values(&[
+            ("BYTE3", 1.0),
+            ("BYTE15", 3.0),
+            ("BYTE18", 0.0),
+            ("COUNTER", 7.0),
+        ]);
+        let frames = spas_with_template(&mut writer, bus, [true, false], Some(&template)).unwrap();
+        let spas2 = frames.iter().find(|f| f.address == 0x16a).unwrap();
+        assert_eq!(spas2.data[3], 0x01);
+        assert_eq!(spas2.data[15], 0x03);
+        assert_eq!(spas2.data[16] >> 5, 3);
+        assert_eq!(spas2.data[18], 0x40);
+    }
 }

@@ -125,26 +125,17 @@ pub fn parameters(input: ParamsInput<'_>) -> Result<Builder<HeapAllocator>, Erro
     {
         detection.ext_flags |= flags::ext::CANFD_INDICATOR_HOLD;
     }
-    if kick && input.settings.get_bool("CanfdBlinkerControl")? {
-        // The Kick and the SPAS lease are exclusive; the Kick wins.
+    // The host SPAS path (CanfdBlinkerControl -> CANFD_SPAS_BLINKERS / 4096) is retired
+    // and never enabled. An explicit CanfdBlinkerKick selection clears a leftover value.
+    if detection.flags & flags::CANFD != 0
+        && kick_setting
+        && input.settings.get_bool("CanfdBlinkerControl")?
+    {
         input.settings.put_bool("CanfdBlinkerControl", false)?;
     }
-    // carrot interface.py: opt-in SPAS indicators need both exact ECAN SPAS
-    // messages and are exclusive with the HDA2 blinker path.
-    if detection.flags & flags::CANFD != 0
-        && input.settings.get_bool("CanfdBlinkerControl")?
-        && {
-            let size = |address| super::bus::size(input.fingerprints, detection.bus.ecan, address);
-            super::spas::compatible_with(size) || super::spas::absent_with(size)
-        }
-        && detection.flags & flags::ENABLE_BLINKERS == 0
-    {
-        detection.flags |= flags::CANFD_SPAS_BLINKERS;
-        detection.safety_param |= flags::safety::CANFD_SPAS_BLINKERS;
-    }
     if kick {
-        // panda admits the Kick ids only with this flag; read at fingerprint
-        // time, so switching it on applies from the next onroad start.
+        // panda admits the Kick ids only with this flag; CANFD_BLINKER_KICK is 0
+        // on this branch so aprk_blinkers owns CAN-FD blinker output.
         detection.safety_param |= flags::safety::CANFD_BLINKER_KICK;
     }
     cp.set_brand("hyundai");
@@ -232,24 +223,22 @@ pub fn parameters(input: ParamsInput<'_>) -> Result<Builder<HeapAllocator>, Erro
             );
         }
     }
-    // ClassicCgwBlinker (opt-in test switch): a classic-CAN car with the
-    // BCM's 8-byte CGW1 on bus 0. Never with the pedal interceptor, whose
-    // panda branch takes one exact safetyParam. Read at fingerprint time,
-    // so switching it on applies from the next onroad start.
+    // Every classic model with a stock CGW1 (0x541) on bus 0 (not with the pedal
+    // interceptor, whose panda branch takes one exact safetyParam): set PALISADE_CGW_TEST
+    // (32768), and CANFD_SPAS_DIRECT (1024) when CanfdBlinkerKick is on in modes 2/3.
     if detection.flags & (flags::CANFD | flags::PEDAL_INTERCEPTOR) == 0
-        && matches!(
-            detection.safety_model,
-            SafetyModel::Hyundai | SafetyModel::HyundaiLegacy
-        )
-        && super::bus::size(input.fingerprints, 0, super::cgw_kick::CGW1) == Some(8)
-        && input.settings.get_bool("ClassicCgwBlinker")?
+        && super::bus::contains(input.fingerprints, 0, super::cgw_kick::CGW1)
     {
+        let mut extra = flags::safety::PALISADE_CGW_TEST;
+        if input.settings.get_bool("CanfdBlinkerKick")?
+            && matches!(setting_int(input.settings, "CanfdBlinkerKickMode")?, 2 | 3)
+        {
+            extra |= flags::safety::CANFD_SPAS_DIRECT;
+        }
         let mut configs = cp.reborrow().get_safety_configs()?;
         let last = configs.len() - 1;
         let mut safety = configs.reborrow().get(last);
-        safety.set_safety_param(
-            safety.reborrow_as_reader().get_safety_param() | flags::safety::CLASSIC_CGW_BLINKER,
-        );
+        safety.set_safety_param(safety.reborrow_as_reader().get_safety_param() | extra);
     }
     vehicle_params::finish(
         cp,
@@ -310,7 +299,8 @@ mod kick_no_lever_tests {
     fn a_car_without_a_lever_needs_both_switches() {
         let fp = tucson(None);
         let (param, ext) = run(&fp, true, true);
-        assert_ne!(param & KICK, 0);
+        assert_eq!(KICK, 0);
+        assert_eq!(param & KICK, 0);
         assert_ne!(ext & NO_LEVER, 0);
         for (kick, no_lever) in [(true, false), (false, true), (false, false)] {
             let (param, ext) = run(&fp, kick, no_lever);
@@ -319,17 +309,17 @@ mod kick_no_lever_tests {
         }
         let (on, _) = run(&fp, true, true);
         let (off, _) = run(&fp, false, false);
-        assert_eq!(on & !KICK, off, "nothing else changes");
+        assert_eq!(on, off, "safetyParam unchanged while CANFD_BLINKER_KICK is 0");
     }
 
     #[test]
     fn a_car_with_a_lever_keeps_the_verified_lever_kick() {
         let (param, ext) = run(&tucson(Some(8)), true, true);
-        assert_ne!(param & KICK, 0);
+        assert_eq!(param & 32768, 0, "CANFD_BLINKER_KICK is 0 on CAN-FD");
         assert_eq!(ext & NO_LEVER, 0, "a verified lever: never the no-lever path");
         // 0x3C1 of another size (EV4: 24 bytes): neither path.
         let (param, ext) = run(&tucson(Some(24)), true, true);
-        assert_eq!(param & KICK, 0);
+        assert_eq!(param & 32768, 0);
         assert_eq!(ext & NO_LEVER, 0);
     }
 }
@@ -391,15 +381,40 @@ mod kick_no_stock_tests {
     fn a_car_without_stock_spas_gets_the_kick_with_both_switches() {
         let fp = niro(false);
         let (param, ext, lease_setting) = run(&fp, true, true);
-        assert_ne!(param & KICK, 0);
-        assert_eq!(param & LEASE, 0, "panda's Kick needs the lease off");
+        assert_eq!(KICK, 0);
+        assert_eq!(param & LEASE, 0, "retired 4096 lease flag is never set");
         assert!(!lease_setting, "CanfdBlinkerControl switched off for the Kick");
         assert_eq!(ext & (NO_STOCK | NO_LEVER), NO_STOCK | NO_LEVER);
         for (kick, no_stock) in [(true, false), (false, true)] {
-            let (param, ext, _) = run(&fp, kick, no_stock);
-            assert_eq!(param & KICK, 0, "{kick} {no_stock}");
+            let (param, ext, lease_after) = run(&fp, kick, no_stock);
+            assert_eq!(param & LEASE, 0, "retired 4096 lease flag never set: {kick} {no_stock}");
             assert_eq!(ext & NO_STOCK, 0, "{kick} {no_stock}");
+            assert_eq!(lease_after, !kick, "CanfdBlinkerKick clears CanfdBlinkerControl unconditionally");
         }
+    }
+
+    #[test]
+    fn retired_canfd_blinker_control_never_sets_4096_or_spas_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = Params::open(temp.path(), "d").unwrap();
+        settings.put("HyundaiCameraSCC", b"1").unwrap();
+        settings.put_bool("CanfdBlinkerControl", true).unwrap();
+        settings.put_bool("CanfdBlinkerKick", false).unwrap();
+        let message = parameters(ParamsInput {
+            candidate: "KIA_NIRO_HEV_2ND_GEN",
+            fingerprints: &niro(true),
+            firmware: &[],
+            alpha_long: false,
+            is_release: false,
+            settings: &settings,
+        })
+        .unwrap();
+        let cp = message.get_root_as_reader::<car_params::Reader<'_>>().unwrap();
+        let configs = cp.get_safety_configs().unwrap();
+        let param = configs.get(configs.len() - 1).get_safety_param();
+        assert_eq!(cp.get_flags() & flags::CANFD_SPAS_BLINKERS, 0);
+        assert_eq!(param & flags::safety::CANFD_SPAS_BLINKERS, 0);
+        assert!(settings.get_bool("CanfdBlinkerControl").unwrap());
     }
 
     #[test]
@@ -485,10 +500,18 @@ mod classic_cgw_tests {
         vec![(0, bus0.clone()), (1, vec![(0x201, 8)]), (2, bus0)]
     }
 
-    fn param(candidate: &str, fingerprints: &[(u8, Vec<(u32, usize)>)], switch: bool) -> u16 {
+    fn param(
+        candidate: &str,
+        fingerprints: &[(u8, Vec<(u32, usize)>)],
+        kick: bool,
+        kick_mode: i32,
+    ) -> u16 {
         let temp = tempfile::tempdir().unwrap();
         let settings = Params::open(temp.path(), "d").unwrap();
-        settings.put_bool("ClassicCgwBlinker", switch).unwrap();
+        settings.put_bool("CanfdBlinkerKick", kick).unwrap();
+        settings
+            .put("CanfdBlinkerKickMode", kick_mode.to_string().as_bytes())
+            .unwrap();
         let message = parameters(ParamsInput {
             candidate,
             fingerprints,
@@ -504,28 +527,44 @@ mod classic_cgw_tests {
     }
 
     #[test]
-    fn only_the_switch_on_a_classic_car_with_cgw1_sets_the_bit() {
+    fn classic_car_with_cgw1_sets_palisade_cgw_test_and_direct_for_modes_2_and_3() {
         let fp = phev();
-        let bit = flags::safety::CLASSIC_CGW_BLINKER;
-        let on = param("HYUNDAI_IONIQ_PHEV", &fp, true);
-        let off = param("HYUNDAI_IONIQ_PHEV", &fp, false);
-        assert_ne!(on & bit, 0);
-        assert_eq!(off & bit, 0);
-        assert_eq!(on & !bit, off, "nothing else changes");
-        // No 8-byte CGW1 on bus 0: never.
+        let cgw = flags::safety::PALISADE_CGW_TEST;
+        let direct = flags::safety::CANFD_SPAS_DIRECT;
+        assert_eq!(cgw, 32768);
+        assert_eq!(direct, 1024);
+
+        let off = param("HYUNDAI_IONIQ_PHEV", &fp, false, 2);
+        assert_ne!(off & cgw, 0);
+        assert_eq!(off & direct, 0);
+
+        let mode1 = param("HYUNDAI_IONIQ_PHEV", &fp, true, 1);
+        assert_ne!(mode1 & cgw, 0);
+        assert_eq!(mode1 & direct, 0);
+
+        for mode in [2, 3] {
+            let on = param("HYUNDAI_IONIQ_PHEV", &fp, true, mode);
+            assert_ne!(on & cgw, 0, "mode {mode}");
+            assert_ne!(on & direct, 0, "mode {mode}");
+            assert_eq!(on & !direct, off, "only CANFD_SPAS_DIRECT added in mode {mode}");
+        }
+
+        // No CGW1 (0x541) on bus 0: neither bit is set.
         let without: Vec<_> = fp
             .iter()
             .map(|(bus, ids)| (*bus, ids.iter().copied().filter(|(a, _)| *a != 0x541).collect()))
             .collect();
-        assert_eq!(param("HYUNDAI_IONIQ_PHEV", &without, true) & bit, 0);
+        let no_cgw = param("HYUNDAI_IONIQ_PHEV", &without, true, 2);
+        assert_eq!(no_cgw & (cgw | direct), 0);
     }
 
     #[test]
     fn never_on_a_canfd_car() {
-        // CAN-FD ids plus an 8-byte 0x541 on bus 0: the switch is ignored.
+        // CAN-FD ids plus an 8-byte 0x541 on bus 0: classic CGW flags are never set.
         let fp = vec![(0, vec![(0x541, 8), (0x1ba, 32), (0x3c1, 8), (0x413, 8)]), (2, vec![])];
         assert_eq!(
-            param("HYUNDAI_IONIQ_5_PE", &fp, true) & flags::safety::CLASSIC_CGW_BLINKER,
+            param("HYUNDAI_IONIQ_5_PE", &fp, true, 2)
+                & (flags::safety::PALISADE_CGW_TEST | flags::safety::CANFD_SPAS_DIRECT),
             0
         );
     }

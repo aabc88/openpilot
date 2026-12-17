@@ -7,6 +7,7 @@ impl Clock for TestClock {
     fn now_ns(&self) -> u64 {
         self.0.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000
     }
+    fn sleep_us(&self, _: u32) {}
 }
 
 #[derive(Clone, Copy)]

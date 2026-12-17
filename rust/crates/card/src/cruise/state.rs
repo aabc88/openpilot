@@ -47,6 +47,8 @@ pub(super) struct CruiseState {
     pub _steering_interlock_active: bool,
     pub _lat_enabled: bool,
     pub _v_cruise_kph_at_brake: Number,
+    pub _last_engaged_kph: f64,
+    pub _paddle_highway: bool,
     pub cruise_state_available_last: bool,
     pub _paddle_decel_active: bool,
     /// PaddleMode 2: set speed to restore after a rolling hand-off to a stop
@@ -158,6 +160,8 @@ impl CruiseState {
             _steering_interlock_active: false,
             _lat_enabled: auto_engage > 0,
             _v_cruise_kph_at_brake: Number::int(0.),
+            _last_engaged_kph: 0.,
+            _paddle_highway: false,
             cruise_state_available_last: false,
             _paddle_decel_active: false,
             _paddle_resume_kph: 0.,

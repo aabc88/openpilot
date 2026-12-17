@@ -7,7 +7,7 @@ use super::{
     Error,
 };
 use num_traits::ToPrimitive;
-use openpilot_cereal::car_capnp::car_control::{self, h_u_d_control::VisualAlert};
+use openpilot_cereal::car_capnp::car_control;
 
 pub struct Command {
     pub torque: f64,
@@ -17,7 +17,6 @@ pub struct Command {
     pub accel: f64,
     pub stopping: bool,
     pub speed: f64,
-    pub warning: bool,
     pub sys_state: f64,
     pub lane_warning: [f64; 2],
 }
@@ -155,13 +154,9 @@ impl Steering {
         }
         self.torque = torque;
         self.angle = angle;
-        let warning = matches!(
-            hud.get_visual_alert()?,
-            VisualAlert::SteerRequired | VisualAlert::Ldw
-        );
         let lanes = [hud.get_left_lane_visible(), hud.get_right_lane_visible()];
-        let sys_state = if lanes == [true, true] || warning {
-            if cc.get_enabled() || warning {
+        let sys_state = if lanes == [true, true] {
+            if cc.get_enabled() {
                 3.
             } else {
                 4.
@@ -233,9 +228,96 @@ impl Steering {
             stopping: actuators.get_long_control_state()?
                 == car_control::actuators::LongControlState::Stopping,
             speed: f64::from(hud.get_set_speed()) * if state.metric { 3.6 } else { 1. / 0.44704 },
-            warning,
             sys_state,
             lane_warning,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brands::hyundai::{bus::CanBus, config::CarConfig, limits::TorqueLimits, state::CanSetup};
+    use capnp::message::Builder;
+    use openpilot_cereal::car_capnp::car_control::h_u_d_control::VisualAlert;
+    use openpilot_params::Params;
+    use std::path::Path;
+
+    #[test]
+    fn lkas_sys_state_ignores_visual_alert_warning_matching_python() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_kia_generic.dbc");
+        let cfg = CarConfig {
+            candidate: "HYUNDAI_SONATA".into(),
+            flags: 0,
+            ext_flags: 0,
+            bsm: false,
+            longitudinal: false,
+            pcm: true,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.84,
+            steer_ratio: 13.27,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        let state = State::new(
+            cfg,
+            params,
+            CanSetup {
+                path: &path,
+                fingerprints: &[],
+                now_ns: 0,
+            },
+        )
+        .unwrap();
+        let settings = Settings::new(TorqueLimits::new("HYUNDAI_SONATA", 0), &state.settings).unwrap();
+        let mut steering = Steering::default();
+        let model = super::super::controller_model::Model::default();
+
+        // SteerRequired with no lanes visible -> sys_state must be 1 (not 3).
+        let mut cc_no_lanes = Builder::new_default();
+        {
+            let mut cc = cc_no_lanes.init_root::<car_control::Builder>();
+            cc.set_enabled(false);
+            let mut hud = cc.init_hud_control();
+            hud.set_visual_alert(VisualAlert::SteerRequired);
+        }
+        let cmd = steering
+            .update(
+                (cc_no_lanes.get_root_as_reader().unwrap(), &state, &model, 0),
+                &settings,
+                10,
+            )
+            .unwrap();
+        assert_eq!(cmd.sys_state, 1.);
+
+        // SteerRequired with both lanes visible while disengaged -> sys_state must be 4 (not 3).
+        let mut cc_both = Builder::new_default();
+        {
+            let mut cc = cc_both.init_root::<car_control::Builder>();
+            cc.set_enabled(false);
+            let mut hud = cc.init_hud_control();
+            hud.set_visual_alert(VisualAlert::SteerRequired);
+            hud.set_left_lane_visible(true);
+            hud.set_right_lane_visible(true);
+        }
+        let cmd = steering
+            .update(
+                (cc_both.get_root_as_reader().unwrap(), &state, &model, 0),
+                &settings,
+                11,
+            )
+            .unwrap();
+        assert_eq!(cmd.sys_state, 4.);
     }
 }

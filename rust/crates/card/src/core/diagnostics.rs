@@ -27,6 +27,12 @@ impl Diagnostics {
         self.timeouts += u64::from(empty);
         self.current = [0; 10];
     }
+    pub(super) fn reset_pre_init(&mut self) {
+        self.slow_loop = 0;
+        self.loop_max = 0;
+        self.timeouts = 0;
+        self.previous_receive = None;
+    }
     pub(super) fn stage(&mut self, index: usize, start: u64, end: u64) {
         self.current[index] = (i128::from(end) - i128::from(start)).div_euclid(1000);
     }
@@ -117,5 +123,33 @@ impl Diagnostics {
             ));
         }
         Ok(values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Diagnostics;
+
+    #[test]
+    fn reset_pre_init_clears_startup_loop_and_timeout_counters() {
+        let mut diag = Diagnostics::default();
+        diag.receive(1_000_000_000, true);
+        diag.receive(1_080_000_000, true);
+        assert_eq!(diag.timeouts, 2);
+        assert_eq!(diag.slow_loop, 1);
+        assert_eq!(diag.loop_max, 80_000);
+        assert!(diag.previous_receive.is_some());
+
+        diag.reset_pre_init();
+        assert_eq!(diag.timeouts, 0);
+        assert_eq!(diag.slow_loop, 0);
+        assert_eq!(diag.loop_max, 0);
+        assert!(diag.previous_receive.is_none());
+
+        // First post-init tick must not compare against a stale pre-init receive timestamp.
+        diag.receive(2_000_000_000, false);
+        assert_eq!(diag.slow_loop, 0);
+        assert_eq!(diag.loop_max, 0);
+        assert_eq!(diag.timeouts, 0);
     }
 }

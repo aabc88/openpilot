@@ -22,6 +22,56 @@ use openpilot_messaging::state::State;
 use openpilot_params::Params;
 use std::path::Path;
 
+const NAVI_TIMEOUT: f64 = 2.0;
+const ROAD_TIMEOUT: f64 = 10.0;
+
+fn navi_motorway(sm: &State, now: f64) -> Option<bool> {
+    let topic = sm.topic("carrotNavi").ok()?;
+    if !(topic.seen && topic.valid && topic.alive) {
+        return None;
+    }
+    if !(0.0..=NAVI_TIMEOUT).contains(&(now - topic.receive_time)) {
+        return None;
+    }
+    let event::Which::CarrotNavi(navi) = topic.event().ok()?.which().ok()? else {
+        return None;
+    };
+    let navi = navi.ok()?;
+    let session_ok = navi
+        .get_session_id()
+        .ok()
+        .and_then(|s| s.to_str().ok())
+        .is_some_and(|s| !s.is_empty());
+    if navi.get_schema_version() != 1 || !navi.get_connected() || !session_ok {
+        return None;
+    }
+    if let Ok(nav_status) = navi.get_navigation_status() {
+        if nav_status.get_meta().ok().is_some_and(|m| m.get_present())
+            && nav_status.get_off_route()
+        {
+            return None;
+        }
+    }
+    let lane = navi.get_lane_current().ok()?;
+    let meta = lane.get_meta().ok()?;
+    let received_ns = meta.get_received_mono_time_nanos();
+    if !(meta.get_present() && lane.get_road_category_valid() && received_ns > 0) {
+        return None;
+    }
+    let road_age = now - (received_ns as f64 * 1e-9);
+    if !(0.0..=ROAD_TIMEOUT).contains(&road_age) {
+        return None;
+    }
+    Some(matches!(lane.get_road_category(), 0 | 1))
+}
+
+fn signal_detection_suspended(sm: &State, now: f64, cs: car_state::Reader<'_>) -> bool {
+    if let Some(motorway) = navi_motorway(sm, now) {
+        return motorway;
+    }
+    cs.get_can_valid() && cs.get_navi_motorway()
+}
+
 /// Startup permission and cruise request tagging must select the same harness.
 pub(crate) fn is_ev4_alt2(cp: car_params::Reader<'_>) -> Result<bool, capnp::Error> {
     Ok(cp.get_car_fingerprint()?.to_str() == Ok("KIA_EV4")
@@ -242,6 +292,7 @@ impl CruiseCarrot {
             control.valid && control.alive && (0. ..0.35).contains(&(now - control.receive_time));
         self.long_active = cc.get_long_active();
         self.update_inputs(sm, now)?;
+        self.s._paddle_highway = signal_detection_suspended(sm, now, cs);
         self.s.v_cruise_kph_last = self.s.v_cruise_kph;
         self.s.is_metric = is_metric;
         self.s._cancel_timer = (self.s._cancel_timer - 1).max(0);
@@ -344,6 +395,13 @@ impl CruiseCarrot {
         }
         self.s.cruise_state_available_last = cruise.get_available();
         self.s.enabled_last = cc.get_enabled();
+        if cc.get_enabled() && !self.s._paddle_decel_active {
+            self.s._last_engaged_kph = if self.s._paddle_resume_kph > 0. {
+                self.s._paddle_resume_kph
+            } else {
+                self.s.v_cruise_kph.value
+            };
+        }
         let gap = self.int("LongitudinalPersonality").ok().map(|p| p + 1);
         self.assistant_speed
             .finish(now, self.s.v_cruise_kph.value, gap);
@@ -451,6 +509,7 @@ impl CruiseCarrot {
                 .ok_or(Error::Numeric)?,
         );
         cs.set_carrot_cruise(i16::from(self.s.carrot_cruise_active));
+        cs.set_paddle_stop_active(self.s._paddle_decel_active || self.s._paddle_resume_kph > 0.);
         Ok(())
     }
 }
@@ -527,5 +586,151 @@ mod ev4_lateral_tests {
                 assert!(!tick(410, resume, false, false));
             }
         }
+    }
+
+    fn make_navi_state(
+        now: f64,
+        connected: bool,
+        road_category: i16,
+        road_category_valid: bool,
+        off_route: bool,
+        received_ns: u64,
+    ) -> State {
+        let mut sm = State::new(&crate::core::SERVICES, Default::default()).unwrap();
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut ev = msg.init_root::<event::Builder>();
+            ev.set_log_mono_time((now * 1e9) as u64);
+            ev.set_valid(true);
+            let mut navi = ev.init_carrot_navi();
+            navi.set_schema_version(1);
+            navi.set_connected(connected);
+            navi.set_session_id("session-1");
+            let mut status = navi.reborrow().init_navigation_status();
+            status.set_off_route(off_route);
+            status.init_meta().set_present(true);
+            let mut lane = navi.init_lane_current();
+            lane.set_road_category(road_category);
+            lane.set_road_category_valid(road_category_valid);
+            let mut meta = lane.init_meta();
+            meta.set_present(true);
+            meta.set_received_mono_time_nanos(received_ns);
+        }
+        let words = capnp::serialize::write_message_to_words(&msg);
+        sm.update(now, &[words]).unwrap();
+        sm
+    }
+
+    #[test]
+    fn signal_detection_suspended_prefers_carrot_navi_and_falls_back_to_navi_motorway() {
+        let mut cs_msg = capnp::message::Builder::new_default();
+        {
+            let mut cs = cs_msg.init_root::<car_state::Builder>();
+            cs.set_can_valid(true);
+            cs.set_navi_motorway(false);
+        }
+        let cs_city = cs_msg.get_root_as_reader::<car_state::Reader>().unwrap();
+
+        let mut cs_hw_msg = capnp::message::Builder::new_default();
+        {
+            let mut cs = cs_hw_msg.init_root::<car_state::Builder>();
+            cs.set_can_valid(true);
+            cs.set_navi_motorway(true);
+        }
+        let cs_hw = cs_hw_msg.get_root_as_reader::<car_state::Reader>().unwrap();
+
+        let sm_motorway = make_navi_state(100.0, true, 1, true, false, 99_000_000_000);
+        assert!(signal_detection_suspended(&sm_motorway, 100.5, cs_city));
+
+        // Explicit carrotNavi non-motorway overrides HDA naviMotorway.
+        let sm_city = make_navi_state(100.0, true, 3, true, false, 99_000_000_000);
+        assert!(!signal_detection_suspended(&sm_city, 100.5, cs_hw));
+
+        // Off-route or stale carrotNavi falls back to CarState.naviMotorway when CAN valid.
+        let sm_off_route = make_navi_state(100.0, true, 3, true, true, 99_000_000_000);
+        assert!(signal_detection_suspended(&sm_off_route, 100.5, cs_hw));
+        assert!(!signal_detection_suspended(&sm_off_route, 100.5, cs_city));
+        assert!(signal_detection_suspended(&sm_city, 105.0, cs_hw));
+
+        // Invalid CAN never trusts HDA naviMotorway fallback.
+        let mut cs_invalid_msg = capnp::message::Builder::new_default();
+        {
+            let mut cs = cs_invalid_msg.init_root::<car_state::Builder>();
+            cs.set_can_valid(false);
+            cs.set_navi_motorway(true);
+        }
+        let cs_invalid = cs_invalid_msg.get_root_as_reader::<car_state::Reader>().unwrap();
+        assert!(!signal_detection_suspended(&sm_off_route, 100.5, cs_invalid));
+    }
+
+    #[test]
+    fn project_sets_paddle_stop_active_and_update_tracks_last_engaged_kph() {
+        let mut c = pedals::tests::cruise();
+        let mut cs_msg = capnp::message::Builder::new_default();
+        {
+            let mut cs = cs_msg.init_root::<car_state::Builder>();
+            cs.set_can_valid(true);
+            cs.set_v_ego(10.0);
+            cs.set_gear_shifter(car_state::GearShifter::Drive);
+            cs.reborrow().init_cruise_state().set_available(true);
+        }
+        c.project(cs_msg.get_root::<car_state::Builder>().unwrap())
+            .unwrap();
+        assert!(!cs_msg
+            .get_root_as_reader::<car_state::Reader>()
+            .unwrap()
+            .get_paddle_stop_active());
+
+        c.s._paddle_decel_active = true;
+        c.project(cs_msg.get_root::<car_state::Builder>().unwrap())
+            .unwrap();
+        assert!(cs_msg
+            .get_root_as_reader::<car_state::Reader>()
+            .unwrap()
+            .get_paddle_stop_active());
+
+        c.s._paddle_decel_active = false;
+        c.s._paddle_resume_kph = 72.;
+        c.project(cs_msg.get_root::<car_state::Builder>().unwrap())
+            .unwrap();
+        assert!(cs_msg
+            .get_root_as_reader::<car_state::Reader>()
+            .unwrap()
+            .get_paddle_stop_active());
+
+        // update_at records _paddle_resume_kph (or v_cruise_kph) into _last_engaged_kph when enabled.
+        let mut sm = State::new(&crate::core::SERVICES, Default::default()).unwrap();
+        let mut cc_ev = capnp::message::Builder::new_default();
+        {
+            let mut ev = cc_ev.init_root::<event::Builder>();
+            ev.set_log_mono_time(10_000_000_000);
+            ev.set_valid(true);
+            let mut cc = ev.init_car_control();
+            cc.set_enabled(true);
+        }
+        sm.update(10.0, &[capnp::serialize::write_message_to_words(&cc_ev)])
+            .unwrap();
+        c.s.v_cruise_kph = Number::int(50.);
+        c.s.x_state = 3;
+        c.s.cruise_state_available_last = true;
+        c.update_at(
+            cs_msg.get_root_as_reader::<car_state::Reader>().unwrap(),
+            &sm,
+            true,
+            10.0,
+        )
+        .unwrap();
+        assert_eq!(c.s._last_engaged_kph, 72.);
+
+        c.s._paddle_resume_kph = 0.;
+        c.s.v_cruise_kph = Number::int(88.);
+        c.update_at(
+            cs_msg.get_root_as_reader::<car_state::Reader>().unwrap(),
+            &sm,
+            true,
+            10.01,
+        )
+        .unwrap();
+        assert_eq!(c.s._last_engaged_kph, 88.);
     }
 }

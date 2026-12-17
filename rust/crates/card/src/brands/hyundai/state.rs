@@ -92,6 +92,10 @@ pub struct State {
     pub gear_values: BTreeMap<i64, String>,
     pub capabilities: Capabilities,
     pub aprk_rx: super::aprk_blinkers::AprkRxState,
+    /// GV80 live SPAS2 signal map used as template for SPAS2 blinker output (`carstate.py`: `self.spas2`).
+    pub spas2: Option<super::wire::Values>,
+    /// Deferred non-blocking parameter writes drained by `card` after `init`/`apply`.
+    pub param_writes: Vec<(String, Vec<u8>)>,
     pub time_zone: Option<&'static str>,
     pub zone: Option<super::local_time::Zone>,
 }
@@ -106,11 +110,7 @@ impl State {
         let mut inputs = Inputs::new(path, &config, now_ns)?;
         super::diagnostics::constructor(&mut inputs, config.flags & f::CANFD != 0);
         let monitor = Monitor::new(&config, &settings)?;
-        let mut navigation = Navigation::new(
-            config.candidate == "KIA_PV5",
-            config.candidate == "KIA_EV4",
-            &settings,
-        )?;
+        let mut navigation = Navigation::new(&config.candidate, &settings)?;
         let main_enabled = setting_int(&settings, "AutoEngage")? == 2;
         let (gear_message, gear_signal) = if config.flags & f::CANFD != 0 {
             (config.gear_message(), "GEAR")
@@ -206,6 +206,8 @@ impl State {
             gear_values,
             capabilities,
             aprk_rx: Default::default(),
+            spas2: None,
+            param_writes: Vec::new(),
             time_zone: None,
             zone: None,
         })

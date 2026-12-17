@@ -14,6 +14,9 @@ pub struct Inputs {
     pub pt: Parser,
     pub cam: Parser,
     pub alt: Option<Parser>,
+    /// Dedicated 24-byte ECAN `0x2A3` TBT parser for non-EV4/PV5 CAN-FD cars
+    /// (`carstate.py`: `vehicle_navi_tbt_parser`), separate from 32-byte `CAM_0x2a3`.
+    pub navi_tbt: Option<Parser>,
     /// Comma Pedal sensor parser (`Bus.party`), only on configured cars.
     pub pedal: Option<Parser>,
     pub captures: BTreeMap<&'static str, (Channel, &'static str)>,
@@ -46,7 +49,8 @@ impl Inputs {
                 pt.add(super::vehicle_gps::MESSAGE, Some(f64::NAN), false, now)?;
             }
             // PV5 and EV4 carry the same stock-navigation set (PV5 uses 0x099 for curves only).
-            let names = if matches!(config.candidate.as_str(), "KIA_PV5" | "KIA_EV4") {
+            let wrapped_or_ev4 = matches!(config.candidate.as_str(), "KIA_PV5" | "KIA_EV4");
+            let names = if wrapped_or_ev4 {
                 &[
                     "CANFD_HDA_INFO_364",
                     "CANFD_NAVI_POSITION_363",
@@ -56,12 +60,16 @@ impl Inputs {
                     "CANFD_NAVI_PROSHORT_094",
                     "CANFD_NAVI_RAMP_098",
                     "CANFD_NAVI_STUB_09A",
+                    "NEW_MSG_4B8",
                 ][..]
             } else {
                 &[
+                    "HDA_INFO_4A3",
                     "NEW_MSG_4B4",
                     "NEW_MSG_4B9",
                     "NEW_MSG_4BE",
+                    "NEW_MSG_4B5",
+                    "NEW_MSG_4DE",
                     // GV80 head units send the PROLONG profile on 0x4B8 (carrot a76e989f).
                     "NEW_MSG_4B8",
                     "NEW_MSG_4BA",
@@ -78,10 +86,29 @@ impl Inputs {
                     pt.add(name, Some(f64::NAN), false, now)?;
                 }
             }
-            if matches!(config.candidate.as_str(), "KIA_PV5" | "KIA_EV4") {
+            if config.candidate == "GENESIS_GV80_PE" && pt_dbc.names.contains_key("NEW_MSG_4DC") {
+                pt.add("NEW_MSG_4DC", Some(f64::NAN), false, now)?;
+            }
+            if wrapped_or_ev4 {
                 // Validate route, turn and liveness frame sizes before they enter all_values.
                 for address in [0x09A, 0x099, 0x363, 0x364] {
                     if let Some(state) = pt.states.get_mut(&address) {
+                        state.enforce_size = true;
+                    }
+                }
+            } else {
+                for address in [0x4BF, 0x4B9, 0x4B4, 0x4A3] {
+                    if let Some(state) = pt.states.get_mut(&address) {
+                        state.enforce_size = true;
+                    }
+                }
+                if config.candidate == "GENESIS_GV80" {
+                    if let Some(state) = pt.states.get_mut(&0x4B5) {
+                        state.enforce_size = true;
+                    }
+                }
+                if config.candidate == "GENESIS_GV80_PE" {
+                    if let Some(state) = pt.states.get_mut(&0x4DC) {
                         state.enforce_size = true;
                     }
                 }
@@ -95,12 +122,18 @@ impl Inputs {
                     pt.add(name, Some(f64::NAN), true, now)?;
                 }
             }
-            if matches!(config.candidate.as_str(), "KIA_PV5" | "KIA_EV4") {
+            if matches!(
+                config.candidate.as_str(),
+                "KIA_PV5" | "KIA_EV4" | "GENESIS_GV80_PE"
+            ) {
                 if let Some(parser) = &mut alt {
                     if dbc.names.contains_key("CANFD_NAVI_STATUS_380") {
                         parser.add("CANFD_NAVI_STATUS_380", Some(f64::NAN), false, now)?;
                     }
                 }
+            }
+            if config.candidate == "GENESIS_GV80" && pt_dbc.names.contains_key("SPAS2") {
+                pt.add("SPAS2", Some(f64::NAN), false, now)?;
             }
             if config.flags & f::ALT_BUTTONS == 0 {
                 pt.add("CRUISE_BUTTONS", Some(50.), false, now)?;
@@ -122,11 +155,28 @@ impl Inputs {
             }
             None => None,
         };
+        let navi_tbt = if fd && !matches!(config.candidate.as_str(), "KIA_PV5" | "KIA_EV4") {
+            let tbt_path = path.with_file_name("hyundai_canfd_navi_tbt_24.dbc");
+            if tbt_path.exists() {
+                let tbt_dbc = Arc::new(Dbc::load(&tbt_path)?);
+                let mut parser = Parser::new(tbt_dbc, config.bus.ecan, now);
+                if parser.dbc.names.contains_key("CANFD_NAVI_TBT_2A3") {
+                    parser.add("CANFD_NAVI_TBT_2A3", Some(f64::NAN), false, now)?;
+                    parser.set_enforce_size(true);
+                }
+                Some(parser)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Self {
             diagnostics: super::diagnostics::Diagnostics::default(),
             pt,
             cam: Parser::new(dbc, if fd { config.bus.cam } else { 2 }, now),
             alt,
+            navi_tbt,
             pedal,
             captures: BTreeMap::new(),
             values_cache: Default::default(),
@@ -174,6 +224,7 @@ impl Inputs {
         if self.cam_ignore_counter() {
             for state in self.cam.states.values_mut() {
                 state.ignore_counter = true;
+                state.counter_fail = 0;
             }
         }
         self.diagnostics.seen((&self.cam, Channel::Cam), packets)?;
@@ -183,6 +234,9 @@ impl Inputs {
             self.diagnostics.seen((alt, Channel::Alt), packets)?;
             alt.update(packets)?;
             self.diagnostics.retain_warnings(alt);
+        }
+        if let Some(navi_tbt) = &mut self.navi_tbt {
+            navi_tbt.update(packets)?;
         }
         if let Some(pedal) = &mut self.pedal {
             pedal.update(packets)?;
@@ -361,6 +415,7 @@ impl Inputs {
         } else if ignore_counter {
             if let Some(state) = parser.states.get_mut(&address) {
                 state.ignore_counter = true;
+                state.counter_fail = 0;
             }
         }
         if parser.states.contains_key(&address) {
@@ -394,19 +449,21 @@ impl Inputs {
 /// Overlay EV4/PV5 receive-only powertrain navigation DBCs when present alongside
 /// the main DBC, keeping camera/alt parsers on the base DBC.
 fn load_pt_dbc(path: &Path, candidate: &str, base: &Arc<Dbc>) -> Result<Arc<Dbc>, Error> {
-    if !matches!(candidate, "KIA_PV5" | "KIA_EV4") {
-        return Ok(Arc::clone(base));
-    }
-    let tbt_path = path.with_file_name("hyundai_canfd_navi_tbt_24.dbc");
+    let overlay_name = match candidate {
+        "KIA_PV5" | "KIA_EV4" => Some("hyundai_canfd_navi_tbt_24.dbc"),
+        "GENESIS_GV80_PE" => Some("hyundai_canfd_gv80_pe.dbc"),
+        _ => None,
+    };
+    let overlay_path = overlay_name.map(|name| path.with_file_name(name));
     let rx_path = path.with_file_name("kia_ev4_navi_rx.dbc");
-    let has_tbt = tbt_path.exists();
+    let has_overlay = overlay_path.as_ref().is_some_and(|p| p.exists());
     let has_rx = candidate == "KIA_EV4" && rx_path.exists();
-    if !has_tbt && !has_rx {
+    if !has_overlay && !has_rx {
         return Ok(Arc::clone(base));
     }
     let mut dbc = Dbc::load(path)?;
-    if has_tbt {
-        let overlay = Dbc::parse(&dbc.name, &std::fs::read_to_string(&tbt_path)?)?;
+    if let Some(overlay_path) = overlay_path.filter(|p| p.exists()) {
+        let overlay = Dbc::parse(&dbc.name, &std::fs::read_to_string(&overlay_path)?)?;
         let replaced: std::collections::BTreeSet<u32> = overlay.messages.keys().copied().collect();
         for (address, message) in overlay.messages {
             if let Some(previous) = dbc.messages.get(&address) {
@@ -675,5 +732,47 @@ mod tests {
                 assert!(!inputs.cam.can_valid());
             }
         }
+    }
+
+    #[test]
+    fn capture_with_ignore_counter_resets_prior_counter_fail() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let mut inputs = Inputs::new(&path, &canfd("KIA_EV6"), 1_000_000_000).unwrap();
+        inputs.cam.controls_ready = true;
+        let addr = inputs.cam.dbc.names["SCC_CONTROL"];
+        let mut packer = openpilot_can::packer::Packer::new(Arc::clone(&inputs.cam.dbc));
+        inputs
+            .update(&[Packet {
+                mono_time: 1_000_000_000,
+                frames: vec![openpilot_can::Frame {
+                    address: addr,
+                    bus: 2,
+                    data: packer.pack("SCC_CONTROL", &[("COUNTER", 0.)], None).unwrap(),
+                }],
+            }])
+            .unwrap();
+        assert!(inputs
+            .capture((Channel::Cam, "SCC_CONTROL", "scc_control"), false, 1_000_000_000)
+            .unwrap());
+        inputs.cam.states.get_mut(&addr).unwrap().counter_fail = 5;
+        assert!(!inputs.cam.can_valid());
+
+        assert!(inputs
+            .capture((Channel::Cam, "SCC_CONTROL", "scc_control"), true, 1_050_000_000)
+            .unwrap());
+        assert!(inputs.cam.states[&addr].ignore_counter);
+        assert_eq!(inputs.cam.states[&addr].counter_fail, 0);
+        assert!(inputs.cam.can_valid());
+    }
+
+    #[test]
+    fn genesis_gv80_registers_spas2_template_on_pt() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let inputs = Inputs::new(&path, &canfd("GENESIS_GV80"), 0).unwrap();
+        let spas2_addr = inputs.pt.dbc.names["SPAS2"];
+        assert!(inputs.pt.states.contains_key(&spas2_addr));
+        assert!(inputs.pt.states[&spas2_addr].ignore_alive);
     }
 }

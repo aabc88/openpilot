@@ -82,6 +82,12 @@ pub trait Clock: Send + Sync {
         let ns = self.now_ns();
         (ns / 1_000_000_000) as f64 * 1000.0 + (ns % 1_000_000_000) as f64 * 1e-6
     }
+    fn yield_now(&self) {
+        std::thread::yield_now();
+    }
+    fn sleep_us(&self, micros: u32) {
+        std::thread::sleep(std::time::Duration::from_micros(u64::from(micros)));
+    }
 }
 
 /// Synchronous transport. Implementations must fill only the supplied receive slice;

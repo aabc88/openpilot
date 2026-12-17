@@ -116,11 +116,13 @@ impl Monitor {
                 if config.candidate == "KIA_PV5" {
                     for (name, key) in [
                         ("CANFD_HDA_INFO_364", "hda_info_4a3"),
+                        ("CANFD_NAVI_POSITION_363", "navi_position_4b4"),
                         ("CANFD_NAVI_SEGMENT_099", "navi_curve_segment_099"),
                         ("CANFD_NAVI_PROFILE_093", "navi_profile_4be"),
                         ("CANFD_NAVI_PROSHORT_094", "navi_proshort_094"),
                         ("CANFD_NAVI_RAMP_098", "navi_ramp_098"),
                         ("CANFD_NAVI_STUB_09A", "navi_stub_09a"),
+                        ("CANFD_NAVI_TBT_2A3", "navi_tbt"),
                     ] {
                         inputs.capture((Channel::Pt, name, key), false, now)?;
                     }
@@ -139,6 +141,11 @@ impl Monitor {
                         ] {
                             inputs.capture((Channel::Pt, name, key), false, now)?;
                         }
+                        inputs.capture(
+                            (Channel::Alt, "CANFD_NAVI_STATUS_380", "navi_status_380"),
+                            false,
+                            now,
+                        )?;
                     }
                     for (name, key) in [
                         (
@@ -199,23 +206,33 @@ impl Monitor {
                             now,
                         )?;
                     } else {
-                        inputs.capture(
-                            (Channel::Pt, "NEW_MSG_4B7", "navi_proshort_4b7"),
-                            false,
-                            now,
-                        )?;
-                        inputs.capture(
-                            (Channel::Pt, "NEW_MSG_4B0", "navi_ramp_4b0"),
-                            false,
-                            now,
-                        )?;
-                        inputs.capture(
-                            (Channel::Pt, "NEW_MSG_4B8", "navi_profile_4b8"),
-                            false,
-                            now,
-                        )?;
+                        if config.candidate == "GENESIS_GV80_PE" {
+                            inputs.capture(
+                                (Channel::Pt, "NEW_MSG_4DC", "navi_ramp_098"),
+                                false,
+                                now,
+                            )?;
+                            inputs.capture(
+                                (Channel::Alt, "CANFD_NAVI_STATUS_380", "navi_status_380"),
+                                false,
+                                now,
+                            )?;
+                        }
+                        for (name, key) in [
+                            ("NEW_MSG_4B5", "navi_segment_4b5"),
+                            ("NEW_MSG_4DE", "navi_position_4de"),
+                            ("NEW_MSG_4B7", "navi_proshort_4b7"),
+                            ("NEW_MSG_4B0", "navi_ramp_4b0"),
+                        ] {
+                            inputs.capture((Channel::Pt, name, key), false, now)?;
+                        }
                     }
                 }
+                inputs.capture(
+                    (Channel::Pt, "NEW_MSG_4B8", "navi_profile_4b8"),
+                    false,
+                    now,
+                )?;
                 inputs.capture(
                     (Channel::Pt, "STEER_TOUCH_2AF", "steer_touch_2af"),
                     false,
@@ -366,6 +383,7 @@ mod tests {
             pt: Parser::new(dbc, 0, 1_000_000_000),
             cam,
             alt: None,
+            navi_tbt: None,
             pedal: None,
             captures: BTreeMap::new(),
             values_cache: Default::default(),
@@ -514,5 +532,59 @@ mod tests {
             .discover_camera_templates(&mut inputs, 4_010_000_000)
             .unwrap();
         assert!(inputs.captures.contains_key("lfa"));
+    }
+
+    #[test]
+    fn step_123_captures_pv5_position_tbt_ev4_status_and_gv80_alt_messages() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let make_cfg = |candidate: &str| CarConfig {
+            candidate: candidate.into(),
+            flags: f::CANFD,
+            ext_flags: 0,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.9,
+            steer_ratio: 16.,
+            bus: super::super::bus::CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        let run_step_123 = |candidate: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let params = Params::open(dir.path(), "d").unwrap();
+            params.put_bool("ControlsReady", true).unwrap();
+            let cfg = make_cfg(candidate);
+            let mut inputs = Inputs::new(&path, &cfg, 0).unwrap();
+            let mut monitor = Monitor::new(&cfg, &params).unwrap();
+            monitor.count = 122;
+            monitor.update(&mut inputs, &cfg, &params, 1_000_000_000).unwrap();
+            inputs
+        };
+
+        let pv5 = run_step_123("KIA_PV5");
+        assert!(pv5.captures.contains_key("navi_position_4b4"));
+        assert!(pv5.captures.contains_key("navi_tbt"));
+        assert!(pv5.captures.contains_key("navi_profile_4b8"));
+        assert!(pv5.captures.contains_key("navi_status_380"));
+
+        let ev4 = run_step_123("KIA_EV4");
+        assert!(ev4.captures.contains_key("navi_status_380"));
+        assert!(ev4.captures.contains_key("navi_profile_4b8"));
+
+        let gv80 = run_step_123("GENESIS_GV80");
+        assert!(gv80.captures.contains_key("navi_segment_4b5"));
+        assert!(gv80.captures.contains_key("navi_position_4de"));
+        assert!(gv80.captures.contains_key("navi_profile_4b8"));
+        assert!(gv80.navi_tbt.is_some());
     }
 }

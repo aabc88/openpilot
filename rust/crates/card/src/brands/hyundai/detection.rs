@@ -125,7 +125,7 @@ pub fn detect(input: DetectionInput<'_>) -> Detection {
                 flags |= f::ALT_STEERING;
             }
         }
-        if !contains(fp, bus.ecan, 0x1cf) {
+        if !contains(fp, bus.ecan, 0x1cf) && candidate != "HYUNDAI_IONIQ_5_PE" {
             flags |= f::ALT_BUTTONS;
         }
         if contains(fp, bus.ecan, 0x40) {
@@ -290,5 +290,35 @@ mod tests {
         assert_ne!(run(f::CANFD, 1, 1) & f::CAMERA_SCC, 0);
         // not CAN-FD: unchanged
         assert_ne!(run(f::CAMERA_SCC, 0, 1) & f::CAMERA_SCC, 0);
+    }
+
+    #[test]
+    fn ioniq_5_pe_is_excluded_from_alt_buttons_when_0x1cf_is_absent() {
+        let empty: &Fingerprints = &[];
+        let ioniq5pe = detect(DetectionInput {
+            candidate: "HYUNDAI_IONIQ_5_PE",
+            fingerprints: empty,
+            flags: f::CANFD,
+            has_radar_dbc: false,
+            camera_scc: 0,
+            hda2: 0,
+            radar_tracks: 0,
+            alpha_long: false,
+        });
+        assert_eq!(ioniq5pe.flags & f::ALT_BUTTONS, 0);
+        assert_eq!(ioniq5pe.safety_param & f::safety::ALT_BUTTONS, 0);
+
+        let ev6 = detect(DetectionInput {
+            candidate: "KIA_EV6",
+            fingerprints: empty,
+            flags: f::CANFD,
+            has_radar_dbc: false,
+            camera_scc: 0,
+            hda2: 0,
+            radar_tracks: 0,
+            alpha_long: false,
+        });
+        assert_ne!(ev6.flags & f::ALT_BUTTONS, 0);
+        assert_ne!(ev6.safety_param & f::safety::ALT_BUTTONS, 0);
     }
 }

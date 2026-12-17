@@ -36,7 +36,7 @@ pub fn messages(
                     torque: command.torque,
                     steer_req: command.request,
                     torque_fault: cc.get_lat_active() && !command.request,
-                    sys_warning: command.warning,
+                    sys_warning: false,
                     sys_state: command.sys_state,
                     enabled: cc.get_enabled(),
                     left_lane: hud.get_left_lane_visible(),

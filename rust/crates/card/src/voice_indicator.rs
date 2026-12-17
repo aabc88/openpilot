@@ -32,9 +32,10 @@ pub fn native(cp: car_params::Reader<'_>) -> Option<Output> {
     // and binds the Kick output route instead.
     if brand == "hyundai"
         && cp.get_safety_configs().is_ok_and(|configs| {
-            configs
-                .iter()
-                .any(|config| config.get_safety_param() & 32768 != 0)
+            configs.iter().any(|config| {
+                config.get_safety_param() & crate::brands::hyundai::flags::safety::CANFD_BLINKER_KICK
+                    != 0
+            })
         })
     {
         return None;
@@ -52,6 +53,7 @@ fn identity(text: &str) -> bool {
 
 pub struct NativeVoiceIndicator {
     output: Output,
+    root: std::path::PathBuf,
     request: String,
     sent: bool,
     dark: bool,
@@ -62,8 +64,13 @@ pub struct NativeVoiceIndicator {
 
 impl NativeVoiceIndicator {
     pub fn new(output: Output) -> Self {
+        Self::with_root(output, std::path::PathBuf::from(ROOT))
+    }
+
+    fn with_root(output: Output, root: std::path::PathBuf) -> Self {
         Self {
             output,
+            root,
             request: String::new(),
             sent: false,
             dark: false,
@@ -78,6 +85,7 @@ impl NativeVoiceIndicator {
         now: f64,
         cc: car_control::Reader<'_>,
         cs: car_state::Reader<'_>,
+        raw_blinkers: Option<(bool, bool)>,
         frames: &[Frame],
     ) {
         let request = cc
@@ -98,10 +106,23 @@ impl NativeVoiceIndicator {
         self.last_update = now;
         let (left, right) = (cc.get_left_blinker(), cc.get_right_blinker());
         let valid = cc.get_lat_active() && cs.get_can_valid() && left != right && identity(request);
-        let lamps = (cs.get_left_blinker(), cs.get_right_blinker());
-        let (address, length, byte, shift, value) = match self.output {
-            Output::Ea02 => (0x1f0, 8, 4, 0, if left { 1 } else { 2 }),
-            Output::Spas2 => (0x16a, 32, 16, 5, if left { 3 } else { 4 }),
+        let (lamps, address, length, byte, shift, value) = match self.output {
+            Output::Ea02 => (
+                raw_blinkers.unwrap_or((cs.get_left_blinker(), cs.get_right_blinker())),
+                0x1f0,
+                8,
+                4,
+                0,
+                if left { 1 } else { 2 },
+            ),
+            Output::Spas2 => (
+                (cs.get_left_blinker(), cs.get_right_blinker()),
+                0x16a,
+                32,
+                16,
+                5,
+                if left { 3 } else { 4 },
+            ),
         };
         // Only a frame already sent while dark can confirm a later lamp edge.
         let confirmed = valid && self.sent && lamps == (left, right);
@@ -126,9 +147,9 @@ impl NativeVoiceIndicator {
         {
             let record = json!({"route": "native", "id": request,
                 "direction": if left { "left" } else { "right" }, "confirmed": confirmed, "time": now});
-            let path = std::path::Path::new(ROOT).join("signal.json");
+            let path = self.root.join("signal.json");
             // Missing feedback must not interrupt the car loop or start a maneuver.
-            let _ = std::fs::create_dir_all(ROOT).and_then(|()| {
+            let _ = std::fs::create_dir_all(&self.root).and_then(|()| {
                 let temporary = path.with_extension("tmp");
                 std::fs::write(&temporary, record.to_string())?;
                 std::fs::rename(&temporary, &path)
@@ -136,5 +157,63 @@ impl NativeVoiceIndicator {
             self.last_report = now;
         }
         self.last_confirmed = confirmed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capnp::message::Builder;
+
+    const REQ_ID: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO01";
+
+    #[test]
+    fn ea02_uses_raw_blinker_state_instead_of_debounced_car_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut indicator = NativeVoiceIndicator::with_root(Output::Ea02, dir.path().to_path_buf());
+        let mut cc_msg = Builder::new_default();
+        {
+            let mut cc = cc_msg.init_root::<car_control::Builder>();
+            cc.set_lat_active(true);
+            cc.set_left_blinker(true);
+            cc.set_assistant_lane_signal_id(REQ_ID);
+        }
+        let cc = cc_msg.get_root_as_reader::<car_control::Reader>().unwrap();
+
+        let mut cs_msg = Builder::new_default();
+        {
+            let mut cs = cs_msg.init_root::<car_state::Builder>();
+            cs.set_can_valid(true);
+            // Debounced CarState still holds stale leftBlinker=true while raw VW blinkers are dark.
+            cs.set_left_blinker(true);
+        }
+        let cs_stale_on = cs_msg.get_root_as_reader::<car_state::Reader>().unwrap();
+        let ea02_left = Frame {
+            address: 0x1f0,
+            bus: 0,
+            data: vec![0, 0, 0, 0, 1, 0, 0, 0],
+        };
+
+        // Tick 1: raw blinkers dark -> dark=true and EA_02 frame sets sent=true despite stale cs.leftBlinker.
+        indicator.update(1.0, cc, cs_stale_on, Some((false, false)), &[ea02_left]);
+        assert!(indicator.dark);
+        assert!(indicator.sent);
+        assert!(!indicator.last_confirmed);
+
+        // Tick 2: raw blinker lights up while debounced cs.leftBlinker is false -> confirms immediately.
+        let mut cs_off_msg = Builder::new_default();
+        {
+            let mut cs = cs_off_msg.init_root::<car_state::Builder>();
+            cs.set_can_valid(true);
+            cs.set_left_blinker(false);
+        }
+        let cs_off = cs_off_msg.get_root_as_reader::<car_state::Reader>().unwrap();
+        indicator.update(1.05, cc, cs_off, Some((true, false)), &[]);
+        assert!(indicator.last_confirmed);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("signal.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["confirmed"], true);
+        assert_eq!(written["direction"], "left");
     }
 }

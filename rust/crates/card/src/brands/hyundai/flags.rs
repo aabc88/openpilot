@@ -71,18 +71,19 @@ pub mod safety {
     pub const ALT_STEERING: u16 = 128;
     pub const FCEV_GAS: u16 = 256;
     pub const ALT_LIMITS_2: u16 = 512;
+    /// Direct SPAS / classic CGW1 transmission without piggybacking behind stock.
+    pub const CANFD_SPAS_DIRECT: u16 = 1024;
     pub const CLUSTER_DIRECT_TX: u16 = 2048;
+    /// Retired host-SPAS lease flag; never set on new CarParams.
     pub const CANFD_SPAS_BLINKERS: u16 = 4096;
     pub const PEDAL_INTERCEPTOR: u16 = 8192;
     pub const PEDAL_INTERCEPTOR_RAY: u16 = 16384;
     // The pedal flags above belong to the classic CAN safety model only.
     pub const CANFD_EV4_ALT2: u16 = 8192;
     pub const CANFD_EV4_ALWAYS_LATERAL: u16 = 16384;
-    /// Observed SPAS + stalk contract on the camera-SCC harness: panda
-    /// admits the Kick ids behind stock SPAS frames.
-    pub const CANFD_BLINKER_KICK: u16 = 32768;
-    /// `ClassicCgwBlinker` on a classic-CAN car (hyundai / hyundaiLegacy
-    /// models only): panda admits our CGW1 (0x541) right behind the stock
-    /// one. A bit no other Hyundai model or consumer reads.
-    pub const CLASSIC_CGW_BLINKER: u16 = 1024;
+    /// Classic-CAN CGW1 (0x541) blinker test & kick flag (`HyundaiSafetyFlags.PALISADE_CGW_TEST`).
+    pub const PALISADE_CGW_TEST: u16 = 32768;
+    /// Inert on `joongyu01/carrot-wip-dev` (`HyundaiSafetyFlags.CANFD_BLINKER_KICK = 0`);
+    /// CAN-FD blinker control runs through `aprk_blinkers`.
+    pub const CANFD_BLINKER_KICK: u16 = 0;
 }

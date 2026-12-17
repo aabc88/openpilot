@@ -65,7 +65,7 @@ pub fn lines(
         } else {
             lines.push("$$$CANFD non HDA2".into());
         }
-        if !has(bus.ecan, 0x1cf) {
+        if !has(bus.ecan, 0x1cf) && input.candidate != "HYUNDAI_IONIQ_5_PE" {
             lines.push("$$$CANFD ALT_BUTTONS".into());
         }
         lines.push(

@@ -22,7 +22,7 @@ pub struct CarConfig {
     pub kick_alt_stalk: bool,
     /// The Kick runs on a car with no stock SPAS sender (`ext::KICK_NO_STOCK`).
     pub kick_no_stock: bool,
-    /// `HyundaiSafetyFlags.CLASSIC_CGW_BLINKER` on a non-passive classic-CAN car.
+    /// `HyundaiSafetyFlags.PALISADE_CGW_TEST` on a non-passive classic-CAN car.
     pub classic_cgw: bool,
 }
 
@@ -67,7 +67,7 @@ impl CarConfig {
                         config.get_safety_model(),
                         Ok(car_params::SafetyModel::Hyundai
                             | car_params::SafetyModel::HyundaiLegacy)
-                    ) && config.get_safety_param() & f::safety::CLASSIC_CGW_BLINKER != 0
+                    ) && config.get_safety_param() & f::safety::PALISADE_CGW_TEST != 0
                 }),
             bus: CanBus::with_offset(
                 offset,

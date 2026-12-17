@@ -188,6 +188,7 @@ mod tests {
             pt: Parser::new(dbc, 0, 0),
             cam,
             alt: None,
+            navi_tbt: None,
             pedal: None,
             captures: BTreeMap::new(),
             values_cache: Default::default(),

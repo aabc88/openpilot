@@ -8,6 +8,7 @@ use super::Input;
 use openpilot_cereal::car_capnp::car_state;
 mod junction;
 mod turn;
+pub(super) use turn::Turn;
 
 #[derive(Default)]
 pub(in crate::brands::hyundai) struct Guidance {
@@ -256,37 +257,11 @@ mod road_tests {
     fn nav_input<'a>(hda: Option<&'a Values>, hda_ts: u64, now: u64) -> Input<'a> {
         Input {
             hda,
-            position: None,
-            segment: None,
-            curve_segment: None,
-            profile: None,
-            profile_4b8: None,
-            status: None,
-            proshort: None,
-            proshort_4b7: None,
-            ramp: None,
-            ramp_4b0: None,
-            stub: None,
-            profile_timestamp: 0,
-            profile_4b8_timestamp: 0,
-            position_timestamp: 0,
-            segment_timestamp: 0,
             hda_timestamp: hda_ts,
-            status_timestamp: 0,
-            proshort_timestamp: 0,
-            proshort_4b7_timestamp: 0,
-            ramp_timestamp: 0,
-            ramp_4b0_timestamp: 0,
-            stub_timestamp: 0,
-            proshort_4b7_size: 0,
-            ramp_4b0_size: 0,
-            blinkers: [false, false],
             last_update: now,
-            pt_timeout: false,
-            alt_timeout: false,
             hda_size: 16,
-            status_size: 0,
             metric: true,
+            ..Input::default()
         }
     }
 

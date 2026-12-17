@@ -40,11 +40,21 @@ impl Vehicle for Interface {
             0.
         }
     }
-    fn take_param_writes(&mut self) -> Vec<(String, Vec<u8>)> {
-        if let Self::Gm(vehicle) = self {
-            vehicle.take_param_writes()
+    fn raw_blinkers(&self) -> Option<(bool, bool)> {
+        if let Self::Volkswagen(vehicle) = self {
+            Some((
+                vehicle.state.extras.left_blinker_active,
+                vehicle.state.extras.right_blinker_active,
+            ))
         } else {
-            Vec::new()
+            None
+        }
+    }
+    fn take_param_writes(&mut self) -> Vec<(String, Vec<u8>)> {
+        match self {
+            Self::Gm(vehicle) => vehicle.take_param_writes(),
+            Self::Hyundai(vehicle) => vehicle.take_param_writes(),
+            _ => Vec::new(),
         }
     }
     fn take_diagnostics(&mut self) -> Vec<String> {

@@ -293,6 +293,7 @@ impl CruiseCarrot {
                     || self.s.button_cnt != 0
                     || self.s._hold_interlock_active)
                 && self.s._soft_hold_active == 0
+                && !(self.s._paddle_decel_active || self.s._paddle_resume_kph > 0.)
                 && minimum <= current
                 && current <= self.s._cruise_speed_max
                 && !(self.pcm_cruise
@@ -383,6 +384,9 @@ impl CruiseCarrot {
                     if self.s._soft_hold_active > 0 {
                         self.s._soft_hold_active = 0;
                     } else if self.s.carrot_cruise_active {
+                        self.s._v_cruise_kph_at_brake = Number::int(0.);
+                    } else if !enabled && self.s._last_engaged_kph > 0. {
+                        speed = Number::float(self.s._last_engaged_kph);
                         self.s._v_cruise_kph_at_brake = Number::int(0.);
                     } else if self.s._cruise_ready
                         || !enabled
@@ -539,19 +543,27 @@ impl CruiseCarrot {
         if remote.as_deref() == Some("carrotCruise") {
             self.s.carrot_cruise_active = true;
         } else if remote.as_deref() == Some("paddleDecel") {
-            self.control(
-                -2,
-                CancelTimer::Bypass,
-                "Cruise off & Ready (Bluetooth paddle)",
-                false,
-                false,
-            );
-            self.s._paddle_decel_active = true;
+            if self.s._paddle_highway {
+                self.add_log("Paddle stop ignored (highway)");
+            } else {
+                self.control(
+                    -2,
+                    CancelTimer::Bypass,
+                    "Cruise off & Ready (Bluetooth paddle)",
+                    false,
+                    false,
+                );
+                self.s._paddle_decel_active = true;
+            }
         } else if self.s._paddle_mode > 0
             && [Button::PaddleLeft, Button::PaddleRight].contains(&button)
         {
             if self.s._paddle_mode == 3 {
                 self.s.carrot_cruise_active = true;
+            } else if self.s._paddle_mode == 2 && self.s._paddle_highway {
+                self.add_log("Paddle stop ignored (highway)");
+            } else if self.s._paddle_mode == 2 && button == Button::PaddleRight {
+                speed = self.cancel_paddle_stop(enabled, speed);
             } else {
                 self.control(
                     -2,
@@ -606,11 +618,50 @@ impl CruiseCarrot {
         }
         Ok(speed)
     }
+
+    fn cancel_paddle_stop(&mut self, enabled: bool, mut speed: Number) -> Number {
+        if !(self.s._paddle_decel_active || self.s._paddle_resume_kph > 0.) {
+            return speed;
+        }
+        if self.s._paddle_resume_kph > 0. {
+            speed = speed.max(Number::float(self.s._paddle_resume_kph));
+        }
+        self.s._paddle_decel_active = false;
+        self.s._paddle_resume_kph = 0.;
+        if !enabled {
+            self.control(
+                1,
+                CancelTimer::Bypass,
+                "Cruise on (paddle cancel)",
+                false,
+                true,
+            );
+        }
+        self.add_log("Paddle stop canceled");
+        speed
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Button, Number};
+    use openpilot_cereal::car_capnp::car_state;
+
+    fn cs_with_button(kind: Option<(Button, bool)>) -> capnp::message::Builder<capnp::message::HeapAllocator> {
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut cs = msg.init_root::<car_state::Builder>();
+            cs.set_can_valid(true);
+            cs.set_gear_shifter(car_state::GearShifter::Drive);
+            cs.reborrow().init_cruise_state().set_available(true);
+            if let Some((bt, pressed)) = kind {
+                let mut ev = cs.init_button_events(1).get(0);
+                ev.set_type(bt);
+                ev.set_pressed(pressed);
+            }
+        }
+        msg
+    }
 
     #[test]
     fn a_malformed_speed_command_is_ignored_instead_of_failing_the_frame() {
@@ -624,6 +675,108 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{arg:?}: {e:?}"));
             assert_eq!(speed.value, expected, "{arg:?}");
         }
+    }
+
+    #[test]
+    fn paddle_right_in_mode_2_cancels_paddle_stop_instead_of_stopping() {
+        let mut c = super::super::pedals::tests::cruise();
+        c.s._cruise_available = true;
+        c.s.auto_cruise_control = 1.;
+        c.s._paddle_mode = 2;
+
+        // Right paddle (+) with no pending paddle stop must NOT command v_cruise = 0.
+        let right_msg = cs_with_button(Some((Button::PaddleRight, true)));
+        let speed = c
+            .update_buttons(
+                right_msg.get_root_as_reader().unwrap(),
+                true,
+                Number::int(60.),
+                1.0,
+            )
+            .unwrap();
+        assert!(!c.s._paddle_decel_active);
+        assert_eq!(c.s._activate_cruise, 0);
+        assert_eq!(speed.value, 60.);
+
+        // Left paddle (-) initiates paddle stop.
+        let left_msg = cs_with_button(Some((Button::PaddleLeft, true)));
+        c.update_buttons(
+            left_msg.get_root_as_reader().unwrap(),
+            true,
+            Number::int(60.),
+            1.1,
+        )
+        .unwrap();
+        assert!(c.s._paddle_decel_active);
+
+        // Right paddle (+) cancels the active paddle stop, restores resume speed, and re-engages if disengaged.
+        c.s._paddle_resume_kph = 75.;
+        c.s._activate_cruise = 0;
+        let speed = c
+            .update_buttons(
+                right_msg.get_root_as_reader().unwrap(),
+                false,
+                Number::int(50.),
+                1.2,
+            )
+            .unwrap();
+        assert!(!c.s._paddle_decel_active);
+        assert_eq!(c.s._paddle_resume_kph, 0.);
+        assert_eq!(c.s._activate_cruise, 1);
+        assert_eq!(speed.value, 75.);
+        assert_eq!(c.s.log, "Paddle stop canceled");
+    }
+
+    #[test]
+    fn paddle_stop_is_ignored_on_highway() {
+        let mut c = super::super::pedals::tests::cruise();
+        c.s._cruise_available = true;
+        c.s.auto_cruise_control = 1.;
+        c.s._paddle_mode = 2;
+        c.s._paddle_highway = true;
+
+        let left_msg = cs_with_button(Some((Button::PaddleLeft, true)));
+        c.update_buttons(
+            left_msg.get_root_as_reader().unwrap(),
+            true,
+            Number::int(100.),
+            1.0,
+        )
+        .unwrap();
+        assert!(!c.s._paddle_decel_active);
+        assert_eq!(c.s._activate_cruise, 0);
+        assert_eq!(c.s.log, "Paddle stop ignored (highway)");
+    }
+
+    #[test]
+    fn accel_cruise_resumes_last_engaged_kph_when_disengaged() {
+        let mut c = super::super::pedals::tests::cruise();
+        c.s.is_metric = true;
+        c.s._cruise_speed_unit_basic = 1;
+        c.s._cruise_button_long_delay = 25;
+        c.s._cruise_available = true;
+        c.s._last_engaged_kph = 85.;
+        c.s._v_cruise_kph_at_brake = Number::int(60.);
+
+        let press = cs_with_button(Some((Button::AccelCruise, true)));
+        c.update_buttons(
+            press.get_root_as_reader().unwrap(),
+            false,
+            Number::int(50.),
+            1.0,
+        )
+        .unwrap();
+        let release = cs_with_button(Some((Button::AccelCruise, false)));
+        let speed = c
+            .update_buttons(
+                release.get_root_as_reader().unwrap(),
+                false,
+                Number::int(50.),
+                1.05,
+            )
+            .unwrap();
+        assert_eq!(speed.value, 85.);
+        assert_eq!(c.s._v_cruise_kph_at_brake.value, 0.);
     }
 }
 

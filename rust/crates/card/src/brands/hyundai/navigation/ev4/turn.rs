@@ -2,7 +2,7 @@ use super::*;
 use openpilot_can::parser::Parser;
 
 #[derive(Default)]
-pub(super) struct Turn {
+pub(in crate::brands::hyundai) struct Turn {
     anchor: Option<(i8, u8, u32, bool)>,
     distance: f64,
     odometer: f64,
@@ -110,11 +110,35 @@ impl Turn {
         self.turn_distance_unconfirmed = false;
     }
 
-    /// Decode explicit 24-byte `0x2A3` TBT frames. Returns `true` while a
-    /// CarPlay icon transition is still pending distance confirmation.
+    /// Decode explicit 24-byte `0x2A3` TBT frames from `inputs.pt` (EV4).
     pub(super) fn update_tbt(
         &mut self,
         inputs: &Inputs,
+        link: u8,
+        odom: f64,
+        out: car_state::Builder<'_>,
+    ) -> Result<bool, Error> {
+        if !inputs.captures.contains_key("navi_tbt") {
+            let mut out = out;
+            out.set_vehicle_navi_turn_info(-1);
+            out.set_vehicle_navi_turn_distance(0.);
+            out.set_vehicle_navi_turn_next_distance(0.);
+            out.set_vehicle_navi_turn_display_type(0);
+            out.set_vehicle_navi_turn_source(0);
+            out.set_vehicle_navi_stock_tbt_mono_time(0);
+            out.set_vehicle_navi_turn_distance_unconfirmed(false);
+            self.reset_tbt();
+            return Ok(false);
+        }
+        self.update_tbt_from_parser(&inputs.pt, true, link, odom, out)
+    }
+
+    /// Decode explicit 24-byte `0x2A3` TBT frames from any parser carrying
+    /// `CANFD_NAVI_TBT_2A3` (EV4/PV5 PT overlay or dedicated `navi_tbt` parser).
+    pub(in crate::brands::hyundai) fn update_tbt_from_parser(
+        &mut self,
+        parser: &Parser,
+        allow_stock_roundabout: bool,
         link: u8,
         odom: f64,
         mut out: car_state::Builder<'_>,
@@ -126,33 +150,37 @@ impl Turn {
         out.set_vehicle_navi_turn_source(0);
         out.set_vehicle_navi_stock_tbt_mono_time(0);
         out.set_vehicle_navi_turn_distance_unconfirmed(false);
-        let pt = &inputs.pt;
-        if !inputs.captures.contains_key("navi_tbt")
-            || !inputs.message_fresh(
-                Channel::Pt,
-                "CANFD_NAVI_TBT_2A3",
-                24,
-                pt.last_update,
-                2_000_000_000,
-            )
-            || !pt
+        let stamp = parser
+            .states
+            .get(&0x2a3)
+            .and_then(|s| s.timestamps.back().copied())
+            .unwrap_or_default();
+        let now = parser.last_update;
+        if parser.bus_timeout()
+            || stamp == 0
+            || now < stamp
+            || now - stamp > 2_000_000_000
+            || !parser
                 .raw
                 .get(&0x2a3)
-                .is_some_and(|d| d[3..8] == [0; 5] && d[22..24] == [0; 2])
+                .is_some_and(|d| d.len() == 24 && d[3..8] == [0; 5] && d[22..24] == [0; 2])
         {
             self.reset_tbt();
             return Ok(false);
         }
-        let v = inputs.values(Channel::Pt, "CANFD_NAVI_TBT_2A3")?;
+        let message = parser.dbc.message("CANFD_NAVI_TBT_2A3")?;
+        let state = parser
+            .states
+            .get(&message.address)
+            .ok_or_else(|| openpilot_can::Error::Message("CANFD_NAVI_TBT_2A3".into()))?;
+        let mut v = Values::new();
+        for (signal, value) in message.signals.iter().zip(&state.values) {
+            v.insert(std::sync::Arc::from(signal.name.as_str()), *value);
+        }
         let icon = get(&v, "TBT_DISPLAY_TYPE")? as u8;
         let raw = get(&v, "TBT_DISTANCE_TURN_POINT")? as u32;
         let scale = get(&v, "TBT_SCALE")? as u8;
         let carplay = get(&v, "TBT_SIDE_STREET")? == 65535.;
-        let stamp = pt.states[&0x2a3]
-            .timestamps
-            .back()
-            .copied()
-            .unwrap_or_default();
         let key = (carplay && scale == 0 && raw <= 100 && !matches!(icon, 0 | 2 | 3 | 8 | 9))
             .then_some((icon, raw));
         let fresh = stamp
@@ -188,7 +216,7 @@ impl Turn {
         } else {
             distance(raw, scale, get(&v, "TBT_DIST_DECIMAL")? as u8)
         };
-        let turn = if matches!(icon, 0 | 2 | 3 | 8 | 9) {
+        let mut turn = if matches!(icon, 0 | 2 | 3 | 8 | 9) {
             None
         } else {
             maneuver(
@@ -198,6 +226,12 @@ impl Turn {
                 (1..=3).contains(&link),
             )
         };
+        if !allow_stock_roundabout
+            && !carplay
+            && matches!(icon, 0x60 | 0x61 | 0x68 | 0x69 | 0x6b)
+        {
+            turn = None;
+        }
         let decoded = dist.zip(turn);
         if pending || decoded.is_none() {
             self.anchor = None;

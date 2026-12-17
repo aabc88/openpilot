@@ -15,11 +15,12 @@ use openpilot_messaging::state::State;
 use openpilot_params::Params;
 
 pub type Message = Builder<HeapAllocator>;
-pub const SERVICES: [&str; 14] = [
+pub const SERVICES: [&str; 15] = [
     "pandaStates",
     "carControl",
     "onroadEvents",
     "carrotMan",
+    "carrotNavi",
     "longitudinalPlan",
     "radarState",
     "modelV2",
@@ -174,6 +175,10 @@ pub trait Vehicle {
     /// PR580 `stock_adopt_kph`); 0 = nothing to adopt.
     fn stock_adopt_kph(&self) -> f64 {
         0.
+    }
+    /// Unfiltered `(left_blinker_active, right_blinker_active)` for VW EA_02 voice indicator confirmation.
+    fn raw_blinkers(&self) -> Option<(bool, bool)> {
+        None
     }
     fn update(&mut self, packets: &[Packet], now_ns: u64) -> Result<Message, Error>;
     fn init(&mut self, io: &mut impl StartupIo) -> Result<(), Error>;

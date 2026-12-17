@@ -136,10 +136,11 @@ pub fn messages(
         }
     }
     if hda2 && config.flags & f::ENABLE_BLINKERS != 0 {
-        result.extend(canfd_maintenance::spas(
+        result.extend(canfd_maintenance::spas_with_template(
             &mut c.writer,
             config.bus,
             [cc.get_left_blinker(), cc.get_right_blinker()],
+            state.spas2.as_ref(),
         )?);
     } else if !c.kick_configured && c.aprk.should_run(config.flags) {
         let cs = state.out.get_root_as_reader::<car_state::Reader<'_>>()?;
@@ -154,7 +155,7 @@ pub fn messages(
                 angle_max: 175.0,
                 rx: &state.aprk_rx,
                 has_adrv_1ea: captures.contains_key("adrv_0x1ea"),
-                spas2_template: None,
+                spas2_template: state.spas2.as_ref(),
                 cc,
                 cs,
                 model: raw_model,

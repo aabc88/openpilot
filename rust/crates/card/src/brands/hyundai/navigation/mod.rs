@@ -1,6 +1,7 @@
 pub mod curve;
 pub(super) mod ev4;
 mod events;
+mod gv80;
 mod limits;
 pub mod policy;
 mod profile;
@@ -10,6 +11,19 @@ pub mod speedcam;
 use super::{parameters::setting_int, wire::Values, Error};
 use openpilot_params::Params;
 pub use profile::{EventType, Profile};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub(in crate::brands::hyundai) struct NonEv4Navi {
+    pub(in crate::brands::hyundai) motorway_frames: u16,
+    pub(in crate::brands::hyundai) previous_sign: u8,
+    pub(in crate::brands::hyundai) roundabout_frames: u16,
+    pub(in crate::brands::hyundai) tunnel_notice: u16,
+    pub(in crate::brands::hyundai) tunnel_banned: bool,
+    pub(in crate::brands::hyundai) roundabout_hold: bool,
+    pub(in crate::brands::hyundai) tunnel_hold: bool,
+    pub(in crate::brands::hyundai) turn: ev4::Turn,
+}
 
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -34,6 +48,7 @@ pub struct Output {
     pub curve: curve::CurveOutput,
 }
 
+#[derive(Default)]
 pub struct Input<'a> {
     pub hda: Option<&'a Values>,
     pub position: Option<&'a Values>,
@@ -43,6 +58,10 @@ pub struct Input<'a> {
     pub profile: Option<&'a Values>,
     /// GV80 legacy head unit PROLONG profile on 0x4B8 (carrot a76e989f).
     pub profile_4b8: Option<&'a Values>,
+    /// Alternate 0x4B5 segment message (GV80 / alt legacy navi family).
+    pub segment_4b5: Option<&'a Values>,
+    /// Alternate 0x4DE position message (GV80 / alt legacy navi family).
+    pub position_4de: Option<&'a Values>,
     pub status: Option<&'a Values>,
     pub proshort: Option<&'a Values>,
     pub proshort_4b7: Option<&'a Values>,
@@ -53,6 +72,8 @@ pub struct Input<'a> {
     pub profile_4b8_timestamp: u64,
     pub position_timestamp: u64,
     pub segment_timestamp: u64,
+    pub segment_4b5_timestamp: u64,
+    pub position_4de_timestamp: u64,
     pub hda_timestamp: u64,
     pub status_timestamp: u64,
     pub proshort_timestamp: u64,
@@ -60,9 +81,14 @@ pub struct Input<'a> {
     pub ramp_timestamp: u64,
     pub ramp_4b0_timestamp: u64,
     pub stub_timestamp: u64,
+    pub position_4b4_raw: Option<[u8; 8]>,
+    pub segment_4b5_size: usize,
+    pub position_4de_size: usize,
     pub proshort_4b7_size: usize,
     pub ramp_4b0_size: usize,
     pub blinkers: [bool; 2],
+    pub v_ego: f64,
+    pub steering_angle_deg: f64,
     pub last_update: u64,
     pub pt_timeout: bool,
     pub alt_timeout: bool,
@@ -78,6 +104,19 @@ pub struct Navigation {
     /// KIA_EV4 (carrot 693efb885/e48fff204): wrapped 0x364/0x099/0x093;
     /// position is carried on 0x363.
     pub ev4: bool,
+    /// GENESIS_GV80 stock navigation match (`0x4A3` TollExist, `0x4B8` kind=8, tunnel fallback).
+    pub gv80_navi: bool,
+    pub segment_4b9_seen: bool,
+    pub position_4de_seen: bool,
+    pub segment_4b5_seen: bool,
+    pub segment_4b5_active: bool,
+    pub segment_4b5_timestamp: u64,
+    pub gv80_horizon_timestamp: u64,
+    pub gv80_road_horizon: Vec<(f64, u8)>,
+    pub gv80_bump_history: Vec<f64>,
+    pub gv80_steer_history: VecDeque<f64>,
+    pub gv80_tollgate_target: Option<f64>,
+    pub gv80_toll_cooldown_until: Option<f64>,
     pub total_distance: f64,
     pub speed_limit_distance: f64,
     pub distance_time: f64,
@@ -106,28 +145,54 @@ pub struct Navigation {
     pub pv5_completed_speed: f64,
     pub curve: curve::CurveState,
     pub(super) ev4_guidance: ev4::Guidance,
+    pub(in crate::brands::hyundai) non_ev4: NonEv4Navi,
     next_event: u64,
 }
 
 impl Navigation {
-    pub fn new(wrapped: bool, ev4: bool, settings: &Params) -> Result<Self, Error> {
+    pub fn new(candidate: &str, settings: &Params) -> Result<Self, Error> {
         let mut nav = Self::with(
-            wrapped,
-            ev4,
+            candidate == "KIA_PV5",
+            candidate == "KIA_EV4",
             f64::from(setting_int(settings, "VehicleSpeedCameraDistanceTime")?.clamp(10, 200))
                 / 10.,
             setting_int(settings, "VehicleNaviCanControl")?.clamp(0, 3),
             settings.get_bool("VehicleNaviSchoolZoneControl")?,
         );
+        nav.gv80_navi = candidate == "GENESIS_GV80";
+        let roundabout = settings.get_bool("RoundaboutLaneChangeHold")?;
+        let tunnel = settings.get_bool("TunnelLaneChangeHold")?;
+        nav.ev4_guidance.roundabout_hold = roundabout;
+        nav.ev4_guidance.tunnel_hold = tunnel;
+        nav.non_ev4.roundabout_hold = roundabout;
+        nav.non_ev4.tunnel_hold = tunnel;
         nav.curve.config = curve::CurveConfig::read(settings)?;
         Ok(nav)
     }
 
-    fn with(wrapped: bool, ev4: bool, distance_time: f64, mode: i32, school_control: bool) -> Self {
+    pub(super) fn with(
+        wrapped: bool,
+        ev4: bool,
+        distance_time: f64,
+        mode: i32,
+        school_control: bool,
+    ) -> Self {
         Self {
             camera_policy: speedcam::SpeedcamPolicy::default(),
             wrapped,
             ev4,
+            gv80_navi: false,
+            segment_4b9_seen: false,
+            position_4de_seen: false,
+            segment_4b5_seen: false,
+            segment_4b5_active: false,
+            segment_4b5_timestamp: 0,
+            gv80_horizon_timestamp: 0,
+            gv80_road_horizon: Vec::new(),
+            gv80_bump_history: Vec::new(),
+            gv80_steer_history: VecDeque::with_capacity(gv80::GV80_RESET_STEER_WINDOW_FRAMES),
+            gv80_tollgate_target: None,
+            gv80_toll_cooldown_until: None,
             total_distance: 0.,
             speed_limit_distance: 0.,
             distance_time,
@@ -156,6 +221,7 @@ impl Navigation {
             pv5_completed_speed: 0.,
             curve: curve::CurveState::default(),
             ev4_guidance: Default::default(),
+            non_ev4: Default::default(),
             next_event: 0,
         }
     }
@@ -249,38 +315,12 @@ mod ev4_tests {
 
     fn input<'a>(segment: Option<&'a Values>, segment_ts: u64, hda_ts: u64) -> Input<'a> {
         Input {
-            hda: None,
-            position: None,
             segment,
-            curve_segment: None,
-            profile: None,
-            profile_4b8: None,
-            status: None,
-            proshort: None,
-            proshort_4b7: None,
-            ramp: None,
-            ramp_4b0: None,
-            stub: None,
-            profile_timestamp: 0,
-            profile_4b8_timestamp: 0,
-            position_timestamp: 0,
             segment_timestamp: segment_ts,
             hda_timestamp: hda_ts,
-            status_timestamp: 0,
-            proshort_timestamp: 0,
-            proshort_4b7_timestamp: 0,
-            ramp_timestamp: 0,
-            ramp_4b0_timestamp: 0,
-            stub_timestamp: 0,
-            proshort_4b7_size: 0,
-            ramp_4b0_size: 0,
-            blinkers: [false, false],
             last_update: segment_ts.max(hda_ts),
-            pt_timeout: false,
-            alt_timeout: false,
-            hda_size: 0,
-            status_size: 0,
             metric: true,
+            ..Input::default()
         }
     }
 
@@ -303,11 +343,12 @@ mod ev4_tests {
     }
 
     #[test]
-    fn ev4_padding_does_not_renew_the_route() {
-        // BYTE_3 bit 6 is route state 1 (on route).
+    fn padding_does_not_renew_the_route() {
+        // BYTE_3 bit 6 is route state 1 (on route). Both EV4 wrapped and legacy 8B
+        // all-FF segments are padding and must not renew the existing route timeout.
         let route = segment([0, 0, 0x40, 0, 0, 0, 0, 0]);
         let padding = segment([0xff; 8]);
-        for (ev4, expected) in [(true, 100), (false, 200)] {
+        for ev4 in [true, false] {
             let mut navigation = Navigation::with(false, ev4, 3., 1, false);
             navigation
                 .update_route(&input(Some(&route), 100, 0))
@@ -316,7 +357,7 @@ mod ev4_tests {
             navigation
                 .update_route(&input(Some(&padding), 200, 0))
                 .expect("padding");
-            assert_eq!(navigation.segment_timestamp, expected, "ev4 {ev4}");
+            assert_eq!(navigation.segment_timestamp, 100, "ev4 {ev4}");
         }
     }
 

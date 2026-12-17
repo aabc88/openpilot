@@ -65,7 +65,7 @@ pub fn parameters(input: ParamsInput<'_>) -> Result<Message, Error> {
             || input
                 .firmware
                 .iter()
-                .any(|fw| fw.ecu == Ecu::Eps && prefix(&fw.fw_version) >= b"6841"));
+                .any(|fw| fw.ecu == Ecu::Eps && prefix(&fw.fw_version) >= b"6841".as_slice()));
     if higher {
         let flags = cp.reborrow_as_reader().get_flags();
         cp.set_flags(flags | 1);
@@ -86,7 +86,7 @@ pub fn parameters(input: ParamsInput<'_>) -> Result<Message, Error> {
             if input.firmware.iter().any(|fw| {
                 fw.ecu == Ecu::Eps
                     && b"68".as_slice() < prefix(&fw.fw_version)
-                    && prefix(&fw.fw_version) <= b"6831"
+                    && prefix(&fw.fw_version) <= b"6831".as_slice()
             }) {
                 cp.set_min_steer_speed(0.);
             }

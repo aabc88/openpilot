@@ -36,7 +36,7 @@ impl Kind {
             Self::Honda
         } else if dbc.starts_with("toyota_") || dbc.starts_with("lexus_") {
             Self::Toyota
-        } else if dbc.starts_with("hyundai_canfd_generated") {
+        } else if dbc.starts_with("hyundai_canfd_generated") || dbc == "hyundai_canfd_navi_tbt_24" {
             Self::HyundaiFd
         } else if dbc.starts_with("vw_meb_2024") {
             Self::VolkswagenGen2
@@ -47,7 +47,7 @@ impl Kind {
             Self::Volkswagen
         } else if dbc.starts_with("vw_mlb") {
             Self::VolkswagenMlb
-        } else if dbc.starts_with("vw_pq") {
+        } else if dbc.starts_with("vw_pq") || dbc.starts_with("vw_golf_mk4") {
             Self::Xor
         } else if dbc.starts_with("subaru_global_") {
             Self::Subaru
@@ -223,4 +223,29 @@ fn crc16(mut value: u16, byte: u8) -> u16 {
         value = value.wrapping_shl(1) ^ if value & 0x8000 != 0 { 0x1021 } else { 0 };
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kind;
+
+    #[test]
+    fn hyundai_navi_tbt_24_and_vw_golf_mk4_checksum_kinds() {
+        assert_eq!(
+            Kind::for_signal("hyundai_canfd_navi_tbt_24", "CHECKSUM"),
+            Kind::HyundaiFd
+        );
+        assert_eq!(
+            Kind::for_signal("hyundai_canfd_navi_tbt_24", "COUNTER"),
+            Kind::Counter
+        );
+        assert_eq!(
+            Kind::for_signal("vw_golf_mk4", "CHECKSUM"),
+            Kind::Xor
+        );
+        assert_eq!(
+            Kind::for_signal("vw_golf_mk4", "COUNTER"),
+            Kind::Counter
+        );
+    }
 }
