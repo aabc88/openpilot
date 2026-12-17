@@ -11,12 +11,13 @@ pub fn run(options: RunOptions) -> Result<(), Error> {
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
     let mut io = NativeIo::new(Params::for_runtime()?, Arc::clone(&stop))?;
+    let torque_data = super::options::torque_data_dir(&options.root);
     let initialized = super::initialize(
         &mut io,
         Params::for_runtime()?,
         Params::for_runtime()?,
         &options.dbc,
-        &options.root.join("opendbc_repo/opendbc/car/torque_data"),
+        &torque_data,
         &options.numerics,
     );
     if stop.load(Ordering::Relaxed) {

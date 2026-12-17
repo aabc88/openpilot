@@ -145,6 +145,9 @@ pub fn resolve(entry: Descriptor, installation: &Installation) -> Option<Binding
             bound.directory("--root", installation.root.clone());
             bound.directory("--dbc", installation.binaries.join("radarcan-dbc"));
             bound.directory("--numerics", installation.binaries.join("card-numerics"));
+            bound.requirements.push(Requirement::Directory(
+                installation.root.join("opendbc/car/torque_data"),
+            ));
         }
         "ssikssik_bt2" => {
             bound.argv.push("--auto".into());

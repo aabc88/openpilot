@@ -1,5 +1,30 @@
 use super::Error;
-use std::{ffi::OsString, num::NonZeroU64, path::PathBuf};
+use std::{
+    ffi::OsString,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn torque_data_dir(root: &Path) -> PathBuf {
+    let packaged = root.join("opendbc/car/torque_data");
+    if packaged.is_dir() {
+        packaged
+    } else {
+        root.join("opendbc_repo/opendbc/car/torque_data")
+    }
+}
+
+fn default_dbc_dir(root: &Path) -> PathBuf {
+    let packaged = root.join("rust/bin/radarcan-dbc");
+    if packaged.is_dir() {
+        return packaged;
+    }
+    let direct = root.join("opendbc/dbc");
+    if direct.is_dir() {
+        return direct;
+    }
+    root.join("opendbc_repo/opendbc/dbc")
+}
 
 pub struct RunOptions {
     pub root: PathBuf,
@@ -89,7 +114,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, E
         ));
     }
     let root = root.ok_or(Error::Arguments("--root is required"))?;
-    let dbc = dbc.unwrap_or_else(|| root.join("opendbc_repo/opendbc/dbc"));
+    let dbc = dbc.unwrap_or_else(|| default_dbc_dir(&root));
     Ok(Command::Run(RunOptions {
         root,
         dbc,
@@ -194,5 +219,52 @@ mod tests {
                 .map(OsString::from)
         )
         .is_err());
+    }
+
+    #[test]
+    fn standalone_package_layout_resolves_torque_data_and_dbc_without_opendbc_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("opendbc/car/torque_data")).unwrap();
+        std::fs::create_dir_all(root.join("rust/bin/radarcan-dbc")).unwrap();
+        assert_eq!(torque_data_dir(root), root.join("opendbc/car/torque_data"));
+        let Command::Run(options) = parse(
+            [
+                "--root",
+                root.to_str().unwrap(),
+                "--numerics",
+                "/owned numerics",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap() else {
+            panic!("run")
+        };
+        assert_eq!(options.dbc, root.join("rust/bin/radarcan-dbc"));
+    }
+
+    #[test]
+    fn source_checkout_layout_falls_back_to_opendbc_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("opendbc_repo/opendbc/car/torque_data")).unwrap();
+        std::fs::create_dir_all(root.join("opendbc_repo/opendbc/dbc")).unwrap();
+        assert_eq!(
+            torque_data_dir(root),
+            root.join("opendbc_repo/opendbc/car/torque_data")
+        );
+        let Command::Run(options) = parse(
+            [
+                "--root",
+                root.to_str().unwrap(),
+                "--numerics",
+                "/owned numerics",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap() else {
+            panic!("run")
+        };
+        assert_eq!(options.dbc, root.join("opendbc_repo/opendbc/dbc"));
     }
 }
