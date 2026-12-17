@@ -33,6 +33,22 @@ pub struct Package {
     pub manifest_sha256: String,
 }
 
+/// Catalog models selectable for JetLink/Python whose native AMD HCQ2
+/// companion descriptors (`manifest.json`, `model.hcq.json`,
+/// `model.hcq-meta.json`) are not yet published upstream (#101).
+/// Runtime validation remains strictly fail-closed until all 3 files ship.
+pub const NATIVE_HCQ_PENDING_MODELS: &[(&str, &str)] = &[(
+    "springbock",
+    "165e00a350b6361bf8fb06c296fb8e5f1f5b65464b48836bb88080f32d2b1ed0",
+)];
+
+#[must_use]
+pub fn pending_native_hcq_model(digest: &str) -> Option<&'static str> {
+    NATIVE_HCQ_PENDING_MODELS
+        .iter()
+        .find_map(|(name, sha)| (*sha == digest).then_some(*name))
+}
+
 pub(super) fn regular(root: &Path, relative: &str) -> Result<PathBuf, Error> {
     let mut path = root.to_path_buf();
     let components = Path::new(relative).components().collect::<Vec<_>>();
@@ -68,7 +84,19 @@ pub fn validate(root: &Path, digest: &str, model_size: u64) -> Result<Package, E
     }
     let manifest_file = match regular(root, &format!("models/{digest}/manifest.json")) {
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            regular(root, "manifest.json")?
+            match regular(root, "manifest.json") {
+                Err(Error::Io(fallback_err))
+                    if fallback_err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    if let Some(name) = pending_native_hcq_model(digest) {
+                        return Err(Error::Invalid(format!(
+                            "native AMD HCQ companions not yet shipped for {name}"
+                        )));
+                    }
+                    return Err(Error::Io(fallback_err));
+                }
+                result => result?,
+            }
         }
         result => result?,
     };
@@ -201,9 +229,30 @@ mod tests {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| repo.join("device-inputs/usbgpu-models"));
         let library = Library::for_runtime(&repo);
+        let mut validated = 0usize;
         for (key, entry) in library.available().unwrap() {
             let model: Manifest = serde_json::from_value(entry["egpu"].clone()).unwrap();
             let root = models.join(&model.sha256);
+            if !root.join("manifest.json").exists() {
+                assert!(
+                    NATIVE_HCQ_PENDING_MODELS
+                        .iter()
+                        .any(|(name, sha)| key == *name && model.sha256 == *sha),
+                    "{key} ({}) is missing native AMD HCQ companions and is not listed in NATIVE_HCQ_PENDING_MODELS",
+                    model.sha256
+                );
+                match validate(&models, &model.sha256, model.size) {
+                    Err(Error::Invalid(msg)) => assert!(
+                        msg.contains("not yet shipped"),
+                        "{key}: expected pending rejection message, got: {msg}"
+                    ),
+                    Err(err) => {
+                        panic!("{key}: expected Error::Invalid for pending model, got: {err:?}")
+                    }
+                    Ok(_) => panic!("{key}: pending model without companions must not validate"),
+                }
+                continue;
+            }
             let manifest: PackageManifest = serde_json::from_slice(
                 &fs::read(root.join("manifest.json")).unwrap_or_else(|e| panic!("{key}: {e}")),
             )
@@ -228,6 +277,52 @@ mod tests {
                 library.noo(&key).unwrap(),
                 "{key}"
             );
+            validated += 1;
+        }
+        assert!(
+            validated >= 4,
+            "expected at least 4 shipped eGPU model descriptors, validated {validated}"
+        );
+    }
+
+    #[test]
+    fn pending_springbock_is_rejected_fail_closed_without_companions() {
+        let (name, digest) = NATIVE_HCQ_PENDING_MODELS[0];
+        assert_eq!(name, "springbock");
+        assert_eq!(pending_native_hcq_model(digest), Some("springbock"));
+        let other_digest = "0".repeat(64);
+        assert_eq!(pending_native_hcq_model(&other_digest), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        match validate(dir.path(), digest, 764_648_487) {
+            Err(Error::Invalid(msg)) => assert!(
+                msg.contains("not yet shipped") && msg.contains("springbock"),
+                "unexpected pending error message: {msg}"
+            ),
+            Err(err) => panic!("expected Error::Invalid for pending springbock, got: {err:?}"),
+            Ok(_) => panic!("pending springbock without companions must not validate"),
+        }
+
+        match validate(dir.path(), &other_digest, 764_648_487) {
+            Err(Error::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+            Err(err) => panic!("expected Error::Io(NotFound) for unknown model, got: {err:?}"),
+            Ok(_) => panic!("missing unknown model must not validate"),
+        }
+
+        let model_dir = dir.path().join("models").join(digest);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join("manifest.json"),
+            format!(r#"{{"version":1,"model_sha256":"{digest}","files":[]}}"#),
+        )
+        .unwrap();
+        match validate(dir.path(), digest, 764_648_487) {
+            Err(Error::Invalid(msg)) => assert!(
+                msg.contains("missing native companion"),
+                "expected strict companion check once manifest exists, got: {msg}"
+            ),
+            Err(err) => panic!("expected Error::Invalid from strict validator, got: {err:?}"),
+            Ok(_) => panic!("incomplete springbock package must not validate"),
         }
     }
 }
