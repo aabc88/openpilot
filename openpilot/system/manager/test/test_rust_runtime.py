@@ -433,6 +433,22 @@ class TestRustDiagnostics(unittest.TestCase):
       os.environ["SSIKSSIK_RUST"] = mode
       self.assertEqual(runtime.runtime_binaries(self.root), {})
 
+  def test_pull_prebuilt_entries_are_pinned_and_safe(self):
+    self.assertTrue(runtime.PULL_PREBUILT_BASE_URL.startswith("https://"))
+    self.assertIn(runtime.C4_APPLY_SCHEMA, runtime.PULL_PREBUILT)
+    for schema, entry in runtime.PULL_PREBUILT.items():
+      self.assertRegex(schema, r"^[0-9a-f]{64}$")
+      self.assertIn(schema, runtime.PULL_RELEASES)
+      self.assertIsInstance(entry, tuple)
+      self.assertEqual(len(entry), 4)
+      source_head, release_tag, asset_name, archive_sha256 = entry
+      self.assertRegex(source_head, r"^[0-9a-f]{40}$")
+      self.assertRegex(release_tag, r"^[A-Za-z0-9._-]+$")
+      self.assertNotIn("..", release_tag)
+      self.assertRegex(asset_name, r"^[A-Za-z0-9._-]+\.tar\.zst$")
+      self.assertNotIn("..", asset_name)
+      self.assertRegex(archive_sha256, r"^[0-9a-f]{64}$")
+
 
 class TestRustAlerts(unittest.TestCase):
   def test_alert_ids_match_cereal_and_python(self):

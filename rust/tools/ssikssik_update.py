@@ -5,11 +5,12 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 
 from openpilot.common.repo_update import LOCK_PATH, RepoBusyError, repo_lock
@@ -19,6 +20,14 @@ from openpilot.system.manager.rust_update import EXIT_DETERMINISTIC, EXIT_LOCK_B
 MANIFEST = "ssikssik-services.sha256"
 BIN = Path("rust/bin")
 CACHE = Path("rust/.pull")
+PREBUILT_FOLDERS = frozenset({"estimators", "support", "guidance", *rt.PERIPHERALS, *rt.OFFLINE})
+MAX_PREBUILT_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_PREBUILT_BINARY_BYTES = 64 * 1024 * 1024
+SAFE_RELEASE_TOKEN = re.compile(r"^[A-Za-z0-9._-]+$")
+HEX_40 = re.compile(r"^[0-9a-f]{40}$")
+HEX_64 = re.compile(r"^[0-9a-f]{64}$")
+ELF_AARCH64_MAGIC = b"\x7fELF\x02\x01"
+ELF_AARCH64_MACHINE = b"\xb7\x00"
 # Existing, pre-updater 8-service receipt. Other groups have pins in rust_runtime.
 IMPORTED_ESTIMATORS = "eda546cb3e27575a50b343689aed8f5c716677e4da5c8bba09f3795481a6bcbc"
 GLOBAL = ("rust/Cargo.", "rust/rust-toolchain.", "rust/vendor/", "rust/native/", "rust/tools/device_cxx.sh",
@@ -183,6 +192,19 @@ def receipts(groups, root=Path(".")):
   return checks
 
 
+def affected_between(base, head, targets):
+  changed = [p for p in git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0") if p]
+  lock_packages = set()
+  if "rust/Cargo.lock" in changed and subprocess.run(["git", "cat-file", "-e", f"{base}:rust/Cargo.lock"]).returncode == 0:
+    lock_packages = changed_lock_packages(git("show", f"{base}:rust/Cargo.lock"), Path("rust/Cargo.lock").read_text())
+    changed.remove("rust/Cargo.lock")
+  selected = affected(changed, targets, lock_packages)
+  for key, (_, _, assets) in rt.PERIPHERALS.items():
+    if set(assets).intersection(changed):
+      selected.update(p for p in targets if p.parent == BIN / key)
+  return selected
+
+
 def changes(head, groups, before):
   last = CACHE / "last.json"
   base = None
@@ -204,16 +226,196 @@ def changes(head, groups, before):
     return set()
   if not base or subprocess.run(["git", "merge-base", "--is-ancestor", base, head]).returncode:
     return set(targets)
-  changed = git("diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
-  lock_packages = set()
-  if "rust/Cargo.lock" in changed and subprocess.run(["git", "cat-file", "-e", f"{base}:rust/Cargo.lock"]).returncode == 0:
-    lock_packages = changed_lock_packages(git("show", f"{base}:rust/Cargo.lock"), Path("rust/Cargo.lock").read_text())
-    changed.remove("rust/Cargo.lock")
-  selected = affected(changed, targets, lock_packages)
-  for key, (_, _, assets) in rt.PERIPHERALS.items():
-    if set(assets).intersection(changed):
-      selected.update(p for p in targets if p.parent == BIN / key)
-  return selected
+  return affected_between(base, head, targets)
+
+
+def checkout_schema():
+  lines = [f"{digest(Path(name))}  {name}" for name in rt.SCHEMAS]
+  return hashlib.sha256("\n".join(lines).encode("ascii")).hexdigest()
+
+
+def _validate_prebuilt_entry(entry):
+  require(isinstance(entry, tuple) and len(entry) == 4, "invalid PULL_PREBUILT entry")
+  source_head, release_tag, asset_name, archive_sha256 = entry
+  require(isinstance(source_head, str) and HEX_40.fullmatch(source_head), "invalid prebuilt source_head")
+  require(isinstance(release_tag, str) and SAFE_RELEASE_TOKEN.fullmatch(release_tag) and ".." not in release_tag,
+          "invalid prebuilt release_tag")
+  require(isinstance(asset_name, str) and SAFE_RELEASE_TOKEN.fullmatch(asset_name) and ".." not in asset_name,
+          "invalid prebuilt asset_name")
+  require(isinstance(archive_sha256, str) and HEX_64.fullmatch(archive_sha256), "invalid prebuilt archive_sha256")
+  return source_head, release_tag, asset_name, archive_sha256
+
+
+def prebuilt_plan(head, selected):
+  """Split selected targets into (entry, prebuilt_targets, local_targets)."""
+  source_mode = os.getenv("SSIKSSIK_RUST_UPDATE_SOURCE", "auto").strip().lower() or "auto"
+  require(source_mode in ("auto", "prebuilt", "local"), f"invalid SSIKSSIK_RUST_UPDATE_SOURCE: {source_mode}")
+  if source_mode == "local":
+    return None, set(), set(selected)
+  schema = checkout_schema()
+  raw_entry = getattr(rt, "PULL_PREBUILT", {}).get(schema)
+  if raw_entry is None:
+    if source_mode == "prebuilt":
+      raise DeterministicUpdateError(f"no prebuilt release pinned for schema {schema[:12]}")
+    return None, set(), set(selected)
+  entry = _validate_prebuilt_entry(raw_entry)
+  source_head, release_tag, _, _ = entry
+  candidates = {p for p in selected if p.parent.parent == BIN and p.parent.name in PREBUILT_FOLDERS}
+  if not candidates:
+    if source_mode == "prebuilt":
+      raise DeterministicUpdateError("selected targets are outside mixed-31 prebuilt profiles")
+    return None, set(), set(selected)
+  if head == source_head:
+    stale = set()
+  elif subprocess.run(["git", "merge-base", "--is-ancestor", source_head, head], stderr=subprocess.DEVNULL).returncode == 0:
+    stale = affected_between(source_head, head, candidates)
+  else:
+    stale = set(candidates)
+  prebuilt_targets = candidates - stale
+  local_targets = set(selected) - prebuilt_targets
+  if source_mode == "prebuilt" and local_targets:
+    raise DeterministicUpdateError(
+      f"prebuilt release {release_tag} does not cover modified targets: {sorted(str(p) for p in local_targets)}")
+  return (entry if prebuilt_targets else None), prebuilt_targets, local_targets
+
+
+def download_prebuilt(url, dest):
+  cmd = [
+    "curl", "--proto", "=https", "--proto-redir", "=https", "-fLsS",
+    "--connect-timeout", "15", "--max-time", "300",
+    "--max-filesize", str(MAX_PREBUILT_ARCHIVE_BYTES),
+    "--retry", "2", url, "-o", str(dest),
+  ]
+  try:
+    subprocess.run(cmd, check=True, timeout=330)
+  except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+    raise TransientUpdateError(f"prebuilt download failed ({url}): {exc}") from exc
+
+
+def fetch_prebuilt_archive(entry):
+  _, release_tag, asset_name, archive_sha256 = _validate_prebuilt_entry(entry)
+  override = os.getenv("SSIKSSIK_RUST_PREBUILT_FILE", "").strip()
+  if override:
+    path = Path(override)
+    require(not path.is_symlink() and path.is_file(), f"unsafe prebuilt file override: {path}")
+    actual = digest(path)
+    require(actual == archive_sha256,
+            f"prebuilt file digest mismatch: got {actual[:12]}, expected {archive_sha256[:12]}")
+    print(f"Rust prebuilt: using local file {path.name}", flush=True)
+    return path
+
+  prebuilt_dir = CACHE / "prebuilt"
+  require(not prebuilt_dir.is_symlink(), "unsafe prebuilt cache directory")
+  prebuilt_dir.mkdir(exist_ok=True)
+  cached = prebuilt_dir / f"{archive_sha256}.tar.zst"
+  if cached.is_symlink():
+    cached.unlink()
+  elif cached.is_file():
+    if digest(cached) == archive_sha256:
+      print(f"Rust prebuilt: using cached {asset_name}", flush=True)
+      return cached
+    cached.unlink(missing_ok=True)
+
+  base_url = getattr(rt, "PULL_PREBUILT_BASE_URL", "https://github.com/ssikssik/ssikssik-pilot/releases/download").rstrip("/")
+  require(base_url.startswith("https://"), "prebuilt download requires HTTPS")
+  url = f"{base_url}/{release_tag}/{asset_name}"
+  part = prebuilt_dir / f".{archive_sha256}.part.{os.getpid()}"
+  part.unlink(missing_ok=True)
+  print(f"Rust prebuilt: downloading {asset_name} ({release_tag})", flush=True)
+  try:
+    download_prebuilt(url, part)
+    actual = digest(part)
+    if actual != archive_sha256:
+      raise TransientUpdateError(
+        f"prebuilt archive digest mismatch for {asset_name}: got {actual[:12]}, expected {archive_sha256[:12]}")
+    part.replace(cached)
+  except Exception:
+    part.unlink(missing_ok=True)
+    raise
+  return cached
+
+
+def _extract_prebuilt_stream(stream, wanted, stage):
+  extracted = set()
+  with tarfile.open(fileobj=stream, mode="r|") as tf:
+    for member in tf:
+      raw_name = member.name
+      if raw_name.startswith("/") or "\\" in raw_name:
+        raise DeterministicUpdateError(f"unsafe path in prebuilt archive: {raw_name}")
+      parts = PurePosixPath(raw_name).parts
+      if not parts:
+        continue
+      if ".." in parts:
+        raise DeterministicUpdateError(f"unsafe traversal path in prebuilt archive: {raw_name}")
+      norm = "/".join(parts)
+      if member.issym() or member.islnk():
+        raise DeterministicUpdateError(f"refusing link in prebuilt archive: {raw_name}")
+      if norm not in wanted:
+        continue
+      require(norm not in extracted, f"duplicate binary in prebuilt archive: {norm}")
+      require(member.isreg(), f"non-regular binary in prebuilt archive: {norm}")
+      require(0 < member.size <= MAX_PREBUILT_BINARY_BYTES,
+              f"unexpected binary size in prebuilt archive ({norm}: {member.size})")
+      src = tf.extractfile(member)
+      require(src is not None, f"unreadable binary in prebuilt archive: {norm}")
+      rel = wanted[norm]
+      dest = stage / rel
+      tmp = dest.with_name(f".{dest.name}.prebuilt.tmp")
+      tmp.unlink(missing_ok=True)
+      written = 0
+      header = bytearray()
+      try:
+        with tmp.open("wb") as out_f:
+          while True:
+            chunk = src.read(256 * 1024)
+            if not chunk:
+              break
+            written += len(chunk)
+            if written > MAX_PREBUILT_BINARY_BYTES:
+              raise DeterministicUpdateError(f"oversized binary stream in prebuilt archive: {norm}")
+            if len(header) < 20:
+              header.extend(chunk[:20 - len(header)])
+            out_f.write(chunk)
+        require(written == member.size, f"truncated binary in prebuilt archive: {norm}")
+        require(len(header) >= 20 and bytes(header[:6]) == ELF_AARCH64_MAGIC and
+                bytes(header[18:20]) == ELF_AARCH64_MACHINE,
+                f"invalid ELF64 AArch64 header in prebuilt archive: {norm}")
+        os.chmod(tmp, 0o755)
+        tmp.replace(dest)
+      except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+      extracted.add(norm)
+  missing = set(wanted) - extracted
+  require(not missing, f"prebuilt archive missing binaries: {sorted(missing)}")
+
+
+def extract_prebuilt(archive, targets, stage):
+  wanted = {str(p): p for p in targets}
+  try:
+    import zstandard
+  except ImportError:
+    zstandard = None
+
+  try:
+    if zstandard is not None:
+      dctx = zstandard.ZstdDecompressor()
+      with archive.open("rb") as raw_f, dctx.stream_reader(raw_f) as reader:
+        _extract_prebuilt_stream(reader, wanted, stage)
+    else:
+      proc = subprocess.Popen(["zstd", "-dc", str(archive)], stdout=subprocess.PIPE)
+      assert proc.stdout is not None
+      try:
+        _extract_prebuilt_stream(proc.stdout, wanted, stage)
+      finally:
+        proc.stdout.close()
+        if proc.wait() != 0:
+          raise DeterministicUpdateError(f"zstd decompression failed for {archive.name}")
+  except DeterministicUpdateError:
+    raise
+  except Exception as exc:
+    raise DeterministicUpdateError(f"corrupt prebuilt archive {archive.name}: {exc}") from exc
+  print(f"Rust prebuilt: extracted {len(wanted)} verified binaries", flush=True)
 
 
 def build(targets, stage):
@@ -362,11 +564,18 @@ def prepare(head, mode):
     shutil.rmtree(stage)
   # SIGKILL on ignition can interrupt the SDK extraction trap. Only this
   # updater uses this cache and the checkout lock excludes another builder.
-  for pattern in ("store/.sdk.*", "store/gcc-*/.unpack.*", "store/.x264.*"):
+  for pattern in ("store/.sdk.*", "store/gcc-*/.unpack.*", "store/.x264.*", "prebuilt/.*.part*"):
     for orphan in CACHE.glob(pattern):
-      if orphan.is_dir() and not orphan.is_symlink():
+      if orphan.is_symlink():
+        orphan.unlink(missing_ok=True)
+      elif orphan.is_dir():
         shutil.rmtree(orphan)
-  require(shutil.disk_usage(CACHE).free >= 6 * 1024**3, "less than 6 GiB free for build cache", error=TransientUpdateError)
+      elif orphan.is_file():
+        orphan.unlink(missing_ok=True)
+  prebuilt_entry, prebuilt_targets, local_targets = prebuilt_plan(head, selected)
+  min_free = 6 * 1024**3 if local_targets else 1 * 1024**3
+  require(shutil.disk_usage(CACHE).free >= min_free,
+          f"less than {min_free // 1024**3} GiB free for update cache", error=TransientUpdateError)
   require(not any(p.is_symlink() for p in BIN.rglob("*")), "symlink in installed packages")
   shutil.copytree(BIN, stage / BIN, copy_function=os.link, symlinks=True)
   write(stage / "build.json", {"openpilot": {"git_commit": head}})
@@ -375,7 +584,11 @@ def prepare(head, mode):
     dest.parent.mkdir(exist_ok=True, parents=True)
     shutil.copyfile(name, dest)
   targets = binaries(groups)
-  build({path: targets[path] for path in selected}, stage)
+  if prebuilt_targets:
+    archive = fetch_prebuilt_archive(prebuilt_entry)
+    extract_prebuilt(archive, prebuilt_targets, stage)
+  if local_targets:
+    build({path: targets[path] for path in local_targets}, stage)
   refresh(stage, groups, selected)
   verify(stage, groups, selected)
   clean(head)
@@ -419,6 +632,9 @@ def activate(mode):
   if previous.exists():
     shutil.rmtree(previous)
   pending.rename(previous)
+  prebuilt_dir = CACHE / "prebuilt"
+  if prebuilt_dir.is_dir() and not prebuilt_dir.is_symlink():
+    shutil.rmtree(prebuilt_dir)
   print(f"Rust: activated {head[:10]}")
 
 

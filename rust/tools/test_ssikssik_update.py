@@ -1183,3 +1183,298 @@ def test_build_sh_offline_wires_verified_x264_rpath_link_and_rejects_corrupt(tmp
   assert res.returncode == 1
   assert "Missing SHA-256-verified libx264.so.164" in res.stderr
   assert not cargo_log.exists()
+
+
+def _make_prebuilt_tar_zst(path: Path, entries: list[tuple[str, bytes, int]]) -> str:
+  """Create a .tar.zst archive with arbitrary tarfile entries (name, data, tar_type)."""
+  import io
+  import tarfile
+  import zstandard
+
+  cctx = zstandard.ZstdCompressor(level=3, threads=1)
+  with path.open("wb") as raw_f, cctx.stream_writer(raw_f, closefd=False) as zout:
+    with tarfile.open(fileobj=zout, mode="w|") as tf:
+      for name, data, tar_type in entries:
+        info = tarfile.TarInfo(name=name)
+        info.type = tar_type
+        info.mode = 0o755
+        if tar_type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+          info.linkname = data.decode("ascii")
+          info.size = 0
+          tf.addfile(info)
+        else:
+          info.size = len(data)
+          tf.addfile(info, io.BytesIO(data))
+  return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def estimators_checkout(tmp_path, monkeypatch):
+  """Git checkout with estimators bundle installed and fake prebuilt archive ready."""
+  import tarfile
+
+  monkeypatch.chdir(tmp_path)
+  monkeypatch.setenv("SSIKSSIK_RUST", "estimators")
+  monkeypatch.delenv("SSIKSSIK_RUST_UPDATE_SOURCE", raising=False)
+  monkeypatch.delenv("SSIKSSIK_RUST_PREBUILT_FILE", raising=False)
+  monkeypatch.setattr(update.rt, "c4_variant", lambda: "20.8-ssikssik-bt2")
+  monkeypatch.setattr(update.rt.platform, "system", lambda: "Linux")
+  monkeypatch.setattr(update.rt.platform, "machine", lambda: "aarch64")
+  original_rb = update.rt.runtime_binaries
+  monkeypatch.setattr(update.rt, "runtime_binaries", lambda root=tmp_path: original_rb(root))
+  monkeypatch.setattr(update.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * 1024**3))
+
+  git("init", "-q", "-b", "local")
+  est_dir = update.BIN / "estimators"
+  est_dir.mkdir(parents=True)
+  update.CACHE.mkdir()
+  Path("rust/.gitignore").write_text("/bin/\n/.pull/\n")
+  elf = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00"
+
+  est_bins = [*sorted((update.rt.SERVICES | update.rt.ESTIMATORS).values()), update.rt.CHILD]
+  outputs = []
+  sources = {}
+  for binary in est_bins:
+    p = est_dir / binary
+    p.write_bytes(elf + b"old-" + binary.encode())
+    p.chmod(0o755)
+    outputs.append(p)
+    folder = Path("rust/crates") / binary
+    folder.mkdir(parents=True)
+    (folder / "Cargo.toml").write_text(f'[package]\nname="{binary}"\n')
+    src = folder / "main.rs"
+    src.write_text("v1")
+    sources[binary] = src
+  for name in update.rt.SCHEMAS:
+    p = Path(name)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("schema-v1")
+  git("add", "--", "rust/.gitignore", "rust/crates", *update.rt.SCHEMAS)
+
+  ordered_manifest_paths = [
+    *[est_dir / b for b in (update.rt.SERVICES | update.rt.ESTIMATORS).values()],
+    est_dir / update.rt.CHILD,
+    *map(Path, update.rt.SCHEMAS),
+  ]
+  (est_dir / update.MANIFEST).write_text("".join(f"{update.digest(p)}  {p}\n" for p in ordered_manifest_paths))
+  base_head = commit()
+  update.write(update.CACHE / "last.json", {"head": base_head, "receipts": update.receipts(update.installed("estimators"))})
+
+  # Commit v2 changing two estimators crates, and build a prebuilt archive at v2.
+  sources["openpilot-sensord"].write_text("v2")
+  sources["openpilot-logmessaged"].write_text("v2")
+  git("add", "--", str(sources["openpilot-sensord"]), str(sources["openpilot-logmessaged"]))
+  v2_head = commit()
+
+  prebuilt_path = tmp_path / "upstream-prebuilt.tar.zst"
+  archive_sha = _make_prebuilt_tar_zst(
+    prebuilt_path,
+    [(str(p), elf + b"prebuilt-v2-" + p.name.encode(), tarfile.REGTYPE) for p in outputs],
+  )
+  schema = update.checkout_schema()
+  monkeypatch.setattr(update.rt, "PULL_PREBUILT", {
+    schema: (v2_head, "rust-mixed-c4-test", "mixed31-test.tar.zst", archive_sha),
+  })
+  monkeypatch.setattr(update.rt, "PULL_PREBUILT_BASE_URL", "https://example.invalid/releases/download")
+
+  run = subprocess.run
+  monkeypatch.setattr(subprocess, "run", lambda args, **kw: SimpleNamespace(returncode=0, stdout="", stderr="")
+                      if args[0] == "ldd" else run(args, **kw))
+
+  def swap(a, b):
+    tmp = tmp_path / "exchange"
+    a.rename(tmp)
+    b.rename(a)
+    tmp.rename(b)
+  if update.sys.platform != "linux":
+    monkeypatch.setattr(update, "exchange", swap)
+
+  return SimpleNamespace(
+    tmp_path=tmp_path,
+    base_head=base_head,
+    v2_head=v2_head,
+    outputs=outputs,
+    sources=sources,
+    prebuilt_path=prebuilt_path,
+    archive_sha=archive_sha,
+    elf=elf,
+  )
+
+
+def test_prebuilt_prepare_download_cache_and_activate(estimators_checkout, monkeypatch):
+  ctx = estimators_checkout
+  downloads = []
+
+  def fake_download(url, dest):
+    downloads.append(url)
+    shutil.copy2(ctx.prebuilt_path, dest)
+
+  monkeypatch.setattr(update, "download_prebuilt", fake_download)
+  monkeypatch.setattr(update, "build", Mock(side_effect=AssertionError("local build must not run")))
+
+  sensord = update.BIN / "estimators/openpilot-sensord"
+  lagd = update.BIN / "estimators/openpilot-lagd"
+  old_sensord_ino = sensord.stat().st_ino
+  old_lagd_ino = lagd.stat().st_ino
+
+  # Works with only 2 GiB free (prebuilt-only requires 1 GiB, not 6 GiB).
+  update.prepare(ctx.v2_head, "estimators")
+  assert len(downloads) == 1
+  assert downloads[0] == "https://example.invalid/releases/download/rust-mixed-c4-test/mixed31-test.tar.zst"
+  assert sensord.read_bytes().startswith(ctx.elf + b"old-")
+  assert sensord.stat().st_ino == old_sensord_ino
+  cached = update.CACHE / "prebuilt" / f"{ctx.archive_sha}.tar.zst"
+  assert cached.is_file()
+
+  # Second prepare after discarding pending reuses cached archive with zero extra downloads.
+  shutil.rmtree(update.CACHE / "pending")
+  update.prepare(ctx.v2_head, "estimators")
+  assert len(downloads) == 1
+
+  # Activation swaps atomically, keeps unchanged binary inode, and cleans prebuilt cache.
+  update.activate("estimators")
+  assert sensord.read_bytes() == ctx.elf + b"prebuilt-v2-openpilot-sensord"
+  assert lagd.stat().st_ino == old_lagd_ino
+  assert not (update.CACHE / "prebuilt").exists()
+
+
+def test_prebuilt_stale_target_falls_back_to_local_build(estimators_checkout, monkeypatch):
+  ctx = estimators_checkout
+  # Commit v3 modifying only openpilot-sensord after v2_head (source_head of prebuilt).
+  ctx.sources["openpilot-sensord"].write_text("v3")
+  git("add", "--", str(ctx.sources["openpilot-sensord"]))
+  v3_head = commit()
+
+  monkeypatch.setattr(update, "download_prebuilt", lambda _url, dest: shutil.copy2(ctx.prebuilt_path, dest))
+  # Local build needs >= 6 GiB free.
+  monkeypatch.setattr(update.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * 1024**3))
+  with pytest.raises(update.TransientUpdateError, match="less than 6 GiB"):
+    update.prepare(v3_head, "estimators")
+
+  monkeypatch.setattr(update.shutil, "disk_usage", lambda _: SimpleNamespace(free=10 * 1024**3))
+  built_targets = []
+
+  def fake_build(targets, stage):
+    built_targets.extend(sorted(targets))
+    for p in targets:
+      dst = stage / p
+      dst.unlink()
+      dst.write_bytes(ctx.elf + b"local-v3-" + p.name.encode())
+      dst.chmod(0o755)
+
+  monkeypatch.setattr(update, "build", fake_build)
+  # Strict prebuilt-only mode refuses stale targets deterministically.
+  monkeypatch.setenv("SSIKSSIK_RUST_UPDATE_SOURCE", "prebuilt")
+  with pytest.raises(update.DeterministicUpdateError, match="openpilot-sensord"):
+    update.prepare(v3_head, "estimators")
+
+  # Default auto mode takes logmessaged from prebuilt and builds only sensord locally.
+  monkeypatch.setenv("SSIKSSIK_RUST_UPDATE_SOURCE", "auto")
+  update.prepare(v3_head, "estimators")
+  assert built_targets == [update.BIN / "estimators/openpilot-sensord"]
+  update.activate("estimators")
+  assert (update.BIN / "estimators/openpilot-logmessaged").read_bytes() == ctx.elf + b"prebuilt-v2-openpilot-logmessaged"
+  assert (update.BIN / "estimators/openpilot-sensord").read_bytes() == ctx.elf + b"local-v3-openpilot-sensord"
+
+
+def test_prebuilt_local_override_mode_and_file(estimators_checkout, monkeypatch):
+  ctx = estimators_checkout
+  # Local file override works offline without invoking download_prebuilt or build.
+  monkeypatch.setenv("SSIKSSIK_RUST_PREBUILT_FILE", str(ctx.prebuilt_path))
+  monkeypatch.setattr(update, "download_prebuilt", Mock(side_effect=AssertionError("network must not run")))
+  monkeypatch.setattr(update, "build", Mock(side_effect=AssertionError("local build must not run")))
+  update.prepare(ctx.v2_head, "estimators")
+  assert (update.CACHE / "pending/ready.json").is_file()
+  shutil.rmtree(update.CACHE / "pending")
+
+  # 1-byte tampered local override fails deterministically.
+  bad = ctx.tmp_path / "tampered.tar.zst"
+  bad.write_bytes(ctx.prebuilt_path.read_bytes() + b"x")
+  monkeypatch.setenv("SSIKSSIK_RUST_PREBUILT_FILE", str(bad))
+  with pytest.raises(update.DeterministicUpdateError, match="digest mismatch"):
+    update.prepare(ctx.v2_head, "estimators")
+
+  # SSIKSSIK_RUST_UPDATE_SOURCE=local bypasses prebuilt completely.
+  monkeypatch.delenv("SSIKSSIK_RUST_PREBUILT_FILE", raising=False)
+  monkeypatch.setenv("SSIKSSIK_RUST_UPDATE_SOURCE", "local")
+  monkeypatch.setattr(update.shutil, "disk_usage", lambda _: SimpleNamespace(free=10 * 1024**3))
+  local_called = []
+
+  def fake_build(targets, stage):
+    local_called.extend(sorted(targets))
+    for p in targets:
+      dst = stage / p
+      dst.unlink()
+      dst.write_bytes(ctx.elf + b"local-" + p.name.encode())
+      dst.chmod(0o755)
+
+  monkeypatch.setattr(update, "build", fake_build)
+  update.prepare(ctx.v2_head, "estimators")
+  assert len(local_called) == 2
+
+
+def test_prebuilt_download_error_and_corrupt_hash_are_transient(estimators_checkout, monkeypatch):
+  ctx = estimators_checkout
+  monkeypatch.setattr(update, "build", Mock(side_effect=AssertionError("must not fall back when pinned prebuilt fails transiently")))
+
+  # Network failure -> TransientUpdateError (exit 69), no leftover .part files.
+  monkeypatch.setattr(update, "download_prebuilt", Mock(side_effect=update.TransientUpdateError("offline")))
+  with pytest.raises(update.TransientUpdateError, match="offline"):
+    update.prepare(ctx.v2_head, "estimators")
+  assert not list((update.CACHE / "prebuilt").glob("*.part*"))
+
+  # Corrupt downloaded payload -> TransientUpdateError (protects against captive portal), deletes bad file.
+  def bad_download(_url, dest):
+    dest.write_bytes(b"captive-portal-html")
+
+  monkeypatch.setattr(update, "download_prebuilt", bad_download)
+  with pytest.raises(update.TransientUpdateError, match="digest mismatch"):
+    update.prepare(ctx.v2_head, "estimators")
+  assert not list((update.CACHE / "prebuilt").glob("*"))
+
+
+@pytest.mark.parametrize(("case", "entries", "match"), [
+  ("traversal", [("../rust/bin/estimators/openpilot-sensord", b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00x", 0)], "traversal"),
+  ("absolute", [("/rust/bin/estimators/openpilot-sensord", b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00x", 0)], "unsafe path"),
+  ("symlink", [("rust/bin/estimators/openpilot-sensord", b"/bin/sh", 2)], "refusing link"),
+  ("non_elf", [("rust/bin/estimators/openpilot-sensord", b"#!/bin/sh\necho nope\n", 0)], "ELF64 AArch64"),
+  ("wrong_arch", [("rust/bin/estimators/openpilot-sensord", b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00x", 0)], "ELF64 AArch64"),
+  ("missing", [("rust/bin/estimators/openpilot-logmessaged", b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00x", 0)], "missing binaries"),
+  ("duplicate", [
+    ("rust/bin/estimators/openpilot-sensord", b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00a", 0),
+    ("rust/bin/estimators/openpilot-sensord", b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00b", 0),
+  ], "duplicate binary"),
+])
+def test_prebuilt_extraction_security(tmp_path, case, entries, match):
+  import tarfile
+
+  type_map = {0: tarfile.REGTYPE, 2: tarfile.SYMTYPE}
+  archive = tmp_path / f"{case}.tar.zst"
+  _make_prebuilt_tar_zst(archive, [(n, d, type_map[t]) for n, d, t in entries])
+  stage = tmp_path / "stage"
+  (stage / "rust/bin/estimators").mkdir(parents=True)
+  target = Path("rust/bin/estimators/openpilot-sensord")
+  with pytest.raises(update.DeterministicUpdateError, match=match):
+    update.extract_prebuilt(archive, {target}, stage)
+
+
+def test_prebuilt_pack_deterministic_and_validates(tmp_path):
+  from rust.tools import ssikssik_prebuilt_pack as pack
+
+  expected = pack.expected_mixed31_executables()
+  assert len(expected) == 31
+  stage = tmp_path / "stage"
+  elf = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00"
+  for rel in expected:
+    p = stage / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(elf + rel.encode())
+    p.chmod(0o755)
+
+  out1 = tmp_path / "a.tar.zst"
+  out2 = tmp_path / "b.tar.zst"
+  sha1, size1, d1 = pack.pack_mixed31(stage, out1, verify_pins=False, zstd_level=3)
+  sha2, size2, d2 = pack.pack_mixed31(stage, out2, verify_pins=False, zstd_level=3)
+  assert sha1 == sha2 and size1 == size2 and len(d1) == 31 and d1 == d2
+  assert out1.read_bytes() == out2.read_bytes()
+  assert (tmp_path / "a.tar.zst.sha256").read_text() == f"{sha1}  a.tar.zst\n"

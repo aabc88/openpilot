@@ -129,6 +129,18 @@ UBLOX_SCHEMA_HASHES = frozenset({
   "b2e4114dd81aeab76db5c136b0944730abca831b0cd2828498dac6a5874875f3",
   "f2233758a19f9da171a9a288d678a1c4fada113f66d23bdfb6d4c2b0ae94cf22",
 })
+# Optional SHA-256-pinned prebuilt ARM64 mixed-31 binary archives for C4 pull updates.
+# Keyed by schema hash -> (source_head, release_tag, asset_name, archive_sha256).
+# Extracted binaries still pass full manifest, pin, ELF, and ldd -r verification.
+PULL_PREBUILT_BASE_URL = "https://github.com/ssikssik/ssikssik-pilot/releases/download"
+PULL_PREBUILT = {
+  C4_APPLY_SCHEMA: (
+    "20a1fdd4456e66aadad0e25203cda1311f55a59b",
+    "rust-mixed-c4-20a1fdd445",
+    "ssikssik-rust-mixed31-20a1fdd445-linux-aarch64.tar.zst",
+    "62a2fa46a1d611f1037c7c4a3566dcbb7c26a37dc576a9bdfe10f41d061c522d",
+  ),
+}
 CHILD = "openpilot-process-child"
 SCHEMAS = ("openpilot/cereal/log.capnp", "openpilot/cereal/custom.capnp", "openpilot/cereal/deprecated.capnp",
            "opendbc_repo/opendbc/car/car.capnp", "openpilot/cereal/services.py")

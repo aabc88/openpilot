@@ -1,0 +1,238 @@
+name: Rust Mixed-31 Prebuilt ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish compact 31-binary archive to GitHub Pre-release (rust-mixed-c4-<sha10>)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rust-mixed-prebuilt-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-mixed31:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Align Ubuntu 24.04 ARM64 toolchain and verify no cmake
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-13 g++-13 libc6-dev binutils libx264-164 \
+            libasound2-dev libudev-dev libclang-18-dev pkg-config python3-zstandard zstd
+          sudo apt-get purge -y cmake cmake-data || true
+          which cmake && exit 1 || echo "cmake absent: OK"
+          dpkg-query -W -f='${Package}=${Version}\n' gcc-13 g++-13 libc6-dev binutils libx264-164
+
+      - name: Build all 8 mixed-31 recipes with path normalization
+        run: |
+          set -euo pipefail
+          export OPENPILOT_BUILD_STORE=/tmp/ssikssik-store
+          export CARGO_TARGET_DIR=/tmp/ssikssik-target
+          export CARGO_BUILD_JOBS=$(nproc)
+          mkdir -p "$OPENPILOT_BUILD_STORE" "$CARGO_TARGET_DIR" /tmp/out-bins
+
+          run_recipe() {
+            local recipe=$1
+            shift
+            local out="/tmp/out-bins/$recipe"
+            rm -rf "$out" && mkdir -p "$out"
+            SSIKSSIK_UPDATE_OUT="$out" SSIKSSIK_UPDATE_BINS="$*" \
+              bash rust/tools/ssikssik_build.sh "$recipe"
+          }
+
+          run_recipe estimators openpilot-logmessaged openpilot-proclogd-runtime statsd-rs \
+            openpilot-sensord openpilot-locationd openpilot-calibrationd openpilot-paramsd \
+            openpilot-lagd openpilot-process-child
+          run_recipe sensors openpilot-ubloxd
+          run_recipe support journald-rs openpilot-feedbackd openpilot-micd openpilot-timed \
+            openpilot-deleter openpilot-cweb-push openpilot-tombstoned openpilot-pigeond \
+            openpilot-process-child
+          run_recipe guidance openpilot-navd openpilot-soundd
+          run_recipe obd ssikssik-obdd
+          run_recipe ccnc ssikssik-ccnc-lane-type
+          run_recipe xiaoge openpilot-xiaoge
+          run_recipe offline openpilot-carrot-navi openpilot-bluetoothd bridge \
+            openpilot-loggerd openpilot-webrtcd openpilot-carrot-webrtcd openpilot-webcam
+
+      - name: Stage 31 executables, verify ldd -r, 29+2 recovery, and pack compact prebuilt archive
+        run: |
+          set -euo pipefail
+          STAGE=/tmp/mixed31-stage
+          REPORT=/tmp/mixed31-report
+          rm -rf "$STAGE" "$REPORT"
+          mkdir -p "$STAGE/rust/bin" "$REPORT"
+
+          PYTHONPATH=. python3 - <<'PY'
+          import hashlib, json, os, shutil, subprocess
+          from pathlib import Path
+          from openpilot.system.manager import rust_runtime as rt
+          from openpilot.system.manager.rust_offline import OFFLINE
+          from rust.tools import ssikssik_update as u
+
+          root = Path(".").resolve()
+          stage = Path("/tmp/mixed31-stage")
+          out = Path("/tmp/out-bins")
+          sdk = Path("/tmp/ssikssik-store/sdk")
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+          def copy_exe(src: Path, dst: Path):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            dst.chmod(0o755)
+
+          def copy_lib(src: Path, dst: Path):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            dst.chmod(0o644)
+
+          def write_manifest(rel_dir: str, rel_files: list[str]) -> str:
+            lines = []
+            for rel in rel_files:
+              p = stage / rel
+              if not p.exists():
+                p = root / rel
+              lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {rel}\n")
+            m = stage / rel_dir / "ssikssik-services.sha256"
+            m.write_text("".join(lines), encoding="ascii")
+            return hashlib.sha256(m.read_bytes()).hexdigest()
+
+          # Copy checkout inputs (schemas + peripheral assets) into stage
+          for rel in (*rt.SCHEMAS, *(a for _, (_, _, assets) in rt.PERIPHERALS.items() for a in assets)):
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(root / rel, dst)
+          (stage / "build.json").write_text(json.dumps({"openpilot": {"git_commit": head}}))
+
+          schema_lines = [f"{hashlib.sha256((root / s).read_bytes()).hexdigest()}  {s}" for s in rt.SCHEMAS]
+          schema = hashlib.sha256("\n".join(schema_lines).encode("ascii")).hexdigest()
+          pins = {}
+
+          # estimators + ubloxd
+          est_services = rt.SERVICES | rt.ESTIMATORS
+          est_files = [f"rust/bin/estimators/{b}" for b in est_services.values()] + [f"rust/bin/estimators/{rt.CHILD}"]
+          for rel in est_files:
+            copy_exe(out / "estimators" / Path(rel).name, stage / rel)
+          pins["estimators"] = write_manifest("rust/bin/estimators", est_files + list(rt.SCHEMAS))
+          copy_exe(out / "sensors/openpilot-ubloxd", stage / "rust/bin/estimators/openpilot-ubloxd")
+          pins["decoder"] = hashlib.sha256((stage / "rust/bin/estimators/openpilot-ubloxd").read_bytes()).hexdigest()
+
+          # support & guidance
+          for folder, services in (("support", rt.SUPPORT), ("guidance", rt.GUIDANCE)):
+            files = [f"rust/bin/{folder}/{b}" for b in services.values()]
+            if "pigeond" in services:
+              files.append(f"rust/bin/{folder}/{rt.CHILD}")
+            for rel in files:
+              copy_exe(out / folder / Path(rel).name, stage / rel)
+            pins[folder] = write_manifest(f"rust/bin/{folder}", files + list(rt.SCHEMAS))
+
+          # peripherals
+          for folder, (services, _, assets) in rt.PERIPHERALS.items():
+            files = [f"rust/bin/{folder}/{b}" for b in services.values()]
+            for rel in files:
+              copy_exe(out / folder / Path(rel).name, stage / rel)
+            extra = list(assets)
+            if assets:
+              for lib in rt.OPENCV:
+                copy_lib(sdk / "opencv/install/lib" / lib, stage / f"rust/bin/{folder}/lib/{lib}")
+                extra.append(f"rust/bin/{folder}/lib/{lib}")
+            pins[folder] = write_manifest(f"rust/bin/{folder}", files + extra + list(rt.SCHEMAS))
+
+          # offline
+          for folder, addon in OFFLINE.items():
+            files = [f"rust/bin/{folder}/{b}" for b in addon.services.values()]
+            for rel in files:
+              copy_exe(out / "offline" / Path(rel).name, stage / rel)
+            extra = []
+            for lib in addon.libraries:
+              src = (Path("/usr/lib/aarch64-linux-gnu/libx264.so.164") if lib == "libx264.so.164"
+                     else (sdk / "ffmpeg/lib" / lib if (sdk / "ffmpeg/lib" / lib).is_file()
+                           else sdk / "opencv/install/lib" / lib))
+              copy_lib(src, stage / f"rust/bin/{folder}/lib/{lib}")
+              extra.append(f"rust/bin/{folder}/lib/{lib}")
+            pins[folder] = write_manifest(f"rust/bin/{folder}", files + extra + list(rt.SCHEMAS))
+
+          # Temporarily apply freshly built pins in-memory for 29+2 recovery + ldd -r verification
+          rt.PULL_RELEASES[schema] = (pins["decoder"], pins["support"], pins["guidance"])
+          rt.PULL_ADDONS[schema] = {k: pins[k] for k in (*rt.PERIPHERALS, *OFFLINE)}
+          rt.UBLOX_SCHEMA_HASHES = frozenset({*rt.UBLOX_SCHEMA_HASHES, schema})
+          rt.c4_variant = lambda: "20.8-ssikssik-bt2"
+          os.environ["SSIKSSIK_RUST"] = "estimators"
+
+          all_bins = sorted(p.relative_to(stage) for p in (stage / "rust/bin").glob("*/*") if p.is_file() and p.name != "ssikssik-services.sha256")
+          assert len(all_bins) == 31, f"expected 31 executables, got {len(all_bins)}"
+          for rel in all_bins:
+            lib = stage / rel.parent / "lib"
+            env = dict(os.environ)
+            if lib.is_dir():
+              env["LD_LIBRARY_PATH"] = str(lib)
+            r = subprocess.run(["ldd", "-r", str(stage / rel)], text=True, capture_output=True, check=False, env=env)
+            txt = r.stdout + r.stderr
+            assert r.returncode == 0 and "not found" not in txt and "undefined symbol" not in txt, f"ldd failed {rel}: {txt}"
+            assert str(sdk) not in txt, f"SDK path leak in {rel}: {txt}"
+
+          assert len(rt.runtime_binaries(stage)) == 29
+          for rel in all_bins:
+            p = stage / rel
+            bak = p.with_name(p.name + ".bak")
+            p.rename(bak)
+            try:
+              n_down = len(rt.runtime_binaries(stage))
+              assert n_down < 29, f"removing {rel} did not reduce selection ({n_down})"
+            finally:
+              bak.rename(p)
+            assert len(rt.runtime_binaries(stage)) == 29
+
+          Path("/tmp/mixed31-report/pins.json").write_text(
+            json.dumps({"head": head, "schema": schema, "pins": pins}, indent=2) + "\n"
+          )
+          print("VERIFIED 31/31 ldd -r and 29+2 separation/recovery")
+          PY
+
+          SHORT_SHA="$(git rev-parse --short=10 HEAD)"
+          ASSET="ssikssik-rust-mixed31-${SHORT_SHA}-linux-aarch64.tar.zst"
+          PYTHONPATH=. python3 rust/tools/ssikssik_prebuilt_pack.py \
+            "$STAGE" "$REPORT/$ASSET" --no-verify-pins
+          echo "ASSET_NAME=$ASSET" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=rust-mixed-c4-${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+
+      - name: Upload mixed-31 prebuilt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixed31-prebuilt-${{ env.SHORT_SHA }}
+          path: /tmp/mixed31-report
+
+      - name: Publish GitHub Pre-release (opt-in)
+        if: ${{ inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd /tmp/mixed31-report
+          ARCHIVE_SHA="$(awk '{print $1}' "${ASSET_NAME}.sha256")"
+          gh release create "$RELEASE_TAG" \
+            "$ASSET_NAME" "${ASSET_NAME}.sha256" pins.json \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "C4 Mixed-31 Prebuilt ARM64 (${SHORT_SHA})" \
+            --notes "$(cat <<EOF
+          Verified C4 mixed-31 ARM64 prebuilt executables built on Ubuntu 24.04 ARM64 without cmake.
+
+          - Source commit: \`${GITHUB_SHA}\`
+          - Asset: \`${ASSET_NAME}\`
+          - Archive SHA-256: \`${ARCHIVE_SHA}\`
+          - Verification: 31/31 \`ldd -r\`, 29+2 separation/recovery passed.
+          EOF
+          )"
