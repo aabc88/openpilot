@@ -40,6 +40,7 @@ fn curl_download(url: &str, destination: &Path, max_bytes: u64, https_only: bool
                 );
                 thread::sleep(Duration::from_secs(5));
             }
+            (Some(22), Some(404)) => return Err(crate::Error::NotFound(url.to_owned())),
             _ => return Err(invalid(format!("runtime download failed: {status}"))),
         }
     }

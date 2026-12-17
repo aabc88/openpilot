@@ -22,6 +22,8 @@ struct Ready {
     previous_commit: String,
     target_commit: String,
     nonce: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    device_build: bool,
 }
 impl Ready {
     fn validate(&self) -> Result<()> {
@@ -53,6 +55,7 @@ pub struct StageOptions {
     offline: Option<(PathBuf, PathBuf)>,
     reuse_roots: Vec<PathBuf>,
     reserve: u64,
+    device_build: bool,
 }
 impl StageOptions {
     pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
@@ -64,6 +67,7 @@ impl StageOptions {
         let mut branch = None;
         let mut detach = false;
         let mut ff_only = false;
+        let mut device_build = false;
         let mut archive = None;
         let mut descriptor = None;
         let mut reuse_roots = Vec::new();
@@ -78,11 +82,12 @@ impl StageOptions {
                 Some("--branch") if branch.is_none() => branch = Some(text(super::value(&mut args)?)?),
                 Some("--detach") if !detach => detach = true,
                 Some("--ff-only") if !ff_only => ff_only = true,
+                Some("--device-build") if !device_build => device_build = true,
                 Some("--archive") if archive.is_none() => archive = Some(PathBuf::from(super::value(&mut args)?)),
                 Some("--descriptor") if descriptor.is_none() => descriptor = Some(PathBuf::from(super::value(&mut args)?)),
                 Some("--reuse-from") => reuse_roots.push(PathBuf::from(super::value(&mut args)?)),
                 Some("--reserve-bytes") => reserve = text(super::value(&mut args)?)?.parse().map_err(|_| invalid("invalid reserve"))?,
-                _ => return Err(invalid("usage: openpilot-runtime-install --stage-update --root ROOT --target REV [--source CHECKOUT] [--staging PATH] [--params-root PATH] [--branch NAME | --detach] [--archive PATH --descriptor PATH] [--reuse-from PATH]... [--reserve-bytes BYTES]")),
+                _ => return Err(invalid("usage: openpilot-runtime-install --stage-update --root ROOT --target REV [--source CHECKOUT] [--staging PATH] [--params-root PATH] [--branch NAME | --detach] [--ff-only] [--device-build] [--archive PATH --descriptor PATH] [--reuse-from PATH]... [--reserve-bytes BYTES]")),
             }
         }
         if detach && branch.is_some() {
@@ -109,6 +114,7 @@ impl StageOptions {
             offline,
             reuse_roots,
             reserve,
+            device_build,
         })
     }
 }
@@ -263,9 +269,86 @@ fn verify_git_checkout(root: &Path, ready: &Ready) -> Result<()> {
     }
     Ok(())
 }
+const DEVICE_BUILD_PENDING: &str = "rust/.device-build-pending";
+const DEVICE_BUILD_SCRIPT: &str = "rust/tools/ssikssik_device_build.sh";
+
+fn verify_device_build_pending(root: &Path, ready: &Ready) -> Result<()> {
+    let pending = fs::read_to_string(root.join(DEVICE_BUILD_PENDING))
+        .map_err(|_| invalid("staged on-device build marker is missing"))?;
+    if pending.trim() != ready.target_commit {
+        return Err(invalid("staged on-device build marker does not match target"));
+    }
+    if !root.join(DEVICE_BUILD_SCRIPT).is_file() {
+        return Err(invalid("staged on-device build script is missing"));
+    }
+    if !root.join("rust/bin/openpilot-launch").is_file() {
+        return Err(invalid("staged on-device build bootstrap launcher is missing"));
+    }
+    Ok(())
+}
 fn verify(root: &Path, ready: &Ready) -> Result<()> {
     verify_git_checkout(root, ready)?;
-    super::check_installed(root, &ready.target_commit)
+    if ready.device_build {
+        verify_device_build_pending(root, ready)
+    } else {
+        super::check_installed(root, &ready.target_commit)
+    }
+}
+fn hardlink_tree(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)?;
+        if meta.is_dir() {
+            hardlink_tree(&src_path, &dst_path)?;
+        } else if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(&src_path)?;
+            std::os::unix::fs::symlink(link_target, &dst_path)?;
+        } else if meta.is_file() {
+            link_or_copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+fn stage_device_build_fallback(root: &Path, candidate: &Path, target: &str) -> Result<()> {
+    if !candidate.join(DEVICE_BUILD_SCRIPT).is_file() {
+        return Err(invalid(
+            "target checkout lacks rust/tools/ssikssik_device_build.sh for on-device build",
+        ));
+    }
+    let src_bin = root
+        .join("rust/bin")
+        .canonicalize()
+        .map_err(|_| invalid("active runtime rust/bin missing for on-device build seed"))?;
+    if !src_bin.join("openpilot-launch").is_file() {
+        return Err(invalid(
+            "active runtime lacks openpilot-launch for on-device build seed",
+        ));
+    }
+    for leftover in [
+        "rust/.runtime-packages",
+        "rust/.runtime-active",
+        "rust/runtime-manifest.json",
+        "rust/.runtime-install-rollback",
+        "rust/.runtime-install-journal.json",
+        "rust/bin",
+    ] {
+        let path = candidate.join(leftover);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+    }
+    hardlink_tree(&src_bin, &candidate.join("rust/bin"))?;
+    let mut pending = File::create(candidate.join(DEVICE_BUILD_PENDING))?;
+    writeln!(pending, "{target}")?;
+    pending.sync_all()?;
+    Ok(())
 }
 fn tree_bytes(root: &Path) -> Result<u64> {
     let mut bytes = 0_u64;
@@ -683,7 +766,9 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
             });
             actual == tracking
         });
-        if ready.target_commit == target
+        if !ready.device_build
+            && !options.device_build
+            && ready.target_commit == target
             && ready.previous_commit == previous
             && actual_branch.trim() == branch.as_deref().unwrap_or("")
             && config_values(&finalized, "^(remote|url)\\.")? == remotes
@@ -848,16 +933,42 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
     if finalized.is_dir() {
         reuse_roots.push(finalized.clone());
     }
-    super::run(
-        &Options {
-            root: candidate.clone(),
-            check: false,
-            offline,
-            reuse_roots,
-            reserve_bytes: options.reserve,
-        },
-        download,
-    )?;
+    let force_device_build = options.device_build
+        || std::env::var("SSIKSSIK_DEVICE_BUILD").as_deref() == Ok("1");
+    let allow_fallback = offline.is_none()
+        && std::env::var("SSIKSSIK_DISABLE_DEVICE_BUILD_FALLBACK").as_deref() != Ok("1");
+    let device_build = if force_device_build && offline.is_none() {
+        stage_device_build_fallback(&root, &candidate, &target)?;
+        println!(
+            "Staged source for on-device Rust build ({target}); will compile automatically on reboot."
+        );
+        true
+    } else {
+        match super::run(
+            &Options {
+                root: candidate.clone(),
+                check: false,
+                offline,
+                reuse_roots,
+                reserve_bytes: options.reserve,
+            },
+            download,
+        ) {
+            Ok(()) => false,
+            Err(crate::Error::NotFound(_))
+                if allow_fallback
+                    && candidate.join(DEVICE_BUILD_SCRIPT).is_file()
+                    && root.join("rust/bin").exists() =>
+            {
+                stage_device_build_fallback(&root, &candidate, &target)?;
+                println!(
+                    "CI runtime release not yet published for {target}; staged source for on-device Rust build on next reboot."
+                );
+                true
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let nonce = pending
         .path()
         .file_name()
@@ -870,8 +981,9 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
         previous_commit: previous,
         target_commit: target.clone(),
         nonce,
+        device_build,
     };
-    publish_ready(&root, &candidate, &ready, true)?;
+    publish_ready(&root, &candidate, &ready, !device_build)?;
     if let Some(identity) = previous_candidate {
         unchanged_directory(&finalized, identity)?;
         rustix::fs::renameat_with(
@@ -983,6 +1095,7 @@ pub fn adopt(options: StageOptions, download: &impl super::Download) -> Result<S
         previous_commit: previous,
         target_commit: target.clone(),
         nonce,
+        device_build: false,
     };
     ensure_ready_excluded(&candidate)?;
     publish_ready(&root, &candidate, &ready, false)?;
@@ -1327,6 +1440,7 @@ mod tests {
                 offline: Some(pkg.clone()),
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &NoDownload,
         )
@@ -1501,6 +1615,7 @@ mod tests {
                 offline: Some(pkg_v2),
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &NoDownload,
         )
@@ -1528,6 +1643,7 @@ mod tests {
                 offline: Some(pkg_div),
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &NoDownload,
         )
@@ -1576,6 +1692,7 @@ mod tests {
                 offline: Some(pkg.clone()),
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &NoDownload,
         )
@@ -1609,6 +1726,7 @@ mod tests {
                 offline: Some(pkg),
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &NoDownload,
         )
@@ -1969,6 +2087,7 @@ mod tests {
                 offline: None,
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &dl,
         )
@@ -2016,6 +2135,7 @@ mod tests {
                 offline: None,
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &dl,
         )
@@ -2062,6 +2182,7 @@ mod tests {
                 offline: None,
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &dl,
         )
@@ -2143,6 +2264,7 @@ mod tests {
                 offline: None,
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &dl,
         )
@@ -2215,6 +2337,7 @@ mod tests {
                 offline: Some(pkg),
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &NoDownload,
         )
@@ -2295,6 +2418,7 @@ mod tests {
                 offline: Some(pkg),
                 reuse_roots: Vec::new(),
                 reserve: 0,
+                device_build: false,
             },
             &NoDownload,
         )
@@ -2307,6 +2431,95 @@ mod tests {
                 .unwrap()
                 .trim(),
             c3
+        );
+    }
+
+    struct NotFoundDownload;
+    impl crate::Download for NotFoundDownload {
+        fn download(&self, url: &str, _destination: &Path, _max_bytes: u64) -> Result<()> {
+            Err(crate::Error::NotFound(url.to_owned()))
+        }
+    }
+
+    #[test]
+    fn http_404_release_falls_back_to_staged_on_device_build_and_activates() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("openpilot");
+        let source = temp.path().join("source");
+        let staging = temp.path().join("safe_staging");
+        let packages = temp.path().join("packages");
+        fs::create_dir_all(&packages).unwrap();
+
+        let _v0 = init_repo(&root);
+        fs::create_dir_all(root.join("rust/tools")).unwrap();
+        fs::write(root.join(DEVICE_BUILD_SCRIPT), "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        git(&root, &["add", "-A"]).unwrap();
+        git(&root, &["commit", "-m", "add device build script"]).unwrap();
+        let v1 = checkout_sha(&root).unwrap();
+        let pkg_v1 = build_offline_package(&packages, &v1, "v1");
+        crate::run(
+            &Options {
+                root: root.clone(),
+                check: false,
+                offline: Some(pkg_v1),
+                reuse_roots: Vec::new(),
+                reserve_bytes: 0,
+            },
+            &NoDownload,
+        )
+        .unwrap();
+
+        output(
+            git_command(temp.path())
+                .args(["clone", "--no-hardlinks", "--dissociate", "--"])
+                .arg(&root)
+                .arg(&source),
+        )
+        .unwrap();
+        git(&source, &["config", "user.name", "Test"]).unwrap();
+        git(&source, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&source, &["config", "commit.gpgsign", "false"]).unwrap();
+        let v2 = commit_file(&source, "README.md", "v2\n", "v2");
+
+        // HTTP 404 (CI release not yet published) stages an on-device build checkout cleanly.
+        let staged = prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source),
+                target: v2.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+                device_build: false,
+            },
+            &NotFoundDownload,
+        )
+        .unwrap();
+        assert_eq!(staged, v2);
+        let finalized = staging.join("finalized");
+        let ready = read_ready(&finalized).unwrap();
+        assert!(ready.device_build);
+        assert_eq!(
+            fs::read_to_string(finalized.join(DEVICE_BUILD_PENDING))
+                .unwrap()
+                .trim(),
+            v2
+        );
+        assert!(finalized.join("rust/bin/openpilot-launch").is_file());
+        // Boot activation swaps the pending device-build checkout cleanly into root.
+        let params = temp.path().join("params");
+        assert!(activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v2);
+        assert_eq!(
+            fs::read_to_string(root.join(DEVICE_BUILD_PENDING))
+                .unwrap()
+                .trim(),
+            v2
         );
     }
 }

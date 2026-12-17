@@ -22,6 +22,8 @@ const DELTA_MAX_FILES: usize = 24;
 pub enum Error {
     #[error("{0}")]
     Invalid(String),
+    #[error("runtime release asset not found (HTTP 404): {0}")]
+    NotFound(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

@@ -97,13 +97,25 @@ PY
 }
 
 if [[ "${SSIKSSIK_RUST_ALLOW_PYTHON:-0}" != "1" ]] &&
-   [[ $is_comma4 == 1 || ( -x "$DIR/rust/bin/openpilot-launch" && -f "$DIR/rust/runtime-manifest.json" ) ]]; then
+   [[ $is_comma4 == 1 || ( -x "$DIR/rust/bin/openpilot-launch" && ( -f "$DIR/rust/runtime-manifest.json" || -f "$DIR/rust/.device-built" || -f "$DIR/rust/.device-build-pending" ) ) ]]; then
   if [[ -f /AGNOS ]]; then
     prepare_agnos_device
   fi
-  while [[ ! -x "$DIR/rust/bin/openpilot-launch" || ! -f "$DIR/rust/runtime-manifest.json" ]]; do
-    if bootstrap_rust_runtime; then
+  if [[ -f "$DIR/rust/tools/ssikssik_device_build.sh" ]]; then
+    head_sha="$(git -C "$DIR" rev-parse --verify HEAD 2>/dev/null || true)"
+    if [[ -f "$DIR/rust/.device-build-pending" ]] ||
+       [[ -f "$DIR/rust/.device-built" && -n $head_sha && "$(< "$DIR/rust/.device-built")" != "$head_sha" ]]; then
+      bash "$DIR/rust/tools/ssikssik_device_build.sh" --boot || true
+    fi
+  fi
+  while [[ ! -x "$DIR/rust/bin/openpilot-launch" || ( ! -f "$DIR/rust/runtime-manifest.json" && ! -f "$DIR/rust/.device-built" ) ]]; do
+    if [[ "${SSIKSSIK_DEVICE_BUILD:-0}" != "1" ]] && bootstrap_rust_runtime; then
       break
+    fi
+    if [[ -f "$DIR/rust/tools/ssikssik_device_build.sh" && ( "${SSIKSSIK_DEVICE_BUILD:-0}" == "1" || -x /data/openpilot-build/sdk/rust/bin/cargo ) ]]; then
+      if bash "$DIR/rust/tools/ssikssik_device_build.sh" --boot; then
+        break
+      fi
     fi
     echo "100% Rust runtime is required on ssikssik-rust; retrying in 15s (set SSIKSSIK_RUST_ALLOW_PYTHON=1 to override)." >&2
     sleep 15

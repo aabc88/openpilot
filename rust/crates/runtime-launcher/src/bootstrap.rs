@@ -183,6 +183,68 @@ fn ready(
     Ok(())
 }
 
+fn needs_device_build(repository: &std::path::Path) -> bool {
+    if !repository
+        .join("rust/tools/ssikssik_device_build.sh")
+        .is_file()
+    {
+        return false;
+    }
+    if repository.join("rust/.device-build-pending").is_file() {
+        return true;
+    }
+    if let Ok(built) = fs::read_to_string(repository.join("rust/.device-built")) {
+        if let Ok(output) = Command::new("git")
+            .args(["-C"])
+            .arg(repository)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+        {
+            if output.status.success() {
+                let head = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                if !head.is_empty() && built.trim() != head {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn run_device_build(paths: &Paths, stopped: &AtomicBool) -> Result<(), Error> {
+    let script = paths.repository.join("rust/tools/ssikssik_device_build.sh");
+    let mut command = Command::new("bash");
+    command
+        .arg(&script)
+        .arg("--boot")
+        .current_dir(&paths.repository);
+    let status = Server(command.spawn()?).finish(stopped)?;
+    if !status.success() && !stopped.load(Ordering::Relaxed) {
+        return Err(Error::Configuration(format!(
+            "on-device Rust build failed: {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn handoff_launcher(
+    paths: &Paths,
+    lock: &File,
+    stopped: &AtomicBool,
+    signals: &mut signal_hook::iterator::Signals,
+) -> Result<(), Error> {
+    let temporary = tempfile::NamedTempFile::new_in(&paths.temporary)?;
+    serde_json::to_writer(temporary.as_file(), &paths)?;
+    let mut command = Command::new(paths.binary("openpilot-launch"));
+    command
+        .arg("--paths")
+        .arg(temporary.path())
+        .env_remove("AGNOS_VERSION")
+        .current_dir(&paths.repository);
+    handoff::run_locked_with_signals(command, lock, stopped, signals)?;
+    Ok(())
+}
+
 pub fn main() -> Result<(), Error> {
     let mut paths = Paths::default();
     let mut verification_only = false;
@@ -244,15 +306,35 @@ pub fn main() -> Result<(), Error> {
     if overlay::activate(&paths.repository, &paths.data.join("safe_staging"))?
         == overlay::Outcome::Activated
     {
-        let temporary = tempfile::NamedTempFile::new_in(&paths.temporary)?;
-        serde_json::to_writer(temporary.as_file(), &paths)?;
-        let mut command = Command::new(paths.binary("openpilot-launch"));
-        command
-            .arg("--paths")
-            .arg(temporary.path())
-            .env_remove("AGNOS_VERSION")
-            .current_dir(&paths.repository);
-        handoff::run_locked_with_signals(command, &lock, &stopped, &mut signals)?;
+        if needs_device_build(&paths.repository) && !stopped.load(Ordering::Relaxed) {
+            if let Err(error) = run_device_build(&paths, &stopped) {
+                recovery(&paths);
+                lock.unlock()?;
+                error_screen(
+                    &paths,
+                    &format!("On-device build failed.\n\n{error}\n\nRecovery: port 6999"),
+                    &stopped,
+                );
+                wait(&stopped);
+                return Ok(());
+            }
+        }
+        handoff_launcher(&paths, &lock, &stopped, &mut signals)?;
+        return Ok(());
+    }
+    if needs_device_build(&paths.repository) && !stopped.load(Ordering::Relaxed) {
+        if let Err(error) = run_device_build(&paths, &stopped) {
+            recovery(&paths);
+            lock.unlock()?;
+            error_screen(
+                &paths,
+                &format!("On-device build failed.\n\n{error}\n\nRecovery: port 6999"),
+                &stopped,
+            );
+            wait(&stopped);
+            return Ok(());
+        }
+        handoff_launcher(&paths, &lock, &stopped, &mut signals)?;
         return Ok(());
     }
     recovery(&paths);

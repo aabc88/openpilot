@@ -5,9 +5,18 @@ SSIKSSIK_X264_SHA256="86f6821f969333395981f782145b102821462f635d9913903b4c7bd278
 ssikssik_unpack_sdk() {
   if command -v zstd >/dev/null; then
     zstd -dc
-  else
-    "${SSIKSSIK_BUILD_PYTHON:-python3}" -c 'import sys, zstandard; zstandard.ZstdDecompressor().copy_stream(sys.stdin.buffer, sys.stdout.buffer)'
+    return
   fi
+  local py
+  for py in "${SSIKSSIK_BUILD_PYTHON:-}" python3 /usr/local/venv/bin/python; do
+    [[ -n $py ]] || continue
+    if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import zstandard' >/dev/null 2>&1; then
+      "$py" -c 'import sys, zstandard; zstandard.ZstdDecompressor().copy_stream(sys.stdin.buffer, sys.stdout.buffer)'
+      return
+    fi
+  done
+  echo "Neither zstd nor Python zstandard module is available to unpack SDK" >&2
+  return 1
 }
 
 ssikssik_fetch() {
@@ -67,6 +76,8 @@ ssikssik_stage_x264() {
 
   # (c) Existing on-device installed bundle copies.
   candidates+=(
+    "$root_dir/rust/bin/lib/libx264.so.164"
+    "$root_dir/rust/.runtime-active/rust/bin/lib/libx264.so.164"
     "$root_dir/rust/bin/recording/lib/libx264.so.164"
     "$root_dir/rust/bin/webcam/lib/libx264.so.164"
     "$root_dir/rust/bin/webrtc/lib/libx264.so.164"
@@ -118,8 +129,12 @@ ssikssik_compiler() {
   if [[ ! -x /usr/bin/aarch64-linux-gnu-gcc-13 || ! -x /usr/bin/g++ || ${SSIKSSIK_PRIVATE_GCC:-0} == 1 ]]; then
     key=$(sha256sum "$manifest" | cut -d' ' -f1)
     cache="$store/gcc-$key"
+    local need_llvm=0
+    case "$mode" in
+      offline|all|verify|runtime|release-pack|device) need_llvm=1 ;;
+    esac
     for part in gcc llvm; do
-      if [[ $part == llvm && $mode != offline ]]; then continue; fi
+      if [[ $part == llvm && $need_llvm == 0 ]]; then continue; fi
       directory="$cache/$part"
       if [[ ! -d $directory ]]; then
         mkdir -p "$cache"
@@ -154,6 +169,6 @@ ssikssik_compiler() {
     export CC="$cache/gcc/usr/bin/aarch64-linux-gnu-gcc-13"
     export OPENPILOT_DEVICE_CXX="$cache/gcc/usr/bin/aarch64-linux-gnu-g++-13"
     export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$CC"
-    if [[ $mode == offline ]]; then export LIBCLANG_PATH="$cache/llvm/usr/lib/llvm-18/lib"; fi
+    if [[ $need_llvm == 1 ]]; then export LIBCLANG_PATH="$cache/llvm/usr/lib/llvm-18/lib"; fi
   fi
 }

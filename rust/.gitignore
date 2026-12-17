@@ -2,6 +2,8 @@
 /bin/
 /runtime-manifest.json
 /.device-built
+/.device-build-pending
+/.bin-device-new/
 /.runtime-bootstrap/
 /.runtime-packages/
 /.runtime-active
