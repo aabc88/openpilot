@@ -1,10 +1,12 @@
-"""Pack verified schema-2 incremental ARM64 runtime releases for openpilot-runtime-install."""
+"""Pack verified schema-3 (CAS delta) and schema-2 incremental ARM64 runtime releases."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -47,6 +49,9 @@ SOURCE_ASSETS = (
 )
 TRACKED_SOURCE_ASSETS = tuple(p for p in SOURCE_ASSETS if not p.startswith("panda/board/obj/"))
 SOURCE_ASSET_SET = frozenset(SOURCE_ASSETS)
+BINS_POOL_TAG_RE = re.compile(r"^runtime-bins-v([1-9][0-9]*)$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_POOL_ASSETS = 750
 
 
 def sha256_file(path: Path) -> str:
@@ -199,8 +204,8 @@ def build_manifest_entries(stage: Path) -> list[dict]:
   return entries
 
 
-def fetch_remote_companions_meta(url_base: str, companions_tag: str) -> dict | None:
-  url = f"{url_base.rstrip('/')}/{companions_tag}/companions-meta.json"
+def fetch_remote_json(url_base: str, tag: str, filename: str) -> dict | None:
+  url = f"{url_base.rstrip('/')}/{tag}/{filename}"
   result = subprocess.run(
     ["curl", "--proto", "=https", "--proto-redir", "=https", "-fLsS", "--connect-timeout", "15", "--max-time", "30", url],
     stdout=subprocess.PIPE,
@@ -215,6 +220,86 @@ def fetch_remote_companions_meta(url_base: str, companions_tag: str) -> dict | N
   return data if isinstance(data, dict) else None
 
 
+def fetch_remote_companions_meta(url_base: str, companions_tag: str) -> dict | None:
+  return fetch_remote_json(url_base, companions_tag, "companions-meta.json")
+
+
+def fetch_remote_metadata_meta(url_base: str, metadata_tag: str) -> dict | None:
+  return fetch_remote_json(url_base, metadata_tag, "metadata-meta.json")
+
+
+def _pool_version(tag: str) -> int | None:
+  m = BINS_POOL_TAG_RE.match(tag)
+  return int(m.group(1)) if m else None
+
+
+def _valid_pool_asset_entry(pool_tag: str, asset_name: str, info: object) -> dict | None:
+  if not isinstance(info, dict):
+    return None
+  name = info.get("name")
+  sha256 = info.get("sha256")
+  gz_sha256 = info.get("gz_sha256")
+  size = info.get("bytes")
+  gz_size = info.get("gz_bytes")
+  executable = info.get("executable")
+  release_tag = info.get("release_tag")
+  if (
+    not isinstance(name, str)
+    or not name
+    or not isinstance(sha256, str)
+    or not HEX64_RE.match(sha256)
+    or not isinstance(gz_sha256, str)
+    or not HEX64_RE.match(gz_sha256)
+    or type(size) is not int
+    or size <= 0
+    or type(gz_size) is not int
+    or gz_size <= 0
+    or type(executable) is not bool
+    or release_tag != pool_tag
+    or asset_name != f"bin-{name}-{sha256[:16]}.gz"
+  ):
+    return None
+  return {
+    "release_tag": pool_tag,
+    "name": name,
+    "sha256": sha256,
+    "gz_sha256": gz_sha256,
+    "bytes": size,
+    "gz_bytes": gz_size,
+    "executable": executable,
+  }
+
+
+def _reuse_bundle_meta(
+  candidate_meta: dict | None,
+  manifest_key: str,
+  expected_fp: str,
+  expected_tag: str,
+  expected_name: str,
+) -> dict | None:
+  if not isinstance(candidate_meta, dict):
+    return None
+  if (
+    candidate_meta.get(manifest_key) == expected_fp
+    and candidate_meta.get("release_tag") == expected_tag
+    and candidate_meta.get("name") == expected_name
+    and isinstance(candidate_meta.get("sha256"), str)
+    and HEX64_RE.match(candidate_meta["sha256"])
+    and type(candidate_meta.get("bytes")) is int
+    and candidate_meta["bytes"] > 0
+    and type(candidate_meta.get("unpacked_bytes")) is int
+    and candidate_meta["unpacked_bytes"] > 0
+  ):
+    return {
+      "release_tag": expected_tag,
+      "name": expected_name,
+      "sha256": candidate_meta["sha256"],
+      "bytes": candidate_meta["bytes"],
+      "unpacked_bytes": candidate_meta["unpacked_bytes"],
+    }
+  return None
+
+
 def pack_release_from_stage(
   stage: Path,
   commit: str,
@@ -222,8 +307,16 @@ def pack_release_from_stage(
   output_dir: Path,
   reuse_companions_meta: Path | None = None,
   reuse_companions_url_base: str | None = None,
+  *,
+  schema: int = 3,
+  reuse_metadata_meta: Path | None = None,
+  reuse_metadata_url_base: str | None = None,
+  reuse_bins_pools: dict[str, dict] | None = None,
+  max_pool_assets: int = MAX_POOL_ASSETS,
 ) -> dict:
-  """Pack an already-staged overlay tree into schema-2 incremental release artifacts."""
+  """Pack an already-staged overlay tree into schema-3 (CAS) or schema-2 incremental release artifacts."""
+  if schema not in (2, 3):
+    raise ValueError(f"unsupported runtime release schema: {schema}")
   output_dir.mkdir(parents=True, exist_ok=True)
   entries = build_manifest_entries(stage)
   manifest_obj = {
@@ -241,8 +334,9 @@ def pack_release_from_stage(
   companions_paths: list[str] = []
   binaries_paths: list[str] = []
   metadata_paths: list[str] = []
-  delta_files: dict[str, dict] = {}
+  delta_entries: list[tuple[str, Path, dict]] = []
   companions_fingerprint_rows = []
+  metadata_fingerprint_rows = []
   total_unpacked_bytes = 0
 
   for entry in entries:
@@ -254,21 +348,17 @@ def pack_release_from_stage(
     if rel in delta_paths:
       if is_sym or not entry["executable"]:
         raise ValueError(f"delta binary must be a regular executable: {rel}")
-      name = Path(rel).name
-      asset_name = f"bin-{name}.gz"
-      gz_sha256, gz_bytes = write_deterministic_gz(full, output_dir / asset_name)
-      delta_files[rel] = {
-        "asset": asset_name,
-        "sha256": entry["sha256"],
-        "gz_sha256": gz_sha256,
-        "gz_bytes": gz_bytes,
-        "bytes": full.stat().st_size,
-        "executable": True,
-      }
+      delta_entries.append((rel, full, entry))
       binaries_paths.append(rel)
     elif is_metadata_path(rel):
       metadata_paths.append(rel)
       binaries_paths.append(rel)
+      metadata_fingerprint_rows.append({
+        "path": rel,
+        "sha256": entry["sha256"],
+        "executable": entry["executable"],
+        "symlink": os.readlink(full) if is_sym else None,
+      })
     else:
       companions_paths.append(rel)
       companions_fingerprint_rows.append({
@@ -278,7 +368,8 @@ def pack_release_from_stage(
         "symlink": os.readlink(full) if is_sym else None,
       })
 
-  missing_delta = sorted(delta_paths - set(delta_files.keys()))
+  found_delta_paths = {rel for rel, _, _ in delta_entries}
+  missing_delta = sorted(delta_paths - found_delta_paths)
   if missing_delta:
     raise ValueError(f"missing compiled Rust binaries in stage: {missing_delta}")
 
@@ -288,30 +379,19 @@ def pack_release_from_stage(
   companions_tag = f"runtime-companions-{companions_fp[:16]}"
   companions_name = f"openpilot-companions-{companions_fp[:16]}-aarch64.tar.gz"
 
-  reused_companions = None
-  candidate_meta = None
+  candidate_comp = None
   if reuse_companions_meta is not None and reuse_companions_meta.is_file():
-    candidate_meta = json.loads(reuse_companions_meta.read_text(encoding="utf-8"))
+    candidate_comp = json.loads(reuse_companions_meta.read_text(encoding="utf-8"))
   elif reuse_companions_url_base:
-    candidate_meta = fetch_remote_companions_meta(reuse_companions_url_base, companions_tag)
+    candidate_comp = fetch_remote_companions_meta(reuse_companions_url_base, companions_tag)
 
-  if isinstance(candidate_meta, dict):
-    if (
-      candidate_meta.get("companions_manifest_sha256") == companions_fp
-      and candidate_meta.get("release_tag") == companions_tag
-      and candidate_meta.get("name") == companions_name
-      and isinstance(candidate_meta.get("sha256"), str)
-      and isinstance(candidate_meta.get("bytes"), int)
-      and isinstance(candidate_meta.get("unpacked_bytes"), int)
-    ):
-      reused_companions = {
-        "release_tag": companions_tag,
-        "name": companions_name,
-        "sha256": candidate_meta["sha256"],
-        "bytes": candidate_meta["bytes"],
-        "unpacked_bytes": candidate_meta["unpacked_bytes"],
-      }
-
+  reused_companions = _reuse_bundle_meta(
+    candidate_comp,
+    "companions_manifest_sha256",
+    companions_fp,
+    companions_tag,
+    companions_name,
+  )
   if reused_companions is not None:
     companions_bundle = reused_companions
   else:
@@ -333,45 +413,221 @@ def pack_release_from_stage(
       encoding="utf-8",
     )
 
-  binaries_name = f"openpilot-binaries-{commit}-aarch64.tar.gz"
-  bins_sha, bins_bytes, bins_unpacked = write_deterministic_tar_gz(
-    stage, binaries_paths, output_dir / binaries_name
-  )
-  binaries_bundle = {
-    "release_tag": f"runtime-{commit}",
-    "name": binaries_name,
-    "sha256": bins_sha,
-    "bytes": bins_bytes,
-    "unpacked_bytes": bins_unpacked,
-  }
-
+  delta_files: dict[str, dict] = {}
+  binaries_bundle = None
   metadata_bundle = None
-  if metadata_paths:
-    metadata_name = f"openpilot-metadata-{commit}-aarch64.tar.gz"
-    meta_sha, meta_bytes, meta_unpacked = write_deterministic_tar_gz(
-      stage, metadata_paths, output_dir / metadata_name
+  metadata_tag = ""
+  active_pool_tag = ""
+
+  if schema == 2:
+    def _compress_v2(item: tuple[str, Path, dict]) -> tuple[str, dict]:
+      rel, full, entry = item
+      name = Path(rel).name
+      asset_name = f"bin-{name}.gz"
+      gz_sha256, gz_bytes = write_deterministic_gz(full, output_dir / asset_name)
+      return rel, {
+        "asset": asset_name,
+        "sha256": entry["sha256"],
+        "gz_sha256": gz_sha256,
+        "gz_bytes": gz_bytes,
+        "bytes": full.stat().st_size,
+        "executable": True,
+      }
+
+    max_workers = max(1, min(8, os.cpu_count() or 4, len(delta_entries)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+      for rel, info in pool.map(_compress_v2, delta_entries):
+        delta_files[rel] = info
+
+    binaries_name = f"openpilot-binaries-{commit}-aarch64.tar.gz"
+    bins_sha, bins_bytes, bins_unpacked = write_deterministic_tar_gz(
+      stage, binaries_paths, output_dir / binaries_name
     )
-    metadata_bundle = {
+    binaries_bundle = {
       "release_tag": f"runtime-{commit}",
-      "name": metadata_name,
-      "sha256": meta_sha,
-      "bytes": meta_bytes,
-      "unpacked_bytes": meta_unpacked,
+      "name": binaries_name,
+      "sha256": bins_sha,
+      "bytes": bins_bytes,
+      "unpacked_bytes": bins_unpacked,
     }
 
+    if metadata_paths:
+      metadata_name = f"openpilot-metadata-{commit}-aarch64.tar.gz"
+      meta_sha, meta_bytes, meta_unpacked = write_deterministic_tar_gz(
+        stage, metadata_paths, output_dir / metadata_name
+      )
+      metadata_bundle = {
+        "release_tag": f"runtime-{commit}",
+        "name": metadata_name,
+        "sha256": meta_sha,
+        "bytes": meta_bytes,
+        "unpacked_bytes": meta_unpacked,
+      }
+  else:
+    # Schema 3: content-addressed shared binary pool + content-addressed metadata bundle.
+    pools_by_version: list[tuple[int, str, dict]] = []
+    for pool_tag, pool_data in (reuse_bins_pools or {}).items():
+      ver = _pool_version(pool_tag)
+      if ver is not None and isinstance(pool_data, dict):
+        pools_by_version.append((ver, pool_tag, pool_data))
+    pools_by_version.sort(key=lambda item: item[0])
+
+    # Prefer newest pools first when multiple pools contain the same binary so older pools drain naturally.
+    reusable_index: dict[tuple[str, str, int, bool], tuple[str, str, dict]] = {}
+    pool_valid_assets: dict[str, dict[str, dict]] = {}
+    pool_live_counts: dict[str, int] = {}
+    for _, pool_tag, pool_data in reversed(pools_by_version):
+      live_raw = pool_data.get("live_assets")
+      live_set = set(live_raw) if isinstance(live_raw, list) else None
+      meta = pool_data.get("meta")
+      meta_assets = meta.get("assets") if isinstance(meta, dict) else None
+      valid_for_pool: dict[str, dict] = {}
+      if isinstance(meta_assets, dict):
+        for asset_name, raw_info in meta_assets.items():
+          if live_set is not None and asset_name not in live_set:
+            continue
+          validated = _valid_pool_asset_entry(pool_tag, asset_name, raw_info)
+          if validated is None:
+            continue
+          valid_for_pool[asset_name] = validated
+          key = (validated["name"], validated["sha256"], validated["bytes"], validated["executable"])
+          reusable_index.setdefault(key, (pool_tag, asset_name, validated))
+      pool_valid_assets[pool_tag] = valid_for_pool
+      pool_live_counts[pool_tag] = len(live_set) if live_set is not None else len(valid_for_pool)
+
+    to_upload: list[tuple[str, Path, dict, int, str]] = []
+    for rel, full, entry in delta_entries:
+      name = Path(rel).name
+      raw_bytes = full.stat().st_size
+      sha = entry["sha256"]
+      key = (name, sha, raw_bytes, True)
+      cached = reusable_index.get(key)
+      if cached is not None:
+        pool_tag, asset_name, info = cached
+        delta_files[rel] = {
+          "release_tag": pool_tag,
+          "asset": asset_name,
+          "sha256": info["sha256"],
+          "gz_sha256": info["gz_sha256"],
+          "gz_bytes": info["gz_bytes"],
+          "bytes": info["bytes"],
+          "executable": True,
+        }
+      else:
+        asset_name = f"bin-{name}-{sha[:16]}.gz"
+        to_upload.append((rel, full, entry, raw_bytes, asset_name))
+
+    if pools_by_version:
+      latest_ver, latest_tag, latest_data = pools_by_version[-1]
+      latest_count = pool_live_counts[latest_tag]
+      if to_upload and (latest_count + len(to_upload) + 1 > max_pool_assets):
+        active_pool_tag = f"runtime-bins-v{latest_ver + 1}"
+        active_pool_assets: dict[str, dict] = {}
+      else:
+        active_pool_tag = latest_tag
+        active_pool_assets = dict(pool_valid_assets.get(latest_tag, {}))
+    else:
+      active_pool_tag = "runtime-bins-v1"
+      active_pool_assets = {}
+
+    if to_upload:
+      bins_upload_dir = output_dir / "bins-upload"
+      bins_upload_dir.mkdir(parents=True, exist_ok=True)
+
+      def _compress_v3(item: tuple[str, Path, dict, int, str]) -> tuple[str, str, dict, dict]:
+        rel, full, entry, raw_bytes, asset_name = item
+        name = Path(rel).name
+        gz_sha256, gz_bytes = write_deterministic_gz(full, bins_upload_dir / asset_name)
+        delta_entry = {
+          "release_tag": active_pool_tag,
+          "asset": asset_name,
+          "sha256": entry["sha256"],
+          "gz_sha256": gz_sha256,
+          "gz_bytes": gz_bytes,
+          "bytes": raw_bytes,
+          "executable": True,
+        }
+        pool_entry = {
+          "release_tag": active_pool_tag,
+          "name": name,
+          "sha256": entry["sha256"],
+          "gz_sha256": gz_sha256,
+          "gz_bytes": gz_bytes,
+          "bytes": raw_bytes,
+          "executable": True,
+        }
+        return rel, asset_name, delta_entry, pool_entry
+
+      max_workers = max(1, min(8, os.cpu_count() or 4, len(to_upload)))
+      with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for rel, asset_name, delta_entry, pool_entry in pool.map(_compress_v3, to_upload):
+          delta_files[rel] = delta_entry
+          active_pool_assets[asset_name] = pool_entry
+
+      (output_dir / "bins-meta.json").write_text(
+        json.dumps({
+          "schema": 1,
+          "pool_tag": active_pool_tag,
+          "assets": dict(sorted(active_pool_assets.items())),
+        }, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+      )
+
+    if metadata_paths:
+      metadata_fp = hashlib.sha256(
+        json.dumps(metadata_fingerprint_rows, separators=(",", ":"), sort_keys=True).encode("utf-8")
+      ).hexdigest()
+      metadata_tag = f"runtime-metadata-{metadata_fp[:16]}"
+      metadata_name = f"openpilot-metadata-{metadata_fp[:16]}-aarch64.tar.gz"
+      candidate_meta = None
+      if reuse_metadata_meta is not None and reuse_metadata_meta.is_file():
+        candidate_meta = json.loads(reuse_metadata_meta.read_text(encoding="utf-8"))
+      elif reuse_metadata_url_base:
+        candidate_meta = fetch_remote_metadata_meta(reuse_metadata_url_base, metadata_tag)
+
+      reused_meta = _reuse_bundle_meta(
+        candidate_meta,
+        "metadata_manifest_sha256",
+        metadata_fp,
+        metadata_tag,
+        metadata_name,
+      )
+      if reused_meta is not None:
+        metadata_bundle = reused_meta
+      else:
+        meta_sha, meta_bytes, meta_unpacked = write_deterministic_tar_gz(
+          stage, metadata_paths, output_dir / metadata_name
+        )
+        metadata_bundle = {
+          "release_tag": metadata_tag,
+          "name": metadata_name,
+          "sha256": meta_sha,
+          "bytes": meta_bytes,
+          "unpacked_bytes": meta_unpacked,
+        }
+        (output_dir / "metadata-meta.json").write_text(
+          json.dumps({
+            "metadata_manifest_sha256": metadata_fp,
+            **metadata_bundle,
+          }, indent=2, sort_keys=True) + "\n",
+          encoding="utf-8",
+        )
+
+  bundles: dict[str, dict] = {"companions": companions_bundle}
+  if binaries_bundle is not None:
+    bundles["binaries"] = binaries_bundle
+  if metadata_bundle is not None:
+    bundles["metadata"] = metadata_bundle
+
   descriptor = {
-    "schema": 2,
+    "schema": schema,
     "source_commit": commit,
     "architecture": "aarch64",
     "agnos_version": "20.8",
     "manifest_sha256": manifest_sha256,
     "manifest_bytes": len(manifest_bytes),
     "unpacked_bytes": total_unpacked_bytes,
-    "bundles": {
-      "companions": companions_bundle,
-      "binaries": binaries_bundle,
-      **({"metadata": metadata_bundle} if metadata_bundle is not None else {}),
-    },
+    "bundles": bundles,
     "delta_files": dict(sorted(delta_files.items())),
   }
   (output_dir / "runtime-release.json").write_text(
@@ -379,6 +635,10 @@ def pack_release_from_stage(
     encoding="utf-8",
   )
   (output_dir / "companions-tag.txt").write_text(companions_tag + "\n", encoding="utf-8")
+  if metadata_tag:
+    (output_dir / "metadata-tag.txt").write_text(metadata_tag + "\n", encoding="utf-8")
+  if active_pool_tag:
+    (output_dir / "bins-pool-tag.txt").write_text(active_pool_tag + "\n", encoding="utf-8")
   return descriptor
 
 
@@ -459,7 +719,16 @@ def verify_staged_release(stage: Path, output_dir: Path, release: Path, commit: 
     subprocess.run([release / "openpilot-runtime-install", "--root", checkout, "--check"], env=clean_env, check=True)
     subprocess.run([release / "openpilot-launch", "--verify-package", "--root", checkout], env=clean_env, check=True)
     subprocess.run([release / "openpilot-launch", "--check-services", "--root", checkout], env=clean_env, check=True)
-    print(f"Verified packed schema-2 release for {commit}: {len(manifest_data['files'])} files, 64 services OK")
+    descriptor = json.loads((output_dir / "runtime-release.json").read_text(encoding="utf-8"))
+    manifest_raw = (output_dir / "runtime-manifest.json").read_bytes()
+    if descriptor["manifest_bytes"] != len(manifest_raw) or descriptor["manifest_sha256"] != hashlib.sha256(manifest_raw).hexdigest():
+      raise ValueError("runtime-release.json manifest hash mismatch")
+    manifest_map = {item["path"]: item for item in manifest_data["files"]}
+    for rel, info in descriptor["delta_files"].items():
+      m = manifest_map.get(rel)
+      if not m or m["sha256"] != info["sha256"] or m["executable"] != info["executable"]:
+        raise ValueError(f"runtime-release.json delta entry disagrees with manifest: {rel}")
+    print(f"Verified packed schema-{descriptor['schema']} release for {commit}: {len(manifest_data['files'])} files, 64 services OK")
 
 
 def main() -> None:
@@ -467,17 +736,27 @@ def main() -> None:
   parser.add_argument("release", type=Path, help="Cargo target release directory containing ARM64 binaries")
   parser.add_argument("--output", type=Path, required=True, help="Directory to write release assets")
   parser.add_argument("--model", choices=("cd210", "cheddar", "dtr6"), default="cd210")
+  parser.add_argument("--schema", type=int, choices=(2, 3), default=3)
   parser.add_argument("--base", required=True, help="Base URL for pinned upstream assets/cheddar")
   parser.add_argument("--local-models-base", default=LOCAL_MODELS_RELEASE_BASE)
   parser.add_argument("--reuse-companions-meta", type=Path, default=None)
   parser.add_argument("--reuse-companions-url-base", default=None,
                       help="Release download base URL to check for existing companions-meta.json")
+  parser.add_argument("--reuse-metadata-meta", type=Path, default=None)
+  parser.add_argument("--reuse-metadata-url-base", default=None,
+                      help="Release download base URL to check for existing metadata-meta.json")
+  parser.add_argument("--reuse-bins-pools-json", type=Path, default=None,
+                      help="JSON file describing existing runtime-bins-v* pools (meta + live_assets)")
   parser.add_argument("--verify", action="store_true", help="Run ARM64 ldd, installer, and launcher verification")
   args = parser.parse_args()
 
   commit = runtime.git("rev-parse", "--verify", "HEAD")
   release = args.release.resolve()
   output_dir = args.output.resolve()
+  reuse_bins_pools = None
+  if args.reuse_bins_pools_json is not None and args.reuse_bins_pools_json.is_file():
+    reuse_bins_pools = json.loads(args.reuse_bins_pools_json.read_text(encoding="utf-8"))
+  metadata_url_base = args.reuse_metadata_url_base or args.reuse_companions_url_base
   with tempfile.TemporaryDirectory(prefix="ssikssik-release-pack-") as tmp:
     scratch = Path(tmp)
     stage = stage_overlay(release, args.model, args.base, args.local_models_base, scratch)
@@ -486,18 +765,28 @@ def main() -> None:
       commit,
       manager.binary_names(),
       output_dir,
+      schema=args.schema,
       reuse_companions_meta=args.reuse_companions_meta,
       reuse_companions_url_base=args.reuse_companions_url_base,
+      reuse_metadata_meta=args.reuse_metadata_meta,
+      reuse_metadata_url_base=metadata_url_base,
+      reuse_bins_pools=reuse_bins_pools,
     )
     if args.verify:
       verify_staged_release(stage, output_dir, release, commit)
+  upload_dir = output_dir / "bins-upload"
+  uploaded_bins = sorted(upload_dir.glob("bin-*.gz")) if upload_dir.is_dir() else []
   print(json.dumps({
+    "schema": descriptor["schema"],
     "commit": commit,
     "companions_tag": descriptor["bundles"]["companions"]["release_tag"],
     "companions_bytes": descriptor["bundles"]["companions"]["bytes"],
-    "binaries_bytes": descriptor["bundles"]["binaries"]["bytes"],
+    "binaries_bytes": descriptor["bundles"].get("binaries", {}).get("bytes", 0),
+    "metadata_tag": descriptor["bundles"].get("metadata", {}).get("release_tag", ""),
     "metadata_bytes": descriptor["bundles"].get("metadata", {}).get("bytes", 0),
     "delta_count": len(descriptor["delta_files"]),
+    "new_delta_uploads": len(uploaded_bins),
+    "new_delta_bytes": sum(p.stat().st_size for p in uploaded_bins),
   }, sort_keys=True))
 
 

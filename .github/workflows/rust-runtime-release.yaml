@@ -14,6 +14,10 @@ on:
           - cd210
           - cheddar
           - dtr6
+      keep_commits:
+        description: "Number of recent per-commit runtime-* releases to retain"
+        type: string
+        default: "8"
 
 permissions:
   contents: write
@@ -30,6 +34,7 @@ jobs:
       OPENPILOT_BUILD_STORE: /tmp/ssikssik-store
       CARGO_TARGET_DIR: /tmp/ssikssik-target
       RELEASE_OUT: /tmp/ssikssik-release-out
+      BINS_POOLS_JSON: /tmp/ssikssik-bins-pools.json
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,27 +67,55 @@ jobs:
             /tmp/ssikssik-store/ssikssik-models
           key: ssikssik-rust-sdk-v1-${{ hashFiles('rust/ci/runtime/ssikssik-assets.sha256', 'rust/ci/runtime/ssikssik-local-models.sha256', 'rust/ci/runtime/egpu-test.sha256', 'rust/tools/ssikssik_build.sh') }}
 
-      - name: Cache Cargo ARM64 release target
+      - name: Cache Cargo ARM64 release target and host build scripts
         uses: actions/cache@v4
         with:
-          path: /tmp/ssikssik-target/aarch64-unknown-linux-gnu/release
-          key: ssikssik-rust-target-v1-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          path: |
+            /tmp/ssikssik-target/release
+            /tmp/ssikssik-target/aarch64-unknown-linux-gnu/release
+            /tmp/ssikssik-target/.source-mtimes.json
+          key: ssikssik-rust-target-v2-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            ssikssik-rust-target-v1-${{ hashFiles('rust/Cargo.lock') }}-
-            ssikssik-rust-target-v1-
+            ssikssik-rust-target-v2-${{ hashFiles('rust/Cargo.lock') }}-
+            ssikssik-rust-target-v2-
 
-      - name: Build 92 ARM64 binaries, verify, and pack schema-2 incremental release
+      - name: Restore unchanged source mtimes for incremental Cargo cache
+        run: |
+          set -euo pipefail
+          mkdir -p "$CARGO_TARGET_DIR"
+          python3 rust/tools/ci_restore_git_mtime.py restore \
+            --repo . \
+            --state "$CARGO_TARGET_DIR/.source-mtimes.json"
+
+      - name: Collect existing shared binary pools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -f "$BINS_POOLS_JSON"
+          python3 rust/tools/ssikssik_release_prune.py collect-pools \
+            --repo "${{ github.repository }}" \
+            --output "$BINS_POOLS_JSON"
+
+      - name: Build 92 ARM64 binaries, verify, and pack schema-3 CAS release
         run: |
           set -euo pipefail
           rm -rf "$RELEASE_OUT"
           mkdir -p "$OPENPILOT_BUILD_STORE" "$CARGO_TARGET_DIR" "$RELEASE_OUT"
           export CARGO_BUILD_JOBS=$(nproc)
           MODEL="${{ inputs.model || 'cd210' }}"
+          DL_BASE="https://github.com/${{ github.repository }}/releases/download"
           bash rust/tools/ssikssik_build.sh release-pack \
+            --schema 3 \
             --output "$RELEASE_OUT" \
             --model "$MODEL" \
-            --reuse-companions-url-base "https://github.com/${{ github.repository }}/releases/download" \
+            --reuse-companions-url-base "$DL_BASE" \
+            --reuse-metadata-url-base "$DL_BASE" \
+            --reuse-bins-pools-json "$BINS_POOLS_JSON" \
             --verify
+          python3 rust/tools/ci_restore_git_mtime.py save \
+            --repo . \
+            --state "$CARGO_TARGET_DIR/.source-mtimes.json"
 
       - name: Publish shared companions release if changed
         env:
@@ -124,7 +157,98 @@ jobs:
             echo "Reusing already-published shared companions release ${COMP_TAG}."
           fi
 
-      - name: Publish per-commit schema-2 incremental runtime release
+      - name: Publish shared metadata release if changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          retry_gh() {
+            local attempt delay=5
+            for attempt in 1 2 3 4 5; do
+              if "$@"; then
+                return 0
+              fi
+              if (( attempt == 5 )); then
+                return 1
+              fi
+              echo "gh command failed (attempt ${attempt}/5); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
+          if [[ ! -f "$RELEASE_OUT/metadata-tag.txt" ]]; then
+            echo "No metadata bundle in this release."
+            exit 0
+          fi
+          META_TAG="$(cat "$RELEASE_OUT/metadata-tag.txt")"
+          META_ARCHIVE="$RELEASE_OUT/openpilot-metadata-${META_TAG#runtime-metadata-}-aarch64.tar.gz"
+          if [[ -f "$META_ARCHIVE" && -f "$RELEASE_OUT/metadata-meta.json" ]]; then
+            echo "Publishing shared metadata release ${META_TAG}..."
+            if ! gh release view "$META_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              retry_gh gh release create "$META_TAG" \
+                --repo "${{ github.repository }}" \
+                --prerelease \
+                --target "${{ github.sha }}" \
+                --title "100% Rust 공용 메타데이터 팩 (${META_TAG#runtime-metadata-})" \
+                --notes "100% Rust ARM64 런타임 공용 메타데이터(폰트·아이콘·DBC·Panda 펌웨어). 해시가 같으면 재업로드·재다운로드 없이 재사용됩니다." \
+                "$META_ARCHIVE"
+            else
+              retry_gh gh release upload "$META_TAG" "$META_ARCHIVE" --clobber --repo "${{ github.repository }}"
+            fi
+            # Upload metadata JSON last so future CI runs only reuse once archive is live.
+            retry_gh gh release upload "$META_TAG" "$RELEASE_OUT/metadata-meta.json" --clobber --repo "${{ github.repository }}"
+          else
+            echo "Reusing already-published shared metadata release ${META_TAG}."
+          fi
+
+      - name: Publish changed binaries to shared CAS pool if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          retry_gh() {
+            local attempt delay=5
+            for attempt in 1 2 3 4 5; do
+              if "$@"; then
+                return 0
+              fi
+              if (( attempt == 5 )); then
+                return 1
+              fi
+              echo "gh command failed (attempt ${attempt}/5); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
+          BINS_TAG="$(cat "$RELEASE_OUT/bins-pool-tag.txt")"
+          shopt -s nullglob
+          bins_files=("$RELEASE_OUT"/bins-upload/bin-*.gz)
+          if (( ${#bins_files[@]} > 0 )) && [[ -f "$RELEASE_OUT/bins-meta.json" ]]; then
+            echo "Publishing ${#bins_files[@]} changed binary asset(s) to ${BINS_TAG}..."
+            if ! gh release view "$BINS_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              retry_gh gh release create "$BINS_TAG" \
+                --repo "${{ github.repository }}" \
+                --prerelease \
+                --target "${{ github.sha }}" \
+                --title "100% Rust 공용 바이너리 풀 (${BINS_TAG#runtime-bins-})" \
+                --notes "SHA-256 해시 기반 공용 바이너리 풀. 변경된 바이너리만 누적 업로드되고, 유지 중인 릴리즈가 참조하지 않는 오래된 에셋은 자동 정리됩니다."
+            fi
+            for (( i=0; i<${#bins_files[@]}; i+=25 )); do
+              retry_gh gh release upload "$BINS_TAG" \
+                "${bins_files[@]:i:25}" \
+                --clobber \
+                --repo "${{ github.repository }}"
+            done
+            # Publish bins-meta.json last so future CI runs only reuse assets confirmed live.
+            retry_gh gh release upload "$BINS_TAG" \
+              "$RELEASE_OUT/bins-meta.json" \
+              --clobber \
+              --repo "${{ github.repository }}"
+          else
+            echo "Reusing all binaries from existing CAS pool(s); 0 binary uploads needed."
+          fi
+
+      - name: Publish per-commit schema-3 runtime release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -147,6 +271,8 @@ jobs:
           SHORT_SHA="${SHA:0:10}"
           TAG="runtime-${SHA}"
           COMP_TAG="$(cat "$RELEASE_OUT/companions-tag.txt")"
+          META_TAG="$(cat "$RELEASE_OUT/metadata-tag.txt" 2>/dev/null || true)"
+          BINS_TAG="$(cat "$RELEASE_OUT/bins-pool-tag.txt")"
           COMMIT_MSG="$(git log -1 --pretty=%s "$SHA")"
 
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
@@ -155,19 +281,18 @@ jobs:
               --prerelease \
               --target "$SHA" \
               --title "100% Rust ARM64 런타임 (${SHORT_SHA})" \
-              --notes "자동 빌드된 100% Rust ARM64 증분 업데이트 릴리즈.
+              --notes "자동 빌드된 100% Rust ARM64 해시 재사용(schema-3) 런타임 릴리즈.
 
           - 커밋: \`${SHA}\` (${COMMIT_MSG})
           - 공용 에셋 팩: \`${COMP_TAG}\`
-          - 업데이트 시 기존 설치본과 SHA-256이 일치하는 파일은 로컬 하드링크로 재사용하고 변경된 바이너리만 다운로드합니다."
+          - 공용 메타데이터 팩: \`${META_TAG}\`
+          - 공용 바이너리 풀: \`${BINS_TAG}\`
+          - 변경된 바이너리만 공용 풀에 업로드되며, 기기는 SHA-256이 일치하는 로컬 파일을 하드링크로 재사용하고 변경분만 병렬 다운로드합니다."
           fi
 
-          # Upload payload assets first; publish runtime-release.json last so clients never see a partial release.
+          # Upload manifest first; publish runtime-release.json last so clients never see a partial release.
           retry_gh gh release upload "$TAG" \
             "$RELEASE_OUT/runtime-manifest.json" \
-            "$RELEASE_OUT/openpilot-binaries-${SHA}-aarch64.tar.gz" \
-            "$RELEASE_OUT/openpilot-metadata-${SHA}-aarch64.tar.gz" \
-            "$RELEASE_OUT"/bin-*.gz \
             --clobber \
             --repo "${{ github.repository }}"
 
@@ -176,3 +301,16 @@ jobs:
             --clobber \
             --repo "${{ github.repository }}"
           echo "Published ${TAG} successfully."
+
+      - name: Prune expired runtime releases and unreferenced pool assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          KEEP_COMMITS="${{ inputs.keep_commits || '8' }}"
+          BINS_TAG="$(cat "$RELEASE_OUT/bins-pool-tag.txt")"
+          python3 rust/tools/ssikssik_release_prune.py prune \
+            --repo "${{ github.repository }}" \
+            --keep-commits "$KEEP_COMMITS" \
+            --keep-tag "runtime-${{ github.sha }}" \
+            --active-bins-pool "$BINS_TAG"

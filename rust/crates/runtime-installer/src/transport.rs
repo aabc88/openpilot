@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-pub trait Download {
+pub trait Download: Sync {
     fn download(&self, url: &str, destination: &Path, max_bytes: u64) -> Result<()>;
 }
 

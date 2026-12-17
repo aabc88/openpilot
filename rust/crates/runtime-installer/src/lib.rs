@@ -5,7 +5,8 @@ pub mod transaction;
 mod transport;
 
 use identity::{
-    BundleArchive, DeltaAsset, Descriptor, DescriptorV1, DescriptorV2, Manifest, MAX_JSON_BYTES,
+    Artifact, BundleArchive, DeltaAssetV3, Descriptor, DescriptorV1, DescriptorV2, DescriptorV3,
+    Manifest, MAX_JSON_BYTES,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,10 +14,15 @@ use std::{
     os::unix::fs::{symlink, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::Command,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    },
 };
 pub use transport::{CurlDownload, Download};
 
 const DELTA_MAX_FILES: usize = 24;
+const DELTA_CONCURRENCY: usize = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -159,6 +165,26 @@ pub fn run(options: &Options, download: &impl Download) -> Result<()> {
                 download,
             )?;
         }
+        Descriptor::V3(v3) => {
+            if options.offline.is_some() {
+                return Err(invalid(
+                    "schema 3 runtime releases do not use --archive offline mode",
+                ));
+            }
+            let mut reuse_roots = options.reuse_roots.clone();
+            reuse_roots.push(root.clone());
+            install_v3(
+                &root,
+                &packages,
+                staging.path(),
+                &base,
+                &sha,
+                v3,
+                &reuse_roots,
+                options.reserve_bytes,
+                download,
+            )?;
+        }
     }
     let manifest = identity::verify_generation(staging.path(), &descriptor)?;
     activation::activate(&root, staging, &descriptor, manifest)?;
@@ -213,22 +239,108 @@ fn install_v2(
     reserve_bytes: u64,
     download: &impl Download,
 ) -> Result<()> {
+    let delta_files: BTreeMap<PathBuf, DeltaAssetV3> = descriptor
+        .delta_files
+        .iter()
+        .map(|(path, asset)| {
+            (
+                path.clone(),
+                DeltaAssetV3 {
+                    release_tag: None,
+                    asset: asset.asset.clone(),
+                    sha256: asset.sha256.clone(),
+                    gz_sha256: asset.gz_sha256.clone(),
+                    gz_bytes: asset.gz_bytes,
+                    bytes: asset.bytes,
+                    executable: asset.executable,
+                },
+            )
+        })
+        .collect();
+    install_incremental(
+        root,
+        packages,
+        staging,
+        base,
+        sha,
+        &descriptor.manifest_sha256,
+        descriptor.manifest_bytes,
+        descriptor.unpacked_bytes,
+        &descriptor.bundles.companions,
+        Some(&descriptor.bundles.binaries),
+        descriptor.bundles.metadata.as_ref(),
+        &delta_files,
+        reuse_roots,
+        reserve_bytes,
+        download,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_v3(
+    root: &Path,
+    packages: &Path,
+    staging: &Path,
+    base: &str,
+    sha: &str,
+    descriptor: &DescriptorV3,
+    reuse_roots: &[PathBuf],
+    reserve_bytes: u64,
+    download: &impl Download,
+) -> Result<()> {
+    install_incremental(
+        root,
+        packages,
+        staging,
+        base,
+        sha,
+        &descriptor.manifest_sha256,
+        descriptor.manifest_bytes,
+        descriptor.unpacked_bytes,
+        &descriptor.bundles.companions,
+        descriptor.bundles.binaries.as_ref(),
+        descriptor.bundles.metadata.as_ref(),
+        &descriptor.delta_files,
+        reuse_roots,
+        reserve_bytes,
+        download,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_incremental(
+    root: &Path,
+    packages: &Path,
+    staging: &Path,
+    base: &str,
+    sha: &str,
+    manifest_sha256: &str,
+    manifest_bytes: u64,
+    unpacked_bytes: u64,
+    companions_bundle: &BundleArchive,
+    binaries_bundle: Option<&BundleArchive>,
+    descriptor_metadata_bundle: Option<&BundleArchive>,
+    delta_files: &BTreeMap<PathBuf, DeltaAssetV3>,
+    reuse_roots: &[PathBuf],
+    reserve_bytes: u64,
+    download: &impl Download,
+) -> Result<()> {
     archive::real_directory(staging, Path::new("rust"))?;
     let manifest_path = staging.join("rust/runtime-manifest.json");
     download.download(
         &format!("{base}/runtime-manifest.json"),
         &manifest_path,
-        descriptor.manifest_bytes,
+        manifest_bytes,
     )?;
-    if fs::metadata(&manifest_path)?.len() != descriptor.manifest_bytes
-        || identity::digest(&manifest_path)? != descriptor.manifest_sha256
+    if fs::metadata(&manifest_path)?.len() != manifest_bytes
+        || identity::digest(&manifest_path)? != manifest_sha256
     {
         return Err(invalid("runtime manifest bytes or SHA-256 mismatch"));
     }
     let manifest: Manifest = identity::read_json(&manifest_path)?;
     manifest.validate(sha)?;
 
-    let placed = reuse_matching_files(staging, &manifest, reuse_roots, &descriptor.delta_files)?;
+    let placed = reuse_matching_files(staging, &manifest, reuse_roots, delta_files)?;
     let mut missing_companions = Vec::new();
     let mut missing_delta = Vec::new();
     let mut missing_metadata = Vec::new();
@@ -236,7 +348,7 @@ fn install_v2(
         if placed.contains(&artifact.path) {
             continue;
         }
-        if let Some(delta) = descriptor.delta_files.get(&artifact.path) {
+        if let Some(delta) = delta_files.get(&artifact.path) {
             if delta.sha256 != artifact.sha256 || delta.executable != artifact.executable {
                 return Err(invalid(format!(
                     "delta asset metadata disagrees with manifest: {}",
@@ -261,48 +373,69 @@ fn install_v2(
         .try_fold(0_u64, |acc, (_, delta)| acc.checked_add(delta.bytes))
         .ok_or_else(|| invalid("delta unpacked size overflow"))?;
     let metadata_bundle = if !missing_metadata.is_empty() {
-        descriptor.bundles.metadata.as_ref()
+        descriptor_metadata_bundle
     } else {
         None
     };
-    let delta_combined_bytes = delta_gz_total
-        .checked_add(metadata_bundle.map_or(0, |b| b.bytes))
-        .ok_or_else(|| invalid("delta download size overflow"))?;
-    let binaries_threshold = descriptor.bundles.binaries.bytes / 4 * 3;
-    let use_delta = !missing_delta.is_empty()
-        && missing_delta.len() <= DELTA_MAX_FILES
-        && (missing_metadata.is_empty() || metadata_bundle.is_some())
-        && delta_combined_bytes < binaries_threshold;
-    let use_metadata_only =
-        missing_delta.is_empty() && !missing_metadata.is_empty() && metadata_bundle.is_some();
-    let need_binaries_bundle =
-        (!missing_delta.is_empty() || !missing_metadata.is_empty()) && !use_delta && !use_metadata_only;
-    let need_metadata_bundle = (use_delta || use_metadata_only) && !missing_metadata.is_empty();
+
+    let (use_delta, need_binaries_bundle, need_metadata_bundle) = match binaries_bundle {
+        Some(bins_bundle) => {
+            let delta_combined_bytes = delta_gz_total
+                .checked_add(metadata_bundle.map_or(0, |b| b.bytes))
+                .ok_or_else(|| invalid("delta download size overflow"))?;
+            let binaries_threshold = bins_bundle.bytes / 4 * 3;
+            let use_delta = !missing_delta.is_empty()
+                && missing_delta.len() <= DELTA_MAX_FILES
+                && (missing_metadata.is_empty() || metadata_bundle.is_some())
+                && delta_combined_bytes < binaries_threshold;
+            let use_metadata_only = missing_delta.is_empty()
+                && !missing_metadata.is_empty()
+                && metadata_bundle.is_some();
+            let need_binaries = (!missing_delta.is_empty() || !missing_metadata.is_empty())
+                && !use_delta
+                && !use_metadata_only;
+            let need_metadata = (use_delta || use_metadata_only) && !missing_metadata.is_empty();
+            (use_delta, need_binaries, need_metadata)
+        }
+        None => {
+            if !missing_metadata.is_empty() && metadata_bundle.is_none() {
+                return Err(invalid("missing metadata bundle descriptor"));
+            }
+            (!missing_delta.is_empty(), false, !missing_metadata.is_empty())
+        }
+    };
+
+    let delta_temp_peak = if use_delta {
+        let mut sizes: Vec<u64> = missing_delta.iter().map(|(_, d)| d.gz_bytes).collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        sizes
+            .into_iter()
+            .take(DELTA_CONCURRENCY)
+            .try_fold(0_u64, |acc, size| acc.checked_add(size))
+            .ok_or_else(|| invalid("delta temp space overflow"))?
+    } else {
+        0
+    };
 
     let max_temp_archive = [
-        need_companions.then_some(descriptor.bundles.companions.bytes),
-        need_binaries_bundle.then_some(descriptor.bundles.binaries.bytes),
+        need_companions.then_some(companions_bundle.bytes),
+        need_binaries_bundle
+            .then(|| binaries_bundle.map_or(0, |b| b.bytes)),
         need_metadata_bundle
             .then(|| metadata_bundle.map_or(0, |b| b.bytes)),
-        use_delta.then(|| {
-            missing_delta
-                .iter()
-                .map(|(_, d)| d.gz_bytes)
-                .max()
-                .unwrap_or(0)
-        }),
+        use_delta.then_some(delta_temp_peak),
     ]
     .into_iter()
     .flatten()
     .max()
     .unwrap_or(0);
     let unpack_growth = (if need_companions {
-        descriptor.bundles.companions.unpacked_bytes
+        companions_bundle.unpacked_bytes
     } else {
         0
     })
     .checked_add(if need_binaries_bundle {
-        descriptor.bundles.binaries.unpacked_bytes
+        binaries_bundle.map_or(0, |b| b.unpacked_bytes)
     } else {
         0
     })
@@ -316,18 +449,18 @@ fn install_v2(
     .and_then(|n| {
         n.checked_add(if use_delta { delta_unpacked_total } else { 0 })
     })
-    .ok_or_else(|| invalid("v2 unpack size overflow"))?;
-    let source_growth = descriptor.unpacked_bytes.min(128 * 1024 * 1024);
+    .ok_or_else(|| invalid("incremental unpack size overflow"))?;
+    let source_growth = unpacked_bytes.min(128 * 1024 * 1024);
     let growth = max_temp_archive
         .checked_add(unpack_growth)
         .and_then(|n| n.checked_add(source_growth))
-        .ok_or_else(|| invalid("v2 space requirement overflow"))?;
+        .ok_or_else(|| invalid("incremental space requirement overflow"))?;
     ensure_space(root, reserve_bytes, growth)?;
 
     let dl_dir = tempfile::Builder::new()
         .prefix(".pending-")
         .tempdir_in(packages)?;
-    let mut downloaded_bytes = descriptor.manifest_bytes;
+    let mut downloaded_bytes = manifest_bytes;
     let mut downloaded_assets = 1_usize;
 
     let download_bundle = |bundle: &BundleArchive,
@@ -353,47 +486,26 @@ fn install_v2(
 
     if need_companions {
         download_bundle(
-            &descriptor.bundles.companions,
+            companions_bundle,
             &mut downloaded_bytes,
             &mut downloaded_assets,
         )?;
     }
     if need_binaries_bundle {
-        download_bundle(
-            &descriptor.bundles.binaries,
-            &mut downloaded_bytes,
-            &mut downloaded_assets,
-        )?;
+        let bundle =
+            binaries_bundle.ok_or_else(|| invalid("missing binaries bundle descriptor"))?;
+        download_bundle(bundle, &mut downloaded_bytes, &mut downloaded_assets)?;
     } else {
         if use_delta {
-            for (artifact, delta) in &missing_delta {
-                let dl_file = dl_dir.path().join(&delta.asset);
-                let url = format!("{base}/{}", delta.asset);
-                download.download(&url, &dl_file, delta.gz_bytes)?;
-                if fs::metadata(&dl_file)?.len() != delta.gz_bytes
-                    || identity::digest(&dl_file)? != delta.gz_sha256
-                {
-                    return Err(invalid(format!(
-                        "delta asset bytes or SHA-256 mismatch: {}",
-                        delta.asset
-                    )));
-                }
-                let parent = artifact
-                    .path
-                    .parent()
-                    .ok_or_else(|| invalid("delta artifact has no parent"))?;
-                archive::real_directory(staging, parent)?;
-                archive::extract_gzip_file(
-                    &dl_file,
-                    &staging.join(&artifact.path),
-                    delta.bytes,
-                    &delta.sha256,
-                    delta.executable,
-                )?;
-                fs::remove_file(&dl_file)?;
-                downloaded_bytes = downloaded_bytes.saturating_add(delta.gz_bytes);
-                downloaded_assets += 1;
-            }
+            download_deltas(
+                &missing_delta,
+                base,
+                dl_dir.path(),
+                staging,
+                download,
+                &mut downloaded_bytes,
+                &mut downloaded_assets,
+            )?;
         }
         if need_metadata_bundle {
             let bundle = metadata_bundle
@@ -411,11 +523,107 @@ fn install_v2(
     Ok(())
 }
 
+fn download_one_delta(
+    idx: usize,
+    artifact: &Artifact,
+    delta: &DeltaAssetV3,
+    base: &str,
+    dl_dir: &Path,
+    staging: &Path,
+    download: &impl Download,
+) -> Result<()> {
+    let dl_file = dl_dir.join(format!("delta-{idx}.gz"));
+    let url = delta.url(base);
+    download.download(&url, &dl_file, delta.gz_bytes)?;
+    if fs::metadata(&dl_file)?.len() != delta.gz_bytes
+        || identity::digest(&dl_file)? != delta.gz_sha256
+    {
+        let _ = fs::remove_file(&dl_file);
+        return Err(invalid(format!(
+            "delta asset bytes or SHA-256 mismatch: {}",
+            delta.asset
+        )));
+    }
+    let result = archive::extract_gzip_file(
+        &dl_file,
+        &staging.join(&artifact.path),
+        delta.bytes,
+        &delta.sha256,
+        delta.executable,
+    );
+    let _ = fs::remove_file(&dl_file);
+    result
+}
+
+fn download_deltas(
+    missing_delta: &[(&Artifact, &DeltaAssetV3)],
+    base: &str,
+    dl_dir: &Path,
+    staging: &Path,
+    download: &impl Download,
+    downloaded_bytes: &mut u64,
+    downloaded_assets: &mut usize,
+) -> Result<()> {
+    // Pre-create parent directories sequentially so parallel extractors only write distinct files.
+    for (artifact, _) in missing_delta {
+        let parent = artifact
+            .path
+            .parent()
+            .ok_or_else(|| invalid("delta artifact has no parent"))?;
+        archive::real_directory(staging, parent)?;
+    }
+
+    let workers = DELTA_CONCURRENCY.min(missing_delta.len());
+    if workers <= 1 {
+        for (idx, (artifact, delta)) in missing_delta.iter().enumerate() {
+            download_one_delta(idx, artifact, delta, base, dl_dir, staging, download)?;
+            *downloaded_bytes = downloaded_bytes.saturating_add(delta.gz_bytes);
+            *downloaded_assets += 1;
+        }
+        return Ok(());
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<Error>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(&(artifact, delta)) = missing_delta.get(idx) else {
+                    break;
+                };
+                if let Err(err) =
+                    download_one_delta(idx, artifact, delta, base, dl_dir, staging, download)
+                {
+                    failed.store(true, Ordering::Relaxed);
+                    let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    for (_, delta) in missing_delta {
+        *downloaded_bytes = downloaded_bytes.saturating_add(delta.gz_bytes);
+        *downloaded_assets += 1;
+    }
+    Ok(())
+}
+
 fn reuse_matching_files(
     staging: &Path,
     manifest: &Manifest,
     reuse_roots: &[PathBuf],
-    delta_files: &BTreeMap<PathBuf, DeltaAsset>,
+    delta_files: &BTreeMap<PathBuf, DeltaAssetV3>,
 ) -> Result<BTreeSet<PathBuf>> {
     let mut roots = Vec::new();
     for candidate in reuse_roots {
@@ -536,7 +744,7 @@ pub(crate) fn repair_package(root: &Path, sha: &str) -> Option<(PathBuf, PathBuf
         let descriptor: Descriptor = identity::read_json(&descriptor_path)?;
         descriptor.validate(sha)?;
         let Descriptor::V1(v1) = descriptor else {
-            return Err(invalid("v2 runtime uses incremental local reuse for repair"));
+            return Err(invalid("incremental runtime uses local reuse for repair"));
         };
         let expected_prefix = format!("gen-{sha}-{}-", v1.archive.sha256);
         if !generation

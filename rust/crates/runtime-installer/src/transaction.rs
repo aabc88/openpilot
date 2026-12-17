@@ -2679,4 +2679,458 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("Panda firmware sources"), "{err}");
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_v3_release(
+        dl: &mut MapDownload,
+        sha: &str,
+        companions_tag: &str,
+        metadata_tag: &str,
+        extra_bins: &[String],
+        bin_tag_for: impl Fn(&str) -> String,
+        pool_for: impl Fn(&str) -> String,
+        dbc_content: &[u8],
+        lib_content: &[u8],
+    ) {
+        use sha2::{Digest, Sha256};
+
+        let mut comp_regulars = vec![
+            (
+                "rust/bin/usbgpu-assets/model.bin".to_owned(),
+                b"gpu-shared-model-bytes".to_vec(),
+                0o644_u32,
+            ),
+            (
+                "rust/bin/lib/libfoo.so.1.0".to_owned(),
+                lib_content.to_vec(),
+                0o644_u32,
+            ),
+        ];
+        comp_regulars.sort_by(|a, b| a.0.cmp(&b.0));
+        let comp_symlinks = vec![(
+            "rust/bin/lib/libfoo.so.1".to_owned(),
+            "libfoo.so.1.0".to_owned(),
+        )];
+        let (comp_gz, comp_unpacked) = build_tar_gz(&comp_regulars, &comp_symlinks);
+        let comp_name = format!("{companions_tag}-aarch64.tar.gz");
+        let comp_sha = format!("{:x}", Sha256::digest(&comp_gz));
+
+        let mut bin_regulars = Vec::new();
+        let mut delta_files = std::collections::BTreeMap::new();
+        let mut bins_unpacked = 0_u64;
+        let all_names: Vec<String> = identity::REQUIRED
+            .iter()
+            .map(|s| (*s).to_owned())
+            .chain(extra_bins.iter().cloned())
+            .collect();
+        for name in &all_names {
+            let rel = format!("rust/bin/{name}");
+            let mut data = valid_aarch64_elf(format!("{}-{name}", bin_tag_for(name)).as_bytes());
+            for i in 0..256_u32 {
+                data.extend_from_slice(
+                    &(i.wrapping_mul(2654435761) ^ (name.len() as u32)).to_le_bytes(),
+                );
+            }
+            let sha256 = format!("{:x}", Sha256::digest(&data));
+            let gz = gzip_bytes(&data);
+            let gz_sha256 = format!("{:x}", Sha256::digest(&gz));
+            let pool_tag = pool_for(name);
+            let asset = format!("bin-{name}-{}.gz", &sha256[..16]);
+            dl.put(
+                format!(
+                    "https://github.com/ssikssik/ssikssik-pilot/releases/download/{pool_tag}/{asset}"
+                ),
+                gz.clone(),
+            );
+            bins_unpacked += data.len() as u64;
+            delta_files.insert(
+                PathBuf::from(&rel),
+                identity::DeltaAssetV3 {
+                    release_tag: Some(pool_tag),
+                    asset,
+                    sha256,
+                    gz_sha256,
+                    gz_bytes: gz.len() as u64,
+                    bytes: data.len() as u64,
+                    executable: true,
+                },
+            );
+            bin_regulars.push((rel, data, 0o755_u32));
+        }
+
+        let meta_regulars = vec![(
+            "rust/bin/radarcan-dbc/hyundai.dbc".to_owned(),
+            dbc_content.to_vec(),
+            0o644_u32,
+        )];
+        let (meta_gz, meta_unpacked) = build_tar_gz(&meta_regulars, &[]);
+        let meta_name = format!(
+            "openpilot-metadata-{}-aarch64.tar.gz",
+            metadata_tag.trim_start_matches("runtime-metadata-")
+        );
+        let meta_sha = format!("{:x}", Sha256::digest(&meta_gz));
+
+        let mut manifest_files = Vec::new();
+        for (path, data, mode) in comp_regulars
+            .iter()
+            .chain(bin_regulars.iter())
+            .chain(meta_regulars.iter())
+        {
+            manifest_files.push(serde_json::json!({
+                "path": path,
+                "sha256": format!("{:x}", Sha256::digest(data)),
+                "executable": (mode & 0o111) != 0,
+            }));
+        }
+        manifest_files.push(serde_json::json!({
+            "path": "rust/bin/lib/libfoo.so.1",
+            "sha256": format!("{:x}", Sha256::digest(lib_content)),
+            "executable": false,
+        }));
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "source_commit": sha,
+            "agnos_version": "20.8",
+            "files": manifest_files,
+        }))
+        .unwrap();
+        let manifest_sha256 = format!("{:x}", Sha256::digest(&manifest_bytes));
+        let unpacked_bytes = comp_unpacked + bins_unpacked + meta_unpacked;
+
+        let descriptor = identity::Descriptor::V3(identity::DescriptorV3 {
+            schema: 3,
+            source_commit: sha.to_owned(),
+            architecture: "aarch64".into(),
+            agnos_version: "20.8".into(),
+            manifest_sha256,
+            manifest_bytes: manifest_bytes.len() as u64,
+            unpacked_bytes,
+            bundles: identity::BundlesV3 {
+                companions: identity::BundleArchive {
+                    release_tag: companions_tag.to_owned(),
+                    name: comp_name.clone(),
+                    sha256: comp_sha,
+                    bytes: comp_gz.len() as u64,
+                    unpacked_bytes: comp_unpacked,
+                },
+                binaries: None,
+                metadata: Some(identity::BundleArchive {
+                    release_tag: metadata_tag.to_owned(),
+                    name: meta_name.clone(),
+                    sha256: meta_sha,
+                    bytes: meta_gz.len() as u64,
+                    unpacked_bytes: meta_unpacked,
+                }),
+            },
+            delta_files,
+        });
+        let base = format!(
+            "https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-{sha}"
+        );
+        dl.put(
+            format!("https://github.com/ssikssik/ssikssik-pilot/releases/download/{companions_tag}/{comp_name}"),
+            comp_gz,
+        );
+        dl.put(
+            format!("https://github.com/ssikssik/ssikssik-pilot/releases/download/{metadata_tag}/{meta_name}"),
+            meta_gz,
+        );
+        dl.put(format!("{base}/runtime-manifest.json"), manifest_bytes);
+        dl.put(
+            format!("{base}/runtime-release.json"),
+            serde_json::to_vec(&descriptor).unwrap(),
+        );
+    }
+
+    #[test]
+    fn schema_v3_cas_pool_fresh_install_over_24_bins_and_incremental_reuse() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("openpilot");
+        let source = temp.path().join("source");
+        let staging = temp.path().join("safe_staging");
+        let params = temp.path().join("params");
+        fs::create_dir_all(&params).unwrap();
+
+        let v1 = init_repo(&root);
+        output(
+            git_command(temp.path())
+                .args(["clone", "--no-hardlinks", "--dissociate", "--"])
+                .arg(&root)
+                .arg(&source),
+        )
+        .unwrap();
+        git(&source, &["config", "user.name", "Test"]).unwrap();
+        git(&source, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&source, &["config", "commit.gpgsign", "false"]).unwrap();
+
+        // 16 REQUIRED + 14 extra = 30 binaries (> old DELTA_MAX_FILES = 24), split across two CAS pools.
+        let extra_bins: Vec<String> = (0..14).map(|i| format!("openpilot-extra-{i:02}")).collect();
+        let lib_elf = valid_aarch64_elf(b"libfoo-v3");
+        let mut dl = MapDownload::new();
+        publish_v3_release(
+            &mut dl,
+            &v1,
+            "runtime-companions-1111222233334444",
+            "runtime-metadata-aaaa1111bbbb2222",
+            &extra_bins,
+            |_| "v1".into(),
+            |name| {
+                if name.starts_with("openpilot-extra-") {
+                    "runtime-bins-v2".into()
+                } else {
+                    "runtime-bins-v1".into()
+                }
+            },
+            b"BO_ 100 MSG: 8 V3\n",
+            &lib_elf,
+        );
+
+        // 1. Fresh install on v1 with no monolithic binaries bundle downloads all 30 deltas from CAS pools.
+        crate::run(
+            &crate::Options {
+                root: root.clone(),
+                check: false,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve_bytes: 0,
+            },
+            &dl,
+        )
+        .unwrap();
+        let reqs_v1 = dl.take_requested();
+        assert!(!reqs_v1.iter().any(|u| u.contains("openpilot-binaries-")));
+        assert!(reqs_v1.iter().any(|u| u.contains("/runtime-companions-1111222233334444/")));
+        assert!(reqs_v1.iter().any(|u| u.contains("/runtime-metadata-aaaa1111bbbb2222/")));
+        assert!(reqs_v1.iter().any(|u| u.contains("/runtime-bins-v1/bin-openpilot-manager-")));
+        assert!(reqs_v1.iter().any(|u| u.contains("/runtime-bins-v2/bin-openpilot-extra-00-")));
+        // release + manifest + companions + metadata + 30 deltas = 34 assets
+        assert_eq!(reqs_v1.len(), 34, "unexpected v1 requests: {reqs_v1:?}");
+
+        let shared_ino = fs::metadata(root.join("rust/bin/usbgpu-assets/model.bin"))
+            .unwrap()
+            .ino();
+        let unchanged_bin_ino = fs::metadata(root.join("rust/bin/openpilot-manager"))
+            .unwrap()
+            .ino();
+
+        // 2. v2 updates ONLY openpilot-carrot-server in runtime-bins-v2: downloads ONLY 3 assets!
+        let v2 = commit_file(&source, "README.md", "v2\n", "v2");
+        publish_v3_release(
+            &mut dl,
+            &v2,
+            "runtime-companions-1111222233334444",
+            "runtime-metadata-aaaa1111bbbb2222",
+            &extra_bins,
+            |name| {
+                if name == "openpilot-carrot-server" {
+                    "v2".into()
+                } else {
+                    "v1".into()
+                }
+            },
+            |name| {
+                if name == "openpilot-carrot-server" || name.starts_with("openpilot-extra-") {
+                    "runtime-bins-v2".into()
+                } else {
+                    "runtime-bins-v1".into()
+                }
+            },
+            b"BO_ 100 MSG: 8 V3\n",
+            &lib_elf,
+        );
+        prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source.clone()),
+                target: v2.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+                device_build: false,
+            },
+            &dl,
+        )
+        .unwrap();
+        let reqs_v2 = dl.take_requested();
+        assert_eq!(reqs_v2.len(), 3, "expected release+manifest+1 delta, got {reqs_v2:?}");
+        assert!(reqs_v2[2].contains("/runtime-bins-v2/bin-openpilot-carrot-server-"));
+        assert!(activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v2);
+        assert_eq!(
+            fs::metadata(root.join("rust/bin/usbgpu-assets/model.bin"))
+                .unwrap()
+                .ino(),
+            shared_ino
+        );
+        assert_eq!(
+            fs::metadata(root.join("rust/bin/openpilot-manager"))
+                .unwrap()
+                .ino(),
+            unchanged_bin_ino
+        );
+
+        // 3. v3 updates ONLY metadata (content-addressed new tag): downloads ONLY release+manifest+metadata!
+        let v3 = commit_file(&source, "README.md", "v3\n", "v3");
+        publish_v3_release(
+            &mut dl,
+            &v3,
+            "runtime-companions-1111222233334444",
+            "runtime-metadata-cccc3333dddd4444",
+            &extra_bins,
+            |name| {
+                if name == "openpilot-carrot-server" {
+                    "v2".into()
+                } else {
+                    "v1".into()
+                }
+            },
+            |name| {
+                if name == "openpilot-carrot-server" || name.starts_with("openpilot-extra-") {
+                    "runtime-bins-v2".into()
+                } else {
+                    "runtime-bins-v1".into()
+                }
+            },
+            b"BO_ 100 MSG: 8 V3_UPDATED\n",
+            &lib_elf,
+        );
+        prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source),
+                target: v3.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+                device_build: false,
+            },
+            &dl,
+        )
+        .unwrap();
+        let reqs_v3 = dl.take_requested();
+        assert_eq!(reqs_v3.len(), 3, "expected release+manifest+metadata, got {reqs_v3:?}");
+        assert!(reqs_v3[2].contains("/runtime-metadata-cccc3333dddd4444/"));
+        assert!(activate(&root, &staging, &params).unwrap());
+        assert_eq!(checkout_sha(&root).unwrap(), v3);
+    }
+
+    #[test]
+    fn schema_v3_rejects_invalid_release_tag_missing_delta_and_tampered_cas_asset() {
+        let sha = "a".repeat(40);
+        let hex64 = "b".repeat(64);
+        let base_comp = identity::BundleArchive {
+            release_tag: "runtime-companions-1111222233334444".into(),
+            name: "openpilot-companions-1111222233334444-aarch64.tar.gz".into(),
+            sha256: hex64.clone(),
+            bytes: 100,
+            unpacked_bytes: 200,
+        };
+
+        // 1. Missing binaries bundle with empty delta_files is rejected.
+        let empty_v3 = identity::DescriptorV3 {
+            schema: 3,
+            source_commit: sha.clone(),
+            architecture: "aarch64".into(),
+            agnos_version: "20.8".into(),
+            manifest_sha256: hex64.clone(),
+            manifest_bytes: 100,
+            unpacked_bytes: 200,
+            bundles: identity::BundlesV3 {
+                companions: base_comp.clone(),
+                binaries: None,
+                metadata: None,
+            },
+            delta_files: std::collections::BTreeMap::new(),
+        };
+        assert!(empty_v3.validate(&sha).is_err());
+
+        // 2. Non-runtime release_tag or path traversal in delta_files is rejected.
+        for bad_tag in ["evil-tag", "runtime-../escape", "runtime-a/b"] {
+            let mut deltas = std::collections::BTreeMap::new();
+            deltas.insert(
+                PathBuf::from("rust/bin/openpilot-launch"),
+                identity::DeltaAssetV3 {
+                    release_tag: Some(bad_tag.into()),
+                    asset: "bin-openpilot-launch-0123456789abcdef.gz".into(),
+                    sha256: hex64.clone(),
+                    gz_sha256: hex64.clone(),
+                    gz_bytes: 50,
+                    bytes: 100,
+                    executable: true,
+                },
+            );
+            let bad_v3 = identity::DescriptorV3 {
+                schema: 3,
+                source_commit: sha.clone(),
+                architecture: "aarch64".into(),
+                agnos_version: "20.8".into(),
+                manifest_sha256: hex64.clone(),
+                manifest_bytes: 100,
+                unpacked_bytes: 200,
+                bundles: identity::BundlesV3 {
+                    companions: base_comp.clone(),
+                    binaries: None,
+                    metadata: None,
+                },
+                delta_files: deltas,
+            };
+            assert!(bad_v3.validate(&sha).is_err(), "should reject {bad_tag}");
+        }
+
+        // 3. Tampered CAS asset during install fails cleanly without touching active root.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("openpilot");
+        let v1 = init_repo(&root);
+        let lib_elf = valid_aarch64_elf(b"libfoo-tamper");
+        let mut dl = MapDownload::new();
+        publish_v3_release(
+            &mut dl,
+            &v1,
+            "runtime-companions-1111222233334444",
+            "runtime-metadata-aaaa1111bbbb2222",
+            &[],
+            |_| "v1".into(),
+            |_| "runtime-bins-v1".into(),
+            b"BO_ 100 MSG: 8 V3\n",
+            &lib_elf,
+        );
+        // Corrupt one CAS delta asset in MockDownload.
+        let target_url = dl
+            .assets
+            .keys()
+            .find(|k| k.contains("/runtime-bins-v1/bin-openpilot-manager-"))
+            .unwrap()
+            .clone();
+        if let Some(bytes) = dl.assets.get_mut(&target_url) {
+            bytes[0] ^= 0xff;
+        }
+        let err = crate::run(
+            &crate::Options {
+                root: root.clone(),
+                check: false,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve_bytes: 0,
+            },
+            &dl,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("delta asset bytes or SHA-256 mismatch"),
+            "{err}"
+        );
+        assert!(!root.join("rust/runtime-manifest.json").exists());
+    }
 }

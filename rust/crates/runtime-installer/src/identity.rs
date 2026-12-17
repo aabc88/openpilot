@@ -63,11 +63,39 @@ pub(crate) const REQUIRED: [&str; 16] = [
     "openpilot-usbgpu-probe",
 ];
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub(crate) enum Descriptor {
     V1(DescriptorV1),
     V2(DescriptorV2),
+    V3(DescriptorV3),
+}
+
+impl<'de> Deserialize<'de> for Descriptor {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let schema = value
+            .get("schema")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| serde::de::Error::missing_field("schema"))?;
+        match schema {
+            1 => serde_json::from_value(value)
+                .map(Self::V1)
+                .map_err(serde::de::Error::custom),
+            2 => serde_json::from_value(value)
+                .map(Self::V2)
+                .map_err(serde::de::Error::custom),
+            3 => serde_json::from_value(value)
+                .map(Self::V3)
+                .map_err(serde::de::Error::custom),
+            other => Err(serde::de::Error::custom(format!(
+                "unsupported runtime release schema: {other}"
+            ))),
+        }
+    }
 }
 
 impl Descriptor {
@@ -75,6 +103,7 @@ impl Descriptor {
         match self {
             Self::V1(v1) => &v1.source_commit,
             Self::V2(v2) => &v2.source_commit,
+            Self::V3(v3) => &v3.source_commit,
         }
     }
 
@@ -82,6 +111,7 @@ impl Descriptor {
         match self {
             Self::V1(v1) => &v1.manifest_sha256,
             Self::V2(v2) => &v2.manifest_sha256,
+            Self::V3(v3) => &v3.manifest_sha256,
         }
     }
 
@@ -89,6 +119,7 @@ impl Descriptor {
         match self {
             Self::V1(v1) => &v1.archive.sha256,
             Self::V2(v2) => &v2.manifest_sha256,
+            Self::V3(v3) => &v3.manifest_sha256,
         }
     }
 
@@ -96,6 +127,7 @@ impl Descriptor {
         match self {
             Self::V1(v1) => v1.validate(sha),
             Self::V2(v2) => v2.validate(sha),
+            Self::V3(v3) => v3.validate(sha),
         }
     }
 }
@@ -186,6 +218,56 @@ pub(crate) struct DeltaAsset {
     pub executable: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DescriptorV3 {
+    pub schema: u32,
+    pub source_commit: String,
+    pub architecture: String,
+    pub agnos_version: String,
+    pub manifest_sha256: String,
+    pub manifest_bytes: u64,
+    pub unpacked_bytes: u64,
+    pub bundles: BundlesV3,
+    #[serde(default)]
+    pub delta_files: BTreeMap<PathBuf, DeltaAssetV3>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BundlesV3 {
+    pub companions: BundleArchive,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binaries: Option<BundleArchive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BundleArchive>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeltaAssetV3 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<String>,
+    pub asset: String,
+    pub sha256: String,
+    pub gz_sha256: String,
+    pub gz_bytes: u64,
+    pub bytes: u64,
+    pub executable: bool,
+}
+
+impl DeltaAssetV3 {
+    pub fn url(&self, default_base: &str) -> String {
+        match &self.release_tag {
+            Some(tag) => format!(
+                "https://github.com/ssikssik/ssikssik-pilot/releases/download/{tag}/{}",
+                self.asset
+            ),
+            None => format!("{default_base}/{}", self.asset),
+        }
+    }
+}
+
 pub(crate) fn safe_token(value: &str, max_len: usize) -> bool {
     !value.is_empty()
         && value.len() <= max_len
@@ -193,6 +275,43 @@ pub(crate) fn safe_token(value: &str, max_len: usize) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn validate_delta_common(
+    path: &Path,
+    release_tag: Option<&str>,
+    asset: &str,
+    sha256: &str,
+    gz_sha256: &str,
+    gz_bytes: u64,
+    bytes: u64,
+) -> Result<()> {
+    if let Some(tag) = release_tag {
+        if !tag.starts_with("runtime-") || !safe_token(tag, 128) {
+            return Err(invalid(format!(
+                "invalid delta release tag for {}",
+                path.display()
+            )));
+        }
+    }
+    if !allowed_artifact(path)
+        || !path.starts_with("rust/bin")
+        || is_metadata_artifact(path)
+        || !safe_token(asset, 160)
+        || !asset.ends_with(".gz")
+        || !hex(sha256, 64)
+        || !hex(gz_sha256, 64)
+        || bytes == 0
+        || bytes > MAX_DELTA_FILE_BYTES
+        || gz_bytes == 0
+        || gz_bytes > bytes.saturating_add(1024 * 1024)
+    {
+        return Err(invalid(format!(
+            "invalid delta asset descriptor: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 impl BundleArchive {
@@ -253,23 +372,63 @@ impl DescriptorV2 {
             }
         }
         for (path, asset) in &self.delta_files {
-            if !allowed_artifact(path)
-                || !path.starts_with("rust/bin")
-                || is_metadata_artifact(path)
-                || !safe_token(&asset.asset, 160)
-                || !asset.asset.ends_with(".gz")
-                || !hex(&asset.sha256, 64)
-                || !hex(&asset.gz_sha256, 64)
-                || asset.bytes == 0
-                || asset.bytes > MAX_DELTA_FILE_BYTES
-                || asset.gz_bytes == 0
-                || asset.gz_bytes > asset.bytes.saturating_add(1024 * 1024)
-            {
-                return Err(invalid(format!(
-                    "invalid delta asset descriptor: {}",
-                    path.display()
-                )));
+            validate_delta_common(
+                path,
+                None,
+                &asset.asset,
+                &asset.sha256,
+                &asset.gz_sha256,
+                asset.gz_bytes,
+                asset.bytes,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl DescriptorV3 {
+    pub fn validate(&self, sha: &str) -> Result<()> {
+        if self.schema != 3
+            || self.source_commit != sha
+            || !hex(sha, 40)
+            || self.architecture != "aarch64"
+            || self.agnos_version != "20.8"
+            || !hex(&self.manifest_sha256, 64)
+            || self.manifest_bytes == 0
+            || self.manifest_bytes > MAX_JSON_BYTES
+            || self.unpacked_bytes == 0
+            || self.unpacked_bytes > MAX_UNPACKED_BYTES
+            || self.delta_files.len() > MAX_DELTA_FILES
+        {
+            return Err(invalid(
+                "invalid v3 runtime release identity, schema, manifest or size",
+            ));
+        }
+        self.bundles.companions.validate()?;
+        let expected_tag = format!("runtime-{sha}");
+        if let Some(binaries) = &self.bundles.binaries {
+            binaries.validate()?;
+            if binaries.release_tag != expected_tag {
+                return Err(invalid("binaries bundle tag must match source commit"));
             }
+        } else if self.delta_files.is_empty() {
+            return Err(invalid(
+                "v3 runtime release without binaries bundle requires delta_files",
+            ));
+        }
+        if let Some(metadata) = &self.bundles.metadata {
+            metadata.validate()?;
+        }
+        for (path, asset) in &self.delta_files {
+            validate_delta_common(
+                path,
+                asset.release_tag.as_deref(),
+                &asset.asset,
+                &asset.sha256,
+                &asset.gz_sha256,
+                asset.gz_bytes,
+                asset.bytes,
+            )?;
         }
         Ok(())
     }

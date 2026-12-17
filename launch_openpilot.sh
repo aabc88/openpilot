@@ -50,13 +50,14 @@ prepare_agnos_device() {
 }
 
 bootstrap_rust_runtime() {
-  local head base tmp rel_json asset gz_sha bin_sha
+  local head dl_root base tmp rel_json asset_tag asset gz_sha bin_sha
   head="$(git -C "$DIR" rev-parse --verify HEAD 2>/dev/null || true)"
   if [[ ! $head =~ ^[0-9a-f]{40}$ ]]; then
     echo "Cannot bootstrap 100% Rust runtime: invalid Git HEAD at $DIR" >&2
     return 1
   fi
-  base="https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-${head}"
+  dl_root="https://github.com/ssikssik/ssikssik-pilot/releases/download"
+  base="${dl_root}/runtime-${head}"
   tmp="$(mktemp -d /tmp/ssikssik-rust-bootstrap.XXXXXXXX)" || return 1
   trap 'rm -rf -- "$tmp"' RETURN
   rel_json="$tmp/runtime-release.json"
@@ -66,22 +67,27 @@ bootstrap_rust_runtime() {
     echo "Runtime release ${base}/runtime-release.json not available yet." >&2
     return 1
   fi
-  read -r asset gz_sha bin_sha < <(python3 - "$rel_json" <<'PY'
+  read -r asset_tag asset gz_sha bin_sha < <(python3 - "$rel_json" "$head" <<'PY'
 import json, re, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
+head = sys.argv[2]
 info = (d.get("delta_files") or {}).get("rust/bin/openpilot-runtime-install") or {}
+tag = info.get("release_tag") or f"runtime-{head}"
 asset = info.get("asset", "")
 gz_sha = info.get("gz_sha256", "")
 bin_sha = info.get("sha256", "")
-if not (re.fullmatch(r"[A-Za-z0-9._-]+\.gz", asset) and ".." not in asset
-        and re.fullmatch(r"[0-9a-f]{64}", gz_sha)
-        and re.fullmatch(r"[0-9a-f]{64}", bin_sha)):
+if not (isinstance(tag, str) and re.fullmatch(r"runtime-[A-Za-z0-9._-]+", tag)
+        and ".." not in tag and len(tag) <= 128
+        and isinstance(asset, str) and re.fullmatch(r"[A-Za-z0-9._-]+\.gz", asset)
+        and ".." not in asset and len(asset) <= 160
+        and isinstance(gz_sha, str) and re.fullmatch(r"[0-9a-f]{64}", gz_sha)
+        and isinstance(bin_sha, str) and re.fullmatch(r"[0-9a-f]{64}", bin_sha)):
   raise SystemExit(1)
-print(asset, gz_sha, bin_sha)
+print(tag, asset, gz_sha, bin_sha)
 PY
   ) || { echo "runtime-release.json missing valid openpilot-runtime-install delta entry" >&2; return 1; }
   if ! curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 15 --max-time 300 \
-      "${base}/${asset}" -o "$tmp/installer.gz"; then
+      "${dl_root}/${asset_tag}/${asset}" -o "$tmp/installer.gz"; then
     return 1
   fi
   echo "${gz_sha}  $tmp/installer.gz" | sha256sum -c - >/dev/null || return 1

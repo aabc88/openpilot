@@ -3,7 +3,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -12,8 +14,16 @@ from rust.tools import ssikssik_release_pack as pack
 
 
 class ReleasePackTests(unittest.TestCase):
-  def _build_stage(self, root: Path, binary_payload: bytes = b"\x7fELF\x02\x01\x01" + b"\x00" * 64):
-    stage = root / "stage"
+  def _build_stage(
+    self,
+    root: Path,
+    *,
+    name: str = "stage",
+    bin_payloads: dict[str, bytes] | None = None,
+    dbc_bytes: bytes = b"BO_ 100 MSG: 8 XXX\n",
+  ) -> Path:
+    base_elf = b"\x7fELF\x02\x01\x01" + b"\x00" * 64
+    stage = root / name
     (stage / "rust/bin/lib").mkdir(parents=True)
     (stage / "rust/bin/usbgpu-assets").mkdir(parents=True)
     (stage / "rust/bin/radarcan-dbc").mkdir(parents=True)
@@ -21,7 +31,7 @@ class ReleasePackTests(unittest.TestCase):
 
     # Companion regular file + symlink
     lib_real = stage / "rust/bin/lib/libfoo.so.1.0"
-    lib_real.write_bytes(binary_payload + b"lib")
+    lib_real.write_bytes(base_elf + b"lib")
     lib_real.chmod(0o644)
     os.symlink("libfoo.so.1.0", stage / "rust/bin/lib/libfoo.so.1")
     gpu = stage / "rust/bin/usbgpu-assets/model.bin"
@@ -29,31 +39,176 @@ class ReleasePackTests(unittest.TestCase):
     gpu.chmod(0o644)
 
     # Rust delta binaries
-    for name in ("openpilot-launch", "jetlinkd-rs"):
-      p = stage / "rust/bin" / name
-      p.write_bytes(binary_payload + name.encode())
+    payloads = bin_payloads or {
+      "openpilot-launch": base_elf + b"openpilot-launch",
+      "jetlinkd-rs": base_elf + b"jetlinkd-rs",
+    }
+    for bin_name, payload in payloads.items():
+      p = stage / "rust/bin" / bin_name
+      p.write_bytes(payload)
       p.chmod(0o755)
 
     # Metadata files: DBC + Panda firmware source asset
     dbc = stage / "rust/bin/radarcan-dbc/hyundai.dbc"
-    dbc.write_bytes(b"BO_ 100 MSG: 8 XXX\n")
+    dbc.write_bytes(dbc_bytes)
     dbc.chmod(0o644)
     fw = stage / "panda/board/obj/panda.bin.signed"
     fw.write_bytes(b"signed-fw")
     fw.chmod(0o644)
     return stage
 
-  def test_pack_is_deterministic_and_supports_companions_reuse(self):
+  def test_schema3_cas_pool_reuse_metadata_reuse_and_rotation(self):
+    commit1 = "a" * 40
+    commit2 = "b" * 40
+    commit3 = "c" * 40
+    base_elf = b"\x7fELF\x02\x01\x01" + b"\x00" * 64
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      stage1 = self._build_stage(root, name="stage1")
+      out1 = root / "out1"
+      out1_dup = root / "out1_dup"
+      d1 = pack.pack_release_from_stage(stage1, commit1, {"openpilot-launch", "jetlinkd-rs"}, out1, schema=3)
+      d1_dup = pack.pack_release_from_stage(stage1, commit1, {"openpilot-launch", "jetlinkd-rs"}, out1_dup, schema=3)
+      self.assertEqual(d1, d1_dup)
+      self.assertEqual(d1["schema"], 3)
+      self.assertNotIn("binaries", d1["bundles"])
+      self.assertEqual(list(out1.glob("openpilot-binaries-*.tar.gz")), [])
+      self.assertTrue(d1["bundles"]["metadata"]["release_tag"].startswith("runtime-metadata-"))
+      self.assertEqual((out1 / "bins-pool-tag.txt").read_text(encoding="utf-8").strip(), "runtime-bins-v1")
+
+      # Verify CAS bin-<name>-<sha16>.gz outputs in bins-upload/
+      for rel, info in d1["delta_files"].items():
+        self.assertEqual(info["release_tag"], "runtime-bins-v1")
+        self.assertEqual(info["asset"], f"bin-{Path(rel).name}-{info['sha256'][:16]}.gz")
+        gz_path = out1 / "bins-upload" / info["asset"]
+        self.assertTrue(gz_path.is_file())
+        self.assertEqual(gz_path.stat().st_size, info["gz_bytes"])
+        self.assertEqual(pack.sha256_file(gz_path), info["gz_sha256"])
+        raw = gzip.decompress(gz_path.read_bytes())
+        self.assertEqual(len(raw), info["bytes"])
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), info["sha256"])
+
+      pools_v1 = {
+        "runtime-bins-v1": {
+          "meta": json.loads((out1 / "bins-meta.json").read_text(encoding="utf-8")),
+          "live_assets": sorted(p.name for p in (out1 / "bins-upload").glob("bin-*.gz")),
+        }
+      }
+
+      # Commit 2 with 0 changes reuses companions, metadata, and ALL binaries (0 uploads!).
+      out2_same = root / "out2_same"
+      d2_same = pack.pack_release_from_stage(
+        stage1,
+        commit2,
+        {"openpilot-launch", "jetlinkd-rs"},
+        out2_same,
+        schema=3,
+        reuse_companions_meta=out1 / "companions-meta.json",
+        reuse_metadata_meta=out1 / "metadata-meta.json",
+        reuse_bins_pools=pools_v1,
+      )
+      self.assertEqual(d2_same["bundles"], d1["bundles"])
+      self.assertEqual(d2_same["delta_files"], d1["delta_files"])
+      self.assertFalse((out2_same / "bins-upload").exists())
+      self.assertFalse((out2_same / "bins-meta.json").exists())
+      self.assertEqual(list(out2_same.glob("*.tar.gz")), [])
+
+      # Commit 2 changing ONLY jetlinkd-rs uploads ONLY that 1 binary to runtime-bins-v1.
+      stage2 = self._build_stage(
+        root,
+        name="stage2",
+        bin_payloads={
+          "openpilot-launch": base_elf + b"openpilot-launch",
+          "jetlinkd-rs": base_elf + b"jetlinkd-rs-v2",
+        },
+      )
+      out2 = root / "out2"
+      d2 = pack.pack_release_from_stage(
+        stage2,
+        commit2,
+        {"openpilot-launch", "jetlinkd-rs"},
+        out2,
+        schema=3,
+        reuse_companions_meta=out1 / "companions-meta.json",
+        reuse_metadata_meta=out1 / "metadata-meta.json",
+        reuse_bins_pools=pools_v1,
+      )
+      uploaded2 = sorted(p.name for p in (out2 / "bins-upload").glob("bin-*.gz"))
+      self.assertEqual(len(uploaded2), 1)
+      self.assertTrue(uploaded2[0].startswith("bin-jetlinkd-rs-"))
+      self.assertEqual(d2["delta_files"]["rust/bin/openpilot-launch"], d1["delta_files"]["rust/bin/openpilot-launch"])
+      self.assertEqual(d2["delta_files"]["rust/bin/jetlinkd-rs"]["release_tag"], "runtime-bins-v1")
+      meta2 = json.loads((out2 / "bins-meta.json").read_text(encoding="utf-8"))
+      self.assertEqual(len(meta2["assets"]), 3)  # 2 from v1 + 1 new v2
+
+      # Missing live asset on GitHub (even if in bins-meta.json) forces re-upload so no dangling ref is emitted.
+      pools_missing_live = {
+        "runtime-bins-v1": {
+          "meta": pools_v1["runtime-bins-v1"]["meta"],
+          "live_assets": [d1["delta_files"]["rust/bin/jetlinkd-rs"]["asset"]],  # launch missing!
+        }
+      }
+      out_repair = root / "out_repair"
+      pack.pack_release_from_stage(
+        stage1,
+        commit2,
+        {"openpilot-launch", "jetlinkd-rs"},
+        out_repair,
+        schema=3,
+        reuse_companions_meta=out1 / "companions-meta.json",
+        reuse_metadata_meta=out1 / "metadata-meta.json",
+        reuse_bins_pools=pools_missing_live,
+      )
+      repaired = sorted(p.name for p in (out_repair / "bins-upload").glob("bin-*.gz"))
+      self.assertEqual(repaired, [d1["delta_files"]["rust/bin/openpilot-launch"]["asset"]])
+
+      # Pool rotation: when live_count + new + 1 > max_pool_assets, rotates new uploads to runtime-bins-v2
+      # while still referencing unchanged binaries from runtime-bins-v1.
+      pools_full = {
+        "runtime-bins-v1": {
+          "meta": meta2,
+          "live_assets": list(meta2["assets"].keys()),
+        }
+      }
+      stage3 = self._build_stage(
+        root,
+        name="stage3",
+        bin_payloads={
+          "openpilot-launch": base_elf + b"openpilot-launch",
+          "jetlinkd-rs": base_elf + b"jetlinkd-rs-v3",
+        },
+      )
+      out3 = root / "out3"
+      d3 = pack.pack_release_from_stage(
+        stage3,
+        commit3,
+        {"openpilot-launch", "jetlinkd-rs"},
+        out3,
+        schema=3,
+        reuse_companions_meta=out1 / "companions-meta.json",
+        reuse_metadata_meta=out1 / "metadata-meta.json",
+        reuse_bins_pools=pools_full,
+        max_pool_assets=4,  # 3 live + 1 new + 1 meta = 5 > 4 -> rotate!
+      )
+      self.assertEqual((out3 / "bins-pool-tag.txt").read_text(encoding="utf-8").strip(), "runtime-bins-v2")
+      self.assertEqual(d3["delta_files"]["rust/bin/openpilot-launch"]["release_tag"], "runtime-bins-v1")
+      self.assertEqual(d3["delta_files"]["rust/bin/jetlinkd-rs"]["release_tag"], "runtime-bins-v2")
+      meta3 = json.loads((out3 / "bins-meta.json").read_text(encoding="utf-8"))
+      self.assertEqual(meta3["pool_tag"], "runtime-bins-v2")
+      self.assertEqual(list(meta3["assets"].keys()), [d3["delta_files"]["rust/bin/jetlinkd-rs"]["asset"]])
+
+  def test_schema2_legacy_pack_is_deterministic_and_supports_companions_reuse(self):
     commit = "a" * 40
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
       stage = self._build_stage(root)
       out1 = root / "out1"
       out2 = root / "out2"
-      d1 = pack.pack_release_from_stage(stage, commit, {"openpilot-launch", "jetlinkd-rs"}, out1)
-      d2 = pack.pack_release_from_stage(stage, commit, {"openpilot-launch", "jetlinkd-rs"}, out2)
+      d1 = pack.pack_release_from_stage(stage, commit, {"openpilot-launch", "jetlinkd-rs"}, out1, schema=2)
+      d2 = pack.pack_release_from_stage(stage, commit, {"openpilot-launch", "jetlinkd-rs"}, out2, schema=2)
       self.assertEqual(d1, d2)
       self.assertEqual(d1["schema"], 2)
+      self.assertIn("binaries", d1["bundles"])
       self.assertEqual(set(d1["delta_files"].keys()), {"rust/bin/openpilot-launch", "rust/bin/jetlinkd-rs"})
       self.assertIn("metadata", d1["bundles"])
 
@@ -83,6 +238,7 @@ class ReleasePackTests(unittest.TestCase):
         commit,
         {"openpilot-launch", "jetlinkd-rs"},
         out3,
+        schema=2,
         reuse_companions_meta=out1 / "companions-meta.json",
       )
       self.assertEqual(d3["bundles"]["companions"], d1["bundles"]["companions"])
@@ -97,12 +253,19 @@ class ReleasePackTests(unittest.TestCase):
       self.assertEqual(manifest["source_commit"], commit)
 
   def test_source_assets_match_rust_identity_and_local_models_pin(self):
-    import re
     identity_rs = (pack.ROOT / "rust/crates/runtime-installer/src/identity.rs").read_text(encoding="utf-8")
+    fw_match = re.search(r"PANDA_FIRMWARE_ASSETS:\s*\[&str;\s*\d+\]\s*=\s*\[(.*?)\];", identity_rs, re.S)
+    self.assertIsNotNone(fw_match)
+    fw_assets = tuple(re.findall(r'"([^"]+)"', fw_match.group(1)))
     m = re.search(r"SOURCE_ASSETS:\s*\[&str;\s*\d+\]\s*=\s*\[(.*?)\];", identity_rs, re.S)
     self.assertIsNotNone(m)
-    rust_assets = tuple(re.findall(r'"([^"]+)"', m.group(1)))
-    self.assertEqual(pack.SOURCE_ASSETS, rust_assets)
+    rust_assets = []
+    for tok in re.finditer(r'"([^"]+)"|PANDA_FIRMWARE_ASSETS\[(\d+)\]', m.group(1)):
+      if tok.group(1) is not None:
+        rust_assets.append(tok.group(1))
+      else:
+        rust_assets.append(fw_assets[int(tok.group(2))])
+    self.assertEqual(pack.SOURCE_ASSETS, tuple(rust_assets))
     for rel in pack.TRACKED_SOURCE_ASSETS:
       self.assertTrue((pack.ROOT / rel).is_file(), f"missing tracked source asset: {rel}")
 
@@ -112,7 +275,6 @@ class ReleasePackTests(unittest.TestCase):
     self.assertTrue(name.endswith(".tar.zst"))
 
   def test_launch_openpilot_prefers_native_rust_runtime(self):
-    import subprocess
     launcher = pack.ROOT / "launch_openpilot.sh"
     self.assertTrue(os.access(launcher, os.X_OK))
     with tempfile.TemporaryDirectory() as tmp:
@@ -124,7 +286,6 @@ class ReleasePackTests(unittest.TestCase):
       stub.chmod(0o755)
       shutil.copyfile(launcher, root / "launch_openpilot.sh")
       (root / "launch_openpilot.sh").chmod(0o755)
-      # Ensure launch_chffrplus.sh is NOT executed.
       py_stub = root / "launch_chffrplus.sh"
       py_stub.write_text("#!/usr/bin/env bash\necho PYTHON_FALLBACK >&2\nexit 99\n", encoding="utf-8")
       py_stub.chmod(0o755)
@@ -136,6 +297,60 @@ class ReleasePackTests(unittest.TestCase):
         text=True,
       ).strip()
       self.assertEqual(out, f"NATIVE:1:--root {root.resolve()}")
+
+  def test_launch_openpilot_bootstrap_parses_schema2_and_schema3_release_tags(self):
+    launcher_text = (pack.ROOT / "launch_openpilot.sh").read_text(encoding="utf-8")
+    m = re.search(r"python3 - \"\$rel_json\" \"\$head\" <<'PY'\n(.*?)\nPY", launcher_text, re.S)
+    self.assertIsNotNone(m)
+    py_snippet = m.group(1)
+    head = "a" * 40
+    sha64 = "b" * 64
+    gz64 = "c" * 64
+
+    with tempfile.TemporaryDirectory() as tmp:
+      rel_json = Path(tmp) / "runtime-release.json"
+
+      # Schema 2 (no release_tag -> defaults to runtime-<head>)
+      rel_json.write_text(json.dumps({
+        "delta_files": {
+          "rust/bin/openpilot-runtime-install": {
+            "asset": "bin-openpilot-runtime-install.gz",
+            "gz_sha256": gz64,
+            "sha256": sha64,
+          }
+        }
+      }), encoding="utf-8")
+      out2 = subprocess.check_output(["python3", "-c", py_snippet, str(rel_json), head], text=True).strip()
+      self.assertEqual(out2, f"runtime-{head} bin-openpilot-runtime-install.gz {gz64} {sha64}")
+
+      # Schema 3 (explicit CAS pool release_tag)
+      rel_json.write_text(json.dumps({
+        "delta_files": {
+          "rust/bin/openpilot-runtime-install": {
+            "release_tag": "runtime-bins-v2",
+            "asset": "bin-openpilot-runtime-install-0123456789abcdef.gz",
+            "gz_sha256": gz64,
+            "sha256": sha64,
+          }
+        }
+      }), encoding="utf-8")
+      out3 = subprocess.check_output(["python3", "-c", py_snippet, str(rel_json), head], text=True).strip()
+      self.assertEqual(out3, f"runtime-bins-v2 bin-openpilot-runtime-install-0123456789abcdef.gz {gz64} {sha64}")
+
+      # Unsafe release_tag rejected
+      for bad_tag in ("evil-tag", "runtime-../escape", "runtime-a/b"):
+        rel_json.write_text(json.dumps({
+          "delta_files": {
+            "rust/bin/openpilot-runtime-install": {
+              "release_tag": bad_tag,
+              "asset": "bin-openpilot-runtime-install-0123456789abcdef.gz",
+              "gz_sha256": gz64,
+              "sha256": sha64,
+            }
+          }
+        }), encoding="utf-8")
+        res = subprocess.run(["python3", "-c", py_snippet, str(rel_json), head], capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0, f"should reject {bad_tag}")
 
 
 if __name__ == "__main__":

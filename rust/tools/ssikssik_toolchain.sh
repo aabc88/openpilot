@@ -83,7 +83,11 @@ ssikssik_stage_x264() {
     "$root_dir/rust/bin/webrtc/lib/libx264.so.164"
   )
 
-  stage_dir=$(mktemp -d "$store_dir/.x264.XXXXXXXX")
+  # Use a deterministic directory name tied to the pinned digest so RUSTFLAGS
+  # stays identical across CI/device runs and does not bust Cargo's cache.
+  stage_dir="$store_dir/.x264.${SSIKSSIK_X264_SHA256:0:16}"
+  rm -rf -- "$stage_dir"
+  mkdir -p "$stage_dir"
   target="$stage_dir/libx264.so.164"
   for candidate in "${candidates[@]}"; do
     if [[ -L $candidate ]]; then
