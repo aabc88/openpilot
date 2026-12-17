@@ -21,6 +21,7 @@ pub enum Page {
     Training,
     Language,
     Regulatory,
+    Jetlink,
 }
 pub struct Confirmation {
     pub text: String,

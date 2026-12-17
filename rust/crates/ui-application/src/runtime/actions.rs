@@ -143,6 +143,12 @@ impl Effects {
                 frame,
                 crate::mici::layouts::cards::review_terms(context.clone(), canvas)?,
             ),
+            Page::Jetlink => frame.navigation.push(NavigationRequest::Push(
+                crate::mici::settings::jetlink::JetlinkSettingsLayout::create(
+                    context.clone(),
+                    canvas,
+                )?,
+            )),
             Page::Home | Page::Settings(_) => {
                 return Err(Error::Contract("root page action was not handled"));
             }

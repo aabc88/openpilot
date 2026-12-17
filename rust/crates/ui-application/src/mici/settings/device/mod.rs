@@ -3,6 +3,8 @@ mod build;
 mod info;
 pub(crate) mod pair;
 mod updater;
+#[cfg(test)]
+pub(crate) const UPDATER_INDEX: usize = build::UPDATER_INDEX;
 use crate::{
     context::{Action, Context, Event, Page},
     mici::widgets::{big_button::BigButton, circle_button::CircleButton, dialog::Confirmation},
@@ -42,7 +44,7 @@ impl Device {
                         .ok_or(Error::Contract("Mici device content"))?;
                     let button = content
                         .scroller
-                        .item_mut(1)
+                        .item_mut(build::UPDATER_INDEX)
                         .and_then(|item| {
                             (item as &mut dyn std::any::Any).downcast_mut::<updater::Updater>()
                         })

@@ -1,5 +1,14 @@
 use super::*;
+pub(crate) const UPDATER_INDEX: usize = 2;
 impl Device {
+    pub(crate) fn jetlink_button(
+        context: Context,
+        load: impl FnMut(&str, (i32, i32)) -> Result<Texture, Error>,
+    ) -> Result<BigButton, Error> {
+        let mut button = BigButton::new("Jetlink", load)?;
+        button.state.click = Some(Box::new(move || context.open(Page::Jetlink)));
+        Ok(button)
+    }
     pub(super) fn new(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
         let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
         scroller.indicator = Some(paint::texture(
@@ -8,6 +17,10 @@ impl Device {
             (96, 48),
         )?);
         scroller.add(Box::new(info::Info::new(&context)?))?;
+        scroller.add(Box::new(Self::jetlink_button(
+            context.clone(),
+            |path, size| paint::texture(canvas, path, size),
+        )?))?;
         scroller.add(Box::new(updater::Updater::new(context.clone(), canvas)?))?;
         scroller.add(Box::new(pair::Pair::new(context.clone(), canvas)?))?;
         for (text, page, icon, offroad) in [

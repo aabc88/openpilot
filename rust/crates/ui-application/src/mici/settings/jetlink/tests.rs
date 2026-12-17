@@ -1,0 +1,1394 @@
+use super::{
+    adapter::{
+        format_status_label, status_label_with, OwnerRecord, Progress, StatusPaths, StatusSnapshot,
+        MODEL_KEY, NEXT_MODEL_KEY, PROGRESS_KEY, SPEC_KEY, USB_KEY, WIFI_KEY, WIFI_STATUS,
+    },
+    assets::JetlinkAssets,
+    models::{
+        additions_from, builtin_models, choose_model_with, group_detail, is_n16, lookup_with,
+        model_detail, model_groups_with, parse_catalog, selected_sha_with, ADDITIONS_GROUP,
+        BEHAVIOR_SOURCE, FAIRY, N16_BYTES, N16_KR5_SHA, N16_KR8_SHA, N16_SHA, N16_SHAS,
+        N16_T6W5_BYTES, N16_T6W5_SHA,
+    },
+    park::{self, editable_with, PARK_FILE, TTL_NS},
+    wifi::{self, confirm_peer, label_for, retry_with, select_with, Choice, LABELS},
+    wifi_page::INFO_TEXT,
+    CatalogSource, JetlinkEnv, JetlinkModelPage, JetlinkSettingsLayout, JetlinkWifiPage,
+};
+use crate::{
+    context::{Action, Actions, Context, Page, PrimeStatus, Translations},
+    device::{Config as DeviceConfig, Device as DevicePower},
+    mici::{
+        settings::device::{self, Device},
+        widgets::big_button::{BigButton, Kind},
+    },
+    params::{store::Store, Read},
+    state::{messages, ModelStatus, UiState},
+};
+use openpilot_messaging::runtime::SubMaster;
+use openpilot_ui_framework::{
+    draw::{Draw, ImageDraw, TextDraw},
+    geometry::{MouseEvent, Point, Rect},
+    keys::KeyboardInput,
+    multilang::Multilang,
+    navigation::NavWidget,
+    stack::NavigationStack,
+    text::{Font, Measure},
+    widget::{Frame, NavigationQueue, RenderResult, Widget, WidgetHandle, WidgetState},
+    Error,
+};
+use serde_json::{json, Value};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
+
+#[derive(Default)]
+struct DummyDraw;
+
+impl Measure for DummyDraw {
+    fn measure(&self, _: Font, text: &str, size: f32, _: f32) -> Point {
+        Point {
+            x: 0.5 * size * text.chars().count() as f32,
+            y: size,
+        }
+    }
+}
+
+impl Draw for DummyDraw {
+    fn text(&mut self, _: TextDraw<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn rounded(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+        Ok(())
+    }
+    fn rounded_segments(&mut self, _: Rect, _: f32, _: i32, _: u32, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+    fn border(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+        Ok(())
+    }
+    fn texture(&mut self, _: bool, _: Rect, _: Point, _: f32) -> Result<(), Error> {
+        Ok(())
+    }
+    fn scissor(&mut self, _: Option<Rect>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn gradient(&mut self, _: Rect, _: [u32; 4]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn image(&mut self, _: ImageDraw) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RootStub {
+    state: WidgetState,
+}
+
+impl Widget for RootStub {
+    fn state(&self) -> &WidgetState {
+        &self.state
+    }
+    fn state_mut(&mut self) -> &mut WidgetState {
+        &mut self.state
+    }
+    fn paint(&mut self, _: &Frame<'_>, _: &mut dyn Draw) -> Result<RenderResult, Error> {
+        Ok(RenderResult::None)
+    }
+}
+
+fn test_context(tmp: &tempfile::TempDir) -> Context {
+    let params = Rc::new(Store::new(
+        openpilot_params::Params::open(tmp.path(), "params").unwrap(),
+    ));
+    let memory = Rc::new(Store::new(
+        openpilot_params::Params::open(tmp.path(), "memory").unwrap(),
+    ));
+    let translations_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../openpilot/selfdrive/ui/translations");
+    Context {
+        ui: Rc::new(RefCell::new(
+            UiState::new(params.as_ref(), 0.0, ModelStatus::default()).unwrap(),
+        )),
+        messages: Rc::new(RefCell::new(
+            SubMaster::detached(&messages::services(false), Default::default()).unwrap(),
+        )),
+        device: Rc::new(RefCell::new(DevicePower::new(DeviceConfig {
+            big: false,
+            pc: false,
+            mici: true,
+            target_fps: 20,
+        }))),
+        params,
+        memory,
+        translations: Translations::new(
+            Multilang::new(&translations_root, Some("en")).unwrap(),
+        ),
+        prime: Arc::new(PrimeStatus::default()),
+        api: crate::services::Api::new(
+            "http://127.0.0.1:1".into(),
+            tmp.path().into(),
+            tmp.path().into(),
+        ),
+        poll_gate: Arc::default(),
+        actions: Actions::default(),
+        big: false,
+        pc: false,
+        device_type: "mici".into(),
+        now_monotonic: Rc::new(|| 10.0),
+        model_status: Rc::new(|| Ok(ModelStatus::default())),
+        now_wall: Rc::new(chrono::Local::now),
+        source_root: tmp.path().into(),
+        persist_root: tmp.path().into(),
+        callbacks: Rc::default(),
+    }
+}
+
+fn test_env(dir: &Path, clock_ns: Rc<Cell<u64>>) -> JetlinkEnv {
+    JetlinkEnv {
+        shm_dir: Some(dir.to_path_buf()),
+        status_paths: StatusPaths::in_dir(dir),
+        catalog: CatalogSource::Empty,
+        boot_id: Some("boot-test-1".into()),
+        now_ns: Rc::new(move || clock_ns.get()),
+    }
+}
+
+fn frame_at<'a>(
+    monotonic: f64,
+    keyboard: &'a KeyboardInput,
+    navigation: &'a NavigationQueue,
+) -> Frame<'a> {
+    Frame {
+        index: 1,
+        now: monotonic,
+        monotonic,
+        keyboard,
+        navigation,
+        dt: 0.05,
+        target_fps: 20.0,
+        awake: true,
+        events: &[],
+        last_event: MouseEvent::default(),
+        cursor: Point::default(),
+        wheel: 0.0,
+        show_touches: false,
+    }
+}
+
+fn viewport() -> Rect {
+    Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 536.0,
+        height: 240.0,
+    }
+}
+
+fn button_at(scroller: &openpilot_ui_framework::scroller::Scroller, index: usize) -> &BigButton {
+    (scroller.item(index).unwrap() as &dyn std::any::Any)
+        .downcast_ref::<BigButton>()
+        .unwrap()
+}
+
+fn button_mut_at(
+    scroller: &mut openpilot_ui_framework::scroller::Scroller,
+    index: usize,
+) -> &mut BigButton {
+    (scroller.item_mut(index).unwrap() as &mut dyn std::any::Any)
+        .downcast_mut::<BigButton>()
+        .unwrap()
+}
+
+fn read_param_json(params: &Store, key: &str) -> Option<Value> {
+    let bytes = params.bytes(key).unwrap()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_json(path: &Path, value: &Value) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+#[test]
+fn editable_offroad_onroad_and_park_window_ttl() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shm = tmp.path().join("shm");
+    fs::create_dir_all(&shm).unwrap();
+    let context = test_context(&tmp);
+    let clock = Rc::new(Cell::new(10_000_000_000u64));
+    let env = test_env(&shm, clock.clone());
+
+    // Pure predicate checks.
+    assert!(editable_with(false, false));
+    assert!(editable_with(false, true));
+    assert!(!editable_with(true, false));
+    assert!(editable_with(true, true));
+
+    // Offroad is editable even with no park file.
+    context.ui.borrow_mut().started = false;
+    assert!(env.editable(&context));
+
+    // Onroad without park file is not editable.
+    context.ui.borrow_mut().started = true;
+    assert!(!env.editable(&context));
+
+    // Fresh park stamp within 0.5s TTL makes onroad editable.
+    let stamp = clock.get();
+    assert!(openpilot_jetlink::park::publish_in(&shm, stamp));
+    assert!(park::in_park_in(&shm, stamp));
+    assert!(env.editable(&context));
+
+    clock.set(stamp + TTL_NS - 1);
+    assert!(env.editable(&context));
+
+    // Stale (at/past 0.5s TTL) fails closed.
+    clock.set(stamp + TTL_NS);
+    assert!(!park::in_park_in(&shm, clock.get()));
+    assert!(!env.editable(&context));
+
+    // Future stamp fails closed.
+    clock.set(stamp - 1);
+    assert!(!env.editable(&context));
+
+    // Zero or corrupt stamp fails closed.
+    clock.set(stamp);
+    assert!(openpilot_jetlink::park::publish_in(&shm, 0));
+    assert!(!env.editable(&context));
+    fs::write(shm.join(PARK_FILE), "corrupt").unwrap();
+    assert!(!env.editable(&context));
+}
+
+#[test]
+fn wifi_labels_cover_all_known_states_and_fallbacks() {
+    let expected = [
+        ("search", "finding Jetson"),
+        ("confirm", "confirm Jetson"),
+        ("paired", "paired"),
+        ("sent", "sent"),
+        ("missing", "connect Wi-Fi"),
+        ("unsupported", "WPA2/3 only"),
+        ("different", "different Jetson"),
+        ("upgrade", "update server"),
+        ("failed", "retry"),
+        ("busy", "Jetson busy"),
+    ];
+    assert_eq!(LABELS.len(), expected.len());
+    for (state, label) in expected {
+        assert_eq!(label_for(state), Some(label));
+    }
+    assert_eq!(label_for("unknown"), None);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let context = test_context(&tmp);
+    let peer = "a".repeat(64);
+
+    // Empty config always shows "off", even if stale status exists.
+    context
+        .params
+        .put(WIFI_STATUS, br#"{"state":"sent"}"#)
+        .unwrap();
+    let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+    assert_eq!(wifi::status_label(&cfg, &st), "off");
+
+    // Pairing config falls back to "finding Jetson" when status state is missing or unknown.
+    context
+        .params
+        .put(WIFI_KEY, br#"{"pair":true}"#)
+        .unwrap();
+    context
+        .params
+        .put(WIFI_STATUS, br#"{"state":"unrecognized"}"#)
+        .unwrap();
+    let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+    assert_eq!(wifi::status_label(&cfg, &st), "finding Jetson");
+
+    // Known status state overrides fallback.
+    context
+        .params
+        .put(WIFI_STATUS, br#"{"state":"confirm"}"#)
+        .unwrap();
+    let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+    assert_eq!(wifi::status_label(&cfg, &st), "confirm Jetson");
+
+    // Paired config falls back to "paired" when status is absent or unknown.
+    context
+        .params
+        .put(WIFI_KEY, format!(r#"{{"peer":"{peer}"}}"#).as_bytes())
+        .unwrap();
+    context.params.remove(WIFI_STATUS).unwrap();
+    let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+    assert_eq!(wifi::status_label(&cfg, &st), "paired");
+
+    context
+        .params
+        .put(WIFI_STATUS, br#"{"state":"missing"}"#)
+        .unwrap();
+    let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+    assert_eq!(wifi::status_label(&cfg, &st), "connect Wi-Fi");
+}
+
+#[test]
+fn wifi_state_validates_config_status_and_64_char_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let context = test_context(&tmp);
+    let valid_peer = "0123456789abcdef".repeat(4);
+
+    // Invalid configs normalize to empty.
+    for raw in [
+        "null",
+        "[]",
+        "not-json",
+        r#"{"pair":false}"#,
+        r#"{"pair":1}"#,
+        &format!(r#"{{"peer":"{}"}}"#, "a".repeat(63)),
+        &format!(r#"{{"peer":"{}"}}"#, "a".repeat(65)),
+        &format!(r#"{{"peer":"{}"}}"#, "A".repeat(64)),
+        &format!(r#"{{"peer":"{}"}}"#, "g".repeat(64)),
+        &format!(r#"{{"rust_peer":"{valid_peer}"}}"#),
+    ] {
+        context.params.put(WIFI_KEY, raw.as_bytes()).unwrap();
+        let (cfg, _) = wifi::state(context.params.as_ref()).unwrap();
+        assert!(cfg.is_empty(), "expected empty config for {raw}");
+    }
+
+    // Invalid statuses normalize to empty.
+    for raw in ["null", "[]", "{}", r#"{"state":123}"#, r#"{"state":null}"#] {
+        context.params.put(WIFI_STATUS, raw.as_bytes()).unwrap();
+        let (_, st) = wifi::state(context.params.as_ref()).unwrap();
+        assert!(st.is_empty(), "expected empty status for {raw}");
+    }
+
+    // confirm_peer validates pair == true, state == "confirm", and 64-char lowercase hex peer.
+    context
+        .params
+        .put(WIFI_KEY, br#"{"pair":true}"#)
+        .unwrap();
+    context
+        .params
+        .put(
+            WIFI_STATUS,
+            format!(r#"{{"state":"confirm","peer":"{valid_peer}"}}"#).as_bytes(),
+        )
+        .unwrap();
+    let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+    assert_eq!(confirm_peer(&cfg, &st), Some(valid_peer.as_str()));
+
+    for bad_peer in [
+        "short".to_owned(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "z".repeat(64),
+    ] {
+        context
+            .params
+            .put(
+                WIFI_STATUS,
+                format!(r#"{{"state":"confirm","peer":"{bad_peer}"}}"#).as_bytes(),
+            )
+            .unwrap();
+        let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+        assert_eq!(confirm_peer(&cfg, &st), None, "bad peer {bad_peer}");
+    }
+
+    // Wrong state rejects confirm_peer even with valid 64-char peer.
+    context
+        .params
+        .put(
+            WIFI_STATUS,
+            format!(r#"{{"state":"search","peer":"{valid_peer}"}}"#).as_bytes(),
+        )
+        .unwrap();
+    let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+    assert_eq!(confirm_peer(&cfg, &st), None);
+}
+
+#[test]
+fn wifi_select_retry_and_optimistic_config_match_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let context = test_context(&tmp);
+    let peer = "0123456789abcdef".repeat(4);
+    let other_peer = "fedcba9876543210".repeat(4);
+    let park_calls = Cell::new(0usize);
+
+    // Denied when USB is off or neither offroad nor parked.
+    assert!(!select_with(&context.params, Choice::Find, false, || {
+        park_calls.set(park_calls.get() + 1)
+    })
+    .unwrap());
+    context.params.put_bool(USB_KEY, true).unwrap();
+    assert!(!select_with(&context.params, Choice::Find, false, || {
+        park_calls.set(park_calls.get() + 1)
+    })
+    .unwrap());
+    assert_eq!(park_calls.get(), 0);
+
+    // Permitted when in_park even with IsOffroad false.
+    assert!(select_with(&context.params, Choice::Find, true, || {
+        park_calls.set(park_calls.get() + 1)
+    })
+    .unwrap());
+    assert_eq!(park_calls.get(), 1);
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"pair": true}))
+    );
+    assert_eq!(
+        read_param_json(&context.params, WIFI_STATUS),
+        Some(json!({"state": "search"}))
+    );
+
+    // Trust rejected before status reaches "confirm" or for mismatched/invalid peer.
+    assert!(
+        !select_with(&context.params, Choice::Trust(&peer), true, || {
+            park_calls.set(park_calls.get() + 1)
+        })
+        .unwrap()
+    );
+    context
+        .params
+        .put(
+            WIFI_STATUS,
+            format!(r#"{{"state":"confirm","peer":"{peer}"}}"#).as_bytes(),
+        )
+        .unwrap();
+    assert!(
+        !select_with(&context.params, Choice::Trust(&other_peer), true, || {
+            park_calls.set(park_calls.get() + 1)
+        })
+        .unwrap()
+    );
+    assert!(
+        !select_with(&context.params, Choice::Trust("short"), true, || {
+            park_calls.set(park_calls.get() + 1)
+        })
+        .unwrap()
+    );
+
+    // Matching confirm peer succeeds.
+    assert!(
+        select_with(&context.params, Choice::Trust(&peer), true, || {
+            park_calls.set(park_calls.get() + 1)
+        })
+        .unwrap()
+    );
+    assert_eq!(park_calls.get(), 2);
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"peer": peer}))
+    );
+    assert_eq!(
+        read_param_json(&context.params, WIFI_STATUS),
+        Some(json!({"state": "paired"}))
+    );
+
+    // Retry flips retry bool and enforces optimistic config match against WIFI_KEY.
+    let (cfg1, _) = wifi::state(context.params.as_ref()).unwrap();
+    assert!(retry_with(&context.params, &cfg1, true, || {
+        park_calls.set(park_calls.get() + 1)
+    })
+    .unwrap());
+    assert_eq!(park_calls.get(), 3);
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"peer": peer, "retry": true}))
+    );
+    assert_eq!(
+        read_param_json(&context.params, WIFI_STATUS),
+        Some(json!({"state": "search"}))
+    );
+
+    // Stale cfg1 is rejected because WIFI_KEY now has retry: true.
+    assert!(!retry_with(&context.params, &cfg1, true, || {
+        park_calls.set(park_calls.get() + 1)
+    })
+    .unwrap());
+    assert_eq!(park_calls.get(), 3);
+
+    // Fresh cfg2 flips retry back to false.
+    let (cfg2, _) = wifi::state(context.params.as_ref()).unwrap();
+    assert!(retry_with(&context.params, &cfg2, true, || {
+        park_calls.set(park_calls.get() + 1)
+    })
+    .unwrap());
+    assert_eq!(park_calls.get(), 4);
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"peer": peer, "retry": false}))
+    );
+
+    // Disable removes both keys without triggering a park request.
+    assert!(select_with(&context.params, Choice::Disable, true, || {
+        park_calls.set(park_calls.get() + 1)
+    })
+    .unwrap());
+    assert_eq!(park_calls.get(), 4);
+    assert_eq!(context.params.bytes(WIFI_KEY).unwrap(), None);
+    assert_eq!(context.params.bytes(WIFI_STATUS).unwrap(), None);
+}
+
+#[test]
+fn wifi_page_renders_states_guards_optimistic_config_and_dismisses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shm = tmp.path().join("shm");
+    fs::create_dir_all(&shm).unwrap();
+    let context = test_context(&tmp);
+    context.params.put_bool(USB_KEY, true).unwrap();
+    context.params.put_bool("IsOffroad", true).unwrap();
+    let clock = Rc::new(Cell::new(10_000_000_000u64));
+    let env = test_env(&shm, clock);
+    let assets = JetlinkAssets::dummy();
+    let peer = "0123456789abcdef".repeat(4);
+    let keyboard = KeyboardInput::default();
+    let navigation = NavigationQueue::default();
+    let frame = frame_at(10.0, &keyboard, &navigation);
+    let mut draw = DummyDraw;
+
+    // 1. Empty config: grey info + "Find Jetson"/"USB only", no "Stop sharing".
+    let mut page = JetlinkWifiPage::new_with(
+        context.clone(),
+        assets,
+        env.clone(),
+        Rc::new(Cell::new(50.0)),
+    )
+    .unwrap();
+    assert_eq!(page.scroller.len(), 2);
+    let info = button_at(&page.scroller, 0);
+    assert!(matches!(info.kind, Kind::Grey));
+    assert_eq!(info.text, "");
+    assert_eq!(info.value, INFO_TEXT);
+    assert_eq!(button_at(&page.scroller, 1).text, "Find Jetson");
+    assert_eq!(button_at(&page.scroller, 1).value, "USB only");
+
+    // Concurrent modification blocks optimistic config-match guard (no write, no dismiss).
+    context
+        .params
+        .put(WIFI_KEY, format!(r#"{{"peer":"{peer}"}}"#).as_bytes())
+        .unwrap();
+    button_mut_at(&mut page.scroller, 1)
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(!page.dismiss_requested());
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"peer": peer}))
+    );
+
+    // Matching empty config starts Find Jetson and requests dismiss.
+    context.params.remove(WIFI_KEY).unwrap();
+    let refresh = Rc::new(Cell::new(50.0));
+    let mut page =
+        JetlinkWifiPage::new_with(context.clone(), assets, env.clone(), refresh.clone()).unwrap();
+    button_mut_at(&mut page.scroller, 1)
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(page.dismiss_requested());
+    assert_eq!(refresh.get(), 0.0);
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"pair": true}))
+    );
+
+    // 2. Confirm state with valid 64-char peer: "Trust Jetson" / peer[..12] + "Stop sharing".
+    context
+        .params
+        .put(
+            WIFI_STATUS,
+            format!(r#"{{"state":"confirm","peer":"{peer}"}}"#).as_bytes(),
+        )
+        .unwrap();
+    let mut page = JetlinkWifiPage::new_with(
+        context.clone(),
+        assets,
+        env.clone(),
+        Rc::new(Cell::new(50.0)),
+    )
+    .unwrap();
+    assert_eq!(page.scroller.len(), 3);
+    assert_eq!(button_at(&page.scroller, 1).text, "Trust Jetson");
+    assert_eq!(button_at(&page.scroller, 1).value, &peer[..12]);
+    assert_eq!(button_at(&page.scroller, 2).text, "Stop sharing");
+    assert_eq!(button_at(&page.scroller, 2).value, "keeps saved Wi-Fi");
+
+    // Onroad & not parked disables action buttons and blocks clicks.
+    context.ui.borrow_mut().started = true;
+    assert!(!button_at(&page.scroller, 1).state.enabled.get());
+    assert!(!button_at(&page.scroller, 2).state.enabled.get());
+    button_mut_at(&mut page.scroller, 1)
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(!page.dismiss_requested());
+
+    // Offroad allows Trust Jetson and requests dismiss.
+    context.ui.borrow_mut().started = false;
+    button_mut_at(&mut page.scroller, 1)
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(page.dismiss_requested());
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"peer": peer}))
+    );
+
+    // 3. Paired state: "Sync now" / "current Wi-Fi" + "Stop sharing".
+    let mut page = JetlinkWifiPage::new_with(
+        context.clone(),
+        assets,
+        env.clone(),
+        Rc::new(Cell::new(50.0)),
+    )
+    .unwrap();
+    assert_eq!(page.scroller.len(), 3);
+    assert_eq!(button_at(&page.scroller, 1).text, "Sync now");
+    assert_eq!(button_at(&page.scroller, 1).value, "current Wi-Fi");
+    button_mut_at(&mut page.scroller, 1)
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(page.dismiss_requested());
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"peer": peer, "retry": true}))
+    );
+
+    // Stop sharing clears both keys and requests dismiss.
+    let mut page = JetlinkWifiPage::new_with(
+        context.clone(),
+        assets,
+        env,
+        Rc::new(Cell::new(50.0)),
+    )
+    .unwrap();
+    button_mut_at(&mut page.scroller, 2)
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(page.dismiss_requested());
+    assert_eq!(context.params.bytes(WIFI_KEY).unwrap(), None);
+    assert_eq!(context.params.bytes(WIFI_STATUS).unwrap(), None);
+}
+
+#[test]
+fn models_groups_lookup_choose_model_and_detail_formatting() {
+    let groups = model_groups_with(&[]);
+    let titles: Vec<&str> = groups.iter().map(|group| group.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Nov - Dec",
+            "N16",
+            "Sep - Oct",
+            "BMRLNAP",
+            "Jul - Aug",
+            "Archive",
+            "Exports",
+        ]
+    );
+    let total_models: usize = groups.iter().map(|group| group.models.len()).sum();
+    assert_eq!(total_models, 41);
+
+    for sha in N16_SHAS {
+        assert!(is_n16(sha));
+        assert!(lookup_with(sha, &[]).is_some());
+    }
+    assert!(!is_n16(FAIRY));
+    assert_eq!(lookup_with(FAIRY, &[]).unwrap().name, "Fairy Tale v1.1");
+    assert_eq!(lookup_with("unknown", &[]), None);
+
+    // Group overview detail: selected model name vs "{len} models".
+    assert_eq!(group_detail(&groups[0], FAIRY), "Fairy Tale v1.1");
+    assert_eq!(group_detail(&groups[1], FAIRY), "4 models");
+    assert_eq!(group_detail(&groups[1], N16_KR8_SHA), "N16 KR v8");
+
+    // Model detail formatting: selected / MB, N16 server, Archive/Exports test.
+    assert_eq!(model_detail(FAIRY, 766_137_036, FAIRY, "Nov - Dec"), "selected");
+    assert_eq!(
+        model_detail(FAIRY, 766_137_036, N16_SHA, "Nov - Dec"),
+        "766 MB"
+    );
+    assert_eq!(
+        model_detail(N16_SHA, N16_BYTES, N16_SHA, "N16"),
+        "selected · N16 server"
+    );
+    assert_eq!(
+        model_detail(N16_SHA, N16_BYTES, FAIRY, "N16"),
+        "814 MB · N16 server"
+    );
+    assert_eq!(
+        model_detail(N16_T6W5_SHA, N16_T6W5_BYTES, FAIRY, "N16"),
+        "817 MB · N16 server"
+    );
+    assert_eq!(
+        model_detail(
+            "1563b85f6bd00d9e2edf50bdb69646f0d95d5ac0f218d5abe3fe54a13427d71b",
+            792_485_215,
+            FAIRY,
+            "Archive"
+        ),
+        "792 MB · test"
+    );
+    assert_eq!(
+        model_detail(
+            "1563b85f6bd00d9e2edf50bdb69646f0d95d5ac0f218d5abe3fe54a13427d71b",
+            792_485_215,
+            "1563b85f6bd00d9e2edf50bdb69646f0d95d5ac0f218d5abe3fe54a13427d71b",
+            "Archive"
+        ),
+        "selected · test"
+    );
+    assert_eq!(
+        model_detail(
+            "350a47ea36e554fb71634c7361b2c2a2a3da07ecb211a4c6cff3d2c3013d1d82",
+            69_671_018,
+            FAIRY,
+            "Exports"
+        ),
+        "69 MB · test"
+    );
+
+    // selected_sha & choose_model rules.
+    let tmp = tempfile::tempdir().unwrap();
+    let context = test_context(&tmp);
+    assert_eq!(selected_sha_with(context.params.as_ref(), &[]), FAIRY);
+    context
+        .params
+        .put(MODEL_KEY, format!(r#"{{"sha256":"{N16_KR5_SHA}"}}"#).as_bytes())
+        .unwrap();
+    assert_eq!(
+        selected_sha_with(context.params.as_ref(), &[]),
+        N16_KR5_SHA
+    );
+    context
+        .params
+        .put(MODEL_KEY, br#"{"sha256":"unknown"}"#)
+        .unwrap();
+    assert_eq!(selected_sha_with(context.params.as_ref(), &[]), FAIRY);
+
+    let park_requests = Cell::new(0usize);
+    // Blocked when USB is off or neither offroad nor onroad.
+    assert!(!choose_model_with(
+        &context.params,
+        N16_KR8_SHA,
+        &[],
+        "boot-1",
+        || park_requests.set(park_requests.get() + 1),
+    )
+    .unwrap());
+    context.params.put_bool(USB_KEY, true).unwrap();
+    assert!(!choose_model_with(
+        &context.params,
+        N16_KR8_SHA,
+        &[],
+        "boot-1",
+        || park_requests.set(park_requests.get() + 1),
+    )
+    .unwrap());
+    context.params.put_bool("IsOffroad", true).unwrap();
+    assert!(!choose_model_with(
+        &context.params,
+        &"0".repeat(64),
+        &[],
+        "boot-1",
+        || park_requests.set(park_requests.get() + 1),
+    )
+    .unwrap());
+
+    // Picking a different model writes NEXT_MODEL_KEY without calling park_request.
+    assert!(choose_model_with(
+        &context.params,
+        N16_KR8_SHA,
+        &[],
+        "boot-1",
+        || park_requests.set(park_requests.get() + 1),
+    )
+    .unwrap());
+    assert_eq!(park_requests.get(), 0);
+    assert_eq!(
+        read_param_json(&context.params, NEXT_MODEL_KEY),
+        Some(json!({"sha256": N16_KR8_SHA, "boot": "boot-1"}))
+    );
+
+    // Re-selecting the current model triggers park_request.
+    assert!(choose_model_with(
+        &context.params,
+        FAIRY,
+        &[],
+        "boot-1",
+        || park_requests.set(park_requests.get() + 1),
+    )
+    .unwrap());
+    assert_eq!(park_requests.get(), 1);
+}
+
+#[test]
+fn models_catalog_additions_parse_and_reject_invalid_entries() {
+    let base: Vec<Value> = builtin_models()
+        .map(|(sha, _, size)| json!({"sha": sha, "size": size}))
+        .collect();
+    let new_sha = "1234567890abcdef".repeat(4);
+    let valid_row = json!({
+        "sha": new_sha,
+        "name": "Fresh Export",
+        "size": 750_000_000u64,
+        "jetlink": "standard-v1",
+        "export": "3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/999"
+    });
+    let ignored_row = json!({
+        "sha": "abcdef0123456789".repeat(4),
+        "name": "Future Layout",
+        "size": 800_000_000u64,
+        "jetlink": "future-v2"
+    });
+
+    let mut feed = base.clone();
+    feed.push(valid_row.clone());
+    feed.push(ignored_row);
+    let bytes = serde_json::to_vec(&feed).unwrap();
+    let extra = parse_catalog(&bytes).unwrap();
+    assert_eq!(extra.len(), 1);
+    assert_eq!(extra[0].sha, new_sha);
+    assert_eq!(extra[0].name, "Fresh Export");
+
+    let groups = model_groups_with(&extra);
+    assert_eq!(groups[0].title, ADDITIONS_GROUP);
+    assert_eq!(groups[0].models.len(), 1);
+    assert_eq!(groups[1].title, "Nov - Dec");
+
+    // Reads cleanly from disk; missing/corrupt files degrade to empty.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("ssikssik-jetlink-v1.json");
+    assert!(additions_from(&cache).is_empty());
+    fs::write(&cache, &bytes).unwrap();
+    assert_eq!(additions_from(&cache), extra);
+
+    // Invalid entries fail validation.
+    let bad_rows = [
+        json!({"sha": format!("{}{}", &FAIRY[..16], "0".repeat(48)), "name": "Collide", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": format!("{}{}", &BEHAVIOR_SOURCE[..16], "0".repeat(48)), "name": "CollideSrc", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": new_sha, "name": "N16 Custom", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": new_sha, "name": "<script>", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": new_sha, "name": "WithUrl", "size": 100, "jetlink": "standard-v1", "url": "https://example.com"}),
+        json!({"sha": new_sha, "name": "BadExport", "size": 100, "jetlink": "standard-v1", "export": "../bad"}),
+        json!({"sha": new_sha, "name": "ZeroSize", "size": 0, "jetlink": "standard-v1"}),
+    ];
+    for bad in bad_rows {
+        let mut feed = base.clone();
+        feed.push(bad);
+        assert!(parse_catalog(&serde_json::to_vec(&feed).unwrap()).is_err());
+    }
+    // Missing built-ins rejected.
+    assert!(parse_catalog(&serde_json::to_vec(&vec![valid_row]).unwrap()).is_err());
+}
+
+#[test]
+fn adapter_status_label_formats_progress_phases_and_owner_states() {
+    assert_eq!(format_status_label(true, None, None), "unavailable");
+
+    // Offroad progress formatting (N16 upgrade and stage percentages).
+    let n16_upgrade = StatusSnapshot {
+        enabled: true,
+        progress: Some(Progress {
+            stage: Some("failed".into()),
+            frac: 0.0,
+            code: Some("n16_upgrade".into()),
+        }),
+        ..StatusSnapshot::default()
+    };
+    assert_eq!(
+        format_status_label(true, Some(&n16_upgrade), None),
+        "N16 server needed"
+    );
+    assert_eq!(
+        format_status_label(false, Some(&n16_upgrade), None),
+        "failed"
+    );
+
+    for stage in ["download", "upload", "build", "load"] {
+        let snapshot = StatusSnapshot {
+            enabled: true,
+            progress: Some(Progress {
+                stage: Some(stage.into()),
+                frac: 0.659,
+                code: None,
+            }),
+            ..StatusSnapshot::default()
+        };
+        assert_eq!(
+            format_status_label(true, Some(&snapshot), None),
+            format!("{stage} 65%")
+        );
+        assert_eq!(
+            format_status_label(false, Some(&snapshot), None),
+            "preparing"
+        );
+    }
+
+    // Owner record states: USB idle & Sleep off (offroad USB present only).
+    let prepared = StatusSnapshot {
+        enabled: true,
+        runnable: true,
+        ..StatusSnapshot::default()
+    };
+    let dormant_owner = OwnerRecord {
+        stopping: false,
+        mode: "usb".into(),
+        present: true,
+        dormant: true,
+        server_sleep_after: None,
+    };
+    assert_eq!(
+        format_status_label(true, Some(&prepared), Some(&dormant_owner)),
+        "USB idle"
+    );
+    assert_eq!(
+        format_status_label(false, Some(&prepared), Some(&dormant_owner)),
+        "prepared"
+    );
+
+    let sleep_off_owner = OwnerRecord {
+        stopping: false,
+        mode: "usb".into(),
+        present: true,
+        dormant: false,
+        server_sleep_after: Some(0.0),
+    };
+    assert_eq!(
+        format_status_label(true, Some(&prepared), Some(&sleep_off_owner)),
+        "Sleep off"
+    );
+    let preparing = StatusSnapshot {
+        enabled: true,
+        runnable: false,
+        ..StatusSnapshot::default()
+    };
+    assert_eq!(
+        format_status_label(true, Some(&preparing), Some(&sleep_off_owner)),
+        "preparing"
+    );
+
+    // Phase decision order.
+    assert_eq!(
+        StatusSnapshot {
+            enabled: true,
+            reason: Some("gadget error".into()),
+            active: true,
+            ..StatusSnapshot::default()
+        }
+        .phase(),
+        "unavailable"
+    );
+    assert_eq!(StatusSnapshot::default().phase(), "off");
+    assert_eq!(
+        StatusSnapshot {
+            enabled: true,
+            active: true,
+            ..StatusSnapshot::default()
+        }
+        .phase(),
+        "active"
+    );
+    assert_eq!(
+        StatusSnapshot {
+            enabled: true,
+            running: Some("ready".into()),
+            ..StatusSnapshot::default()
+        }
+        .phase(),
+        "waiting"
+    );
+    assert_eq!(
+        StatusSnapshot {
+            enabled: true,
+            running: Some("retrying".into()),
+            ..StatusSnapshot::default()
+        }
+        .phase(),
+        "reconnecting"
+    );
+    assert_eq!(
+        StatusSnapshot {
+            enabled: true,
+            running: Some("joining".into()),
+            ..StatusSnapshot::default()
+        }
+        .phase(),
+        "connecting"
+    );
+
+    // File-backed status_label_with for Python owner record and Rust jetlinkd-rs records.
+    let tmp = tempfile::tempdir().unwrap();
+    let shm = tmp.path().join("shm");
+    fs::create_dir_all(&shm).unwrap();
+    let paths = StatusPaths::in_dir(&shm);
+    let context = test_context(&tmp);
+    context.params.put_bool(USB_KEY, true).unwrap();
+    context
+        .params
+        .put(SPEC_KEY, br#"{"ready":true,"sha256":"abc"}"#)
+        .unwrap();
+    write_json(
+        &paths.owner_status,
+        &json!({
+            "at": 100.0,
+            "stopping": false,
+            "mode": "usb",
+            "present": true,
+            "dormant": false,
+            "server": {"sleep_after": 0}
+        }),
+    );
+    assert_eq!(
+        status_label_with(true, context.params.as_ref(), &paths, 100.5),
+        "Sleep off"
+    );
+
+    // Progress param takes precedence offroad.
+    context
+        .params
+        .put(PROGRESS_KEY, br#"{"stage":"upload","frac":0.42}"#)
+        .unwrap();
+    assert_eq!(
+        status_label_with(true, context.params.as_ref(), &paths, 100.5),
+        "upload 42%"
+    );
+    context.params.remove(PROGRESS_KEY).unwrap();
+
+    // Rust jetlinkd-rs fallback when Python owner status is absent.
+    fs::remove_file(&paths.owner_status).unwrap();
+    write_json(
+        &paths.link_status,
+        &json!({
+            "state": "ready",
+            "transport": "usb",
+            "updated": 100.0,
+            "peer": {"sleep_after": 600}
+        }),
+    );
+    assert_eq!(
+        status_label_with(true, context.params.as_ref(), &paths, 100.5),
+        "prepared"
+    );
+    fs::write(&paths.dormant_marker, "1234\n").unwrap();
+    assert_eq!(
+        status_label_with(true, context.params.as_ref(), &paths, 100.5),
+        "USB idle"
+    );
+    write_json(
+        &paths.model_status,
+        &json!({"active": true, "updated": 100.2}),
+    );
+    assert_eq!(
+        status_label_with(false, context.params.as_ref(), &paths, 100.5),
+        "active"
+    );
+}
+
+#[test]
+fn settings_layout_visibility_toggle_park_request_and_1s_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shm = tmp.path().join("shm");
+    fs::create_dir_all(&shm).unwrap();
+    let context = test_context(&tmp);
+    context.params.put_bool("IsOffroad", true).unwrap();
+    let clock = Rc::new(Cell::new(10_000_000_000u64));
+    assert!(openpilot_jetlink::park::publish_in(&shm, clock.get()));
+    let env = test_env(&shm, clock.clone());
+    let assets = JetlinkAssets::dummy();
+    let keyboard = KeyboardInput::default();
+    let navigation = NavigationQueue::default();
+    let mut draw = DummyDraw;
+
+    let mut layout =
+        JetlinkSettingsLayout::new_with(context.clone(), assets, env, Rc::new(RefCell::new(None)))
+            .unwrap();
+
+    // Initial refresh with USB off hides model & wifi buttons and leaves USB value empty.
+    let frame = frame_at(10.0, &keyboard, &navigation);
+    layout.show(&frame);
+    layout.update(&frame, &mut draw).unwrap();
+    assert_eq!(button_at(&layout.scroller, 0).text, "Jetlink USB");
+    assert_eq!(button_at(&layout.scroller, 0).checked(), Some(false));
+    assert_eq!(button_at(&layout.scroller, 0).value, "");
+    assert_eq!(button_at(&layout.scroller, 1).text, "Jetlink 모델");
+    assert!(!button_at(&layout.scroller, 1).state.visible.get());
+    assert_eq!(button_at(&layout.scroller, 2).text, "Jetson Wi-Fi");
+    assert!(!button_at(&layout.scroller, 2).state.visible.get());
+
+    // Toggle USB ON: persists SsikssikJetlinkUSB, writes park request, refreshes immediately.
+    button_mut_at(&mut layout.scroller, 0)
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(context.params.boolean(USB_KEY).unwrap());
+    assert!(openpilot_jetlink::park::pending_in(&shm) > 0);
+
+    // Even at t = 10.1 (< 11.0), toggle reset refresh_at so update refreshes immediately.
+    let frame_10_1 = frame_at(10.1, &keyboard, &navigation);
+    layout.update(&frame_10_1, &mut draw).unwrap();
+    assert_eq!(button_at(&layout.scroller, 0).checked(), Some(true));
+    assert_eq!(button_at(&layout.scroller, 0).value, "preparing");
+    assert!(button_at(&layout.scroller, 1).state.visible.get());
+    assert_eq!(button_at(&layout.scroller, 1).value, "Fairy Tale v1.1");
+    assert!(button_at(&layout.scroller, 2).state.visible.get());
+    assert_eq!(button_at(&layout.scroller, 2).value, "off");
+
+    // 1-second refresh cadence: mutations before t + 1.0 are deferred until t >= 11.1.
+    let peer = "a".repeat(64);
+    context
+        .params
+        .put(MODEL_KEY, format!(r#"{{"sha256":"{N16_KR8_SHA}"}}"#).as_bytes())
+        .unwrap();
+    context
+        .params
+        .put(WIFI_KEY, br#"{"pair":true}"#)
+        .unwrap();
+    context
+        .params
+        .put(
+            WIFI_STATUS,
+            format!(r#"{{"state":"confirm","peer":"{peer}"}}"#).as_bytes(),
+        )
+        .unwrap();
+
+    let frame_10_6 = frame_at(10.6, &keyboard, &navigation);
+    layout.update(&frame_10_6, &mut draw).unwrap();
+    assert_eq!(button_at(&layout.scroller, 1).value, "Fairy Tale v1.1");
+    assert_eq!(button_at(&layout.scroller, 2).value, "off");
+
+    let frame_11_1 = frame_at(11.1, &keyboard, &navigation);
+    layout.update(&frame_11_1, &mut draw).unwrap();
+    assert_eq!(button_at(&layout.scroller, 1).value, "N16 KR v8");
+    assert_eq!(button_at(&layout.scroller, 2).value, "confirm Jetson");
+
+    // show() resets the refresh timer for immediate refresh on the very next update.
+    context
+        .params
+        .put(WIFI_KEY, format!(r#"{{"peer":"{peer}"}}"#).as_bytes())
+        .unwrap();
+    context
+        .params
+        .put(WIFI_STATUS, br#"{"state":"sent"}"#)
+        .unwrap();
+    let frame_11_2 = frame_at(11.2, &keyboard, &navigation);
+    layout.show(&frame_11_2);
+    layout.update(&frame_11_2, &mut draw).unwrap();
+    assert_eq!(button_at(&layout.scroller, 2).value, "sent");
+
+    // All 3 buttons follow editable() dynamically.
+    context.ui.borrow_mut().started = true;
+    clock.set(clock.get() + TTL_NS);
+    for idx in 0..3 {
+        assert!(!button_at(&layout.scroller, idx).state.enabled.get());
+    }
+    context.ui.borrow_mut().started = false;
+    for idx in 0..3 {
+        assert!(button_at(&layout.scroller, idx).state.enabled.get());
+    }
+
+    // Toggling USB OFF hides sub-buttons and clears USB status text.
+    button_mut_at(&mut layout.scroller, 0)
+        .mouse_release(Point::default(), &frame_11_2, &mut draw)
+        .unwrap();
+    assert!(!context.params.boolean(USB_KEY).unwrap());
+    let frame_11_3 = frame_at(11.3, &keyboard, &navigation);
+    layout.update(&frame_11_3, &mut draw).unwrap();
+    assert_eq!(button_at(&layout.scroller, 0).checked(), Some(false));
+    assert_eq!(button_at(&layout.scroller, 0).value, "");
+    assert!(!button_at(&layout.scroller, 1).state.visible.get());
+    assert!(!button_at(&layout.scroller, 2).state.visible.get());
+}
+
+#[test]
+fn model_page_navigation_pushes_group_and_pops_to_settings_on_select() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shm = tmp.path().join("shm");
+    fs::create_dir_all(&shm).unwrap();
+    let context = test_context(&tmp);
+    context.params.put_bool(USB_KEY, true).unwrap();
+    context.params.put_bool("IsOffroad", true).unwrap();
+    let clock = Rc::new(Cell::new(10_000_000_000u64));
+    let env = test_env(&shm, clock);
+    let assets = JetlinkAssets::dummy();
+    let keyboard = KeyboardInput::default();
+    let navigation = NavigationQueue::default();
+    let mut draw = DummyDraw;
+    let mut stack = NavigationStack::default();
+
+    let frame0 = frame_at(10.0, &keyboard, &navigation);
+    stack
+        .push(WidgetHandle::new(RootStub::default()), &frame0)
+        .unwrap();
+    let settings = JetlinkSettingsLayout::create_with(context.clone(), assets, env).unwrap();
+    stack.push(settings.clone(), &frame0).unwrap();
+    stack.render(&frame0, viewport(), &mut draw).unwrap();
+
+    // Open JetlinkModelPage overview by clicking "Jetlink 모델".
+    {
+        let mut nav = settings.get_mut::<NavWidget>().unwrap();
+        let content = (nav.content.as_mut() as &mut dyn std::any::Any)
+            .downcast_mut::<JetlinkSettingsLayout>()
+            .unwrap();
+        button_mut_at(&mut content.scroller, 1)
+            .mouse_release(Point::default(), &frame0, &mut draw)
+            .unwrap();
+    }
+    let frame1 = frame_at(10.05, &keyboard, &navigation);
+    stack.render(&frame1, viewport(), &mut draw).unwrap();
+    assert_eq!(stack.len(), 3);
+
+    // Verify overview page and click "N16" (index 1).
+    let overview = stack.active().unwrap();
+    {
+        let mut nav = overview.get_mut::<NavWidget>().unwrap();
+        let page = (nav.content.as_mut() as &mut dyn std::any::Any)
+            .downcast_mut::<JetlinkModelPage>()
+            .unwrap();
+        assert_eq!(button_at(&page.scroller, 0).text, "Nov - Dec");
+        assert_eq!(button_at(&page.scroller, 0).value, "Fairy Tale v1.1");
+        assert_eq!(button_at(&page.scroller, 1).text, "N16");
+        assert_eq!(button_at(&page.scroller, 1).value, "4 models");
+        button_mut_at(&mut page.scroller, 1)
+            .mouse_release(Point::default(), &frame1, &mut draw)
+            .unwrap();
+    }
+    let frame2 = frame_at(10.10, &keyboard, &navigation);
+    stack.render(&frame2, viewport(), &mut draw).unwrap();
+    assert_eq!(stack.len(), 4);
+
+    // Verify N16 detail page and select "N16 KR v8" (index 2).
+    let detail = stack.active().unwrap();
+    {
+        let mut nav = detail.get_mut::<NavWidget>().unwrap();
+        let page = (nav.content.as_mut() as &mut dyn std::any::Any)
+            .downcast_mut::<JetlinkModelPage>()
+            .unwrap();
+        assert_eq!(button_at(&page.scroller, 0).text, "N16 Nav");
+        assert_eq!(button_at(&page.scroller, 0).value, "814 MB · N16 server");
+        assert!(button_at(&page.scroller, 0).scroll);
+        assert_eq!(button_at(&page.scroller, 2).text, "N16 KR v8");
+        button_mut_at(&mut page.scroller, 2)
+            .mouse_release(Point::default(), &frame2, &mut draw)
+            .unwrap();
+    }
+    assert_eq!(
+        read_param_json(&context.params, NEXT_MODEL_KEY),
+        Some(json!({"sha256": N16_KR8_SHA, "boot": "boot-test-1"}))
+    );
+
+    // PopTo removes the intermediate overview immediately and dismisses detail back to settings.
+    for step in 0..80 {
+        let frame = frame_at(10.15 + f64::from(step) * 0.05, &keyboard, &navigation);
+        stack.render(&frame, viewport(), &mut draw).unwrap();
+        if stack.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(stack.len(), 2);
+    assert!(stack.active().unwrap().same(&settings));
+}
+
+#[test]
+fn wifi_page_navigation_pushes_from_settings_and_dismisses_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shm = tmp.path().join("shm");
+    fs::create_dir_all(&shm).unwrap();
+    let context = test_context(&tmp);
+    context.params.put_bool(USB_KEY, true).unwrap();
+    context.params.put_bool("IsOffroad", true).unwrap();
+    let clock = Rc::new(Cell::new(10_000_000_000u64));
+    let env = test_env(&shm, clock);
+    let assets = JetlinkAssets::dummy();
+    let keyboard = KeyboardInput::default();
+    let navigation = NavigationQueue::default();
+    let mut draw = DummyDraw;
+    let mut stack = NavigationStack::default();
+
+    let frame0 = frame_at(10.0, &keyboard, &navigation);
+    stack
+        .push(WidgetHandle::new(RootStub::default()), &frame0)
+        .unwrap();
+    let settings = JetlinkSettingsLayout::create_with(context.clone(), assets, env).unwrap();
+    stack.push(settings.clone(), &frame0).unwrap();
+    stack.render(&frame0, viewport(), &mut draw).unwrap();
+
+    // Open JetlinkWifiPage by clicking "Jetson Wi-Fi".
+    {
+        let mut nav = settings.get_mut::<NavWidget>().unwrap();
+        let content = (nav.content.as_mut() as &mut dyn std::any::Any)
+            .downcast_mut::<JetlinkSettingsLayout>()
+            .unwrap();
+        assert_eq!(button_at(&content.scroller, 2).value, "off");
+        button_mut_at(&mut content.scroller, 2)
+            .mouse_release(Point::default(), &frame0, &mut draw)
+            .unwrap();
+    }
+    let frame1 = frame_at(10.05, &keyboard, &navigation);
+    stack.render(&frame1, viewport(), &mut draw).unwrap();
+    assert_eq!(stack.len(), 3);
+
+    // Click "Find Jetson" -> updates params and dismisses back to JetlinkSettingsLayout.
+    let wifi_handle = stack.active().unwrap();
+    {
+        let mut nav = wifi_handle.get_mut::<NavWidget>().unwrap();
+        let page = (nav.content.as_mut() as &mut dyn std::any::Any)
+            .downcast_mut::<JetlinkWifiPage>()
+            .unwrap();
+        button_mut_at(&mut page.scroller, 1)
+            .mouse_release(Point::default(), &frame1, &mut draw)
+            .unwrap();
+    }
+    for step in 0..80 {
+        let frame = frame_at(10.10 + f64::from(step) * 0.05, &keyboard, &navigation);
+        stack.render(&frame, viewport(), &mut draw).unwrap();
+        if stack.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(stack.len(), 2);
+    assert!(stack.active().unwrap().same(&settings));
+
+    // Returning refreshes Jetson Wi-Fi label immediately (even before 1s elapsed).
+    let frame_after = frame_at(10.95, &keyboard, &navigation);
+    stack.render(&frame_after, viewport(), &mut draw).unwrap();
+    let nav = settings.get::<NavWidget>().unwrap();
+    let content = (nav.content.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<JetlinkSettingsLayout>()
+        .unwrap();
+    assert_eq!(button_at(&content.scroller, 2).value, "finding Jetson");
+}
+
+#[test]
+fn device_jetlink_button_wiring_and_updater_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let context = test_context(&tmp);
+    let assets = JetlinkAssets::dummy();
+    let keyboard = KeyboardInput::default();
+    let navigation = NavigationQueue::default();
+    let frame = frame_at(10.0, &keyboard, &navigation);
+    let mut draw = DummyDraw;
+
+    let mut button =
+        Device::jetlink_button(context.clone(), |path, size| assets.get(path, size)).unwrap();
+    assert_eq!(button.text, "Jetlink");
+    assert_eq!(button.value, "");
+    assert!(button.icon.is_none());
+    assert!(button.state.visible.get());
+    assert!(button.state.enabled.get());
+
+    button
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(matches!(
+        context.actions.pop(),
+        Some(Action::Open(Page::Jetlink))
+    ));
+    assert!(context.actions.pop().is_none());
+
+    // Device scroller places Info at 0, Jetlink at 1, and Updater at 2.
+    assert_eq!(device::UPDATER_INDEX, 2);
+}
