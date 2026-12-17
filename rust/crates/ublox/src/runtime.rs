@@ -37,6 +37,14 @@ pub fn receiver(config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
         result => result,
     }
 }
+fn build_ublox_raw_event(bytes: &[u8], log_mono_time_ns: u64) -> Vec<u8> {
+    let mut message = capnp::message::Builder::new_default();
+    let mut root = message.init_root::<event::Builder<'_>>();
+    root.set_valid(true);
+    root.set_log_mono_time(log_mono_time_ns);
+    root.set_ublox_raw(bytes);
+    capnp::serialize::write_message_to_words(&message)
+}
 fn receive_loop(pigeon: &mut Pigeon<Native>, publisher: &mut PubMaster) -> Result<(), Error> {
     pigeon.init()?;
     let mut last_save = pigeon.platform.monotonic();
@@ -53,15 +61,8 @@ fn receive_loop(pigeon: &mut Pigeon<Native>, publisher: &mut PubMaster) -> Resul
             pigeon.platform.sleep(0.001)?;
             continue;
         }
-        let mut message = capnp::message::Builder::new_default();
-        let mut root = message.init_root::<event::Builder<'_>>();
-        root.set_valid(true);
-        root.set_log_mono_time((native::monotonic() * 1e9) as u64);
-        root.set_ublox_raw(&bytes);
-        publisher.send(
-            "ubloxRaw",
-            &capnp::serialize::write_message_to_words(&message),
-        )?;
+        let packet = build_ublox_raw_event(&bytes, native::monotonic_ns());
+        publisher.send("ubloxRaw", &packet)?;
         if pigeon.platform.monotonic() - last_save > 300. {
             pigeon.save_almanac()?;
             last_save = pigeon.platform.monotonic();
@@ -88,11 +89,34 @@ pub fn decoder(stop: &AtomicBool) -> Result<(), Error> {
             _ => return Err(Error::Malformed("expected ubloxRaw")),
         };
         for frame in parser.framer.add_data(time, data) {
-            if let Ok(Some(packet)) = parser.parse_frame(&frame, (native::monotonic() * 1e9) as u64)
-            {
+            if let Ok(Some(packet)) = parser.parse_frame(&frame, native::monotonic_ns()) {
                 publisher.send(packet.service, &packet.bytes)?;
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_ublox_raw_event;
+    use crate::native::timespec_to_ns;
+    use openpilot_cereal::log_capnp::event;
+
+    #[test]
+    fn ublox_raw_event_retains_full_u64_nanosecond_log_mono_time() {
+        let large_ns = timespec_to_ns(10_000_000, 123_456_789);
+        assert!(large_ns > (1_u64 << 53));
+        let bytes = build_ublox_raw_event(&[0xb5, 0x62], large_ns);
+        let message = capnp::serialize::read_message(
+            bytes.as_slice(),
+            capnp::message::ReaderOptions::new(),
+        )
+        .expect("decode ubloxRaw event");
+        let root = message
+            .get_root::<event::Reader<'_>>()
+            .expect("read event root");
+        assert!(root.get_valid());
+        assert_eq!(root.get_log_mono_time(), large_ns);
+    }
 }

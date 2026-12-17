@@ -19,6 +19,14 @@ use std::{
     time::Duration,
 };
 
+fn timespec_to_ns(tv_sec: i64, tv_nsec: i64) -> u64 {
+    u64::try_from(i128::from(tv_sec) * 1_000_000_000 + i128::from(tv_nsec))
+        .expect("nonnegative monotonic clock fits u64 nanoseconds")
+}
+pub fn monotonic_ns() -> u64 {
+    let value = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    timespec_to_ns(i64::from(value.tv_sec), i64::from(value.tv_nsec))
+}
 pub fn monotonic() -> f64 {
     let value = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     value.tv_sec as f64 + value.tv_nsec as f64 * 1e-9
@@ -98,10 +106,7 @@ pub fn run(mut remaining: Option<u64>) -> Result<(), Error> {
                 println!("{diagnostic}");
                 std::io::stdout().flush()?;
             }
-            publisher.send(
-                "livePose",
-                &wire::encode(&output.pose, (monotonic() * 1e9) as u64)?,
-            )?;
+            publisher.send("livePose", &wire::encode(&output.pose, monotonic_ns())?)?;
             if let Some(count) = &mut remaining {
                 *count -= 1;
                 if *count == 0 {
@@ -111,4 +116,56 @@ pub fn run(mut remaining: Option<u64>) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{monotonic_ns, timespec_to_ns};
+    use crate::{types::Pose, wire};
+    use openpilot_cereal::log_capnp::event;
+
+    #[test]
+    fn monotonic_ns_preserves_nanosecond_precision_above_f64_exact_limit() {
+        let secs = 10_000_000_i64;
+        let t0 = timespec_to_ns(secs, 123_456_789);
+        let t1 = timespec_to_ns(secs, 123_456_790);
+        assert!(t0 > (1_u64 << 53));
+        assert_eq!(t0, 10_000_000_123_456_789);
+        assert_eq!(t1, 10_000_000_123_456_790);
+        assert_eq!(t1 - t0, 1);
+
+        let lossy = ((secs as f64 + 1_f64 * 1e-9) * 1e9) as u64;
+        let exact = timespec_to_ns(secs, 1);
+        assert_eq!(exact, 10_000_000_000_000_001);
+        assert_ne!(lossy, exact);
+
+        let multi_year = timespec_to_ns(100_000_000, 7);
+        assert_eq!(multi_year, 100_000_000_000_000_007);
+        let pose = Pose {
+            x: [0.0; 18],
+            std: [1.0; 18],
+            observations: [[0.0; 3]; 4],
+            errors: [[0.0; 3]; 4],
+            debug: false,
+            timestamp: 0,
+            filter_valid: true,
+            sensors_valid: true,
+            inputs_valid: true,
+            posenet_valid: true,
+        };
+        let encoded = wire::encode(&pose, multi_year).expect("encode livePose");
+        let reader = capnp::serialize::read_message(
+            encoded.as_slice(),
+            capnp::message::ReaderOptions::new(),
+        )
+        .expect("decode livePose");
+        let root = reader
+            .get_root::<event::Reader<'_>>()
+            .expect("read event root");
+        assert_eq!(root.get_log_mono_time(), multi_year);
+
+        let now0 = monotonic_ns();
+        let now1 = monotonic_ns();
+        assert!(now1 >= now0);
+    }
 }

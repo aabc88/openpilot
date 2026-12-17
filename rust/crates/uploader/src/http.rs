@@ -123,13 +123,17 @@ impl HttpTransfer {
             .build();
         socket_timeout_agent(config, self.socket_timeout)
     }
-    fn request(
+    fn api_request_with_enabled(
         &self,
         mut url: url::Url,
         mut method: ureq::http::Method,
         mut headers: BTreeMap<String, String>,
         mut body: Option<&mut Body>,
+        enabled: bool,
     ) -> Result<Response, TransferError> {
+        if !enabled {
+            return Err(TransferError::Contract("comma Connect is disabled"));
+        }
         let agent = self.agent();
         for redirects in 0..=30 {
             let mut request = ureq::http::Request::builder()
@@ -209,6 +213,18 @@ impl HttpTransfer {
         path: &Path,
         events: &mut dyn EventSink,
     ) -> Result<UploadResponse, TransferError> {
+        self.do_upload_with_enabled(key, path, events, crate::comma_connect_enabled())
+    }
+    pub(crate) fn do_upload_with_enabled(
+        &self,
+        key: &Path,
+        path: &Path,
+        events: &mut dyn EventSink,
+        enabled: bool,
+    ) -> Result<UploadResponse, TransferError> {
+        if !enabled {
+            return Err(TransferError::Contract("comma Connect is disabled"));
+        }
         let key_text = key
             .to_str()
             .ok_or(TransferError::Contract("upload key is not UTF-8"))?;
@@ -228,7 +244,7 @@ impl HttpTransfer {
             self.api_host, self.dongle_id
         ))?;
         url.query_pairs_mut().append_pair("path", key_text);
-        let response = self.request(
+        let response = self.api_request_with_enabled(
             url,
             ureq::http::Method::GET,
             BTreeMap::from([
@@ -236,6 +252,7 @@ impl HttpTransfer {
                 ("user-agent".into(), format!("openpilot-{version}")),
             ]),
             None,
+            enabled,
         )?;
         if response.status == 412 {
             return Ok(UploadResponse {
@@ -286,11 +303,12 @@ impl HttpTransfer {
         let compress =
             key_text.ends_with(".zst") && !path.as_os_str().as_encoded_bytes().ends_with(b".zst");
         let mut body = Body::open(path, compress)?;
-        let response = self.request(
+        let response = self.api_request_with_enabled(
             url::Url::parse(url)?,
             ureq::http::Method::PUT,
             headers,
             Some(&mut body),
+            enabled,
         )?;
         Ok(UploadResponse {
             status: response.status,
@@ -306,5 +324,270 @@ impl Transfer for HttpTransfer {
         events: &mut dyn EventSink,
     ) -> Result<UploadResponse, TransferError> {
         self.do_upload(key, path, events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        ffi::OsString,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn new(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn pem_encode(label: &str, der: &[u8]) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut encoded = String::with_capacity(der.len().div_ceil(3) * 4);
+        for chunk in der.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            encoded.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            encoded.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            encoded.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            encoded.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let mut pem = format!("-----BEGIN {label}-----\n");
+        for line in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).expect("ASCII base64"));
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {label}-----\n"));
+        pem.into_bytes()
+    }
+
+    fn test_signing_key() -> SigningKey {
+        let secret = p256::SecretKey::from_slice(&[1u8; 32]).expect("valid P-256 scalar");
+        let pkcs8 = secret.to_pkcs8_der().expect("encode PKCS#8 DER");
+        SigningKey::from_pem(Algorithm::ES256, pem_encode("PRIVATE KEY", pkcs8.as_bytes()))
+    }
+
+    fn test_transfer(api_host: String, dir: &Path) -> (HttpTransfer, PathBuf) {
+        let version_header = dir.join("version.h");
+        fs::write(&version_header, "#define COMMA_VERSION \"1.0-test\"\n").expect("write version.h");
+        let payload = dir.join("qlog");
+        fs::write(&payload, b"test-log-payload").expect("write payload");
+        let transfer = HttpTransfer {
+            api_host,
+            dongle_id: "0123456789abcdef".into(),
+            key: Some(test_signing_key()),
+            version_header,
+            fake_upload: false,
+            socket_timeout: Duration::from_secs(5),
+        };
+        (transfer, payload)
+    }
+
+    fn spawn_mock_upload_server() -> (String, thread::JoinHandle<(String, String, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local mock server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let base_url = format!("http://{addr}");
+        let put_url = format!("{base_url}/upload");
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept GET");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set GET timeout");
+            let mut reader = BufReader::new(stream);
+            let mut get_line = String::new();
+            reader.read_line(&mut get_line).expect("read GET line");
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read GET header");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = format!(r#"{{"url":"{put_url}","headers":{{"x-test-header":"ok"}}}}"#);
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write GET response");
+            stream.flush().expect("flush GET response");
+            drop(stream);
+
+            let (stream, _) = listener.accept().expect("accept PUT");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set PUT timeout");
+            let mut reader = BufReader::new(stream);
+            let mut put_line = String::new();
+            reader.read_line(&mut put_line).expect("read PUT line");
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read PUT header");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().expect("valid content-length");
+                    }
+                }
+            }
+            let mut uploaded = vec![0u8; content_length];
+            reader.read_exact(&mut uploaded).expect("read PUT body");
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write PUT response");
+            stream.flush().expect("flush PUT response");
+            (get_line, put_line, uploaded)
+        });
+        (base_url, handle)
+    }
+
+    #[test]
+    fn http_transfer_blocks_requests_when_comma_connect_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let addr = listener.local_addr().expect("listener addr");
+        let (transfer, payload) = test_transfer(format!("http://{addr}"), dir.path());
+        let mut events = Vec::new();
+
+        let err = match transfer.do_upload_with_enabled(
+            Path::new("seg/qlog"),
+            &payload,
+            &mut events,
+            false,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("upload must fail when comma Connect is disabled"),
+        };
+        assert!(matches!(
+            err,
+            TransferError::Contract("comma Connect is disabled")
+        ));
+
+        let req_err = match transfer.api_request_with_enabled(
+            url::Url::parse(&format!("http://{addr}/v1.4/test/upload_url/")).expect("valid url"),
+            ureq::http::Method::GET,
+            BTreeMap::new(),
+            None,
+            false,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("request must fail when comma Connect is disabled"),
+        };
+        assert!(matches!(
+            req_err,
+            TransferError::Contract("comma Connect is disabled")
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn http_transfer_allows_upload_when_comma_connect_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (base_url, server) = spawn_mock_upload_server();
+        let (transfer, payload) = test_transfer(base_url, dir.path());
+        let mut events = Vec::new();
+
+        let response = transfer
+            .do_upload_with_enabled(Path::new("seg/qlog"), &payload, &mut events, true)
+            .expect("upload succeeds when enabled");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_length, "16");
+
+        let (get_line, put_line, uploaded) = server.join().expect("mock server thread");
+        assert!(get_line.starts_with("GET /v1.4/0123456789abcdef/upload_url/?path=seg%2Fqlog "));
+        assert!(put_line.starts_with("PUT /upload "));
+        assert_eq!(uploaded, b"test-log-payload");
+    }
+
+    #[test]
+    fn transfer_trait_enforces_comma_connect_enabled_env() {
+        let _lock = crate::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = EnvGuard::new("COMMA_CONNECT_ENABLED");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let addr = listener.local_addr().expect("listener addr");
+        let (mut transfer, payload) = test_transfer(format!("http://{addr}"), dir.path());
+        let mut events = Vec::new();
+
+        std::env::remove_var("COMMA_CONNECT_ENABLED");
+        let err = match transfer.upload(Path::new("seg/qlog"), &payload, &mut events) {
+            Err(err) => err,
+            Ok(_) => panic!("unset COMMA_CONNECT_ENABLED must disable uploads"),
+        };
+        assert!(matches!(
+            err,
+            TransferError::Contract("comma Connect is disabled")
+        ));
+
+        std::env::set_var("COMMA_CONNECT_ENABLED", "0");
+        let err = match transfer.upload(Path::new("seg/qlog"), &payload, &mut events) {
+            Err(err) => err,
+            Ok(_) => panic!("COMMA_CONNECT_ENABLED=0 must disable uploads"),
+        };
+        assert!(matches!(
+            err,
+            TransferError::Contract("comma Connect is disabled")
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let (base_url, server) = spawn_mock_upload_server();
+        transfer.api_host = base_url;
+        std::env::set_var("COMMA_CONNECT_ENABLED", "1");
+        let response = transfer
+            .upload(Path::new("seg/qlog"), &payload, &mut events)
+            .expect("COMMA_CONNECT_ENABLED=1 enables uploads");
+        assert_eq!(response.status, 200);
+        let (_, _, uploaded) = server.join().expect("mock server thread");
+        assert_eq!(uploaded, b"test-log-payload");
     }
 }

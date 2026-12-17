@@ -42,6 +42,14 @@ pub struct Native {
     logger: Logger,
     hardware: LinuxPlatform,
 }
+pub(crate) fn timespec_to_ns(tv_sec: i64, tv_nsec: i64) -> u64 {
+    u64::try_from(i128::from(tv_sec) * 1_000_000_000 + i128::from(tv_nsec))
+        .expect("nonnegative monotonic clock fits u64 nanoseconds")
+}
+pub fn monotonic_ns() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    timespec_to_ns(i64::from(now.tv_sec), i64::from(now.tv_nsec))
+}
 pub fn monotonic() -> f64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
@@ -191,4 +199,31 @@ fn request_assist(endpoint: &str, token: &str) -> Result<Vec<Vec<u8>>, Error> {
     let mut bytes = Vec::new();
     response.body_mut().as_reader().read_to_end(&mut bytes)?;
     pigeon::assist_messages(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{monotonic_ns, timespec_to_ns};
+
+    #[test]
+    fn monotonic_ns_preserves_nanosecond_precision_above_f64_exact_limit() {
+        let secs = 10_000_000_i64;
+        let t0 = timespec_to_ns(secs, 123_456_789);
+        let t1 = timespec_to_ns(secs, 123_456_790);
+        assert!(t0 > (1_u64 << 53));
+        assert_eq!(t0, 10_000_000_123_456_789);
+        assert_eq!(t1, 10_000_000_123_456_790);
+        assert_eq!(t1 - t0, 1);
+
+        let lossy = ((secs as f64 + 1_f64 / 1e9) * 1e9) as u64;
+        let exact = timespec_to_ns(secs, 1);
+        assert_eq!(exact, 10_000_000_000_000_001);
+        assert_ne!(lossy, exact);
+
+        assert_eq!(timespec_to_ns(100_000_000, 7), 100_000_000_000_000_007);
+
+        let now0 = monotonic_ns();
+        let now1 = monotonic_ns();
+        assert!(now1 >= now0);
+    }
 }

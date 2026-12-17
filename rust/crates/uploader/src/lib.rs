@@ -14,6 +14,17 @@ use std::{
     time::Instant,
 };
 
+pub fn comma_connect_enabled() -> bool {
+    comma_connect_enabled_value(std::env::var("COMMA_CONNECT_ENABLED").ok().as_deref())
+}
+
+pub(crate) fn comma_connect_enabled_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
