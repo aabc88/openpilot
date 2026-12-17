@@ -20,6 +20,14 @@ fn default_pre_lane_distance() -> i32 {
     2000
 }
 
+fn default_city_pre_lane_distance() -> i32 {
+    500
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -27,6 +35,8 @@ pub struct Settings {
     pub pre_lane: bool,
     #[serde(default = "default_pre_lane_distance")]
     pub pre_lane_distance: i32,
+    #[serde(default = "default_city_pre_lane_distance")]
+    pub city_pre_lane_distance: i32,
     pub separate: bool,
     pub stock_pre_lane: bool,
     pub kick_model: bool,
@@ -41,6 +51,8 @@ pub struct Settings {
     pub slow_time: i32,
     pub cooldown: i32,
     pub junction_assist: bool,
+    #[serde(default = "default_true")]
+    pub centerline_return_guard: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +61,7 @@ impl Default for Settings {
             keep_right_time: 0,
             pre_lane: false,
             pre_lane_distance: default_pre_lane_distance(),
+            city_pre_lane_distance: default_city_pre_lane_distance(),
             separate: false,
             stock_pre_lane: false,
             kick_model: false,
@@ -62,6 +75,7 @@ impl Default for Settings {
             slow_time: 0,
             cooldown: 0,
             junction_assist: false,
+            centerline_return_guard: true,
         }
     }
 }
@@ -169,11 +183,29 @@ pub struct Road {
     pub radar_valid: bool,
     pub tracks: [Vec<Track>; 2],
     pub vision: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub turn_display_type: u8,
+    #[serde(default)]
+    pub curve_route_state: u8,
+    #[serde(default)]
+    pub isolated_right_fork: bool,
+    #[serde(default)]
+    pub road_limit_speed: i32,
+    #[serde(default)]
+    pub controlled_access_or_motorway: bool,
+}
+
+pub(crate) fn can_now(i: &Input) -> f64 {
+    if i.indicator.boot != 0.0 {
+        i.indicator.boot
+    } else {
+        i.indicator.now
+    }
 }
 
 pub(crate) fn fresh_line(i: &Input) -> bool {
     i.car.lane_line_info_mono_time > 0
-        && (0.0..0.35).contains(&(i.indicator.now - i.car.lane_line_info_mono_time as f64 * 1e-9))
+        && (0.0..0.35).contains(&(can_now(i) - i.car.lane_line_info_mono_time as f64 * 1e-9))
 }
 fn no_blind_warning(flags: &[bool; 2]) -> bool {
     *flags == [false; 2]
@@ -221,7 +253,7 @@ impl Road {
     pub(crate) fn known(&self) -> bool {
         self.lane > 0 && self.lane <= self.count && self.count < 15
     }
-    fn earlier_exit(&self, d: f64, side: u8) -> bool {
+    pub(crate) fn earlier_exit(&self, d: f64, side: u8) -> bool {
         let tapers: Vec<_> = self
             .exits
             .iter()
@@ -304,6 +336,10 @@ pub struct Policy {
     oem_until: [f64; 2],
     echo_side: u8,
     mainline_exit: Option<mainline_exit::MainlineExit>,
+    short_exit_dashes: Option<mainline_exit::ShortExitDashes>,
+    dashed_observed: [bool; 2],
+    pub(crate) ramp_open_count: u8,
+    pub(crate) city_pre_lane_start: i16,
     approach: [rear::Approach; 2],
     position: lane::Position,
     keep_right: keep_right::KeepRight,
@@ -325,6 +361,7 @@ pub struct Policy {
 enum Move {
     Navigation,
     Opening,
+    RampOpening,
     Dashed,
     Overtake,
     KeepRight,
@@ -618,6 +655,9 @@ impl Policy {
     pub(crate) fn keep_right_active(&self) -> bool {
         self.keep_right.active
     }
+    pub(crate) fn merge_active(&self) -> bool {
+        self.merge.active()
+    }
     pub(crate) fn veto_auto_overtake(&mut self, i: &Input, cfg: &Settings, ev4: bool) -> u8 {
         let side = self.pass;
         let opposed = i.car.steering_pressed
@@ -639,6 +679,7 @@ impl Policy {
         side
     }
     pub(crate) fn cancel_by_countersteer(&mut self, cfg: &Settings) {
+        self.merge.finish();
         if self.keep_right.active {
             self.keep_right.finish(cfg.keep_right_time, true);
         }
@@ -663,7 +704,7 @@ impl Policy {
             self.return_pending = false;
         }
     }
-    fn previous_crossed(&self, r: &Road, direction: u8) -> bool {
+    pub(crate) fn previous_crossed(&self, r: &Road, direction: u8) -> bool {
         self.started_lane.is_none_or(|(previous, start)| {
             previous != direction
                 || start > 0
@@ -787,6 +828,8 @@ impl Policy {
             .is_some_and(|t| (0.0..=0.15).contains(&(now - t)));
         if self.last_now.is_some() && !continuous {
             self.cancel();
+            self.short_exit_dashes = None;
+            self.ramp_open_count = 0;
         }
         self.last_now = Some(now);
         let lines = [i.car.left_lane_line, i.car.right_lane_line];
@@ -819,8 +862,15 @@ impl Policy {
             };
         let pre_dist = pre_lane_distance_m(cfg, pre);
         let route_prep_limit = pre_dist.max(2000.);
+        let hold_route = self.hold_route_lane(i, state, true, self.lane_position());
+        let ev4_right_interior = i.car.can_valid && r.known() && r.lane < r.count;
         for s in 0..2 {
-            self.city_dashed_since[s] = if fresh_line(i) && matches!(lines[s], 10 | 15) {
+            let city_dashed = if s == 1 && ev4_right_interior {
+                matches!(lines[s], 10 | 15 | 20 | 25)
+            } else {
+                matches!(lines[s], 10 | 15)
+            };
+            self.city_dashed_since[s] = if fresh_line(i) && city_dashed {
                 Some(
                     self.city_dashed_since[s]
                         .filter(|_| continuous)
@@ -836,7 +886,8 @@ impl Policy {
                     s == 1 || pre
                 });
             let line_ok = matches!(lines[s], 10 | 15 | 30 | 35);
-            self.dashed_frames[s] = if active
+            let observed = active
+                && (!hold_route || (s == 1 && r.guidance.opening_mono_time > 0))
                 && i.indicator.valid
                 && state == State::PreLaneChange
                 && !busy
@@ -856,8 +907,9 @@ impl Policy {
                 && fresh_line(i)
                 && line_ok
                 && ![i.car.left_blindspot, i.car.right_blindspot][s]
-                && self.clear_side(i, r, sides[s], s, Move::Dashed, true)
-            {
+                && self.clear_side(i, r, sides[s], s, Move::Dashed, true);
+            self.dashed_observed[s] = observed;
+            self.dashed_frames[s] = if !hold_route && observed {
                 if continuous {
                     self.dashed_frames[s].saturating_add(1)
                 } else {
@@ -894,7 +946,7 @@ impl Policy {
             && i.indicator.valid
             && i.indicator.assistant_valid
             && i.indicator.navigation_valid
-            && !self.hold_route_lane(i, state)
+            && !hold_route
             && r.controlled
             && pre
             && pre_dist > 0.
@@ -1131,6 +1183,7 @@ impl Policy {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_non_ev4(
         &mut self,
@@ -1145,10 +1198,40 @@ impl Policy {
         turning: bool,
         crossed: bool,
     ) -> Request {
+        self.update_non_ev4_with_direction(
+            i,
+            config,
+            sides,
+            state,
+            0,
+            driver_enabled,
+            driver,
+            stalk_press,
+            cmd_busy,
+            turning,
+            crossed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_non_ev4_with_direction(
+        &mut self,
+        i: &Input,
+        config: &Config,
+        sides: [&SideState; 2],
+        state: State,
+        lane_change_direction: u8,
+        driver_enabled: bool,
+        driver: u8,
+        stalk_press: u8,
+        cmd_busy: bool,
+        turning: bool,
+        crossed: bool,
+    ) -> Request {
         let cfg = &config.ev4;
         self.cooldown = (self.cooldown - DT).max(0.);
         self.keep_right.tick();
-        if !cfg.pass && cfg.keep_right_time <= 0 {
+        if !cfg.pass && cfg.keep_right_time <= 0 && !cfg.junction_assist {
             self.cancel();
             self.approach = Default::default();
             self.blue_until = 0.;
@@ -1353,6 +1436,32 @@ impl Policy {
             }
         }
 
+        let same_side_merge_echo =
+            executing && self.merge.active() && stalk_press == 0 && driver == 1;
+        let merge_driver_cancel = (driver_enabled && !same_side_merge_echo) || stalk_press != 0;
+        let waiting_atc_left_pre =
+            state == State::PreLaneChange && lane_change_direction == 1 && !driver_enabled;
+        let merge_soft_busy = below_speed || cmd_busy || request.side != 0;
+        let merge = self.merge.update_for(
+            i,
+            r,
+            sides,
+            config,
+            false,
+            merge_driver_cancel,
+            merge_soft_busy,
+            waiting_atc_left_pre,
+            turning,
+            state,
+            route_blocks,
+        );
+        if merge && request.side == 0 {
+            request = Request {
+                side: 1,
+                passing: true,
+            };
+        }
+
         if cfg.keep_right_time <= 0 {
             self.keep_right.reset();
         } else {
@@ -1404,8 +1513,60 @@ impl Policy {
     pub fn city_line_ready(&self, now: f64, direction: u8) -> bool {
         self.city_dashed_since[usize::from(direction - 1)].is_some_and(|t| now - t >= 0.3)
     }
+    pub(crate) fn oem_until(&self, s: usize) -> f64 {
+        self.oem_until[s]
+    }
+    pub(crate) fn solid_until(&self, s: usize) -> f64 {
+        self.solid_until[s]
+    }
+    pub(crate) fn right_ramp_opening(m: &crate::types::Model) -> bool {
+        let std = m.road_edge_stds[1];
+        let p2 = m.lane_line_probs[2];
+        let p3 = m.lane_line_probs[3];
+        if !(0.0..0.8).contains(&std)
+            || !(0.2..=1.0).contains(&p2)
+            || !(0.0..0.2).contains(&p3)
+        {
+            return false;
+        }
+        let edge = &m.road_edges[1];
+        let line = &m.lane_lines[2];
+        if edge.len() < 17 || line.len() < 17 {
+            return false;
+        }
+        let near = edge[7] - line[7];
+        let split = edge[14] - line[14];
+        let far = edge[16] - line[16];
+        near > 1.6
+            && near < 2.5
+            && split > 2.5
+            && split < far
+            && (2.75..5.0).contains(&far)
+            && far - near >= 0.8
+    }
+    pub(crate) fn update_ramp_opening(&mut self, i: &Input, side: &SideState, clear: bool) -> bool {
+        self.ramp_open_count = if clear && Self::right_ramp_opening(&i.model) {
+            self.ramp_open_count.saturating_add(1)
+        } else {
+            0
+        };
+        self.ramp_open_count > 4
+            && side.edge_count.true_count >= 2
+            && side.dist_to_edge > 2.5
+            && side.dist_to_edge_far > 2.5
+    }
     /// Recheck active fork requests as well as the advance preparation phase.
     pub fn atc_clear(&self, i: &Input, side: &SideState, direction: u8, opening: bool) -> bool {
+        self.atc_clear_for(i, side, direction, opening, false)
+    }
+    pub(crate) fn atc_clear_for(
+        &self,
+        i: &Input,
+        side: &SideState,
+        direction: u8,
+        opening: bool,
+        ramp_ready: bool,
+    ) -> bool {
         let Some(r) = &i.ev4 else { return false };
         let s = usize::from(direction - 1);
         let outer = !r.known()
@@ -1429,7 +1590,9 @@ impl Policy {
                 r,
                 side,
                 s,
-                if opening
+                if ramp_ready && s == 1 && side.lane_line_info_raw == 12 {
+                    Move::RampOpening
+                } else if opening
                     && s == 1
                     && r.controlled
                     && fresh_line(i)
@@ -1454,7 +1617,7 @@ impl Policy {
         let passing = matches!(purpose, Move::Overtake | Move::KeepRight);
         let now = i.indicator.now;
         let check_approach = ev4_strict || purpose == Move::Overtake;
-        if !side.lane_change_available
+        if (!side.lane_change_available && purpose != Move::RampOpening)
             || (purpose == Move::Opening && !side.lane_change_available_geom)
             || passing && !side.lane_available
             || passing && r.prohibited
@@ -1482,7 +1645,8 @@ impl Policy {
         }
         let line = side.lane_line_info_raw;
         if ev4_strict {
-            if (!matches!(line, 10 | 15 | 20 | 25 | 30 | 35) && purpose != Move::Opening)
+            if (!matches!(line, 10 | 15 | 20 | 25 | 30 | 35)
+                && !matches!(purpose, Move::Opening | Move::RampOpening))
                 || (!passing
                     && ((purpose != Move::Dashed
                         && now < self.solid_until[s]
@@ -2716,5 +2880,80 @@ mod tests {
         cfg.pre_lane_distance = 0;
         assert_eq!(pre_lane_distance_m(&cfg, true), 0.);
         assert_eq!(window_for(1, pre_lane_distance_m(&cfg, true)), 2000.);
+    }
+
+    #[test]
+    fn fresh_line_uses_boottime_when_present_and_falls_back_to_monotonic() {
+        let mut i = Input::default();
+        i.indicator.now = 50.0;
+        i.indicator.boot = 0.0;
+        i.car.lane_line_info_mono_time = 49_900_000_000;
+        assert!(fresh_line(&i));
+
+        // 2000 s suspend offset: monotonic stays at 50 s while boottime is 2050 s.
+        i.indicator.boot = 2050.0;
+        i.car.lane_line_info_mono_time = 2_049_800_000_000;
+        assert!(fresh_line(&i));
+        i.car.lane_line_info_mono_time = 2_049_500_000_000;
+        assert!(!fresh_line(&i));
+    }
+
+    #[test]
+    fn right_ramp_opening_detects_widening_diverge() {
+        let mut model = crate::types::Model::default();
+        model.road_edge_stds = [0.2, 0.3];
+        model.lane_line_probs = [0.0, 0.9, 0.8, 0.1];
+        model.lane_lines[2] = vec![1.8; 33];
+        let mut edge = vec![3.8; 33];
+        edge[7] = 1.8 + 2.0; // near = 2.0 in (1.6, 2.5)
+        edge[14] = 1.8 + 2.9; // split = 2.9 in (2.5, far)
+        edge[16] = 1.8 + 3.4; // far = 3.4 in [2.75, 5.0), far - near = 1.4 >= 0.8
+        model.road_edges[1] = edge;
+        assert!(Policy::right_ramp_opening(&model));
+
+        // Parallel shoulder fails far - near >= 0.8.
+        model.road_edges[1] = vec![1.8 + 2.0; 33];
+        assert!(!Policy::right_ramp_opening(&model));
+    }
+
+    #[test]
+    fn non_ev4_merge_left_fires_when_junction_assist_enabled_alone() {
+        let (mut i, mut cfg, mut sides) = scene();
+        cfg.ev4.pass = false;
+        cfg.ev4.keep_right_time = 0;
+        cfg.ev4.junction_assist = true;
+        sides[0].lane_change_available = true;
+        sides[0].lane_line_info_mod = 5;
+        sides[1].lane_exist_count.counter = 0;
+        sides[1].lane_change_available_geom = false;
+        {
+            let r = i.ev4.as_mut().unwrap();
+            r.controlled = true;
+            r.cruise = true;
+            r.merge_from_left = true;
+            r.junction_distance = 50.0;
+        }
+        let mut p = Policy::default();
+        let mut fired = false;
+        for step in 0..25 {
+            i.indicator.now = 10.0 + step as f64 * DT;
+            let req = p.update_non_ev4(
+                &i,
+                &cfg,
+                [&sides[0], &sides[1]],
+                State::Off,
+                false,
+                0,
+                0,
+                false,
+                false,
+                false,
+            );
+            if req.side == 1 {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired);
     }
 }

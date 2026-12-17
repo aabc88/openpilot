@@ -347,6 +347,24 @@ impl CarrotServ {
                 self.nav.active_carrot = 6;
             }
         }
+        let ramp_road_allowed =
+            car.is_some_and(|c| !c.car_state_invalid && c.vehicle_navi_curve_road_allowed);
+        let ramp_post_exit_speed = self.update_ramp_post_exit_hold(
+            car,
+            v_ego * 3.6,
+            delta,
+            ramp_road_allowed,
+            vehicle_curve,
+            vehicle_curve_is_ramp,
+            input.now,
+        );
+        if ramp_post_exit_speed < vehicle_curve {
+            vehicle_curve = ramp_post_exit_speed;
+            vehicle_curve_is_ramp = true;
+            if self.nav.active_carrot == 0 {
+                self.nav.active_carrot = 6;
+            }
+        }
         let ahead = self.nav.merge_ahead.take();
         let car_current = car.is_some_and(|c| c.can_valid && !c.can_timeout);
         let merge = if self.settings.atc_merge

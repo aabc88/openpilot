@@ -160,6 +160,7 @@ pub(super) fn road(
             confirmed: c.get_vehicle_navi_mainline()
                 && c.get_vehicle_navi_turn_source() == 1
                 && !c.get_vehicle_navi_turn_distance_unconfirmed(),
+            opening_mono_time: c.get_vehicle_navi_fork_lane_opening_mono_time(),
         },
         lat_enabled: c.get_lat_enabled(),
         city_signal_valid: c.get_city_signal_inputs_valid(),
@@ -231,5 +232,11 @@ pub(super) fn road(
             || err.get_radar_unavailable_temporary()),
         tracks,
         vision,
+        turn_display_type: c.get_vehicle_navi_turn_display_type(),
+        curve_route_state: c.get_vehicle_navi_curve_route_state(),
+        isolated_right_fork: c.get_vehicle_navi_isolated_right_fork(),
+        road_limit_speed: n.get_n_road_limit_speed(),
+        controlled_access_or_motorway: c.get_vehicle_navi_controlled_access_road()
+            || c.get_navi_motorway(),
     })
 }

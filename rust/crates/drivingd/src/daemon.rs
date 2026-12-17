@@ -165,6 +165,7 @@ pub fn run(
         parameters::stopping_speed(&params)?,
         parameters::float(&params, "CameraYawTrimDeg")? * 0.01,
     );
+    state.settings.jetlink_join_driving = parameters::jetlink_join_driving(&params)?;
     let mut calibration = DrivingCalibration::default();
     let mut next_wide_fov_poll = 0.0_f64;
     let mut drops = DropTracker::default();
@@ -383,6 +384,7 @@ pub fn run(
             .update(
                 usb_navigation.is_some() || external.navigation_model(),
                 v_ego,
+                Some(&subscribers.state),
                 || match noo_vector {
                     Some(vector) => noo::without_recognizer(vector),
                     // The mode can change in update() on the same frame.
@@ -538,9 +540,10 @@ pub fn run(
             let config = if (publication.desire.frame + 1).is_multiple_of(100)
                 || publication.desire.frame == 0
             {
-                Some(parameters::desire_config(
+                Some(parameters::desire_config_for(
                     &params,
                     publication.desire.ev4_enabled,
+                    publication.desire.kick_supported,
                 )?)
             } else {
                 None
@@ -653,6 +656,8 @@ pub fn run(
             }
             jetlink::persist(&params, &mut external_stored, &external.status)?;
             jetlink::publication(&mut messages, &external.status, fresh)?;
+            navigation_input
+                .observe_camera(messages.model.get_root_as_reader::<event::Reader>()?);
             publishers.send(
                 "modelV2",
                 &capnp::serialize::write_message_to_words(&messages.model),
@@ -855,8 +860,8 @@ mod navigation_gating_tests {
         // USB backend never receives mode-3 NOO vector.
         assert_eq!(select_usb_navigation(3, non_zero), zeros);
 
-        // Ordinary navigation modes (0, 1) pass through unchanged on all backends.
-        for mode in [0, 1] {
+        // Ordinary navigation modes (0, 1, 2) pass through unchanged on all backends.
+        for mode in [0, 1, 2] {
             assert_eq!(select_usb_navigation(mode, non_zero), non_zero);
             assert_eq!(select_jetlink_navigation(mode, T6W5_SHA, non_zero), non_zero);
             assert_eq!(

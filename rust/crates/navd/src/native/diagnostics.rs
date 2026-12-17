@@ -21,10 +21,34 @@ pub fn exception(logger: &mut Logger, message: &str, details: &str) {
     }
 }
 
+pub(crate) fn sanitize_access_token(text: &str) -> String {
+    const NEEDLE: &str = "access_token=";
+    let lower = text.to_ascii_lowercase();
+    let mut sanitized = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(offset) = lower[cursor..].find(NEEDLE) {
+        let value_start = cursor + offset + NEEDLE.len();
+        sanitized.push_str(&text[cursor..value_start]);
+        sanitized.push_str("[REDACTED]");
+        let value_end = text[value_start..]
+            .find(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '&' | '#' | '\'' | '"' | ')' | ']' | '}' | ',' | ';' | '>'
+                    )
+            })
+            .map_or(text.len(), |end| value_start + end);
+        cursor = value_end;
+    }
+    sanitized.push_str(&text[cursor..]);
+    sanitized
+}
+
 pub fn api_failure(logger: &mut Logger, status: u16, body: &str) {
     let fields: Fields = [
         ("status_code".into(), Value::Integer(i128::from(status))),
-        ("text".into(), Value::Text(body.into())),
+        ("text".into(), Value::Text(sanitize_access_token(body))),
         ("error".into(), Value::Bool(true)),
     ]
     .into_iter()
@@ -74,12 +98,18 @@ pub fn event(logger: &mut Logger, event: Diagnostic) {
             println!("Got empty route response");
         }
         Diagnostic::RequestFailed(error) => {
-            exception(logger, "failed to get route", &error.to_string());
+            exception(
+                logger,
+                "failed to get route",
+                &sanitize_access_token(&error.to_string()),
+            );
             println!("failed to get route");
         }
-        Diagnostic::ComputeFailed(error) => {
-            exception(logger, "navd.failed_to_compute", &error.to_string())
-        }
+        Diagnostic::ComputeFailed(error) => exception(
+            logger,
+            "navd.failed_to_compute",
+            &sanitize_access_token(&error.to_string()),
+        ),
         Diagnostic::RouteLimited { original, sent } => {
             text(
                 logger,
@@ -106,5 +136,34 @@ pub fn event(logger: &mut Logger, event: Diagnostic) {
                 Err(error) => eprintln!("navd speed-limit output: {error}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_access_token;
+
+    #[test]
+    fn sanitize_access_token_redacts_query_parameters() {
+        assert_eq!(
+            sanitize_access_token(
+                "https://api.mapbox.com/directions/v5/mapbox/driving/1,2;3,4?steps=true&access_token=pk.secret123&overview=full"
+            ),
+            "https://api.mapbox.com/directions/v5/mapbox/driving/1,2;3,4?steps=true&access_token=[REDACTED]&overview=full"
+        );
+        assert_eq!(
+            sanitize_access_token("GET 'https://api.mapbox.com/v5?ACCESS_TOKEN=pk.end_of_url'"),
+            "GET 'https://api.mapbox.com/v5?ACCESS_TOKEN=[REDACTED]'"
+        );
+        assert_eq!(
+            sanitize_access_token(
+                "경로 요청 실패: url=https://a?access_token=tok1&x=1 retry=https://b?access_token=tok2"
+            ),
+            "경로 요청 실패: url=https://a?access_token=[REDACTED]&x=1 retry=https://b?access_token=[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_access_token("connection timed out without secrets"),
+            "connection timed out without secrets"
+        );
     }
 }

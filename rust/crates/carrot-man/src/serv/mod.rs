@@ -86,6 +86,10 @@ pub struct CarrotServ {
     #[serde(skip)]
     pub atc_post_exit_hold: Option<vehicle_tbt::AtcPostExitHold>,
     #[serde(skip)]
+    pub ramp_post_exit_arm: Option<vehicle_tbt::RampPostExitArm>,
+    #[serde(skip)]
+    pub ramp_post_exit_hold: Option<vehicle_tbt::RampPostExitHold>,
+    #[serde(skip)]
     pub ramp_connector: Option<vehicle_tbt::RampConnector>,
     #[serde(skip)]
     pub map_ramp: vehicle_tbt::MapRampState,
@@ -140,6 +144,8 @@ impl CarrotServ {
             atc_keep_mainline: None,
             atc_post_exit_arm: None,
             atc_post_exit_hold: None,
+            ramp_post_exit_arm: None,
+            ramp_post_exit_hold: None,
             ramp_connector: None,
             map_ramp: vehicle_tbt::MapRampState::default(),
             turn_status_reader: vehicle_tbt::TurnStatusReader::default(),

@@ -1,6 +1,6 @@
 //! EV4 CanfdBlinkerKick turn ownership. The command stays separate from
 //! maneuver intent: a stopped queue can need the lamp before a turn desire.
-use super::{Input, DT};
+use super::{Input, SideState, DT};
 
 #[derive(Default)]
 pub(crate) struct TurnSignal {
@@ -33,6 +33,7 @@ impl TurnSignal {
         mask: u8,
         disabled: bool,
         allowed: bool,
+        fork_veto: u8,
     ) -> (u8, u8) {
         let c = &i.car;
         let d = i.navigation.x_dist_to_turn;
@@ -69,7 +70,7 @@ impl TurnSignal {
             || c.cruise_cancel_state
             || c.trailer_connected
             || c.blinker_lever != 0
-            || i.ev4.as_ref().is_none_or(|r| r.prohibited)
+            || i.ev4.as_ref().is_some_and(|r| r.prohibited)
             || lamps == 3
         {
             if c.blinker_lever != 0 && self.side != 0 {
@@ -105,7 +106,7 @@ impl TurnSignal {
                     self.clear();
                 }
             }
-            let available = |s| lamps == 0 || (lamps == s && mask & s != 0);
+            let available = |s| fork_veto != s && (lamps == 0 || (lamps == s && mask & s != 0));
             if self.side == 0 && cue != 0 && self.completed.is_none() && available(cue) {
                 self.side = cue;
                 self.entered = entered(cue);
@@ -134,6 +135,10 @@ pub(crate) struct ForkCancel {
 }
 
 impl ForkCancel {
+    pub(crate) fn veto(&self) -> u8 {
+        self.veto
+    }
+
     fn update_handoff(&mut self, i: &Input) {
         self.confirm_left = false;
         let Some(r) = i
@@ -252,21 +257,43 @@ impl ForkCancel {
     }
 }
 
-/// Observe native EV4 feedback. No command is sent from the replay candidate.
-#[derive(Default)]
+/// Observe native EV4 or Kick physical-hold feedback for city lane signaling.
 pub(crate) struct CitySignal {
     request: u64,
     side: u8,
     source: u8,
     turn_distance: f64,
-    confirmed: bool,
+    hold_id: Option<String>,
     first_light: Option<f64>,
     last_light: f64,
     last_update: f64,
     last_speed: f64,
     travel: f64,
     blocked: u8,
+    last_traffic: f64,
+    last_open_edge: f64,
 }
+
+impl Default for CitySignal {
+    fn default() -> Self {
+        Self {
+            request: 0,
+            side: 0,
+            source: 0,
+            turn_distance: 0.0,
+            hold_id: None,
+            first_light: None,
+            last_light: 0.0,
+            last_update: 0.0,
+            last_speed: 0.0,
+            travel: 0.0,
+            blocked: 0,
+            last_traffic: f64::NEG_INFINITY,
+            last_open_edge: f64::NEG_INFINITY,
+        }
+    }
+}
+
 impl CitySignal {
     pub(crate) fn clear(&mut self, cancelled: bool) {
         let blocked = if cancelled { self.side } else { 0 };
@@ -281,31 +308,138 @@ impl CitySignal {
     pub(crate) fn request_ns(&self) -> u64 {
         self.request
     }
-
-    pub(crate) fn cue(&mut self, i: &Input, enabled: bool) -> u8 {
-        let n = &i.navigation;
-        let side = match (n.atc_type.as_str(), n.x_turn_info) {
-            ("atc left", 1) => 1,
-            ("atc right", 2) => 2,
+    pub(crate) fn blocked_direction(&self) -> u8 {
+        self.blocked
+    }
+    pub(crate) fn clear_blocked_if_changed(&mut self, i: &Input) {
+        let guidance_side = match i.navigation.atc_type.as_str() {
+            "atc left" | "turn left prepare" => 1,
+            "atc right" | "turn right prepare" => 2,
             _ => 0,
         };
-        if i.indicator.navigation_valid && self.blocked != side {
+        if i.indicator.navigation_valid && guidance_side != self.blocked && !self.pending() {
             self.blocked = 0;
-        }
-        if enabled
-            && n.x_dist_to_turn.is_finite()
-            && n.x_dist_to_turn > 0.
-            && i.ev4
-                .as_ref()
-                .is_some_and(|r| r.stock && !r.guidance.external && !r.controlled)
-        {
-            side
-        } else {
-            0
         }
     }
 
-    pub(crate) fn ready(&mut self, i: &Input, direction: u8, mask: u8) -> bool {
+    pub(crate) fn cue(
+        &mut self,
+        i: &Input,
+        enabled: bool,
+        city_pre_lane_enabled: bool,
+        max_distance: f64,
+    ) -> u8 {
+        if !enabled {
+            return 0;
+        }
+        let Some(r) = &i.ev4 else {
+            return 0;
+        };
+        if !r.stock || r.guidance.external || r.controlled {
+            return 0;
+        }
+        let n = &i.navigation;
+        let side = n.x_turn_info;
+        let d = n.x_dist_to_turn;
+        if !matches!(side, 1 | 2) || !d.is_finite() || d <= 0.0 {
+            return 0;
+        }
+        let side_u8 = side as u8;
+        let kind = n.atc_type.as_str();
+        if (side == 1 && kind == "atc left") || (side == 2 && kind == "atc right") {
+            return side_u8;
+        }
+        if city_pre_lane_enabled
+            && d <= max_distance
+            && ((side == 1 && kind == "turn left prepare")
+                || (side == 2 && kind == "turn right prepare"))
+            && r.known()
+            && r.lane != if side == 1 { 1 } else { r.count }
+        {
+            return side_u8;
+        }
+        0
+    }
+
+    pub(crate) fn candidate(
+        &mut self,
+        i: &Input,
+        side: &SideState,
+        direction: u8,
+        front_clear: bool,
+        near: bool,
+        native_ev4: bool,
+    ) -> bool {
+        let Some(r) = &i.ev4 else {
+            return false;
+        };
+        let c = &i.car;
+        let now = i.indicator.now;
+        let d = i.navigation.x_dist_to_turn;
+        if !matches!(direction, 1 | 2) {
+            return false;
+        }
+        let outermost = r.known() && r.lane == if direction == 1 { 1 } else { r.count };
+        let bsd = if direction == 1 {
+            c.left_blindspot || r.oem_blind[0]
+        } else {
+            c.right_blindspot || r.oem_blind[1] || r.rear_block[1]
+        };
+        let traffic = side.object_detected_count > 0 || !front_clear;
+        if traffic {
+            self.last_traffic = now;
+        }
+        let same_request = self.request != 0 && self.side == direction;
+        let traffic_clearing = same_request && (0.0..=0.4).contains(&(now - self.last_traffic));
+        let obscured_lane = near
+            && d <= (16.0 * c.v_ego).min(200.0)
+            && matches!(side.lane_line_info_raw, 10 | 15)
+            && (traffic || traffic_clearing);
+        let near_edge = side.dist_to_edge;
+        let far_edge = side.dist_to_edge_far;
+        let usable_edges =
+            near_edge > 0.0 && near_edge.is_finite() && far_edge > 0.0 && far_edge.is_finite();
+        if side.lane_change_available_geom || (usable_edges && near_edge.min(far_edge) > 2.5) {
+            self.last_open_edge = now;
+        }
+        let keep_lamp = same_request
+            && obscured_lane
+            && usable_edges
+            && !side.lane_available
+            && side.object_detected_count > 0
+            && (0.0..=0.35).contains(&(now - self.last_open_edge));
+        let driver_source_ok = if native_ev4 {
+            r.city_signal_valid
+        } else {
+            c.turn_signal_driver_valid && c.turn_signal_driver_direction == 0
+        };
+        d > 0.0
+            && c.can_valid
+            && c.v_ego.is_finite()
+            && c.drive
+            && driver_source_ok
+            && c.blinker_lever == 0
+            && !c.steering_pressed
+            && !c.steer_fault_temporary
+            && !c.steer_fault_permanent
+            && !c.cruise_cancel_state
+            && !r.prohibited
+            && r.rear_available
+            && !bsd
+            && !outermost
+            && (side.lane_available || obscured_lane)
+            && (side.lane_change_available_geom || keep_lamp)
+            && matches!(side.lane_line_info_raw, 10 | 15 | 30 | 35)
+            && super::fresh_line(i)
+    }
+
+    pub(crate) fn ready(
+        &mut self,
+        i: &Input,
+        direction: u8,
+        mask: u8,
+        native_ev4: bool,
+    ) -> bool {
         let Some(r) = &i.ev4 else {
             return false;
         };
@@ -329,36 +463,74 @@ impl CitySignal {
             return false;
         }
         let dt = now - self.last_update;
-        let confirmed =
-            r.city_signal_valid && r.city_signal_sent == self.request && mask & direction != 0;
-        if !(0. ..=0.2).contains(&dt)
-            || now - self.request as f64 * 1e-9 >= 8.
+        self.last_update = now;
+        if !(0.0..=0.2).contains(&dt)
+            || now - self.request as f64 * 1e-9 >= 8.0
             || self.side != direction
             || self.source != r.turn_source
-            || d > self.turn_distance + 30.
+            || d > self.turn_distance + 30.0
             || lamps != 0 && lamps != direction
             || c.blinker_lamp != 0 && c.blinker_lamp != direction
-            || self.confirmed && !confirmed
         {
             self.clear(true);
             return false;
         }
-        self.confirmed = confirmed;
         self.turn_distance = d;
-        self.last_update = now;
-        if confirmed && c.blinker_lamp == direction {
-            self.last_light = now;
-            self.first_light.get_or_insert(now);
-        }
-        if self.first_light.is_some_and(|first| now > first) {
-            if now - self.last_light >= 1. {
+        let (confirmed, receipt_id) = if native_ev4 {
+            let ok = r.city_signal_valid
+                && r.city_signal_sent == self.request
+                && mask & direction != 0;
+            (ok, ok.then(|| self.request.to_string()))
+        } else {
+            let expected_dir = if direction == 1 { "left" } else { "right" };
+            let id = i
+                .indicator
+                .feedback
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .and_then(|record| {
+                    let stamp = record.get("stamp")?.as_f64()?;
+                    let mode = record.get("mode")?.as_i64()?;
+                    if !((0.0..0.2).contains(&(now - stamp)) && mode == 2 && mask & direction != 0)
+                    {
+                        return None;
+                    }
+                    let receipt = record.get("city_lane_signal")?.as_object()?;
+                    let req = receipt.get("request")?.as_u64()?;
+                    let dir = receipt.get("direction")?.as_str()?;
+                    let id = receipt.get("id")?.as_str()?;
+                    (req == self.request
+                        && dir == expected_dir
+                        && !id.is_empty()
+                        && id.len() <= 100)
+                        .then(|| id.to_owned())
+                });
+            (id.is_some(), id)
+        };
+        if let Some(held) = &self.hold_id {
+            if !confirmed || receipt_id.as_deref() != Some(held.as_str()) {
                 self.clear(true);
                 return false;
             }
-            self.travel += 0.5 * (self.last_speed + c.v_ego) * dt;
+        }
+        if confirmed {
+            if let Some(id) = receipt_id {
+                self.hold_id = Some(id);
+            }
+            if c.blinker_lamp == direction {
+                self.last_light = now;
+                self.first_light.get_or_insert(now);
+            }
+            if self.first_light.is_some() && now - self.last_light >= 1.0 {
+                self.clear(true);
+                return false;
+            }
+            if self.first_light.is_some_and(|first| now > first) {
+                self.travel += 0.5 * (self.last_speed + c.v_ego) * dt;
+            }
         }
         self.last_speed = c.v_ego;
-        self.first_light.is_some_and(|first| now - first >= 2.) && self.travel >= 30.
+        self.first_light.is_some_and(|first| now - first >= 2.0) && self.travel >= 30.0
     }
 }
 
@@ -407,23 +579,67 @@ mod tests {
         });
         let mut signal = CitySignal::default();
         i.indicator.now = 1.;
-        assert!(!signal.ready(&i, 2, 0));
+        assert!(!signal.ready(&i, 2, 0, true));
         i.car.blinker_lamp = 2;
         i.car.v_ego = 10.;
         for n in 1..=40 {
             i.indicator.now = 1. + n as f64 * DT;
-            assert!(!signal.ready(&i, 2, 2));
+            assert!(!signal.ready(&i, 2, 2, true));
         }
         i.ev4.as_mut().unwrap().city_signal_sent = 1_000_000_000;
         for n in 41..=100 {
             i.indicator.now = 1. + n as f64 * DT;
-            assert!(!signal.ready(&i, 2, 2));
+            assert!(!signal.ready(&i, 2, 2, true));
         }
         i.indicator.now += 0.1;
-        assert!(signal.ready(&i, 2, 2));
+        assert!(signal.ready(&i, 2, 2, true));
         i.ev4.as_mut().unwrap().city_signal_sent = 0;
-        assert!(!signal.ready(&i, 2, 2));
+        assert!(!signal.ready(&i, 2, 2, true));
         assert!(!signal.pending());
+    }
+
+    #[test]
+    fn non_ev4_kick_city_signal_accepts_physical_hold_json_receipt_and_prepare_cue() {
+        let mut i = Input::default();
+        i.ev4 = Some(super::super::Road {
+            stock: true,
+            controlled: false,
+            lane: 1,
+            count: 2,
+            ..Default::default()
+        });
+        i.navigation.atc_type = "turn right prepare".into();
+        i.navigation.x_turn_info = 2;
+        i.navigation.x_dist_to_turn = 300.0;
+        let mut signal = CitySignal::default();
+        assert_eq!(signal.cue(&i, true, false, 500.0), 0);
+        assert_eq!(signal.cue(&i, true, true, 500.0), 2);
+
+        i.indicator.now = 10.0;
+        i.car.v_ego = 15.0;
+        assert!(!signal.ready(&i, 2, 0, false));
+        let req = signal.request_ns();
+        assert_eq!(req, 10_000_000_000);
+        i.car.blinker_lamp = 2;
+        for n in 1..=42 {
+            let now = 10.0 + n as f64 * DT;
+            i.indicator.now = now;
+            i.indicator.feedback = Some(serde_json::json!({
+                "stamp": now - 0.02,
+                "mode": 2,
+                "city_lane_signal": {
+                    "request": req,
+                    "direction": "right",
+                    "id": "hold-42",
+                }
+            }));
+            let ready = signal.ready(&i, 2, 2, false);
+            if n < 41 {
+                assert!(!ready, "n={n}");
+            } else {
+                assert!(ready, "n={n}");
+            }
+        }
     }
     #[test]
     fn veto_masks_delayed_feedback_but_respects_the_next_lever_press() {
@@ -452,13 +668,20 @@ mod tests {
         i.navigation.x_dist_to_turn = 20.;
         i.car.steering_angle_deg = 50.;
         let mut signal = TurnSignal::default();
-        assert_eq!(signal.update(&i, "turn left", 0, false, true).0, 1);
+        assert_eq!(signal.update(&i, "turn left", 0, false, true, 0).0, 1);
         i.car.steering_angle_deg = 15.;
-        assert_eq!(signal.update(&i, "turn left", 0, false, true), (0, 1));
-        assert_eq!(signal.update(&i, "turn left", 0, false, true), (0, 1));
+        assert_eq!(signal.update(&i, "turn left", 0, false, true, 0), (0, 1));
+        assert_eq!(signal.update(&i, "turn left", 0, false, true, 0), (0, 1));
         i.navigation.x_dist_to_turn = 60.;
-        assert_eq!(signal.update(&i, "turn left", 0, false, true).0, 1);
+        assert_eq!(signal.update(&i, "turn left", 0, false, true, 0).0, 1);
         i.car.blinker_lever = 1;
-        assert_eq!(signal.update(&i, "turn left", 0, false, true).0, 0);
+        assert_eq!(signal.update(&i, "turn left", 0, false, true, 0).0, 0);
+
+        // Non-EV4 (ev4 == None) still works when not prohibited, and respects fork_veto.
+        i.car.blinker_lever = 0;
+        i.ev4 = None;
+        i.navigation.x_dist_to_turn = 100.;
+        assert_eq!(signal.update(&i, "turn left", 0, false, true, 1).0, 0);
+        assert_eq!(signal.update(&i, "turn left", 0, false, true, 0).0, 1);
     }
 }

@@ -116,6 +116,20 @@ pub struct AtcPostExitHold {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct RampPostExitArm {
+    pub speed: f64,
+    pub j_dist: f64,
+    pub mono: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RampPostExitHold {
+    pub speed: f64,
+    pub remaining_m: f64,
+    pub expires: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct RampConnector {
     pub speed: f64,
     pub dist: f64,
@@ -969,6 +983,94 @@ impl CarrotServ {
         speed
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_ramp_post_exit_hold(
+        &mut self,
+        car: Option<&CarState>,
+        v_ego_kph: f64,
+        delta_dist: f64,
+        road_allowed: bool,
+        ramp_speed: f64,
+        is_ramp: bool,
+        now: f64,
+    ) -> f64 {
+        let Some(car) = car else {
+            self.ramp_post_exit_arm = None;
+            self.ramp_post_exit_hold = None;
+            return 250.0;
+        };
+        if self.speed.external_active
+            || self.vehicle_navi_tbt_active
+            || !self.settings.vehicle_ramp_curve_control
+            || !road_allowed
+            || !car.can_valid
+        {
+            self.ramp_post_exit_arm = None;
+            self.ramp_post_exit_hold = None;
+            return 250.0;
+        }
+
+        let gas_pressed = car.gas_pressed;
+        let cruise_canceled = car.cruise_cancel_state;
+        let j_type = car.vehicle_navi_junction_type;
+        let j_dist = car.vehicle_navi_junction_distance;
+
+        if is_ramp
+            && ramp_speed > 0.0
+            && ramp_speed < 250.0
+            && j_type == 1
+            && (0.0..=ATC_POST_EXIT_ARM_DIST_M).contains(&j_dist)
+            && !gas_pressed
+            && !cruise_canceled
+        {
+            let lower_limit = self.settings.curve_lower_limit;
+            let hold_speed = lower_limit.max(
+                ramp_speed.min(v_ego_kph.max(ramp_speed - ATC_POST_EXIT_SPEED_MARGIN_KPH)),
+            );
+            self.ramp_post_exit_arm = Some(RampPostExitArm {
+                speed: hold_speed,
+                j_dist,
+                mono: now,
+            });
+            self.ramp_post_exit_hold = None;
+            return 250.0;
+        }
+
+        if let Some(arm) = self.ramp_post_exit_arm.take() {
+            let arm_fresh = (0.0..=ATC_POST_EXIT_ARM_MAX_AGE_S).contains(&(now - arm.mono));
+            let still_before_exit = j_type == 1
+                && j_dist > 0.0
+                && j_dist <= ATC_POST_EXIT_ARM_DIST_M
+                && j_dist <= arm.j_dist + 5.0;
+            if arm_fresh
+                && !gas_pressed
+                && !cruise_canceled
+                && !is_ramp
+                && !still_before_exit
+            {
+                self.ramp_post_exit_hold = Some(RampPostExitHold {
+                    speed: arm.speed,
+                    remaining_m: ATC_POST_EXIT_HOLD_DIST_M,
+                    expires: now + ATC_POST_EXIT_HOLD_SEC,
+                });
+            }
+        }
+
+        let Some(mut hold) = self.ramp_post_exit_hold.take() else {
+            return 250.0;
+        };
+        if gas_pressed || cruise_canceled || is_ramp || now >= hold.expires {
+            return 250.0;
+        }
+        hold.remaining_m -= delta_dist.max(0.0);
+        if hold.remaining_m <= 0.0 {
+            return 250.0;
+        }
+        let speed = hold.speed;
+        self.ramp_post_exit_hold = Some(hold);
+        speed
+    }
+
     pub fn ramp_connector_speed(
         &mut self,
         car: Option<&CarState>,
@@ -1585,5 +1687,134 @@ mod tests {
         car.vehicle_navi_curve_speed = 70.;
         car.vehicle_navi_curve_curvature = 0.005;
         assert!(s.update_map_ramp_curves(Some(&car), 25., 120.).is_empty());
+    }
+
+    #[test]
+    fn non_tbt_ramp_post_exit_hold_bridges_gore_and_guards_false_positives() {
+        let mut s = test_serv();
+        s.settings.vehicle_ramp_curve_control = true;
+        s.speed.external_active = false;
+        s.vehicle_navi_tbt_active = false;
+        let mut car = CarState {
+            can_valid: true,
+            gas_pressed: false,
+            cruise_cancel_state: false,
+            vehicle_navi_junction_type: 1,
+            vehicle_navi_junction_distance: 0.0,
+            ..CarState::default()
+        };
+
+        // Armed at exit gore (0 m) under 58 km/h ramp decel (v_ego=64 km/h).
+        assert_eq!(
+            s.update_ramp_post_exit_hold(Some(&car), 64.0, 1.5, true, 58.0, true, 100.0),
+            250.0
+        );
+        assert!((s.ramp_post_exit_arm.as_ref().unwrap().speed - 58.0).abs() < 1e-6);
+
+        // Gore crossed: ramp flag drops as next distant junction (158 m) appears -> holds 58 km/h.
+        car.vehicle_navi_junction_distance = 158.0;
+        assert!(
+            (s.update_ramp_post_exit_hold(Some(&car), 62.4, 20.0, true, 79.0, false, 100.5) - 58.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (s.update_ramp_post_exit_hold(Some(&car), 60.0, 100.0, true, 75.0, false, 104.0) - 58.0)
+                .abs()
+                < 1e-6
+        );
+        // Distance exhaustion (> 160 m total) releases hold cleanly.
+        assert_eq!(
+            s.update_ramp_post_exit_hold(Some(&car), 58.0, 50.0, true, 70.0, false, 106.0),
+            250.0
+        );
+        assert!(s.ramp_post_exit_hold.is_none());
+
+        // Early blinker cancel before gore (40 m -> 35 m) must NOT trigger hold.
+        car.vehicle_navi_junction_distance = 40.0;
+        s.update_ramp_post_exit_hold(Some(&car), 70.0, 1.0, true, 60.0, true, 200.0);
+        assert!(s.ramp_post_exit_arm.is_some());
+        car.vehicle_navi_junction_distance = 35.0;
+        assert_eq!(
+            s.update_ramp_post_exit_hold(Some(&car), 70.0, 5.0, true, 250.0, false, 200.5),
+            250.0
+        );
+        assert!(s.ramp_post_exit_hold.is_none());
+
+        // Gas override releases active hold immediately.
+        car.vehicle_navi_junction_distance = 5.0;
+        s.update_ramp_post_exit_hold(Some(&car), 52.0, 1.0, true, 60.0, true, 300.0);
+        assert!((s.ramp_post_exit_arm.as_ref().unwrap().speed - 52.0).abs() < 1e-6);
+        car.vehicle_navi_junction_distance = 200.0;
+        assert!(
+            (s.update_ramp_post_exit_hold(Some(&car), 55.0, 10.0, true, 250.0, false, 300.5) - 52.0)
+                .abs()
+                < 1e-6
+        );
+        car.gas_pressed = true;
+        assert_eq!(
+            s.update_ramp_post_exit_hold(Some(&car), 58.0, 10.0, true, 250.0, false, 301.0),
+            250.0
+        );
+        assert!(s.ramp_post_exit_hold.is_none());
+        car.gas_pressed = false;
+
+        // Leaving controlled-access roads (road_allowed=false) or TBT-active vehicles stay untouched.
+        car.vehicle_navi_junction_distance = 0.0;
+        s.update_ramp_post_exit_hold(Some(&car), 60.0, 1.0, true, 55.0, true, 400.0);
+        car.vehicle_navi_junction_distance = 200.0;
+        assert_eq!(
+            s.update_ramp_post_exit_hold(Some(&car), 60.0, 10.0, false, 250.0, false, 400.5),
+            250.0
+        );
+        assert!(s.ramp_post_exit_hold.is_none());
+
+        s.vehicle_navi_tbt_active = true;
+        car.vehicle_navi_junction_distance = 0.0;
+        assert_eq!(
+            s.update_ramp_post_exit_hold(Some(&car), 60.0, 1.0, true, 55.0, true, 500.0),
+            250.0
+        );
+        assert!(s.ramp_post_exit_arm.is_none());
+    }
+
+    #[test]
+    fn non_tbt_ramp_post_exit_hold_tick_integration() {
+        let mut s = test_serv();
+        s.settings.vehicle_navi_route_drive = false;
+        s.settings.vehicle_curve_control = true;
+        s.settings.vehicle_ramp_curve_control = true;
+        s.settings.vehicle_curve_mpp_control = true;
+        s.settings.vehicle_curve_speed_factor = 1.0;
+        s.settings.vehicle_curve_control_end = 3.0;
+        let mut car = CarState {
+            v_ego: 64.0 / 3.6,
+            v_ego_cluster: 64.0 / 3.6,
+            can_valid: true,
+            vehicle_navi_curve_road_allowed: true,
+            vehicle_navi_curve_route_state: 0,
+            vehicle_navi_junction_type: 1,
+            vehicle_navi_junction_distance: 0.0,
+            vehicle_navi_curve_is_ramp: true,
+            vehicle_navi_curve_speed: 58.0,
+            vehicle_navi_curve_distance: 0.0,
+            vehicle_navi_curve_curvature: 0.005,
+            ..CarState::default()
+        };
+        let mut now = 100.0;
+        let mut odo = 0.0;
+        let armed = step_ramp(&mut s, &mut car, &mut now, &mut odo, 0.0, 0.05, 1.5);
+        assert_eq!(armed.source, "hda_ramp");
+        assert!((armed.desired_speed - 58.0).abs() < 1e-6);
+        assert!(s.ramp_post_exit_arm.is_some());
+
+        // Cross exit gore: ramp flag drops, next curve is 79 km/h, hold bridges at 58 km/h with hda_ramp.
+        car.vehicle_navi_curve_is_ramp = false;
+        car.vehicle_navi_curve_speed = 79.0;
+        car.vehicle_navi_junction_distance = 158.0;
+        let held = step_ramp(&mut s, &mut car, &mut now, &mut odo, 0.0, 0.5, 20.0);
+        assert_eq!(held.source, "hda_ramp");
+        assert!((held.desired_speed - 58.0).abs() < 1e-6);
+        assert_eq!(s.nav.active_carrot, 6);
     }
 }

@@ -1,4 +1,7 @@
-use super::http_body::{body_json, decompress};
+use super::{
+    diagnostics::sanitize_access_token,
+    http_body::{body_json, decompress},
+};
 use crate::route::RequestError;
 use openpilot_http_transport::socket_timeout_agent;
 use std::{io::Read, time::Duration};
@@ -10,7 +13,7 @@ pub struct Response {
 }
 
 pub fn get(url: &str) -> Result<Response, RequestError> {
-    get_inner(url).map_err(|error| RequestError::Transport(error.to_string()))
+    get_inner(url).map_err(|error| RequestError::Transport(sanitize_access_token(&error.to_string())))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -100,7 +103,7 @@ fn get_inner(url: &str) -> Result<Response, Error> {
         if bytes.len() as u64 > MAX_BODY {
             return Err(Error::TooLarge);
         }
-        bytes = decompress(bytes, &encoding)?;
+        bytes = decompress(bytes, &encoding, MAX_BODY)?;
         if let Some(location) = location.filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308)) {
             if redirects == 30 {
                 return Err(Error::RedirectLimit);

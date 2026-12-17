@@ -43,6 +43,15 @@ pub struct Controller {
     response_pending: bool,
     strict: bool,
     clear: bool,
+    disable_write_pending: bool,
+    disable_write_in_flight: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for Controller {
+    fn drop(&mut self) {
+        if let Some(handle) = self.disable_write_in_flight.take() {
+            let _ = handle.join();
+        }
+    }
 }
 pub struct Publication {
     pub bytes: Vec<u8>,
@@ -52,12 +61,19 @@ pub fn monotonic() -> f64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
 }
-fn setting(params: &Params, key: &str) -> Result<i64, Error> {
+fn setting(params: &Params, key: &str, default: i64) -> Result<i64, Error> {
     Ok(params
         .get(key)?
+        .filter(|v| !v.is_empty())
         .and_then(|v| String::from_utf8(v).ok())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default))
+}
+fn bool_setting(params: &Params, key: &str, default: bool) -> Result<bool, Error> {
+    Ok(match params.get(key)?.filter(|v| !v.is_empty()) {
+        Some(v) => v == b"1",
+        None => default,
+    })
 }
 fn fresh(now: f64, time: f64) -> bool {
     time.is_finite() && (0. ..0.25).contains(&(now - time))
@@ -170,14 +186,14 @@ impl Controller {
         let mut monitoring = DriverMonitoring2::new(
             params.get_bool("IsRhdDetected")?,
             params.get_bool("AlwaysOnDM")?,
-            setting(params, "DriverMonitoringMode")? == 1,
+            setting(params, "DriverMonitoringMode", 0)? == 1,
         );
         monitoring.monitor.too_distracted = params.get_bool("DriverTooDistracted")?;
         Ok(Self {
             monitoring,
             demo: params.get_bool("IsDriverViewEnabled")?,
             rhd_saved: params.get_bool("IsRhdDetected")?,
-            enabled: params.get_bool("DriverMonitoringEnabled")?
+            enabled: bool_setting(params, "DriverMonitoringEnabled", true)?
                 && !params.get_bool("DriverMonitoringSessionDisabled")?,
             frame: 0,
             traffic: TrafficContext::default(),
@@ -197,12 +213,35 @@ impl Controller {
             response_pending: false,
             strict: true,
             clear: false,
+            disable_write_pending: false,
+            disable_write_in_flight: None,
             bluetooth: CommandReader::new(
                 std::path::Path::new("/dev/shm/carrot-bluetooth"),
                 "attention",
                 now,
             ),
         })
+    }
+    fn spawn_disable_write(&mut self, params: &Params) {
+        if let Some(handle) = self.disable_write_in_flight.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                self.disable_write_in_flight = Some(handle);
+                return;
+            }
+        }
+        let params = params.clone();
+        match std::thread::Builder::new()
+            .name("dm-param-write".into())
+            .spawn(move || {
+                if let Err(error) = params.put_bool("DriverMonitoringEnabled", false) {
+                    eprintln!("dmonitoringd: async DriverMonitoringEnabled=0 write failed: {error}");
+                }
+            }) {
+            Ok(handle) => self.disable_write_in_flight = Some(handle),
+            Err(error) => eprintln!("dmonitoringd: spawn async param write failed: {error}"),
+        }
     }
     pub fn configure_car_params(
         &mut self,
@@ -211,10 +250,10 @@ impl Controller {
     ) -> Result<(), Error> {
         let hyundai = cp.get_brand()?.to_str().ok() == Some("hyundai");
         self.covered = hyundai
-            && setting(params, "EnableCornerRadar")? > 0
+            && setting(params, "EnableCornerRadar", 0)? > 0
             && cp.get_ext_flags() & ((1 << 12) | (1 << 13) | (1 << 14)) != 0;
         self.allow_speed_buttons =
-            cp.get_openpilot_longitudinal_control() || setting(params, "SpeedFromPCM")? == 0;
+            cp.get_openpilot_longitudinal_control() || setting(params, "SpeedFromPCM", 2)? == 0;
         let filter = !hyundai || !cp.get_openpilot_longitudinal_control();
         if filter != self.filter_automatic {
             self.automatic = AutomaticCancelFilter::default();
@@ -226,18 +265,36 @@ impl Controller {
         let now = monotonic();
         if now >= self.next_mode_check {
             self.monitoring
-                .set_experimental(setting(params, "DriverMonitoringMode")? == 1);
+                .set_experimental(setting(params, "DriverMonitoringMode", 0)? == 1);
             self.next_mode_check = now + 0.5;
         }
-        if self.frame.is_multiple_of(40) {
+        if self.disable_write_pending || self.frame.is_multiple_of(40) {
             apply_test_disable(params)?;
-            let enabled = params.get_bool("DriverMonitoringEnabled")?
-                && !params.get_bool("DriverMonitoringSessionDisabled")?;
+            let setting_enabled = bool_setting(params, "DriverMonitoringEnabled", true)?;
+            let mut enabled =
+                setting_enabled && !params.get_bool("DriverMonitoringSessionDisabled")?;
+            if self.disable_write_pending {
+                // Keep the local gate closed until the asynchronous persistent setting is
+                // observable, retrying at the ordinary two-second settings cadence.
+                if !setting_enabled {
+                    self.disable_write_pending = false;
+                    if let Some(handle) = self.disable_write_in_flight.take() {
+                        if handle.is_finished() {
+                            let _ = handle.join();
+                        } else {
+                            self.disable_write_in_flight = Some(handle);
+                        }
+                    }
+                } else if self.frame.is_multiple_of(40) {
+                    self.spawn_disable_write(params);
+                }
+                enabled = false;
+            }
             if enabled && !self.enabled {
                 self.monitoring = DriverMonitoring2::new(
                     params.get_bool("IsRhdDetected")?,
                     params.get_bool("AlwaysOnDM")?,
-                    setting(params, "DriverMonitoringMode")? == 1,
+                    setting(params, "DriverMonitoringMode", 0)? == 1,
                 );
                 self.monitoring.monitor.too_distracted = params.get_bool("DriverTooDistracted")?;
                 self.strict = true;
@@ -310,7 +367,8 @@ impl Controller {
         };
         if self.enabled && self.cancel.update(time, &physical) {
             self.enabled = false;
-            params.put_bool("DriverMonitoringEnabled", false)?;
+            self.disable_write_pending = true;
+            self.spawn_disable_write(params);
         }
         let buttons: Vec<_> = physical
             .into_iter()
@@ -998,8 +1056,17 @@ mod tests {
         }
 
         assert!(!dm.enabled);
+        assert!(dm.disable_write_pending);
+        if let Some(handle) = dm.disable_write_in_flight.take() {
+            handle.join().unwrap();
+        }
+        assert!(!bool_setting(&params, "DriverMonitoringEnabled", true).unwrap());
         assert!(!params.get_bool("DriverMonitoringEnabled").unwrap());
         assert!(!params.get_bool("DriverMonitoringSessionDisabled").unwrap());
+        dm.frame = 40;
+        dm.refresh(&params).unwrap();
+        assert!(!dm.disable_write_pending);
+        assert!(!dm.enabled);
 
         // Persists across restart and can be re-enabled through DriverMonitoringEnabled.
         let restarted = Controller::new(&params).unwrap();
@@ -1009,6 +1076,76 @@ mod tests {
         dm.frame = 40;
         dm.refresh(&params).unwrap();
         assert!(dm.enabled);
+    }
+
+    #[test]
+    fn absent_param_files_use_params_keys_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        // Fresh params dir: DriverMonitoringEnabled defaults to "1" (true),
+        // SpeedFromPCM defaults to "2" (so stock-long speed buttons stay disabled).
+        let mut dm = Controller::new(&params).unwrap();
+        assert!(dm.enabled);
+        dm.frame = 40;
+        dm.refresh(&params).unwrap();
+        assert!(dm.enabled);
+
+        let mut cp_msg = capnp::message::Builder::new_default();
+        {
+            let mut cp = cp_msg.init_root::<car_params::Builder>();
+            cp.set_brand("hyundai");
+            cp.set_openpilot_longitudinal_control(false);
+        }
+        dm.configure_car_params(cp_msg.get_root_as_reader().unwrap(), &params)
+            .unwrap();
+        assert!(!dm.allow_speed_buttons);
+
+        // Explicit SpeedFromPCM=0 enables speed buttons on stock-long cars.
+        params.put("SpeedFromPCM", b"0").unwrap();
+        dm.configure_car_params(cp_msg.get_root_as_reader().unwrap(), &params)
+            .unwrap();
+        assert!(dm.allow_speed_buttons);
+
+        // Empty param files also fall back to params_keys.h defaults.
+        params.put("DriverMonitoringEnabled", b"").unwrap();
+        params.put("SpeedFromPCM", b"").unwrap();
+        dm.configure_car_params(cp_msg.get_root_as_reader().unwrap(), &params)
+            .unwrap();
+        assert!(!dm.allow_speed_buttons);
+        let restarted = Controller::new(&params).unwrap();
+        assert!(restarted.enabled);
+    }
+
+    #[test]
+    fn triple_cancel_nonblocking_write_holds_gate_until_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put_bool("DriverMonitoringEnabled", true).unwrap();
+        let mut dm = Controller::new(&params).unwrap();
+        dm.enabled = false;
+        dm.disable_write_pending = true;
+
+        // While DriverMonitoringEnabled is still true on disk, refresh must hold enabled=false
+        // on non-40 frames without re-enabling DM.
+        dm.frame = 1;
+        dm.refresh(&params).unwrap();
+        assert!(!dm.enabled);
+        assert!(dm.disable_write_pending);
+
+        // On frame % 40 == 0, refresh retries the nonblocking write.
+        dm.frame = 40;
+        dm.refresh(&params).unwrap();
+        assert!(!dm.enabled);
+        if let Some(handle) = dm.disable_write_in_flight.take() {
+            handle.join().unwrap();
+        }
+        assert!(!params.get_bool("DriverMonitoringEnabled").unwrap());
+
+        // Next refresh observes the persisted false and clears disable_write_pending.
+        dm.frame = 41;
+        dm.refresh(&params).unwrap();
+        assert!(!dm.enabled);
+        assert!(!dm.disable_write_pending);
     }
 
     #[test]

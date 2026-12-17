@@ -113,6 +113,7 @@ impl Publication {
         let model_valid = event.get_valid();
         indicator.valid &= model_valid;
         indicator.assistant_valid &= model_valid;
+        indicator.navigation_valid &= model_valid;
         let mut input = wire::desire_input(
             self.desire.ev4_enabled,
             sources.car,

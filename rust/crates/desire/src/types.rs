@@ -56,6 +56,9 @@ pub struct IndicatorConfig {
     pub kick: bool,
     /// `AutoBlinkerControl` is 2.
     pub auto_blinker_mode2: bool,
+    /// `city_lane_signal_enabled` (refreshed every 20 frames on supported/Kick cars).
+    #[serde(default)]
+    pub city_signal: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -333,6 +336,9 @@ pub struct Indicator {
     /// carrot 40d6e529a `bluetooth_lane_direction`: the side (1/2) of a fresh,
     /// accepted remote tap whose own lamp may count as driver input, else 0.
     pub bluetooth_lane: u8,
+    /// Live `carControl` blinker bitmask (`leftBlinker | (rightBlinker << 1)`),
+    /// passed to `ForkCancel::mask_lamp` (modeld.py:662 / fork_cancel.py:74).
+    pub commanded_lamps: u8,
 }
 
 impl Default for Input {

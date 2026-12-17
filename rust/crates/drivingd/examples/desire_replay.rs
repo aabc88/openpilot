@@ -199,8 +199,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Indicator {
                             valid,
                             assistant_valid: valid && fresh(r)?,
-                            navigation_valid: fresh(m)?,
+                            navigation_valid: valid && fresh(r)? && fresh(m)?,
                             now: now as f64 * 1e-9,
+                            commanded_lamps: u8::from(ctl.get_left_blinker())
+                                | (u8::from(ctl.get_right_blinker()) << 1),
                             ..Default::default()
                         },
                     ) {

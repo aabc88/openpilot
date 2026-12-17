@@ -19,12 +19,16 @@ pub(super) struct Merge {
     cooldown: f64,
 }
 impl Merge {
+    pub fn active(&self) -> bool {
+        self.active
+    }
     pub fn finish(&mut self) {
         if self.active {
             self.cooldown = 20.;
             self.active = false;
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         i: &Input,
@@ -36,21 +40,58 @@ impl Merge {
         state: State,
         route_blocks: bool,
     ) -> bool {
+        self.update_for(
+            i,
+            r,
+            sides,
+            config,
+            true,
+            busy,
+            false,
+            false,
+            turning,
+            state,
+            route_blocks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_for(
+        &mut self,
+        i: &Input,
+        r: &Road,
+        sides: [&SideState; 2],
+        config: &Config,
+        ev4_strict: bool,
+        driver_cancel: bool,
+        soft_busy: bool,
+        waiting_atc_left_pre: bool,
+        turning: bool,
+        state: State,
+        route_blocks: bool,
+    ) -> bool {
         self.cooldown = (self.cooldown - DT).max(0.);
-        if !config.ev4.junction_assist
-            || config.need_torque != 0
-            || !r.cruise
-            || !i.lateral_active
-            || i.car.trailer_connected
-            || !i.car.can_valid
-            || !i.indicator.assistant_valid
-            || !i.indicator.navigation_valid
-            || !i.car.drive
-            || i.car.vehicle_sensors_invalid
-            || i.car.cruise_cancel_state
-            || i.car.steer_fault_temporary
-            || i.car.steer_fault_permanent
-        {
+        let hard_reset = if ev4_strict {
+            !config.ev4.junction_assist
+                || config.need_torque != 0
+                || !r.cruise
+                || !i.lateral_active
+                || i.car.trailer_connected
+                || !i.car.can_valid
+                || !i.indicator.assistant_valid
+                || !i.indicator.navigation_valid
+                || !i.car.drive
+                || i.car.vehicle_sensors_invalid
+                || i.car.cruise_cancel_state
+                || i.car.steer_fault_temporary
+                || i.car.steer_fault_permanent
+        } else {
+            !config.ev4.junction_assist
+                || !i.lateral_active
+                || i.car.trailer_connected
+                || !r.cruise
+        };
+        if hard_reset {
             *self = Self {
                 cooldown: self.cooldown,
                 ..Self::default()
@@ -59,7 +100,7 @@ impl Merge {
         }
         let from_left = r.merge_from_left && r.controlled;
         let dist = r.junction_distance;
-        if busy {
+        if driver_cancel {
             if self.wait.is_some()
                 || self.active
                 || (from_left && dist <= 120.)
@@ -109,6 +150,7 @@ impl Merge {
             && dist > 1.
             && dist <= (i.car.v_ego * 3.5).clamp(30., 110.)
             && !self.handled
+            && !self.active
             && self.cooldown <= 0.;
         if !early {
             self.early_clear = 0.;
@@ -118,6 +160,7 @@ impl Merge {
         }
         if self.wait.is_some_and(|t| t >= 20.)
             || !r.controlled
+            || config.need_torque != 0
             || route_blocks
             || (i.navigation.x_turn_info == 6
                 && i.navigation.x_dist_to_turn > 0.
@@ -130,20 +173,36 @@ impl Merge {
             return false;
         }
         let [left, right] = sides;
-        let safe = right.lane_exist_count.counter <= 0
-            && !right.lane_change_available_geom
-            && left.lane_change_available
-            && matches!(left.lane_line_info_mod, 0 | 5)
-            && !i.car.left_blindspot
-            && !r.oem_blind[0]
-            && !r.vision_blind[0]
-            && r.rear_available
-            && !left.rear.far_blocked()
-            && !left.rear.ttc_blocked()
-            && !r.prohibited
-            && !turning
-            && i.car.v_ego >= MIN_SPEED
-            && !i.car.steering_pressed;
+        let state_ok = state == State::Off || (!ev4_strict && waiting_atc_left_pre);
+        let safe = if ev4_strict {
+            right.lane_exist_count.counter <= 0
+                && !right.lane_change_available_geom
+                && left.lane_change_available
+                && matches!(left.lane_line_info_mod, 0 | 5)
+                && !i.car.left_blindspot
+                && !r.oem_blind[0]
+                && !r.vision_blind[0]
+                && r.rear_available
+                && !left.rear.far_blocked()
+                && !left.rear.ttc_blocked()
+                && !r.prohibited
+                && !turning
+                && i.car.v_ego >= MIN_SPEED
+                && !i.car.steering_pressed
+        } else {
+            !soft_busy
+                && !r.prohibited
+                && !turning
+                && i.car.v_ego >= MIN_SPEED
+                && !i.car.steering_pressed
+                && right.lane_exist_count.counter <= 0
+                && !right.lane_change_available_geom
+                && left.lane_change_available
+                && matches!(left.lane_line_info_mod, 0 | 5)
+                && !i.car.left_blindspot
+                && !left.rear.far_blocked()
+                && !left.rear.ttc_blocked()
+        };
         if self.active {
             if matches!(state, State::Starting | State::Finishing) {
                 return false;
@@ -154,7 +213,7 @@ impl Merge {
             }
             return self.active;
         }
-        if state != State::Off || !safe || !early && self.wait.is_none() {
+        if !state_ok || !safe || (!early && self.wait.is_none()) {
             self.clear = 0.;
             self.early_clear = 0.;
             return false;

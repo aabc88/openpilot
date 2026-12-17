@@ -318,12 +318,37 @@ impl Runtime {
             }
         }
     }
+    fn persist_fault(&self) {
+        let fault = self.path.with_file_name("carrot-jetlink-fault");
+        if let Err(error) = crate::fault::write(&fault, crate::now_ns() as f64 * 1e-9) {
+            eprintln!("could not persist active Jetlink fault: {error}");
+        }
+    }
+    fn record_inferred_timing(&mut self, elapsed: Duration) {
+        // Collected for a frame sent while the internal model was
+        // published: a shadow frame, which qualifies (or not) a join.
+        self.speed.record(elapsed.as_secs_f64() * 1000.0);
+        if self.status.decision.source != Source::Jetlink {
+            self.probe_passed = elapsed <= PROBE_BUDGET && self.speed.may_join();
+            self.shadow_streak = if elapsed <= WARM_FRAME {
+                self.shadow_streak.saturating_add(1)
+            } else {
+                0
+            };
+        } else if let Some(mean) = self.speed.too_slow() {
+            // Leaves at the next `begin`; the link stays up.
+            self.probe_passed = false;
+            self.shadow_streak = 0;
+            self.detail = format!(
+                "Jetlink frames average {mean:.0} ms, over the {} ms a 20 Hz frame allows; the internal model drives",
+                SpeedGate::LEAVE_MEAN_MS
+            );
+            eprintln!("{}", self.detail);
+        }
+    }
     fn lost(&mut self, error: impl std::fmt::Display) {
         if self.status.decision.source == Source::Jetlink {
-            let fault = self.path.with_file_name("carrot-jetlink-fault");
-            if let Err(error) = crate::fault::write(&fault, crate::now_ns() as f64 * 1e-9) {
-                eprintln!("could not persist active Jetlink fault: {error}");
-            }
+            self.persist_fault();
         }
         self.detail = error.to_string().chars().take(240).collect();
         self.probe_passed = false;
@@ -379,25 +404,7 @@ impl Runtime {
             }) => {
                 let elapsed = stages.total();
                 self.last_stages = Some(stages);
-                // Collected for a frame sent while the internal model was
-                // published: a shadow frame, which qualifies (or not) a join.
-                self.speed.record(elapsed.as_secs_f64() * 1000.0);
-                if self.status.decision.source != Source::Jetlink {
-                    self.probe_passed = elapsed <= PROBE_BUDGET && self.speed.may_join();
-                    self.shadow_streak = if elapsed <= WARM_FRAME {
-                        self.shadow_streak.saturating_add(1)
-                    } else {
-                        0
-                    };
-                } else if let Some(mean) = self.speed.too_slow() {
-                    // Leaves at the next `begin`; the link stays up.
-                    self.probe_passed = false;
-                    self.detail = format!(
-                        "Jetlink frames average {mean:.0} ms, over the {} ms a 20 Hz frame allows; the internal model drives",
-                        SpeedGate::LEAVE_MEAN_MS
-                    );
-                    eprintln!("{}", self.detail);
-                }
+                self.record_inferred_timing(elapsed);
                 self.status.execution_ms = elapsed.as_secs_f64() * 1000.0;
                 // As carrot's model.py: a frame over 50 ms is reported, at most
                 // once a second, and still used.
@@ -503,9 +510,14 @@ impl Runtime {
             warm_join: controls.warm_join && self.shadow_streak >= WARM_JOIN_FRAMES,
             ..controls
         };
+        let was_jetlink = self.status.decision.source == Source::Jetlink;
         self.status.decision =
             self.transition
                 .update(ready && self.probe_passed, controls, Outcome::None);
+        if was_jetlink && self.status.decision.source == Source::Native {
+            self.persist_fault();
+            self.shadow_streak = 0;
+        }
         if !ready {
             return;
         }
@@ -812,6 +824,81 @@ mod tests {
             slow_frame_line(812, &stages),
             "Jetlink slow frame 812: 63.0 ms; warp 4.2, handoff 0.3, roundtrip 57.0, parse 1.5"
         );
+    }
+
+    fn test_frame_input(camera_ready: bool) -> FrameInput {
+        FrameInput {
+            drop_ratio: 0.0,
+            engaged: true,
+            controls: ControlState {
+                join_allowed: false,
+                warm_join: true,
+            },
+            frame: 1,
+            source_sof: 0,
+            prepare_only: false,
+            camera_ready,
+            desire: [0.0; 8],
+            traffic: [1.0, 0.0],
+            action: [0.0; 2],
+            navigation: [0.0; crate::model_spec::NAVIGATION_FLOATS],
+        }
+    }
+
+    #[test]
+    fn speed_gate_handback_writes_fault_and_resets_shadow_streak() {
+        let root = tempfile::tempdir().unwrap();
+        let fault = root.path().join("carrot-jetlink-fault");
+        let mut runtime = Runtime::new(&root.path().join("carrot-jetlink.sock")).unwrap();
+        runtime.retry_at = Instant::now() + Duration::from_secs(60);
+        runtime.probe_passed = true;
+        runtime.shadow_streak = WARM_JOIN_FRAMES;
+        runtime.controls.join_allowed = true;
+        runtime.status.decision = runtime
+            .transition
+            .update(true, runtime.controls, Outcome::Valid);
+        assert_eq!(runtime.status.decision.source, Source::Jetlink);
+        assert!(!fault.exists());
+
+        for _ in 0..SpeedGate::LEAVE_FRAMES {
+            runtime.record_inferred_timing(Duration::from_millis(70));
+        }
+        assert!(!runtime.probe_passed);
+        assert_eq!(runtime.shadow_streak, 0);
+        assert!(runtime.detail.contains("70 ms"));
+
+        runtime.begin(test_frame_input(true), |_| Ok(()));
+        assert_eq!(runtime.status.decision.source, Source::Native);
+        assert_eq!(runtime.shadow_streak, 0);
+        let written = std::fs::read_to_string(&fault)
+            .expect("handback must write carrot-jetlink-fault");
+        let ts: f64 = written.trim().parse().expect("finite monotonic seconds");
+        assert!(ts.is_finite() && ts >= 0.0);
+    }
+
+    #[test]
+    fn ready_drop_handback_writes_fault_and_resets_shadow_streak() {
+        let root = tempfile::tempdir().unwrap();
+        let fault = root.path().join("carrot-jetlink-fault");
+        let mut runtime = Runtime::new(&root.path().join("carrot-jetlink.sock")).unwrap();
+        runtime.retry_at = Instant::now() + Duration::from_secs(60);
+        runtime.probe_passed = true;
+        runtime.shadow_streak = WARM_JOIN_FRAMES;
+        runtime.controls.join_allowed = true;
+        runtime.status.decision = runtime
+            .transition
+            .update(true, runtime.controls, Outcome::Valid);
+        assert_eq!(runtime.status.decision.source, Source::Jetlink);
+        assert!(!fault.exists());
+
+        // camera_ready drops while active -> silent Jetlink -> Native transition must fault.
+        runtime.begin(test_frame_input(false), |_| Ok(()));
+        assert_eq!(runtime.status.decision.source, Source::Native);
+        assert_eq!(runtime.shadow_streak, 0);
+        let written = std::fs::read_to_string(&fault)
+            .expect("ready drop handback must write carrot-jetlink-fault");
+        let ts: f64 = written.trim().parse().expect("finite monotonic seconds");
+        assert!(ts.is_finite() && ts >= 0.0);
     }
 }
 

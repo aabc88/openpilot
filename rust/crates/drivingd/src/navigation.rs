@@ -3,16 +3,30 @@
 //! graph is connected: navInstructionCarrot is invalid without a route and
 //! must not join modeld's ordinary input checks.
 use crate::Error;
-use openpilot_cereal::log_capnp::event;
-use openpilot_mapsd::output::{self, DEMAND_PATH};
-use openpilot_messaging::{runtime::SubMaster, state::Options as SubscriberOptions};
+use openpilot_cereal::{
+    car_capnp::car_state,
+    log_capnp::{self, event},
+};
+use openpilot_mapsd::{
+    output::{self, DEMAND_PATH},
+    unmapped_turn::{
+        navigation_hint_command, CameraObservation, CarStateSnapshot, MissingBranchSnapshot,
+        RoadEdge, TopicTiming, UnmappedTurn, UnmappedTurnInput,
+    },
+    vehicle_navi_route::Maneuver,
+};
+use openpilot_messaging::{
+    runtime::SubMaster,
+    state::{Options as SubscriberOptions, State, Topic},
+};
 use openpilot_modeld::navigation::{valhalla_type, MAX_NAVIGATION_DISTANCE_M, NAVIGATION_LEN};
 use openpilot_params::Params;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
-/// `NavModelCommand`: 1 sends the next maneuver (the original input), 3 the
-/// NOO input v0 (`crate::noo`, only for models trained on it), otherwise
-/// the command half stays zero and only the map (mapsd) carries the route.
+/// `NavModelCommand`: 1 sends the next maneuver (the original input), 2 sends
+/// camera-confirmed unmapped turns only (`UnmappedTurn` + `navMissingBranch`),
+/// 3 sends the NOO input v0 (`crate::noo`, only for models trained on it),
+/// otherwise the command half stays zero and only the map (mapsd) carries the route.
 /// Replays of 117 held-out drives: N16 reads the 47 floats as noise (each
 /// command moves the plan 1-3 deg, left and right alike), and nav turns at 4 s
 /// went 3.92 -> 3.60 m with desire and 4.11 -> 3.81 m without once zeroed.
@@ -25,6 +39,7 @@ pub struct NavigationInput {
     params: Option<Params>,
     mode: i64,
     tracker: Tracker,
+    unmapped: UnmappedTurn,
 }
 
 impl NavigationInput {
@@ -36,7 +51,7 @@ impl NavigationInput {
             .as_ref()
             .and_then(|params| params.get(COMMAND_PARAM).ok().flatten())
             .and_then(|value| String::from_utf8_lossy(&value).trim().parse().ok())
-            .filter(|mode| matches!(mode, 1 | 3))
+            .filter(|mode| matches!(mode, 1 | 2 | 3))
             .unwrap_or(0)
     }
 
@@ -44,20 +59,79 @@ impl NavigationInput {
     pub fn mode(&self) -> i64 {
         self.mode
     }
+
+    /// Feed the published `modelV2` event to `UnmappedTurn` when `NavModelCommand == 2`.
+    pub fn observe_camera(&mut self, event: event::Reader<'_>) {
+        if self.mode != 2 {
+            return;
+        }
+        let Ok(event::Which::ModelV2(Ok(model))) = event.which() else {
+            return;
+        };
+        let lane_change_off = model
+            .get_meta()
+            .ok()
+            .and_then(|meta| meta.get_lane_change_state().ok())
+            .is_some_and(|state| state == log_capnp::LaneChangeState::Off);
+        let road_edges = model
+            .get_road_edges()
+            .ok()
+            .map(|edges| {
+                edges
+                    .iter()
+                    .map(|edge| RoadEdge {
+                        x: edge
+                            .get_x()
+                            .ok()
+                            .map(|xs| xs.iter().map(f64::from).collect())
+                            .unwrap_or_default(),
+                        y: edge
+                            .get_y()
+                            .ok()
+                            .map(|ys| ys.iter().map(f64::from).collect())
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let road_edge_stds = model
+            .get_road_edge_stds()
+            .ok()
+            .map(|stds| stds.iter().map(f64::from).collect())
+            .unwrap_or_default();
+        self.unmapped.observe(&CameraObservation {
+            valid: event.get_valid(),
+            timestamp_eof_ns: model.get_timestamp_eof(),
+            lane_change_off,
+            road_edges,
+            road_edge_stds,
+        });
+    }
+}
+
+fn topic_timing(topic: &Topic) -> TopicTiming {
+    TopicTiming {
+        valid: topic.seen && topic.valid,
+        log_mono_time_ns: topic.log_mono_time,
+        recv_time: topic.receive_time,
+    }
 }
 
 impl NavigationInput {
     /// Zeros unless `wanted` and a fresh (< 2 s) valid instruction exists;
+    /// with `NavModelCommand` 2 runs `UnmappedTurn` against `navMissingBranch`;
     /// with `NavModelCommand` 3 the NOO vector `noo` gives it instead.
     pub fn update(
         &mut self,
         wanted: bool,
         speed: f64,
+        bus: Option<&State>,
         noo: impl FnOnce() -> [f32; NAVIGATION_LEN],
     ) -> Result<[f32; NAVIGATION_LEN], Error> {
         if !wanted {
             self.subscriber = None;
             self.tracker = Tracker::default();
+            self.unmapped.reset();
             return Ok([0.; NAVIGATION_LEN]);
         }
         let now = crate::clock::monotonic();
@@ -66,7 +140,10 @@ impl NavigationInput {
             let _ = std::fs::write(DEMAND_PATH, b"1");
             self.mode = self.read_mode();
         }
-        if self.mode != 1 {
+        if self.mode != 2 {
+            self.unmapped.reset();
+        }
+        if !matches!(self.mode, 1 | 2) {
             self.subscriber = None;
             self.tracker = Tracker::default();
             return Ok(if self.mode == 3 {
@@ -78,11 +155,23 @@ impl NavigationInput {
         let subscriber = match &mut self.subscriber {
             Some(subscriber) => subscriber,
             None => self.subscriber.insert(SubMaster::for_runtime(
-                &["navInstructionCarrot", "navRoute"],
+                &["navInstructionCarrot", "navRoute", "navMissingBranch"],
                 SubscriberOptions::default(),
             )?),
         };
         subscriber.update(Duration::ZERO)?;
+        if self.mode == 2 {
+            self.tracker = Tracker::default();
+            let now = crate::clock::monotonic();
+            return update_unmapped(
+                &mut self.unmapped,
+                bus,
+                &subscriber.state,
+                now,
+                speed,
+                Path::new(output::PATH),
+            );
+        }
         let topic = subscriber.state.topic("navInstructionCarrot")?;
         let now = crate::clock::monotonic();
         let Some(age) = instruction_age(topic, now) else {
@@ -120,7 +209,7 @@ impl NavigationInput {
         let mapped = crossing
             && route.is_some_and(|id| {
                 id != 0
-                    && output::read(std::path::Path::new(output::PATH)).is_some_and(|m| {
+                    && output::read(Path::new(output::PATH)).is_some_and(|m| {
                         m.valid
                             && m.route_id == id
                             && (0. ..0.5).contains(&(now - m.rendered_ns as f64 * 1e-9))
@@ -128,6 +217,176 @@ impl NavigationInput {
             });
         Ok(self.tracker.update(route, now, speed, age, mapped, &steps))
     }
+}
+
+fn update_unmapped(
+    unmapped: &mut UnmappedTurn,
+    bus: Option<&State>,
+    nav: &State,
+    now: f64,
+    speed: f64,
+    map_path: &Path,
+) -> Result<[f32; NAVIGATION_LEN], Error> {
+    let Some(bus) = bus else {
+        unmapped.reset();
+        return Ok([0.; NAVIGATION_LEN]);
+    };
+    let inst_topic = nav.topic("navInstructionCarrot")?;
+    if !inst_topic.seen
+        || !inst_topic.valid
+        || !(0.0..2.0).contains(&(now - inst_topic.receive_time))
+    {
+        unmapped.reset();
+        return Ok([0.; NAVIGATION_LEN]);
+    }
+    let event::Which::NavInstructionCarrot(instruction) = inst_topic.event()?.which()? else {
+        unmapped.reset();
+        return Ok([0.; NAVIGATION_LEN]);
+    };
+    let maneuvers = instruction?.get_all_maneuvers()?;
+    let first_maneuver = if maneuvers.is_empty() {
+        None
+    } else {
+        let first = maneuvers.get(0);
+        Some(Maneuver {
+            maneuver_type: first.get_type()?.to_str().unwrap_or("").to_owned(),
+            modifier: first.get_modifier()?.to_str().unwrap_or("").to_owned(),
+            distance: f64::from(first.get_distance()),
+        })
+    };
+
+    let route_topic = nav.topic("navRoute")?;
+    let (route_id, route_coords_len) = if route_topic.seen {
+        match route_topic.event()?.which()? {
+            event::Which::NavRoute(route) => {
+                let route = route?;
+                (
+                    if route_topic.valid {
+                        route.get_carrot_route_id()
+                    } else {
+                        0
+                    },
+                    route.get_coordinates()?.len() as usize,
+                )
+            }
+            _ => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+
+    let branch_topic = nav.topic("navMissingBranch")?;
+    let missing_branch = if branch_topic.seen && branch_topic.valid {
+        match branch_topic.event()?.which()? {
+            event::Which::NavMissingBranch(branch) => {
+                let branch = branch?;
+                MissingBranchSnapshot {
+                    valid: true,
+                    route_id: branch.get_route_id(),
+                    map_mono_time_ns: branch.get_map_mono_time(),
+                    turn_info: branch.get_turn_info(),
+                }
+            }
+            _ => MissingBranchSnapshot::default(),
+        }
+    } else {
+        MissingBranchSnapshot::default()
+    };
+
+    let car_topic = bus.topic("carState")?;
+    let car_snapshot = if car_topic.seen {
+        match car_topic.event()?.which()? {
+            event::Which::CarState(cs) => {
+                let cs = cs?;
+                CarStateSnapshot {
+                    can_valid: cs.get_can_valid(),
+                    gear_drive: cs.get_gear_shifter() == Ok(car_state::GearShifter::Drive),
+                    v_ego: f64::from(cs.get_v_ego()),
+                    yaw_rate: f64::from(cs.get_yaw_rate()),
+                    steering_pressed: cs.get_steering_pressed(),
+                    left_blinker: cs.get_left_blinker(),
+                    right_blinker: cs.get_right_blinker(),
+                    left_blindspot: cs.get_left_blindspot(),
+                    right_blindspot: cs.get_right_blindspot(),
+                    vehicle_navi_turn_source: cs.get_vehicle_navi_turn_source(),
+                    vehicle_navi_turn_display_type: cs.get_vehicle_navi_turn_display_type(),
+                    vehicle_navi_turn_info: cs.get_vehicle_navi_turn_info(),
+                    vehicle_navi_turn_distance: f64::from(cs.get_vehicle_navi_turn_distance()),
+                    vehicle_navi_turn_distance_unconfirmed: cs
+                        .get_vehicle_navi_turn_distance_unconfirmed(),
+                    vehicle_navi_curve_route_state: cs.get_vehicle_navi_curve_route_state(),
+                    vehicle_navi_controlled_access_road: cs
+                        .get_vehicle_navi_controlled_access_road(),
+                    vehicle_navi_right_branch_confirmed: cs
+                        .get_vehicle_navi_right_branch_confirmed(),
+                    vehicle_navi_stock_tbt_mono_time_ns: cs
+                        .get_vehicle_navi_stock_tbt_mono_time(),
+                }
+            }
+            _ => CarStateSnapshot::default(),
+        }
+    } else {
+        CarStateSnapshot::default()
+    };
+
+    let cm_topic = bus.topic("carrotMan")?;
+    let (vehicle_navi_available, external_route_active) = if cm_topic.seen {
+        match cm_topic.event()?.which()? {
+            event::Which::CarrotMan(cm) => {
+                let cm = cm?;
+                (
+                    cm.get_vehicle_navi_available(),
+                    cm.get_external_route_active(),
+                )
+            }
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+
+    let (map_ns, blank) = match output::read(map_path) {
+        Some(map) => {
+            let nav_map_valid = map.valid
+                && route_topic.seen
+                && route_topic.valid
+                && route_id != 0
+                && map.route_id == route_id
+                && (0.0..0.5).contains(&(now - map.rendered_ns as f64 * 1e-9));
+            (map.rendered_ns, nav_map_valid && map.is_blank())
+        }
+        None => (0, false),
+    };
+
+    let input = UnmappedTurnInput {
+        nav_instruction_timing: topic_timing(inst_topic),
+        car_state_timing: topic_timing(car_topic),
+        carrot_man_timing: topic_timing(cm_topic),
+        nav_route_timing: topic_timing(route_topic),
+        nav_route_coordinates_len: route_coords_len,
+        vehicle_navi_available,
+        external_route_active,
+        car_state: &car_snapshot,
+        first_maneuver: first_maneuver.as_ref(),
+        missing_branch: &missing_branch,
+    };
+
+    if unmapped.update(&input, now, route_id, map_ns, blank) {
+        if let Some(step) = first_maneuver.as_ref() {
+            if let Some((cmd, ratio)) = navigation_hint_command(
+                &step.modifier,
+                step.distance,
+                speed,
+                now - inst_topic.receive_time,
+            ) {
+                let mut out = [0.; NAVIGATION_LEN];
+                out[cmd] = 1.;
+                out[NAVIGATION_LEN - 1] = ratio;
+                return Ok(out);
+            }
+        }
+    }
+    Ok([0.; NAVIGATION_LEN])
 }
 
 #[derive(Default)]
@@ -296,7 +555,7 @@ mod tests {
         input
             .tracker
             .update(Some(1), 0., 3., 0., false, &[(15, 1.)]);
-        let sent = input.update(true, 3., || [0.5; NAVIGATION_LEN]).unwrap();
+        let sent = input.update(true, 3., None, || [0.5; NAVIGATION_LEN]).unwrap();
         assert_eq!(sent, [0.5; NAVIGATION_LEN]);
         assert_eq!(
             input
@@ -338,5 +597,181 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nav_model_command_mode2_emits_unmapped_turn_only_on_blank_map_with_missing_branch() {
+        use openpilot_messaging::state::{Options, State};
+
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "nav-mode").unwrap();
+        params.put(COMMAND_PARAM, b"2").unwrap();
+        let mut input = NavigationInput {
+            params: Some(params),
+            ..Default::default()
+        };
+        assert_eq!(input.read_mode(), 2);
+        input.mode = 2;
+
+        let map_path = dir.path().join("carrot-nav-map");
+        let map_ns = 10_000_000_000_u64;
+        output::write(
+            &map_path,
+            &output::Map {
+                route_id: 123,
+                rendered_ns: map_ns,
+                valid: true,
+                image: vec![0; output::MAP_BYTES],
+            },
+        )
+        .unwrap();
+
+        let mut bus = State::new(&["carState", "carrotMan"], Options::default()).unwrap();
+        let mut nav = State::new(
+            &["navInstructionCarrot", "navRoute", "navMissingBranch"],
+            Options::default(),
+        )
+        .unwrap();
+
+        let publish = |bus: &mut State, nav: &mut State, now: f64, dist: f64| {
+            let stamp_ns = ((now - 0.01) * 1e9) as u64;
+            let recv = now - 0.01;
+            let mut cs_msg = capnp::message::Builder::new_default();
+            {
+                let mut ev = cs_msg.init_root::<event::Builder<'_>>();
+                ev.set_valid(true);
+                ev.set_log_mono_time(stamp_ns);
+                let mut cs = ev.init_car_state();
+                cs.set_can_valid(true);
+                cs.set_gear_shifter(car_state::GearShifter::Drive);
+                cs.set_v_ego(4.0);
+                cs.set_yaw_rate(0.0);
+                cs.set_right_blinker(true);
+                cs.set_vehicle_navi_turn_source(1);
+                cs.set_vehicle_navi_turn_display_type(0x43);
+                cs.set_vehicle_navi_turn_info(2);
+                cs.set_vehicle_navi_curve_route_state(1);
+                cs.set_vehicle_navi_turn_distance(dist as f32);
+                cs.set_vehicle_navi_stock_tbt_mono_time(((now - 0.1) * 1e9) as u64);
+            }
+            let mut cm_msg = capnp::message::Builder::new_default();
+            {
+                let mut ev = cm_msg.init_root::<event::Builder<'_>>();
+                ev.set_valid(true);
+                ev.set_log_mono_time(stamp_ns);
+                let mut cm = ev.init_carrot_man();
+                cm.set_vehicle_navi_available(true);
+                cm.set_external_route_active(false);
+            }
+            bus.update(
+                recv,
+                &[
+                    capnp::serialize::write_message_to_words(&cs_msg),
+                    capnp::serialize::write_message_to_words(&cm_msg),
+                ],
+            )
+            .unwrap();
+
+            let mut inst_msg = capnp::message::Builder::new_default();
+            {
+                let mut ev = inst_msg.init_root::<event::Builder<'_>>();
+                ev.set_valid(true);
+                ev.set_log_mono_time(stamp_ns);
+                let inst = ev.init_nav_instruction_carrot();
+                let mut ms = inst.init_all_maneuvers(1);
+                let mut m0 = ms.reborrow().get(0);
+                m0.set_type("turn");
+                m0.set_modifier("right");
+                m0.set_distance(dist as f32);
+            }
+            let mut route_msg = capnp::message::Builder::new_default();
+            {
+                let mut ev = route_msg.init_root::<event::Builder<'_>>();
+                ev.set_valid(true);
+                ev.set_log_mono_time(stamp_ns);
+                let mut route = ev.init_nav_route();
+                route.set_carrot_route_id(123);
+            }
+            let mut branch_msg = capnp::message::Builder::new_default();
+            {
+                let mut ev = branch_msg.init_root::<event::Builder<'_>>();
+                ev.set_valid(true);
+                ev.set_log_mono_time(stamp_ns);
+                let mut branch = ev.init_nav_missing_branch();
+                branch.set_route_id(123);
+                branch.set_map_mono_time(map_ns);
+                branch.set_turn_info(2);
+            }
+            nav.update(
+                recv,
+                &[
+                    capnp::serialize::write_message_to_words(&inst_msg),
+                    capnp::serialize::write_message_to_words(&route_msg),
+                    capnp::serialize::write_message_to_words(&branch_msg),
+                ],
+            )
+            .unwrap();
+        };
+
+        let make_camera = |now: f64| {
+            let mut msg = capnp::message::Builder::new_default();
+            {
+                let mut ev = msg.init_root::<event::Builder<'_>>();
+                ev.set_valid(true);
+                let mut m = ev.init_model_v2();
+                m.set_timestamp_eof(((now - 0.04) * 1e9) as u64);
+                m.reborrow()
+                    .init_meta()
+                    .set_lane_change_state(log_capnp::LaneChangeState::Off);
+                m.reborrow().set_road_edge_stds(&[0.4_f32, 0.4_f32][..]).unwrap();
+                let mut edges = m.init_road_edges(2);
+                let xs: Vec<f32> = (0..33).map(|k| k as f32).collect();
+                for (idx, offset) in [(0_u32, -3.0_f32), (1_u32, 3.0_f32)] {
+                    let ys: Vec<f32> = (0..33)
+                        .map(|k| offset + 0.025 * (k as f32).powi(2))
+                        .collect();
+                    let mut edge = edges.reborrow().get(idx);
+                    edge.set_x(&xs[..]).unwrap();
+                    edge.set_y(&ys[..]).unwrap();
+                }
+            }
+            msg
+        };
+
+        for step in 0..101 {
+            let now = 4.99 + step as f64 * 0.05;
+            let dist = 30.0 - step as f64 * 0.2;
+            publish(&mut bus, &mut nav, now, dist);
+            let out = update_unmapped(&mut input.unmapped, Some(&bus), &nav, now, 4.0, &map_path)
+                .unwrap();
+            assert_eq!(out, [0.0; NAVIGATION_LEN], "step={step}");
+            let cam = make_camera(now);
+            input.observe_camera(cam.get_root_as_reader().unwrap());
+        }
+
+        // At 9.8 m with blank map + matching navMissingBranch, right-turn command fires once.
+        publish(&mut bus, &mut nav, 10.05, 9.8);
+        let out =
+            update_unmapped(&mut input.unmapped, Some(&bus), &nav, 10.05, 4.0, &map_path).unwrap();
+        assert_eq!(out[10], 1.0);
+        assert!((out[NAVIGATION_LEN - 1] - 0.0976).abs() < 1e-4);
+
+        // Non-blank rendered map must fail closed immediately.
+        output::write(
+            &map_path,
+            &output::Map {
+                route_id: 123,
+                rendered_ns: map_ns,
+                valid: true,
+                image: vec![1; output::MAP_BYTES],
+            },
+        )
+        .unwrap();
+        let cam = make_camera(10.05);
+        input.observe_camera(cam.get_root_as_reader().unwrap());
+        publish(&mut bus, &mut nav, 10.10, 9.6);
+        let blocked =
+            update_unmapped(&mut input.unmapped, Some(&bus), &nav, 10.10, 4.0, &map_path).unwrap();
+        assert_eq!(blocked, [0.0; NAVIGATION_LEN]);
     }
 }

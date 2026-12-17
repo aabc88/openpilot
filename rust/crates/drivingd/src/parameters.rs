@@ -54,12 +54,19 @@ pub fn use_wide(params: &Params) -> Result<bool, Error> {
     bool_or_default(params, "UseWideCamera", true)
 }
 
-fn bool_or_default(params: &Params, key: &str, default: bool) -> Result<bool, Error> {
+pub(crate) fn bool_or_default(params: &Params, key: &str, default: bool) -> Result<bool, Error> {
     let bytes = params.get(key)?.filter(|bytes| !bytes.is_empty());
     Ok(match bytes {
         Some(value) => value == b"1",
         None => default,
     })
+}
+
+pub fn jetlink_join_driving(params: &Params) -> Result<bool, Error> {
+    if terminated(params, "JetlinkJoinDriving")?.is_none() {
+        return Ok(true);
+    }
+    Ok(integer(params, "JetlinkJoinDriving")? == 1)
 }
 
 fn float_or_default(params: &Params, key: &str, default: f64) -> Result<f64, Error> {
@@ -105,33 +112,43 @@ pub fn settings(params: &Params) -> Result<Settings, Error> {
         longitudinal_delay: float_or_default(params, "LongActuatorDelay", 20.0)? * 0.01,
         v_ego_stopping: stopping_speed(params)?,
         camera_yaw_trim: float(params, "CameraYawTrimDeg")? * 0.01,
-        jetlink_join_driving: integer(params, "JetlinkJoinDriving")? == 1,
+        jetlink_join_driving: jetlink_join_driving(params)?,
     })
 }
 
 pub fn desire_config(params: &Params, ev4: bool) -> Result<Config, Error> {
+    desire_config_for(params, ev4, false)
+}
+
+pub fn desire_config_for(
+    params: &Params,
+    ev4: bool,
+    kick_supported: bool,
+) -> Result<Config, Error> {
+    let kick = params.get_bool("CanfdBlinkerKick")?;
+    let model_mode_ok = integer(params, "CanfdBlinkerKickModelMode")? != 1;
+    let mode2 = integer(params, "AutoBlinkerControl")? == 2;
+    let legacy_control = params.get_bool("CanfdBlinkerControl")?;
     Ok(Config {
         ev4: openpilot_desire::ev4::Settings {
-            kick_model: ev4
-                && params.get_bool("CanfdBlinkerKick")?
-                && integer(params, "CanfdBlinkerKickModelMode")? != 1,
-            city_signal: if ev4 {
-                Some(
-                    params.get_bool("CanfdBlinkerKick")?
-                        && integer(params, "CanfdBlinkerKickModelMode")? != 1
-                        && integer(params, "AutoBlinkerControl")? == 2
-                        && !params.get_bool("CanfdBlinkerControl")?,
-                )
-            } else {
-                None
-            },
-            pre_lane: ev4 && params.get_bool("AtcPreLaneChange")?,
+            kick_model: kick && model_mode_ok,
+            city_signal: Some(
+                (kick_supported || (ev4 && model_mode_ok)) && kick && mode2 && !legacy_control,
+            ),
+            pre_lane: params.get_bool("AtcPreLaneChange")?,
             pre_lane_distance: clamped_int_or_default(
                 params,
                 "AtcPreLaneChangeDistance",
                 2000,
                 0,
                 3500,
+            )?,
+            city_pre_lane_distance: clamped_int_or_default(
+                params,
+                "AtcCityPreLaneChangeDistance",
+                500,
+                0,
+                1000,
             )?,
             // Python shares AtcPreLaneChange across navigation sources.
             separate: false,
@@ -146,6 +163,7 @@ pub fn desire_config(params: &Params, ev4: bool) -> Result<Config, Error> {
             slow_time: clamped_int_or_default(params, "AutoOvertakeSlowTime", 10, 3, 30)?,
             cooldown: clamped_int_or_default(params, "AutoOvertakeCooldown", 30, 5, 120)?,
             junction_assist: bool_or_default(params, "VehicleNaviJunctionAssist", false)?,
+            centerline_return_guard: bool_or_default(params, "CenterlineReturnGuard", true)?,
         },
         need_torque: integer(params, "LaneChangeNeedTorque")?,
         bsd: integer(params, "LaneChangeBsd")?,
@@ -216,9 +234,11 @@ mod tests {
         params.put("VehicleNaviJunctionAssist", b"1").unwrap();
 
         let non_ev4 = desire_config(&params, false).unwrap();
-        assert!(!non_ev4.ev4.kick_model);
-        assert_eq!(non_ev4.ev4.city_signal, None);
-        assert!(!non_ev4.ev4.pre_lane);
+        assert!(non_ev4.ev4.kick_model);
+        assert_eq!(non_ev4.ev4.city_signal, Some(false));
+        assert!(non_ev4.ev4.pre_lane);
+        assert_eq!(non_ev4.ev4.city_pre_lane_distance, 500);
+        assert!(non_ev4.ev4.centerline_return_guard);
         assert!(non_ev4.ev4.pass);
         assert!(non_ev4.ev4.return_after_pass);
         assert_eq!(non_ev4.ev4.min_speed, 75);
@@ -229,6 +249,10 @@ mod tests {
         assert_eq!(non_ev4.ev4.cooldown, 45);
         assert_eq!(non_ev4.ev4.keep_right_time, 40);
         assert!(non_ev4.ev4.junction_assist);
+
+        let non_ev4_kick = desire_config_for(&params, false, true).unwrap();
+        assert!(non_ev4_kick.ev4.kick_model);
+        assert_eq!(non_ev4_kick.ev4.city_signal, Some(true));
 
         let ev4 = desire_config(&params, true).unwrap();
         assert!(ev4.ev4.kick_model);
@@ -247,6 +271,10 @@ mod tests {
         assert!((s.lateral_smooth - 0.13).abs() < 1e-9);
         assert!((s.longitudinal_delay - 0.20).abs() < 1e-9);
         assert!((s.v_ego_stopping - 0.50).abs() < 1e-9);
+        assert!(s.jetlink_join_driving);
+        assert!(jetlink_join_driving(&params).unwrap());
+        params.put("JetlinkJoinDriving", b"0").unwrap();
+        assert!(!settings(&params).unwrap().jetlink_join_driving);
 
         for ev4 in [false, true] {
             let cfg = desire_config(&params, ev4).unwrap();
@@ -260,8 +288,18 @@ mod tests {
             assert_eq!(cfg.ev4.cooldown, 30);
             assert_eq!(cfg.ev4.keep_right_time, 30);
             assert_eq!(cfg.ev4.pre_lane_distance, 2000);
+            assert_eq!(cfg.ev4.city_pre_lane_distance, 500);
             assert!(!cfg.ev4.junction_assist);
+            assert!(cfg.ev4.centerline_return_guard);
         }
+
+        params.put("CenterlineReturnGuard", b"0").unwrap();
+        assert!(!desire_config(&params, false).unwrap().ev4.centerline_return_guard);
+        params.put("AtcCityPreLaneChangeDistance", b"1500").unwrap();
+        assert_eq!(
+            desire_config(&params, false).unwrap().ev4.city_pre_lane_distance,
+            1000
+        );
 
         // Corrupt integer strings fall back to Python defaults rather than aborting reload.
         for key in [

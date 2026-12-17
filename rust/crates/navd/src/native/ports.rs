@@ -130,11 +130,12 @@ impl Ports for NativePorts<'_> {
         Some(match result {
             Ok(response) => {
                 if response.status != 200 {
-                    diagnostics::api_failure(
-                        &mut self.logger,
-                        response.status,
-                        &response.text.replace(&token, "***"),
-                    );
+                    let sanitized = if token.is_empty() {
+                        response.text.clone()
+                    } else {
+                        response.text.replace(&token, "***")
+                    };
+                    diagnostics::api_failure(&mut self.logger, response.status, &sanitized);
                 }
                 if response.status >= 400 {
                     Err(masked(

@@ -122,18 +122,23 @@ fn flag(params: &Params, key: &str) -> Result<bool, Error> {
     Ok(params.get(key)?.is_some_and(|value| value == b"1"))
 }
 
-fn config(params: &Params, support: Support) -> Result<IndicatorConfig, Error> {
+fn config(params: &Params, support: Support, ev4: bool) -> Result<IndicatorConfig, Error> {
     let mode = parameters::integer(params, "AutoBlinkerControl")?;
     let kick = flag(params, "CanfdBlinkerKick")?;
+    let legacy_control = flag(params, "CanfdBlinkerControl")?;
+    let model_mode_ok = parameters::integer(params, "CanfdBlinkerKickModelMode")? != 1;
     let supported = if kick {
         support.kick || support.kick_no_lever
     } else {
         support.external
     };
-    let lamp = supported && matches!(mode, 1 | 2) && !flag(params, "CanfdBlinkerControl")?;
+    let lamp = supported && matches!(mode, 1 | 2) && !legacy_control;
+    let city_signal =
+        (support.kick || (ev4 && model_mode_ok)) && kick && mode == 2 && !legacy_control;
     Ok(IndicatorConfig {
         kick,
         auto_blinker_mode2: mode == 2,
+        city_signal: Some(city_signal),
         manual_minimum: if (support.kick || support.kick_no_lever) && kick {
             2.
         } else {
@@ -253,7 +258,7 @@ pub fn inputs(
         match car {
             Some(car) => {
                 let always = !control.get_lat_active()
-                    && params.get("AlwaysLateral")?.is_some_and(|v| v == b"1");
+                    && parameters::bool_or_default(params, "AlwaysLateral", true)?;
                 let (allowed, pose) = turn_signal_context(state, car, now, always)?;
                 (allowed && valid, pose)
             }
@@ -275,17 +280,19 @@ pub fn inputs(
     } else {
         (false, 0)
     };
+    let assistant_valid = valid && fresh(state, "radarState", now, 0.35)?;
+    let navigation_valid = assistant_valid && fresh(state, "carrotMan", now, 0.35)?;
+    let need_feedback = helper.model_indicator.active.is_some()
+        || (helper.city_lane_signal_request_ns != 0 && helper.kick_supported);
+    let commanded_lamps =
+        u8::from(control.get_left_blinker()) | (u8::from(control.get_right_blinker()) << 1);
     Ok(Indicator {
-        navigation_valid: fresh(state, "carrotMan", now, 0.35)?,
+        navigation_valid,
         now,
         valid,
         curvature: Some(f64::from(control.get_actuators()?.get_curvature())),
         yaw_rate: yaw_rate(state, now)?,
-        feedback: helper
-            .model_indicator
-            .active
-            .is_some()
-            .then(|| read("physical-hold.json")),
+        feedback: need_feedback.then(|| read("physical-hold.json")),
         // Every frame: the comma's own lamp (SPAS solo) lights ~40 ms after
         // the card records it, well inside one 20-frame config period.
         journal,
@@ -299,16 +306,18 @@ pub fn inputs(
                     kick: helper.kick_supported,
                     kick_no_lever,
                 },
+                helper.ev4_enabled,
             )?)
         } else {
             None
         },
-        assistant_valid: valid && fresh(state, "radarState", now, 0.35)?,
+        assistant_valid,
         turn_hold_allowed,
         turn_pose,
         boot: boot as f64 / 1e9,
         tbt_lane_request,
         bluetooth_lane,
+        commanded_lamps,
     })
 }
 
@@ -404,6 +413,157 @@ mod tests {
             state.update(1., &[capnp::serialize::write_message_to_words(&message)])?;
             assert_eq!(yaw_rate(&state, 1.)?, expected);
         }
+        Ok(())
+    }
+
+    fn build_state(
+        topics: &[(&str, f64, bool)],
+    ) -> Result<(State, capnp::message::Builder<capnp::message::HeapAllocator>), Error> {
+        let names = [
+            "carState",
+            "carControl",
+            "radarState",
+            "carrotMan",
+            "livePose",
+            "selfdriveState",
+        ];
+        let mut state = State::new(&names, Default::default())?;
+        let mut ordered = topics.to_vec();
+        ordered.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (name, recv_time, valid) in ordered {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut ev = msg.init_root::<event::Builder<'_>>();
+            ev.set_valid(valid);
+            ev.set_log_mono_time((recv_time * 1e9) as u64);
+            match name {
+                "carState" => {
+                    let mut cs = ev.init_car_state();
+                    cs.set_lat_enabled(true);
+                }
+                "carControl" => {
+                    let mut cc = ev.init_car_control();
+                    cc.set_lat_active(false);
+                    cc.set_right_blinker(true);
+                }
+                "radarState" => {
+                    let _ = ev.init_radar_state();
+                }
+                "carrotMan" => {
+                    let _ = ev.init_carrot_man();
+                }
+                "livePose" => {
+                    let mut pose = ev.init_live_pose();
+                    pose.set_inputs_o_k(true);
+                    pose.set_sensors_o_k(true);
+                    pose.set_posenet_o_k(true);
+                    let mut orient = pose.reborrow().init_orientation_n_e_d();
+                    orient.set_valid(true);
+                    orient.set_z(0.5);
+                }
+                "selfdriveState" => {
+                    let mut sd = ev.init_selfdrive_state();
+                    sd.set_active(false);
+                }
+                _ => {}
+            }
+            state.update(recv_time, &[capnp::serialize::write_message_to_words(&msg)])?;
+        }
+        let mut cc_msg = capnp::message::Builder::new_default();
+        {
+            let mut cc = cc_msg.init_root::<car_control::Builder<'_>>();
+            cc.set_lat_active(false);
+            cc.set_left_blinker(false);
+            cc.set_right_blinker(true);
+        }
+        Ok((state, cc_msg))
+    }
+
+    #[test]
+    fn navigation_valid_and_commanded_lamps_and_always_lateral_match_modeld() -> Result<(), Error> {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "ind").unwrap();
+        let helper = DesireHelper::new(false, None).with_tesla(true, 1);
+        let now = 10.0;
+
+        // All fresh -> valid, assistant_valid, navigation_valid, commanded_lamps=2,
+        // and absent AlwaysLateral defaults true so turn_hold_allowed is true even when active=false.
+        let all_fresh = [
+            ("carState", 9.9, true),
+            ("carControl", 9.9, true),
+            ("radarState", 9.9, true),
+            ("carrotMan", 9.9, true),
+            ("livePose", 9.9, true),
+            ("selfdriveState", 9.9, true),
+        ];
+        let (state, cc) = build_state(&all_fresh)?;
+        let out = inputs(&state, cc.get_root_as_reader()?, &params, &helper, false, now)?;
+        assert!(out.valid);
+        assert!(out.assistant_valid);
+        assert!(out.navigation_valid);
+        assert_eq!(out.commanded_lamps, 2);
+        assert!(out.turn_hold_allowed);
+        assert!(out.boot > 0.0);
+
+        // Explicit AlwaysLateral=0 disables turn_hold_allowed when selfdriveState.active is false.
+        params.put("AlwaysLateral", b"0").unwrap();
+        let out_no_al = inputs(&state, cc.get_root_as_reader()?, &params, &helper, false, now)?;
+        assert!(!out_no_al.turn_hold_allowed);
+
+        // Stale radarState must invalidate BOTH assistant_valid AND navigation_valid even when carrotMan is fresh.
+        let stale_radar = [
+            ("carState", 9.9, true),
+            ("carControl", 9.9, true),
+            ("radarState", 9.0, true),
+            ("carrotMan", 9.9, true),
+            ("livePose", 9.9, true),
+            ("selfdriveState", 9.9, true),
+        ];
+        let (state_sr, cc_sr) = build_state(&stale_radar)?;
+        let out_sr = inputs(
+            &state_sr,
+            cc_sr.get_root_as_reader()?,
+            &params,
+            &helper,
+            false,
+            now,
+        )?;
+        assert!(out_sr.valid);
+        assert!(!out_sr.assistant_valid);
+        assert!(!out_sr.navigation_valid);
+
+        // Stale carState must invalidate valid, assistant_valid, AND navigation_valid.
+        let stale_car = [
+            ("carState", 9.0, true),
+            ("carControl", 9.9, true),
+            ("radarState", 9.9, true),
+            ("carrotMan", 9.9, true),
+        ];
+        let (state_sc, cc_sc) = build_state(&stale_car)?;
+        let out_sc = inputs(
+            &state_sc,
+            cc_sc.get_root_as_reader()?,
+            &params,
+            &helper,
+            false,
+            now,
+        )?;
+        assert!(!out_sc.valid);
+        assert!(!out_sc.assistant_valid);
+        assert!(!out_sc.navigation_valid);
+
+        // Indicator config sets city_signal for non-EV4 kick cars.
+        params.put("CanfdBlinkerKick", b"1").unwrap();
+        params.put("AutoBlinkerControl", b"2").unwrap();
+        let non_ev4_cfg = config(
+            &params,
+            Support {
+                external: true,
+                kick: true,
+                kick_no_lever: false,
+            },
+            false,
+        )?;
+        assert_eq!(non_ev4_cfg.city_signal, Some(true));
         Ok(())
     }
 }
