@@ -47,7 +47,9 @@ jobs:
             libdbus-1-dev libsystemd-dev \
             libdrm-dev libgbm-dev libegl-dev libgles-dev libsdl2-dev \
             libssl-dev libsqlite3-dev libzmq3-dev zlib1g-dev \
-            gcc-arm-none-eabi scons python3-pycryptodome
+            gcc-arm-none-eabi scons python3-pip
+          python3 -m pip install --break-system-packages --no-cache-dir pycryptodome
+          python3 -c "from Crypto.PublicKey import RSA; print('Crypto.PublicKey OK')"
           dpkg-query -W -f='${Package}=${Version}\n' gcc-13 g++-13 libc6-dev binutils libx264-164 gcc-arm-none-eabi scons
 
       - name: Cache Rust SDK, upstream companion assets, and Adreno local models
