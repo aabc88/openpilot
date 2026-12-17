@@ -26,6 +26,21 @@ fn integer(data: &Values, name: &str, default: u32) -> Result<u32, Error> {
 }
 
 impl Profile {
+    pub fn decode_slot1(slot1: [u8; 8]) -> Option<Self> {
+        if slot1 == [0xff; 8] || slot1 == [0x00; 8] {
+            return None;
+        }
+        let u = u64::from_le_bytes(slot1);
+        Some(Self {
+            value: (u & 0xffff_ffff) as u32,
+            offset: ((u >> 32) & 0x1fff) as u32,
+            counter: ((u >> 45) & 0x3) as u32,
+            update: ((u >> 47) & 0x1) as u32,
+            path: ((u >> 48) & 0x3f) as u8,
+            profile_type: ((u >> 54) & 0x1f) as u8,
+        })
+    }
+
     pub fn decode(data: &Values) -> Result<Self, Error> {
         Ok(Self {
             value: integer(data, "PROLONG_VALUE", u32::MAX)?,
@@ -101,12 +116,30 @@ impl Segment {
 }
 
 impl Navigation {
+    pub fn profile_on_active_path(&self, profile: Profile) -> bool {
+        if profile.path == 63 {
+            return false;
+        }
+        if let Some(route_path) = self.route_path {
+            return profile.path == 0 || profile.path == route_path;
+        }
+        // On EV4/ccNC wrapped ADASIS (0x093), path_index=8 is the MPP mainline and
+        // path_index>=9 are off-ramp/side-road branch sub-paths.
+        if (self.ev4 || self.wrapped) && profile.path > 8 {
+            return false;
+        }
+        true
+    }
+
     pub fn profile_allowed(&self, kind: EventType, profile: Profile) -> bool {
         if self.mode == 0 {
             return false;
         }
         let route = self.mode == 3 || (self.mode == 2 && kind == EventType::Bump);
-        !route || (self.route_state == 1 && self.route_path == Some(profile.path))
+        if !route {
+            return self.profile_on_active_path(profile);
+        }
+        self.route_state == 1 && self.route_path == Some(profile.path)
     }
 
     pub fn add_event(&mut self, kind: EventType, speed: f64, subtype: u8, offset: u32) {

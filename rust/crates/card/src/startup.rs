@@ -11,6 +11,7 @@ use openpilot_params::Params;
 
 const ALT_EXP_EV4_BRAKE_RESUME: i16 = 32;
 const ALT_EXP_ALWAYS_ON_LATERAL: i16 = 64;
+const ALT_EXP_EV4_GAS_RESUME: i16 = 128;
 const HYUNDAI_PARAM_CANFD_EV4_MASK: u16 = 8192 | 16384;
 
 fn has_ev4_dedicated_safety(cp: car_params::Reader<'_>) -> Result<bool, Error> {
@@ -46,7 +47,7 @@ fn alternative_experience(
     {
         experience |= ALT_EXP_ALWAYS_ON_LATERAL;
     }
-    // Only an explicit, valid startup setting can opt this EV4 into brake resume.
+    // Only an explicit, valid startup setting can opt this EV4 into brake/gas-tap resume.
     if controller_available
         && crate::cruise::is_ev4_alt2(cp)?
         && settings
@@ -54,6 +55,9 @@ fn alternative_experience(
             .is_some_and(|value| matches!(value.trim_ascii(), b"1" | b"2" | b"3"))
     {
         experience |= ALT_EXP_EV4_BRAKE_RESUME;
+        if experience & 1 != 0 {
+            experience |= ALT_EXP_EV4_GAS_RESUME;
+        }
     }
     Ok(experience)
 }
@@ -265,15 +269,18 @@ mod tests {
         }
         for value in ["1", "2", "3"] {
             settings.put("AutoCruiseControl", value.as_bytes()).unwrap();
-            assert_eq!(ev4(), 33);
-            assert_eq!(read("KIA_EV4", canfd, alt2 | 16384, true), 33);
+            assert_eq!(ev4(), 1 | ALT_EXP_EV4_BRAKE_RESUME | ALT_EXP_EV4_GAS_RESUME);
+            assert_eq!(
+                read("KIA_EV4", canfd, alt2 | 16384, true),
+                1 | ALT_EXP_EV4_BRAKE_RESUME | ALT_EXP_EV4_GAS_RESUME
+            );
             assert_eq!(read("KIA_EV4", canfd, alt2, false), 1);
             assert_eq!(read("KIA_EV4", canfd, 189, true), 1);
             assert_eq!(read("KIA_EV4", SafetyModel::Hyundai, alt2, true), 1);
             assert_eq!(read("KIA_EV6", canfd, alt2, true), 1);
         }
         settings.put_bool("DisengageOnAccelerator", true).unwrap();
-        assert_eq!(ev4(), 32);
+        assert_eq!(ev4(), ALT_EXP_EV4_BRAKE_RESUME);
         settings.put("AutoCruiseControl", b"0").unwrap();
         assert_eq!(ev4(), 0);
     }

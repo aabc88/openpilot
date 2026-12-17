@@ -269,6 +269,9 @@ extern struct sample_t angle_meas;         // last 6 steer angles/curvatures
 // Opt in to always-on lateral steering for non-EV4 vehicles (longitudinal stays gated on controls_allowed).
 #define ALT_EXP_ALWAYS_ON_LATERAL 64
 
+// Opt in to the EV4 camera SCC short gas-tap resume handshake.
+#define ALT_EXP_EV4_GAS_RESUME 128
+
 extern int alternative_experience;
 
 // time since safety mode has been changed

@@ -43,6 +43,7 @@ pub struct NavigationData {
     ramp_4b0_timestamp: u64,
     stub_timestamp: u64,
     position_4b4_raw: Option<[u8; 8]>,
+    profile_slot1_raw: Option<[u8; 8]>,
     segment_4b5_size: usize,
     position_4de_size: usize,
     proshort_4b7_size: usize,
@@ -89,6 +90,7 @@ impl NavigationData {
             ramp_4b0_timestamp: self.ramp_4b0_timestamp,
             stub_timestamp: self.stub_timestamp,
             position_4b4_raw: self.position_4b4_raw,
+            profile_slot1_raw: self.profile_slot1_raw,
             segment_4b5_size: self.segment_4b5_size,
             position_4de_size: self.position_4de_size,
             proshort_4b7_size: self.proshort_4b7_size,
@@ -236,6 +238,17 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
             .raw
             .get(&0x4B4)
             .and_then(|d| d.as_slice().try_into().ok()),
+        profile_slot1_raw: if wrapped_or_ev4 {
+            state
+                .inputs
+                .pt
+                .raw
+                .get(&0x93)
+                .and_then(|d| d.get(16..24))
+                .and_then(|slot| slot.try_into().ok())
+        } else {
+            None
+        },
         segment_4b5_size: state.inputs.pt.raw.get(&0x4B5).map_or(0, Vec::len),
         position_4de_size: state.inputs.pt.raw.get(&0x4DE).map_or(0, Vec::len),
         proshort_4b7_size: state.inputs.pt.raw.get(&0x4B7).map_or(0, Vec::len),

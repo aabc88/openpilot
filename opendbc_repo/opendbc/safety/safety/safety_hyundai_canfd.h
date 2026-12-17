@@ -628,6 +628,7 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
   const bool was_allowed = controls_allowed;
   const bool was_lateral_allowed = get_lateral_allowed();
   const bool was_braking = brake_pressed;
+  const bool was_gas = gas_pressed;
   const bool was_resumed = hyundai_ev4.resume == EV4_RESUME_ACTIVE;
   bool resumed = false;
   int bus = GET_BUS(to_push);
@@ -732,6 +733,9 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
     hyundai_ev4_check_interlocks();
     if (addr == 0x175) {
       resumed = hyundai_ev4_resume_rx(to_push, was_allowed, was_braking);
+    } else if (addr == 0x35) {
+      resumed = hyundai_ev4_gas_resume_rx(to_push, was_allowed, was_gas);
+    } else {
     }
     // Either 100 Hz stream can detect loss of the other. The current
     // frame has already updated its own RxCheck timestamp.

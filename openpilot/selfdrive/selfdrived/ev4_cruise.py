@@ -21,10 +21,14 @@ class EV4CruiseGate:
       self.parameter = cp.safetyConfigs[self.index].safetyParam
       self.experience = cp.alternativeExperience
     # A restarted host has no proof that a leftover grant came from a button.
-    self.block_other_auto = self.index is not None and bool(self.experience & ALTERNATIVE_EXPERIENCE.EV4_BRAKE_RESUME)
+    self.block_other_auto = self.index is not None and bool(
+      self.experience & (ALTERNATIVE_EXPERIENCE.EV4_BRAKE_RESUME | ALTERNATIVE_EXPERIENCE.EV4_GAS_RESUME))
     self.last_sample = 0
     self.resume_armed = False
     self.brake_start = 0
+    self.gas_last_sample = 0
+    self.gas_armed = False
+    self.gas_start = 0
     self.last_inhibit = 0.
     self.pressed = None
 
@@ -32,6 +36,9 @@ class EV4CruiseGate:
     self.last_sample = 0
     self.resume_armed = False
     self.brake_start = 0
+    self.gas_last_sample = 0
+    self.gas_armed = False
+    self.gas_start = 0
     self.last_inhibit = car_time
     self.pressed = None
 
@@ -68,10 +75,43 @@ class EV4CruiseGate:
                 cs.activateCruise == 2 and ((cs.standstill and cs.softHoldActive == 2) or
                                             (not cs.standstill and cs.vEgo > 0.3 and cs.softHoldActive == 0)))
 
+  def _gas_release(self, cs, sm, car_time, now, enabled):
+    if not ((self.experience & ALTERNATIVE_EXPERIENCE.EV4_GAS_RESUME) and
+            (self.experience & ALTERNATIVE_EXPERIENCE.DISABLE_DISENGAGE_ON_GAS)):
+      return False
+    if not (0. < car_time and 0. <= now - car_time < .12 and math.isfinite(cs.vEgo)):
+      self.invalidate(car_time)
+      return False
+    ns = round(car_time * 1e9)
+    continuous = 0 < ns - self.gas_last_sample < 120_000_000
+    self.gas_last_sample = ns
+    clean = (cs.canValid and not cs.canTimeout and cs.cruiseState.available and cs.gearShifter == car.CarState.GearShifter.drive and
+             not cs.standstill and cs.vEgo > 0.3 and
+             not (cs.cruiseCancelState or cs.parkingBrake or cs.brakeHoldActive or cs.brakePressed or cs.regenBraking or
+                  cs.buttonEnable or cs.buttonEvents or cs.activateCruise < 0 or cs.doorOpen or cs.seatbeltUnlatched or
+                  cs.espActive or cs.espDisabled or cs.stockAeb or cs.stockFcw or cs.accFaulted or cs.vehicleSensorsInvalid or
+                  cs.invalidLkasSetting or cs.steerFaultTemporary or cs.steerFaultPermanent))
+    panda = self._healthy_panda(sm, now) if clean and (not enabled or self.gas_armed or self.gas_start) else None
+    start, armed = self.gas_start, self.gas_armed
+    self.gas_start = 0
+    self.gas_armed = False
+    if panda is None or enabled or panda.controlsAllowed or sm.logMonoTime['pandaStates'] * 1e-9 <= self.last_inhibit:
+      return False
+    if cs.gasPressed:
+      if continuous and cs.activateCruise == 0 and (armed or (start and ns - start < 400_000_000)):
+        self.gas_start = start or ns
+      return False
+    # One edge only. A delayed grant cannot replay a denied entry.
+    resumed = bool(start and continuous and 0 < ns - start < 400_000_000 and cs.activateCruise == 3)
+    if not resumed and cs.activateCruise == 0:
+      self.gas_armed = True
+    return resumed
+
   def filter_events(self, events, cs, sm, car_time, now, enabled=False):
     if self.index is None:
       return events
     resume = self._brake_release(cs, sm, car_time, now, enabled)
+    gas_resume = self._gas_release(cs, sm, car_time, now, enabled)
     inhibit = (cs.gearShifter != car.CarState.GearShifter.drive or cs.brakePressed or cs.regenBraking or cs.activateCruise < 0 or
                (cs.gasPressed and not (self.experience & ALTERNATIVE_EXPERIENCE.DISABLE_DISENGAGE_ON_GAS)) or
                len(cs.buttonEvents) > 1 or any(b.type in (Button.cancel, Button.mainCruise) for b in cs.buttonEvents))
@@ -89,11 +129,13 @@ class EV4CruiseGate:
       return events
     if cs.activateCruise == 2:
       authorized = resume
+    elif cs.activateCruise == 3:
+      authorized = gas_resume
     else:
       authorized = (manual or (not self.block_other_auto and not cs.buttonEnable)) and self._authorized(sm, now, manual)
     if not inhibit and authorized:
       # A residual grant after this resume must not enable a gas or remote request.
-      self.block_other_auto = resume
+      self.block_other_auto = resume or gas_resume
       return events
 
     # Consume this edge without changing CS. A later status cannot replay it.

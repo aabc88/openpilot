@@ -82,6 +82,7 @@ pub struct Input<'a> {
     pub ramp_4b0_timestamp: u64,
     pub stub_timestamp: u64,
     pub position_4b4_raw: Option<[u8; 8]>,
+    pub profile_slot1_raw: Option<[u8; 8]>,
     pub segment_4b5_size: usize,
     pub position_4de_size: usize,
     pub proshort_4b7_size: usize,

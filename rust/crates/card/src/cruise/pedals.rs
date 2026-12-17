@@ -2,9 +2,10 @@ use super::{CruiseCarrot, Number};
 use crate::core::Error;
 use openpilot_cereal::car_capnp::car_state;
 
-// Positive like an ordinary request, but identifies the two brake-release
-// paths to selfdrived. This value does not grant longitudinal authority.
+// Positive like an ordinary request, but identifies the EV4 brake-release and
+// short gas-tap resume paths to selfdrived. Neither value grants authority by itself.
 const EV4_BRAKE_RESUME: i16 = 2;
+const EV4_GAS_RESUME: i16 = 3;
 
 #[derive(Clone, Copy)]
 pub(super) enum CancelTimer {
@@ -223,7 +224,28 @@ impl CruiseCarrot {
             && ego.value >= self.s.auto_gas_tok_speed
         {
             if !enabled {
-                self.control(1, CancelTimer::Bypass, "Cruise on (gas tok)", false, false);
+                let gas_request = if self.ev4_lateral_lock.is_none() {
+                    1
+                } else if !cs.get_standstill()
+                    && !cs.get_brake_pressed()
+                    && cs.get_can_valid()
+                    && !cs.get_can_timeout()
+                    && v.is_finite()
+                    && v > 0.3
+                {
+                    EV4_GAS_RESUME
+                } else {
+                    0
+                };
+                if gas_request != 0 {
+                    self.control(
+                        gas_request,
+                        CancelTimer::Bypass,
+                        "Cruise on (gas tok)",
+                        false,
+                        false,
+                    );
+                }
                 if ego.value > speed.value {
                     speed = ego;
                 }
@@ -719,7 +741,39 @@ pub(super) mod tests {
         assert_eq!(run(|s| s._hold_interlock_active = true), 0);
         assert_eq!(run(|s| s._cruise_available = false), 0);
         assert_eq!(run(|s| s._gas_pressed_count = -1), 1);
-        assert_eq!(run(|s| s._gas_tok = true), 1);
+        // Standstill / invalid CAN gas tap must not emit an EV4 resume request.
+        assert_eq!(run(|s| s._gas_tok = true), 0);
+    }
+
+    #[test]
+    fn ev4_gas_tok_tags_moving_valid_resume_only() {
+        for (ev4, standstill, can_valid, v_ego, expected) in [
+            (false, false, true, 10., 1),
+            (false, true, false, 0., 1),
+            (true, false, true, 10., 3),
+            (true, false, true, 0.2, 0),
+            (true, true, true, 10., 0),
+            (true, false, false, 10., 0),
+        ] {
+            let mut c = cruise();
+            c.ev4_lateral_lock = ev4.then(Ev4LateralLock::default);
+            c.s.auto_cruise_control = 1.;
+            c.s._cruise_available = true;
+            c.s.v_ego_kph_set = 30.;
+            c.s._gas_tok = true;
+            c.s._gas_pressed_count = -1;
+            let mut message = capnp::message::Builder::new_default();
+            let mut cs = message.init_root::<car_state::Builder<'_>>();
+            cs.set_standstill(standstill);
+            cs.set_can_valid(can_valid);
+            cs.set_v_ego(v_ego);
+            c.update_cruise_state(cs.reborrow_as_reader(), false, Number::int(50.))
+                .unwrap();
+            assert_eq!(
+                c.s._activate_cruise, expected,
+                "ev4={ev4} standstill={standstill} valid={can_valid} v={v_ego}"
+            );
+        }
     }
 
     #[test]

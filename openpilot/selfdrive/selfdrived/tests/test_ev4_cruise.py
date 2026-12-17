@@ -185,3 +185,54 @@ def test_brake_release_never_retries_an_unconfirmed_event(overrides):
   policy = braking()
   assert not resume_frame(policy, **({'t': 1.21, 'request': True, 'activateCruise': 2} | overrides))
   assert not resume_frame(policy, 1.24, request=True, activateCruise=2)
+
+
+def gas_tapping(*, experience=161, duration_s=0.10, **interruption):
+  policy = gate(experience=experience)
+  resume_frame(policy, 1.00, enabled=False, grant=False)
+  resume_frame(policy, 1.01, enabled=False, grant=False, gasPressed=True)
+  mid_kwargs = {'enabled': False, 'grant': False, 'gasPressed': True} | interruption
+  if duration_s > 0.02:
+    mid_t = 1.01 + duration_s / 2.
+    resume_frame(policy, mid_t, **mid_kwargs)
+  elif interruption:
+    resume_frame(policy, 1.015, **mid_kwargs)
+  return policy, 1.01 + duration_s
+
+
+def test_ev4_gas_tap_resume_accepts_short_moving_tap_once_and_keeps_other_auto_blocked():
+  # Works even when 10 Hz pandaStates timestamp does not advance during a crisp 60 ms tap.
+  policy = gate(experience=161)
+  assert not resume_frame(policy, 1.00, stamp=1.00, enabled=False, grant=False)
+  assert not resume_frame(policy, 1.01, stamp=1.00, enabled=False, grant=False, gasPressed=True)
+  assert not resume_frame(policy, 1.05, stamp=1.00, enabled=False, grant=False, gasPressed=True)
+  assert resume_frame(policy, 1.07, stamp=1.00, enabled=False, grant=False, activateCruise=3, request=True)
+  # One edge only; cannot replay on next tick even if Panda grant appears.
+  assert not resume_frame(policy, 1.08, stamp=1.08, enabled=False, grant=True, activateCruise=3, request=True)
+  # Residual grant still cannot authorize generic activateCruise=1 until a physical RES/SET release.
+  assert not resume_frame(policy, 1.09, stamp=1.09, enabled=False, grant=True, activateCruise=1, request=True)
+
+
+@pytest.mark.parametrize('interruption', [
+  {'experience': 33}, {'experience': 128}, {'duration_s': 0.40}, {'gearShifter': 'reverse'},
+  {'brakePressed': True}, {'brakeHoldActive': True}, {'parkingBrake': True}, {'espActive': True},
+  {'activateCruise': -1}, {'activateCruise': 1}, {'doorOpen': True}, {'seatbeltUnlatched': True},
+  {'regenBraking': True}, {'cruiseCancelState': True}, {'buttonEvents': [{'type': 'cancel'}]},
+  {'buttonEvents': [{'type': 'accelCruise'}]}, {'stockAeb': True}, {'healthy': False},
+  {'canValid': False}, {'canTimeout': True}, {'vEgo': 0.2}, {'standstill': True, 'vEgo': 0.},
+  {'vEgo': float('nan')}, {'enabled': True}, {'grant': True},
+])
+def test_ev4_gas_tap_history_is_discarded_on_interruption(interruption):
+  policy, release_t = gas_tapping(**interruption)
+  assert not resume_frame(policy, release_t, request=True, activateCruise=3)
+
+
+@pytest.mark.parametrize('overrides', [
+  {'enabled': True}, {'grant': True}, {'healthy': False}, {'vEgo': 0.2}, {'standstill': True, 'vEgo': 0.},
+  {'buttonEnable': True}, {'brakePressed': True}, {'activateCruise': 1}, {'activateCruise': 2},
+  {'request': False}, {'cruiseCancelState': True},
+])
+def test_ev4_gas_tap_release_never_retries_or_falls_back(overrides):
+  policy, release_t = gas_tapping(duration_s=0.10)
+  assert not resume_frame(policy, **({'t': release_t, 'request': True, 'activateCruise': 3} | overrides))
+  assert not resume_frame(policy, release_t + 0.01, request=True, activateCruise=3)

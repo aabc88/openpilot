@@ -137,6 +137,18 @@ impl Navigation {
             if timestamp > self.profile_timestamp {
                 self.profile_timestamp = timestamp;
                 self.handle_profile(data, timestamp, output, camera, controlled_access, false)?;
+                if self.wrapped || self.ev4 {
+                    if let Some(slot1) = input.profile_slot1_raw.and_then(Profile::decode_slot1) {
+                        self.handle_decoded_profile(
+                            slot1,
+                            timestamp,
+                            output,
+                            camera,
+                            controlled_access,
+                            false,
+                        );
+                    }
+                }
             }
         }
         // carrot a76e989f: GV80 head units send the same PROLONG profile on 0x4B8.
@@ -312,6 +324,26 @@ impl Navigation {
         from_4b8: bool,
     ) -> Result<(), Error> {
         let profile = Profile::decode(data)?;
+        self.handle_decoded_profile(
+            profile,
+            timestamp,
+            output,
+            camera,
+            controlled_access,
+            from_4b8,
+        );
+        Ok(())
+    }
+
+    fn handle_decoded_profile(
+        &mut self,
+        profile: Profile,
+        timestamp: u64,
+        output: &Output,
+        camera: bool,
+        controlled_access: bool,
+        from_4b8: bool,
+    ) {
         if from_4b8
             && self.gv80_navi
             && profile.profile_type == 16
@@ -322,7 +354,11 @@ impl Navigation {
         {
             self.gv80_tollgate_target = Some(self.total_distance + f64::from(profile.offset));
         }
-        if profile.profile_type == 16 && !self.wrapped && timestamp > self.route_reset_timestamp {
+        if profile.profile_type == 16
+            && !self.wrapped
+            && timestamp > self.route_reset_timestamp
+            && self.profile_on_active_path(profile)
+        {
             self.camera_policy.add_preview(
                 profile.value,
                 f64::from(profile.offset),
@@ -368,7 +404,6 @@ impl Navigation {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -405,5 +440,71 @@ mod tests {
                 "POS_RANGE_AVG_SPEED={raw_avg}"
             );
         }
+    }
+
+    fn encode_prolong_slot(value: u32, offset: u32, path: u8, profile_type: u8) -> [u8; 8] {
+        let raw = u64::from(value)
+            | (u64::from(offset & 0x1fff) << 32)
+            | (u64::from(path & 0x3f) << 48)
+            | (u64::from(profile_type & 0x1f) << 54);
+        raw.to_le_bytes()
+    }
+
+    #[test]
+    fn ev4_profile_slot1_and_active_path_filter_match_source_modes() {
+        // Slot 0 carries an unrelated profile; slot 1 carries a speed bump (value=6) on path 8.
+        let slot0 = values(&[
+            ("PROLONG_VALUE", 0.),
+            ("PROLONG_OFFSET", 8191.),
+            ("PROLONG_PATH_INDEX", 8.),
+            ("PROLONG_PROFILE_TYPE", 31.),
+        ]);
+        let bump_path8 = encode_prolong_slot(6, 150, 8, 16);
+        let bump_path9 = encode_prolong_slot(6, 120, 9, 16);
+        let bump_path63 = encode_prolong_slot(6, 100, 63, 16);
+
+        // Mode 1: accepts MPP mainline path=8 bump in slot 1, rejects off-path branch path=9 and path=63.
+        for (slot1, expected_dist) in [(bump_path8, 150.), (bump_path9, 0.), (bump_path63, 0.)] {
+            let mut nav = Navigation::with(false, true, 3., 1, false);
+            let mut output = Output::default();
+            let input = Input {
+                profile: Some(&slot0),
+                profile_timestamp: 1_000_000_000,
+                profile_slot1_raw: Some(slot1),
+                last_update: 1_000_000_000,
+                metric: true,
+                ..Input::default()
+            };
+            nav.update_events(&input, &mut output, false).unwrap();
+            assert_eq!(output.bump_distance, expected_dist);
+        }
+
+        // Mode 2: blocks bumps without calculated_route=1, accepts when route_state=1 matches path=8.
+        let mut nav = Navigation::with(false, true, 3., 2, false);
+        let mut output = Output::default();
+        let input_no_route = Input {
+            profile: Some(&slot0),
+            profile_timestamp: 1_000_000_000,
+            profile_slot1_raw: Some(bump_path8),
+            last_update: 1_000_000_000,
+            metric: true,
+            ..Input::default()
+        };
+        nav.update_events(&input_no_route, &mut output, false).unwrap();
+        assert_eq!(output.bump_distance, 0.);
+
+        nav.route_state = 1;
+        nav.route_path = Some(8);
+        nav.segment_timestamp = 2_000_000_000;
+        let input_route = Input {
+            profile: Some(&slot0),
+            profile_timestamp: 2_000_000_000,
+            profile_slot1_raw: Some(bump_path8),
+            last_update: 2_000_000_000,
+            metric: true,
+            ..Input::default()
+        };
+        nav.update_events(&input_route, &mut output, false).unwrap();
+        assert_eq!(output.bump_distance, 150.);
     }
 }

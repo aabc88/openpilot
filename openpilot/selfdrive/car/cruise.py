@@ -990,6 +990,16 @@ class VCruiseSsikssik:
     # sources and remote buttons cannot claim a preceding brake cycle.
     return 2 if getattr(self, "ev4_lateral_lock", None) is not None else 1
 
+  def _gas_tok_action(self, CS):
+    # Tag EV4 short gas-tap resume only while moving with fresh CAN; standstill
+    # taps must never launch the vehicle.
+    if getattr(self, "ev4_lateral_lock", None) is None:
+      return 1
+    if (not CS.standstill and not CS.brakePressed and CS.canValid and not CS.canTimeout and
+        math.isfinite(CS.vEgo) and CS.vEgo > 0.3):
+      return 3
+    return 0
+
   def _engage_soft_hold(self):
     self._soft_hold_active = 2
     self._cruise_control(self._brake_release_action(), -1, "Cruise on (soft hold)", allow_cancel_state=self.soft_hold_on_cancel)
@@ -1017,7 +1027,9 @@ class VCruiseSsikssik:
     if not self.disengage_on_accelerator and self._gas_tok and self.v_ego_kph_set >= GAS_TAP_MIN_KPH:
       if not CC.enabled:
         #self._cruise_cancel_state = False
-        self._cruise_control(1, -1, "Cruise on (gas tok)")
+        gas_action = self._gas_tok_action(CS)
+        if gas_action:
+          self._cruise_control(gas_action, -1, "Cruise on (gas tok)")
         if self.v_ego_kph_set > v_cruise_kph:
           v_cruise_kph = self.v_ego_kph_set
       else:

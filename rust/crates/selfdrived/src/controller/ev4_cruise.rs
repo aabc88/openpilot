@@ -13,7 +13,10 @@ use openpilot_messaging::state::State;
 // Same model-specific wire bit as card::brands::hyundai::flags::safety.
 const CANFD_EV4_ALT2: u16 = 8192;
 const EV4_BRAKE_RESUME: i16 = 32;
+const EV4_GAS_RESUME: i16 = 128;
 const BRAKE_RELEASE_REQUEST: i16 = 2;
+const GAS_TAP_REQUEST: i16 = 3;
+const GAS_TAP_MAX_NS: u64 = 400_000_000;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct CruiseFrame {
@@ -31,6 +34,12 @@ struct BrakeHistory {
     start_ns: Option<u64>,
 }
 
+struct GasHistory {
+    last_ns: u64,
+    // None marks a clean disengaged neutral-gas sample on the immediately preceding frame.
+    start_ns: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 struct PandaStatus {
     stamp_ns: u64,
@@ -44,7 +53,8 @@ pub(super) struct Ev4CruiseGate {
     last_inhibit: f64,
     pressed: Option<ButtonType>,
     brake_history: Option<BrakeHistory>,
-    // A brake-derived permission cannot authorize an unrelated automatic
+    gas_history: Option<GasHistory>,
+    // A brake/gas-derived permission cannot authorize an unrelated automatic
     // request, even after invalidation. Only an accepted physical edge resets it.
     block_other_auto: bool,
 }
@@ -61,8 +71,11 @@ impl Ev4CruiseGate {
             last_inhibit: 0.,
             pressed: None,
             brake_history: None,
+            gas_history: None,
             // Do not inherit a grant from an unobserved resume after restart.
-            block_other_auto: config.alternative_experience & EV4_BRAKE_RESUME != 0,
+            block_other_auto: config.alternative_experience
+                & (EV4_BRAKE_RESUME | EV4_GAS_RESUME)
+                != 0,
         })
     }
 
@@ -70,6 +83,7 @@ impl Ev4CruiseGate {
         self.last_inhibit = car_time;
         self.pressed = None;
         self.brake_history = None;
+        self.gas_history = None;
     }
 
     // The app may accept an existing brake-release edge only for the same
@@ -156,6 +170,89 @@ impl Ev4CruiseGate {
                 || (cs.standstill && cs.soft_hold_active == 2))
     }
 
+    fn gas_release(
+        &mut self,
+        cs: &CarState,
+        frame: CruiseFrame,
+        status: Option<PandaStatus>,
+    ) -> bool {
+        if self.experience & EV4_GAS_RESUME == 0 || self.experience & 1 == 0 {
+            return false;
+        }
+        if !cs.v_ego.is_finite()
+            || frame.car_time <= 0.
+            || !(0. ..0.12).contains(&(frame.now - frame.car_time))
+        {
+            self.invalidate(frame.car_time);
+            return false;
+        }
+        let previous = self.gas_history.take();
+        let Some(panda) = status else {
+            return false;
+        };
+        if frame.enabled
+            || panda.allowed
+            || panda.stamp_ns as f64 * 1e-9 <= self.last_inhibit
+            || frame.can_timeout
+            || frame.cancel_latched
+            || frame.regen_braking
+            || cs.gear_shifter != GearShifter::Drive
+            || !cs.cruise_state.available
+            || cs.standstill
+            || cs.v_ego <= 0.3
+            || cs.brake_pressed
+            || cs.brake_hold_active
+            || cs.parking_brake
+            || cs.button_enable
+            || !cs.button_events.is_empty()
+            || cs.activate_cruise < 0
+            || cs.door_open
+            || cs.seatbelt_unlatched
+            || cs.esp_active
+            || cs.esp_disabled
+            || cs.acc_faulted
+            || cs.vehicle_sensors_invalid
+            || cs.invalid_lkas_setting
+            || cs.steer_fault_temporary
+            || cs.steer_fault_permanent
+            || cs.stock_aeb
+            || cs.stock_fcw
+        {
+            return false;
+        }
+        let last_ns = (frame.car_time * 1e9).round() as u64;
+        if cs.gas_pressed {
+            if let Some(previous) = previous {
+                if (1..120_000_000).contains(&last_ns.saturating_sub(previous.last_ns))
+                    && cs.activate_cruise == 0
+                {
+                    let start = previous.start_ns.unwrap_or(last_ns);
+                    if last_ns - start < GAS_TAP_MAX_NS {
+                        self.gas_history = Some(GasHistory {
+                            last_ns,
+                            start_ns: Some(start),
+                        });
+                    }
+                }
+            }
+            return false;
+        }
+        let resumed = previous.is_some_and(|previous| {
+            previous.start_ns.is_some_and(|start| {
+                (1..120_000_000).contains(&last_ns.saturating_sub(previous.last_ns))
+                    && (1..GAS_TAP_MAX_NS).contains(&last_ns.saturating_sub(start))
+                    && cs.activate_cruise == GAS_TAP_REQUEST
+            })
+        });
+        if !resumed && cs.activate_cruise == 0 {
+            self.gas_history = Some(GasHistory {
+                last_ns,
+                start_ns: None,
+            });
+        }
+        resumed
+    }
+
     pub(super) fn filter_events(
         &mut self,
         events: &mut Vec<E>,
@@ -164,14 +261,18 @@ impl Ev4CruiseGate {
         frame: CruiseFrame,
     ) -> Result<(), Error> {
         let enable = events.contains(&E::ButtonEnable);
-        let observe = self.experience & EV4_BRAKE_RESUME != 0
+        let observe_brake = self.experience & EV4_BRAKE_RESUME != 0
             && (frame.enabled || self.brake_history.is_some());
-        let status = if enable || observe {
+        let observe_gas = self.experience & EV4_GAS_RESUME != 0
+            && self.experience & 1 != 0
+            && (!frame.enabled || self.gas_history.is_some());
+        let status = if enable || observe_brake || observe_gas {
             self.panda_status(state, frame.now)?
         } else {
             None
         };
         let resume = self.brake_release(cs, frame, status);
+        let gas_resume = self.gas_release(cs, frame, status);
         let inhibit = cs.gear_shifter != GearShifter::Drive
             || cs.brake_pressed
             || (cs.gas_pressed && self.experience & 1 == 0)
@@ -202,13 +303,15 @@ impl Ev4CruiseGate {
         }
         let granted = if cs.activate_cruise == BRAKE_RELEASE_REQUEST {
             resume
+        } else if cs.activate_cruise == GAS_TAP_REQUEST {
+            gas_resume
         } else {
             (manual || !self.block_other_auto) && self.authorized(status, manual)
         };
         if inhibit || (cs.button_enable && !manual) || !granted {
             // Keep the original CS as history so a later grant cannot replay this edge.
             events.retain(|e| *e != E::ButtonEnable);
-        } else if resume {
+        } else if resume || gas_resume {
             self.block_other_auto = true;
         } else if manual {
             self.block_other_auto = false;
@@ -681,6 +784,113 @@ mod tests {
                 allowed: false,
             };
             assert_eq!(gate.brake_release(&cs, frame, Some(status)), expected);
+        }
+    }
+
+    fn gas_resume_gate() -> Ev4CruiseGate {
+        gate_with_experience(
+            SafetyModel::HyundaiCanfd,
+            PARAM,
+            1 | EV4_BRAKE_RESUME | EV4_GAS_RESUME,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn gas_tap_release_accepts_short_moving_tap_once_even_within_one_panda_period() {
+        let mut gate = gas_resume_gate();
+        let mut cs = drive();
+        // Arm at t=1.00, press at t=1.01..1.05, release at t=1.07 with unchanged 10 Hz panda stamp.
+        let panda_state = report(PARAM, false, 1_000_000_000, None, gate.experience);
+        gate.filter_events(&mut vec![], &cs, &panda_state, sample(1.00))
+            .unwrap();
+        cs.gas_pressed = true;
+        gate.filter_events(&mut vec![], &cs, &panda_state, sample(1.01))
+            .unwrap();
+        gate.filter_events(&mut vec![], &cs, &panda_state, sample(1.05))
+            .unwrap();
+        cs.gas_pressed = false;
+        cs.activate_cruise = GAS_TAP_REQUEST;
+        let mut events = vec![E::ButtonEnable];
+        gate.filter_events(&mut events, &cs, &panda_state, sample(1.07))
+            .unwrap();
+        assert_eq!(events, [E::ButtonEnable]);
+        assert!(gate.block_other_auto);
+        // One edge only; cannot replay or authorize generic activateCruise=1.
+        assert!(!tick(&mut gate, &cs, 1_080_000_000, false, true));
+        cs.activate_cruise = 1;
+        assert!(!tick(&mut gate, &cs, 1_090_000_000, false, true));
+    }
+
+    #[test]
+    fn gas_tap_requires_opt_in_strict_duration_and_clean_moving_state() {
+        // Duration boundaries: 10 ms and 399 ms accepted; 400 ms rejected.
+        for (experience, duration_ns, speed, standstill, expected) in [
+            (1 | EV4_BRAKE_RESUME | EV4_GAS_RESUME, 10_000_000, 8., false, true),
+            (1 | EV4_BRAKE_RESUME | EV4_GAS_RESUME, 399_999_999, 8., false, true),
+            (1 | EV4_BRAKE_RESUME | EV4_GAS_RESUME, 400_000_000, 8., false, false),
+            (1 | EV4_BRAKE_RESUME, 100_000_000, 8., false, false),
+            (EV4_GAS_RESUME, 100_000_000, 8., false, false),
+            (1 | EV4_GAS_RESUME, 100_000_000, 0.3, false, false),
+            (1 | EV4_GAS_RESUME, 100_000_000, 0., true, false),
+        ] {
+            let mut gate =
+                gate_with_experience(SafetyModel::HyundaiCanfd, PARAM, experience).unwrap();
+            let mut cs = drive();
+            cs.v_ego = speed;
+            cs.standstill = standstill;
+            cs.activate_cruise = GAS_TAP_REQUEST;
+            let start_ns = 1_000_000_000;
+            let end = start_ns + duration_ns;
+            gate.gas_history = Some(GasHistory {
+                last_ns: end - 10_000_000,
+                start_ns: Some(start_ns),
+            });
+            let frame = sample(end as f64 * 1e-9);
+            let status = PandaStatus {
+                stamp_ns: end,
+                allowed: false,
+            };
+            assert_eq!(
+                gate.gas_release(&cs, frame, Some(status)),
+                expected,
+                "exp={experience} dur={duration_ns} v={speed} standstill={standstill}"
+            );
+        }
+
+        // Interruptions during a gas tap discard the cycle.
+        for fault in 0..10 {
+            let mut gate = gas_resume_gate();
+            let mut cs = drive();
+            tick(&mut gate, &cs, 1_000_000_000, false, false);
+            cs.gas_pressed = true;
+            tick(&mut gate, &cs, 1_010_000_000, false, false);
+            let mut mid = cs.clone();
+            let mut frame = sample(1.06);
+            let mut status = report(PARAM, false, 1_060_000_000, None, gate.experience);
+            match fault {
+                0 => mid.brake_pressed = true,
+                1 => mid.gear_shifter = GearShifter::Reverse,
+                2 => frame.cancel_latched = true,
+                3 => frame.regen_braking = true,
+                4 => frame.enabled = true,
+                5 => status = report(PARAM, true, 1_060_000_000, None, gate.experience),
+                6 => mid.v_ego = 0.2,
+                7 => mid.standstill = true,
+                8 => mid.button_events.push(Button {
+                    kind: ButtonType::Cancel,
+                    pressed: true,
+                }),
+                _ => frame = sample(1.13), // 120 ms gap
+            }
+            gate.filter_events(&mut vec![], &mid, &status, frame)
+                .unwrap();
+            cs.gas_pressed = false;
+            cs.activate_cruise = GAS_TAP_REQUEST;
+            assert!(
+                !tick(&mut gate, &cs, 1_100_000_000, false, false),
+                "fault={fault}"
+            );
         }
     }
 }

@@ -4,6 +4,8 @@
 #define HYUNDAI_PARAM_CANFD_EV4_ALT2 8192U
 #define HYUNDAI_PARAM_CANFD_EV4_ALWAYS_LATERAL 16384U
 #define HYUNDAI_EV4_RX_TIMEOUT_US 120000U  // three ALT2 periods
+#define HYUNDAI_EV4_GAS_TAP_MAX_US 440000U  // <400 ms host tap + 50 Hz CAN margin
+#define HYUNDAI_EV4_RESUME_HOST_WINDOW_US 200000U
 #define HYUNDAI_EV4_MAIN 8U
 #define HYUNDAI_EV4_LFA 0x80U
 #define HYUNDAI_EV4_WAIT_NEUTRAL 0xffU
@@ -17,12 +19,15 @@ static RxCheck hyundai_ev4_rx_checks[] = {
   {.msg = {{0x10b, 0, 16, .max_counter = 0x7fU, .frequency = 25U}}},
 };
 
-// A release can only resume the preceding driver-authorized session. Neither
-// an SCC packet nor a heartbeat alone can create or extend this opportunity.
+// A release can only resume the preceding driver-authorized session or a
+// complete physical short gas tap. Neither an SCC packet nor a heartbeat alone
+// can create or extend this opportunity.
 typedef enum {
   EV4_RESUME_IDLE,
   EV4_RESUME_BRAKING,
   EV4_RESUME_WAIT_HOST,
+  EV4_RESUME_GAS_TAPPING,
+  EV4_RESUME_GAS_WAIT_HOST,
   EV4_RESUME_ACTIVE,
 } Ev4ResumeState;
 
@@ -31,12 +36,15 @@ typedef struct {
   uint32_t resume_us;
   uint32_t tcs_us;
   uint8_t tcs_counter;
+  uint32_t accel_us;
+  uint8_t accel_counter;
   bool resume_stopped;
   bool enabled;
   bool always_lateral;
   bool drive;
   bool angle_pending;
   bool lateral_cancelled;
+  bool cruise_cancelled;
   bool neutral_seen;
   uint8_t pressed;
   uint8_t counter;
@@ -121,6 +129,7 @@ static void hyundai_ev4_buttons(const CANPacket_t *pkt) {
   hyundai_ev4.button_us = now;
   if (((button & 0xfU) == HYUNDAI_BTN_CANCEL) || ((button & 0xfU) == HYUNDAI_EV4_MAIN)) {
     hyundai_ev4.lateral_cancelled = true;
+    hyundai_ev4.cruise_cancelled = true;
     hyundai_ev4_revoke();
   } else if (button == HYUNDAI_BTN_NONE) {
     const uint8_t released = hyundai_ev4.pressed;
@@ -129,6 +138,7 @@ static void hyundai_ev4_buttons(const CANPacket_t *pkt) {
     if ((released != 0U) && (released != HYUNDAI_EV4_WAIT_NEUTRAL) && hyundai_ev4_ready()) {
       hyundai_ev4.lateral_cancelled = false;
       if ((released == HYUNDAI_BTN_RESUME) || (released == HYUNDAI_BTN_SET)) {
+        hyundai_ev4.cruise_cancelled = false;
         hyundai_ev4.resume = EV4_RESUME_IDLE;
         controls_allowed = true;
       }
@@ -169,7 +179,17 @@ static void hyundai_ev4_check_interlocks(void) {
     controls_allowed = false;
     hyundai_ev4.resume = EV4_RESUME_IDLE;
   }
-  if (inhibited || (gas_pressed && (hyundai_ev4.resume != EV4_RESUME_ACTIVE))) {
+  if (inhibited) {
+    hyundai_ev4.resume = EV4_RESUME_IDLE;
+  }
+  if (gas_pressed && ((hyundai_ev4.resume == EV4_RESUME_BRAKING) ||
+                      (hyundai_ev4.resume == EV4_RESUME_WAIT_HOST) ||
+                      (hyundai_ev4.resume == EV4_RESUME_GAS_WAIT_HOST))) {
+    hyundai_ev4.resume = EV4_RESUME_IDLE;
+  }
+  if (((hyundai_ev4.resume == EV4_RESUME_GAS_TAPPING) || (hyundai_ev4.resume == EV4_RESUME_GAS_WAIT_HOST)) &&
+      (brake_pressed || !vehicle_moving || hyundai_ev4.lateral_cancelled || hyundai_ev4.cruise_cancelled ||
+       !hyundai_ev4.neutral_seen || (hyundai_ev4.pressed != 0U))) {
     hyundai_ev4.resume = EV4_RESUME_IDLE;
   }
   if (brake_pressed || inhibited) {
@@ -195,6 +215,12 @@ static bool hyundai_ev4_resume_rx(const CANPacket_t *pkt, bool was_allowed, bool
   hyundai_ev4.tcs_us = now;
   const uint32_t elapsed = get_ts_elapsed(now, hyundai_ev4.resume_us);
   bool resumed = false;
+  if ((hyundai_ev4.resume == EV4_RESUME_GAS_TAPPING) || (hyundai_ev4.resume == EV4_RESUME_GAS_WAIT_HOST)) {
+    if (!continuous || brake_pressed || !hyundai_ev4_inputs_fresh()) {
+      hyundai_ev4.resume = EV4_RESUME_IDLE;
+    }
+    return false;
+  }
   if ((hyundai_ev4.resume == EV4_RESUME_ACTIVE) && !brake_pressed) {
     // Do not lend the released session to a later automatic request.
     if (!heartbeat_engaged || !controls_allowed) {
@@ -217,7 +243,7 @@ static bool hyundai_ev4_resume_rx(const CANPacket_t *pkt, bool was_allowed, bool
       hyundai_ev4.resume_stopped = !vehicle_moving;
     }
   } else if (hyundai_ev4.resume == EV4_RESUME_WAIT_HOST) {
-    if (brake_pressed || (elapsed >= 200000U) || (vehicle_moving == hyundai_ev4.resume_stopped)) {
+    if (brake_pressed || (elapsed >= HYUNDAI_EV4_RESUME_HOST_WINDOW_US) || (vehicle_moving == hyundai_ev4.resume_stopped)) {
       hyundai_ev4.resume = EV4_RESUME_IDLE;
     } else if (heartbeat_engaged) {
       hyundai_ev4.resume = EV4_RESUME_ACTIVE;
@@ -226,6 +252,54 @@ static bool hyundai_ev4_resume_rx(const CANPacket_t *pkt, bool was_allowed, bool
     }
   } else {
     // No pending physical brake cycle.
+  }
+  return resumed;
+}
+
+// Invoked on validated original ECAN ACCELERATOR (0x35) after interlocks.
+// Require continuous 7-bit 0x35 counters, a complete short press->release while
+// moving in Drive with no cancel latch, and a new host engagement within 200 ms.
+static bool hyundai_ev4_gas_resume_rx(const CANPacket_t *pkt, bool was_allowed, bool was_gas) {
+  const uint32_t now = microsecond_timer_get();
+  const uint8_t counter = hyundai_canfd_get_counter(pkt);
+  const bool continuous = (counter == ((hyundai_ev4.accel_counter + 1U) & 0x7fU)) &&
+                          (get_ts_elapsed(now, hyundai_ev4.accel_us) < HYUNDAI_EV4_RX_TIMEOUT_US);
+  hyundai_ev4.accel_counter = counter;
+  hyundai_ev4.accel_us = now;
+  if ((hyundai_ev4.resume == EV4_RESUME_BRAKING) || (hyundai_ev4.resume == EV4_RESUME_WAIT_HOST) ||
+      (hyundai_ev4.resume == EV4_RESUME_ACTIVE)) {
+    return false;
+  }
+  const uint32_t elapsed = get_ts_elapsed(now, hyundai_ev4.resume_us);
+  bool resumed = false;
+  if (!continuous || !GET_FLAG(alternative_experience, ALT_EXP_EV4_GAS_RESUME) ||
+      !GET_FLAG(alternative_experience, ALT_EXP_DISABLE_DISENGAGE_ON_GAS) ||
+      !hyundai_ev4.neutral_seen || hyundai_ev4.lateral_cancelled || hyundai_ev4.cruise_cancelled ||
+      (hyundai_ev4.pressed != 0U) || brake_pressed || !vehicle_moving ||
+      hyundai_ev4_motion_inhibited() || !hyundai_ev4_inputs_fresh()) {
+    hyundai_ev4.resume = EV4_RESUME_IDLE;
+  } else if (gas_pressed && !was_gas) {
+    hyundai_ev4.resume = (!was_allowed && !controls_allowed && !heartbeat_engaged) ? EV4_RESUME_GAS_TAPPING : EV4_RESUME_IDLE;
+    hyundai_ev4.resume_us = now;
+  } else if (hyundai_ev4.resume == EV4_RESUME_GAS_TAPPING) {
+    if ((elapsed >= HYUNDAI_EV4_GAS_TAP_MAX_US) || controls_allowed || heartbeat_engaged) {
+      hyundai_ev4.resume = EV4_RESUME_IDLE;
+    } else if (!gas_pressed) {
+      hyundai_ev4.resume = ((elapsed > 0U) && was_gas) ? EV4_RESUME_GAS_WAIT_HOST : EV4_RESUME_IDLE;
+      hyundai_ev4.resume_us = now;
+      hyundai_ev4.resume_stopped = false;
+    }
+  } else if (hyundai_ev4.resume == EV4_RESUME_GAS_WAIT_HOST) {
+    if (gas_pressed || (elapsed >= HYUNDAI_EV4_RESUME_HOST_WINDOW_US) || controls_allowed) {
+      hyundai_ev4.resume = EV4_RESUME_IDLE;
+    } else if (heartbeat_engaged) {
+      hyundai_ev4.resume = EV4_RESUME_ACTIVE;
+      hyundai_ev4.resume_stopped = false;
+      controls_allowed = true;
+      resumed = true;
+    }
+  } else {
+    // No pending physical gas tap cycle.
   }
   return resumed;
 }

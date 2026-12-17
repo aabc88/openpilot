@@ -1082,3 +1082,27 @@ def test_ev4_missing_wheels_do_not_confirm_standstill():
   cs = car.CarState(gearShifter="drive", canValid=True, standstill=True, brakePressed=True, cruiseState={"available": True})
   helper._prepare_brake_gas(cs, cc)
   assert (helper._soft_hold_active, helper._soft_hold_count) == (0, 0)
+
+
+@pytest.mark.parametrize("ev4,standstill,can_valid,v_ego,expected", [
+  (False, False, True, 10., 1),
+  (False, True, False, 0., 1),
+  (True, False, True, 10., 3),
+  (True, False, True, 0.2, 0),
+  (True, True, True, 10., 0),
+  (True, False, False, 10., 0),
+])
+def test_ev4_gas_tok_tags_moving_valid_resume_only(ev4, standstill, can_valid, v_ego, expected):
+  helper, cs, cc = make_paddle_stop_helper(v_ego)
+  cc.enabled = False
+  helper.ev4_lateral_lock = object() if ev4 else None
+  cs.canValid, cs.canTimeout, cs.standstill, cs.brakePressed = can_valid, False, standstill, False
+  helper.disengage_on_accelerator = False
+  helper._gas_tok = True
+  helper._gas_pressed_count = -1
+  helper.params = SimpleNamespace(get_bool=lambda _: False)
+  helper.v_cruise_kph = 50.
+  helper.aTarget = 0.
+  helper.desiredSpeed = 80.
+  helper._update_cruise_state(cs, cc, 50.)
+  assert helper._activate_cruise == expected
