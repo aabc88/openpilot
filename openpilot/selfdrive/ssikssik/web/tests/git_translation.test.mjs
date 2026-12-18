@@ -137,3 +137,25 @@ test("history keeps bullet points separate and joins wrapped descriptions", asyn
   assert.deepEqual(changes, ["- 한글 번역\n- 한글 번역"]);
   assert.deepEqual(requests.slice(1).map(url => new URL(url).searchParams.get("q")), ["Update the list layout.", "Show the details."]);
 });
+
+test("ssikssik-rust translates matching public commits against the ssikssik-rust feed without leaking other branches", async t => {
+  const entry = { hash: "def456789", subject: "Fix boot spinner", body: "Preserve recovery fallback." };
+  const requests = mockServices(t, entry);
+  const previewChanges = [];
+  await translatePreview(preview({ branch: "ssikssik-rust", commits: [entry] }), 0, () => true, (...args) => previewChanges.push(args));
+  assert.equal(requests[0], "https://api.github.com/repos/ssikssik/ssikssik-pilot/commits?sha=ssikssik-rust&per_page=30&page=1");
+  assert.deepEqual(previewChanges, [[0, "subject", "한글 번역"], [0, "body", "한글 번역"]]);
+
+  const historyChanges = [];
+  const pages = new Map();
+  await translateHistory([{ hash: entry.hash, message: entry.subject }], { branch: "ssikssik-rust", behind: 0 }, () => true, (...args) => historyChanges.push(args), pages);
+  assert.deepEqual(historyChanges, [[0, "subject", "한글 번역"]]);
+  // Reusing the same page cache across branches must not mix main and ssikssik-rust feeds.
+  await translateHistory([{ hash: entry.hash, message: entry.subject }], { branch: "main", behind: 0 }, () => true, () => {}, pages);
+  assert.equal(requests.filter(url => url.includes("sha=ssikssik-rust")).length, 2);
+  assert.equal(requests.filter(url => url.includes("sha=main")).length, 1);
+
+  const beforeSkip = requests.length;
+  await translatePreview(preview({ branch: "ssikssik-rust-sub", commits: [entry] }), 0, () => true, () => {});
+  assert.equal(requests.length, beforeSkip);
+});

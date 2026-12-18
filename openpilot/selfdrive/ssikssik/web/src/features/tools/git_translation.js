@@ -1,6 +1,10 @@
-// Only text independently found in the anonymous public main feed can reach MyMemory.
-// Neither the remote URL nor a revision supplied by the device is used in an external URL.
+// Only text independently found in an anonymous public branch feed can reach MyMemory.
+// Neither the remote URL nor a branch/revision supplied by the device is interpolated into an external URL.
 const PUBLIC_COMMITS = "https://api.github.com/repos/ssikssik/ssikssik-pilot/commits";
+const PUBLIC_BRANCHES = new Map([
+  ["main", "main"],
+  ["ssikssik-rust", "ssikssik-rust"],
+]);
 const translations = new Map();
 const encoder = new TextEncoder();
 const PAGE_SIZE = 30;  // Matches pending_commits() in server/services/git_status.py
@@ -114,20 +118,22 @@ export function translateHistoryBody(commit, index, status, active, update, page
 }
 
 async function translateCommits({ branch, commits }, offset, active, update, fields, pages = new Map()) {
-  if (branch !== "main" || !commits.some(c => fields.some(field => paragraphs(c[field] || "").some(translatable)))) return;
+  const publicBranch = PUBLIC_BRANCHES.get(branch);
+  if (!publicBranch || !commits.some(c => fields.some(field => paragraphs(c[field] || "").some(translatable)))) return;
   // Installed history starts after the pending commits and can straddle two public pages.
   const first = Math.floor(offset / PAGE_SIZE) + 1;
   const last = Math.floor((offset + commits.length - 1) / PAGE_SIZE) + 1;
   const feed = [];
   for (let page = first; page <= last; page++) {
+    const pageKey = `${publicBranch}:${page}`;
     try {
       // Share in-flight lookups between the list and its details only while this dialog is open.
-      if (!pages.has(page)) pages.set(page, fetchJson(PUBLIC_COMMITS + "?sha=main&per_page=" + PAGE_SIZE + "&page=" + page));
-      const items = await pages.get(page);
+      if (!pages.has(pageKey)) pages.set(pageKey, fetchJson(PUBLIC_COMMITS + "?sha=" + publicBranch + "&per_page=" + PAGE_SIZE + "&page=" + page));
+      const items = await pages.get(pageKey);
       if (!active()) return;
       if (Array.isArray(items)) feed.push(...items);
     } catch {
-      pages.delete(page);
+      pages.delete(pageKey);
       break;
     }
   }
