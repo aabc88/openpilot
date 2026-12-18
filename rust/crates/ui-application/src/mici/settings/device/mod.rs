@@ -1,7 +1,6 @@
 //! Compact device settings from mici/layouts/settings/device.py.
 mod build;
 mod info;
-pub(crate) mod pair;
 mod updater;
 #[cfg(test)]
 pub(crate) const UPDATER_INDEX: usize = build::UPDATER_INDEX;

@@ -28,7 +28,6 @@ impl Device {
             scroller.add(Box::new(item));
         }
         let definitions = [
-            ("Pair Device","PAIR","Pair your device with comma connect (connect.comma.ai) and claim your comma prime offer.",Some(Page::Pairing),false),
             ("Driver Camera","PREVIEW","Preview the driver facing camera to ensure that driver monitoring has good visibility. (vehicle must be off)",Some(Page::DriverCamera),true),
             ("Reset Calibration","RESET",CALIBRATION,None,false),
             ("Review Training Guide","REVIEW","Review the rules, features, and limitations of openpilot",Some(Page::Training),true),
@@ -46,10 +45,6 @@ impl Device {
                 action.state.enabled = Property::Dynamic(Box::new(move || !ui.borrow().started));
             }
             item.action = Some(Box::new(action));
-            if title == "Pair Device" {
-                let prime = context.prime.clone();
-                item.state.visible = Property::Dynamic(Box::new(move || !prime.is_paired()));
-            }
             let queue = changes.clone();
             let ctx = context.clone();
             item.callback = Some(Callback::new(move |()| {

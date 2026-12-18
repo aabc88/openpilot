@@ -148,7 +148,7 @@ impl Runtime {
                 }
                 effects.drain(root, frame, canvas, diagnostics, stack, hardware.as_mut())?;
                 recording.set(diagnostics.is_recording());
-                if prime.is_none() {
+                if prime.is_none() && openpilot_registration::comma_connect_enabled() {
                     let service = crate::services::prime::Prime::new(
                         context.prime.clone(),
                         context.params.raw.clone(),

@@ -903,16 +903,20 @@ msgid "Recalibrating"
 msgstr "캘리브레이션을 다시"
 
 #: openpilot/selfdrive/ui/layouts/settings/toggles.py
-msgid "Record and Upload Driver Camera"
-msgstr "운전자 카메라 기록 및 업로드"
+msgid "Record Driver Camera"
+msgstr "운전자 카메라 녹화"
 
 #: openpilot/selfdrive/ui/layouts/settings/toggles.py
-msgid "Record and Upload Microphone Audio"
-msgstr "마이크 오디오 기록 및 업로드"
+msgid "Record Microphone Audio"
+msgstr "마이크 오디오 녹음"
 
 #: openpilot/selfdrive/ui/layouts/settings/toggles.py
-msgid "Record and store microphone audio while driving. The audio will be included in the dashcam video in comma connect."
-msgstr "주행 중 마이크 오디오를 기록하고 저장합니다. 오디오는 comma connect의 대시캠 영상에 포함됩니다."
+msgid "Record and store microphone audio locally while driving."
+msgstr "주행 중 마이크 오디오를 기기에 녹음하여 저장합니다."
+
+#: openpilot/selfdrive/ui/layouts/settings/toggles.py
+msgid "Record video from the driver facing camera locally on this device."
+msgstr "운전자 카메라 영상을 기기에 녹화하여 저장합니다."
 
 #: openpilot/selfdrive/selfdrived/events.py
 msgid "Recording Audio Feedback"

@@ -56,20 +56,6 @@ impl Effects {
                 frame,
                 crate::widgets::carrot_web::CarrotWeb::new(context.clone()),
             ),
-            Page::Pairing => {
-                if context.big {
-                    Self::push(
-                        frame,
-                        crate::widgets::pairing::Pairing::new(context.clone(), canvas)?,
-                    );
-                } else {
-                    Self::push(
-                        frame,
-                        crate::mici::widgets::pairing::Pairing::new(context.clone(), canvas)?
-                            .navigation(context.clone(), canvas),
-                    );
-                }
-            }
             Page::DriverCamera => {
                 if context.big {
                     Self::push(
@@ -206,11 +192,6 @@ impl Effects {
                     crate::mici::widgets::dialog::InputDialog::create(canvas, options)?,
                 ),
                 Action::Failure(error) => return Err(error.into()),
-                Action::PairingCheck => {
-                    if !context.prime.is_paired() {
-                        self.page(Page::Pairing, context, root, frame, canvas, stack)?;
-                    }
-                }
                 Action::Updater(UpdaterAction::Reboot) => hardware.reboot()?,
                 Action::Updater(action @ (UpdaterAction::Check | UpdaterAction::Download)) => {
                     let request = match action {

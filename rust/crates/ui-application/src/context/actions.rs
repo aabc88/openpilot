@@ -6,7 +6,6 @@ pub enum Panel {
     Network,
     Toggles,
     Software,
-    Firehose,
     Developer,
     Egpu,
 }
@@ -15,7 +14,6 @@ pub enum Page {
     Home,
     Settings(Panel),
     CarrotWeb,
-    Pairing,
     DriverCamera,
     Terms,
     Training,
@@ -45,7 +43,6 @@ pub struct Selection {
 pub enum Action {
     Select(Selection),
     Open(Page),
-    PairingCheck,
     Failure(crate::Error),
     Confirm(Confirmation),
     Alert(String),

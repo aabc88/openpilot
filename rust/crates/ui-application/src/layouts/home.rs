@@ -4,7 +4,6 @@ use crate::{
     context::Context,
     paint::{self, Label, Text},
     params::Read,
-    widgets::{prime::PrimeWidget, setup::SetupWidget},
 };
 use openpilot_ui_framework::{
     callback::Callback,
@@ -41,8 +40,6 @@ pub struct Home {
     pub right: Rect,
     pub update_notification: Rect,
     pub alert_notification: Rect,
-    prime: PrimeWidget,
-    setup: SetupWidget,
     experimental: ExperimentalModeButton,
 }
 impl Home {
@@ -72,8 +69,6 @@ impl Home {
                 height: 70.0,
                 ..Rect::default()
             },
-            prime: PrimeWidget::new(context.clone()),
-            setup: SetupWidget::new(context.clone()),
             experimental: ExperimentalModeButton::new(context.clone(), canvas)?,
             context,
         })
@@ -275,19 +270,11 @@ impl Widget for Home {
         self.header(draw)?;
         match self.current {
             HomeState::Home => {
-                self.prime.set_rect(self.left);
-                self.prime.render(frame, draw)?;
                 self.experimental.set_rect(Rect {
                     height: 125.0,
                     ..self.right
                 });
                 self.experimental.render(frame, draw)?;
-                self.setup.set_rect(Rect {
-                    y: self.right.y + 150.0,
-                    height: self.right.height - 150.0,
-                    ..self.right
-                });
-                self.setup.render(frame, draw)?;
             }
             HomeState::Update => {
                 self.update_alert.set_rect(self.content);

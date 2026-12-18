@@ -52,7 +52,6 @@ pub struct Status {
     pub strength: u16,
     pub temperature: Metric,
     pub panda: Metric,
-    pub connection: Metric,
     pub recording: bool,
 }
 impl Default for Status {
@@ -62,7 +61,6 @@ impl Default for Status {
             strength: 0,
             temperature: Metric::new("TEMP", "GOOD", WHITE),
             panda: Metric::new("VEHICLE", "ONLINE", WHITE),
-            connection: Metric::new("CONNECT", "OFFLINE", WARNING),
             recording: false,
         }
     }
@@ -71,8 +69,6 @@ struct StatusInput {
     network: u16,
     strength: u16,
     thermal: u16,
-    ping: u64,
-    now_ns: u128,
     panda: u16,
     recording: bool,
 }
@@ -82,8 +78,6 @@ impl Status {
             network,
             strength,
             thermal,
-            ping,
-            now_ns,
             panda,
             recording,
         } = input;
@@ -107,13 +101,6 @@ impl Status {
             1 => Metric::new("TEMP", "OK", WARNING),
             _ => Metric::new("TEMP", "HIGH", DANGER),
         };
-        self.connection = if ping == 0 {
-            Metric::new("CONNECT", "OFFLINE", WARNING)
-        } else if now_ns < u128::from(ping) + 80_000_000_000 {
-            Metric::new("CONNECT", "ONLINE", WHITE)
-        } else {
-            Metric::new("CONNECT", "ERROR", DANGER)
-        };
         self.panda = if panda == 0 {
             Metric::new("NO", "PANDA", DANGER)
         } else {
@@ -126,7 +113,6 @@ pub struct Sidebar {
     pub state: WidgetState,
     context: Context,
     pub status: Status,
-    pub monotonic_ns: std::rc::Rc<dyn Fn() -> Result<u128, Error>>,
     settings: Texture,
     home: Texture,
     mic: Texture,
@@ -141,14 +127,6 @@ impl Sidebar {
             state: WidgetState::default(),
             context,
             status: Status::default(),
-            monotonic_ns: std::rc::Rc::new(|| {
-                let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-                let seconds = u128::try_from(time.tv_sec)
-                    .map_err(|_| Error::Contract("negative monotonic seconds"))?;
-                let nanos = u128::try_from(time.tv_nsec)
-                    .map_err(|_| Error::Contract("negative monotonic nanoseconds"))?;
-                Ok(seconds * 1_000_000_000 + nanos)
-            }),
             settings: paint::texture(canvas, "images/button_settings.png", (200, 117))?,
             home: paint::texture(canvas, "icons/ssikssik_web.png", (180, 180))?,
             mic: paint::texture(canvas, "icons/microphone.png", (30, 30))?,
@@ -252,8 +230,6 @@ impl Widget for Sidebar {
                     .get_thermal_status()
                     .map(u16::from)
                     .unwrap_or_else(|capnp::NotInSchema(raw)| raw),
-                ping: ds.get_last_athena_ping_time(),
-                now_ns: (self.monotonic_ns)()?,
                 panda: ui.panda_type,
                 recording: ui.recording_audio,
             });
@@ -366,7 +342,6 @@ impl Widget for Sidebar {
         for (metric, offset) in [
             (&self.status.temperature, 338.0),
             (&self.status.panda, 496.0),
-            (&self.status.connection, 654.0),
         ] {
             self.metric(draw, metric, rect.y + offset)?;
         }

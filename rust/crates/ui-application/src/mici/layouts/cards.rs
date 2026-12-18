@@ -378,23 +378,23 @@ pub fn record_front(
     let mut cards = Cards::new(context.clone(), canvas)?;
     cards.scroller.add(Box::new(grey(
         canvas,
-        "driver camera data",
-        "do you want to share video data for training?",
+        "driver camera",
+        "do you want to record driver camera video?",
         Some(("icons_mici/setup/green_dm.png", (64, 64))),
     )?))?;
     cards.scroller.add(Box::new(grey(
         canvas,
         "",
-        "Sharing your data with comma helps improve openpilot for everyone.",
+        "Driver camera video is stored locally on this device.",
         None,
     )?))?;
     for (title, path, value) in [
         (
-            "allow data uploading",
+            "record driver camera",
             "icons_mici/setup/driver_monitoring/dm_check.png",
             true,
         ),
-        ("no, don't upload", "icons_mici/setup/cancel.png", false),
+        ("don't record", "icons_mici/setup/cancel.png", false),
     ] {
         let c = context.clone();
         let next = continue_callback.clone();

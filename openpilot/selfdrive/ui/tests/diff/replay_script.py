@@ -200,12 +200,9 @@ def build_tizi_script(pm: PubMaster, main_layout, script: Script) -> None:
   script.setup(put_update_params, wait_after=0)
   script.click(278, 720)
 
-  # === Settings - Firehose ===
-  script.click(278, 845)
-
   # === Settings - Developer (set CarParamsPersistent first) ===
   script.setup(setup_developer_params, wait_after=0)
-  script.click(278, 950)
+  script.click(278, 845)
   script.click(2000, 960)  # toggle alpha long
   script.click(1500, 875)  # confirm
 

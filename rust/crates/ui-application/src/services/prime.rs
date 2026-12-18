@@ -35,6 +35,9 @@ impl Prime {
         })
     }
     pub fn fetch(&mut self) -> Result<(), Error> {
+        if !openpilot_registration::comma_connect_enabled() {
+            return Ok(());
+        }
         let identity = self.params.string("DongleId")?;
         if identity.is_empty() || identity == openpilot_registration::UNREGISTERED_DONGLE_ID {
             return Ok(());
@@ -89,5 +92,28 @@ impl Prime {
                 );
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn prime_fetch_skips_network_when_comma_connect_disabled() {
+        std::env::remove_var("COMMA_CONNECT_ENABLED");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let params = Arc::new(Params::open(dir.path(), "d").expect("params"));
+        params.put("DongleId", b"test-dongle-id").expect("put DongleId");
+        let status = Arc::new(PrimeStatus::new(2));
+        let api = Api::new(
+            "http://127.0.0.1:1".into(),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+            dir.path().to_path_buf(),
+        );
+        let mut prime = Prime::new(status.clone(), params, api).expect("prime");
+        prime.fetch().expect("offline fetch must succeed without contacting API");
+        assert_eq!(status.get(), 2);
     }
 }

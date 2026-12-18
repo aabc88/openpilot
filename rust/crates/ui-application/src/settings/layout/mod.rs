@@ -6,7 +6,6 @@ use super::{
 use crate::{
     context::{Action, Context, Panel},
     paint::texture,
-    widgets::firehose::Firehose,
 };
 use openpilot_ui_framework::{
     assets::Texture,
@@ -30,7 +29,7 @@ pub struct PanelInfo {
 pub struct Settings {
     state: WidgetState,
     context: Context,
-    pub panels: [PanelInfo; 7],
+    pub panels: [PanelInfo; 6],
     current: usize,
     close_icon: Texture,
     close_rect: Rect,
@@ -65,11 +64,6 @@ impl Settings {
                 Panel::Software,
                 "Software",
                 Software::create(context.clone())?,
-            ),
-            (
-                Panel::Firehose,
-                "Firehose",
-                WidgetHandle::new(Firehose::new(context.clone())?),
             ),
             (
                 Panel::Developer,
@@ -107,9 +101,8 @@ impl Settings {
             Panel::Network => 1,
             Panel::Toggles => 2,
             Panel::Software => 3,
-            Panel::Firehose => 4,
-            Panel::Developer => 5,
-            Panel::Egpu => 6,
+            Panel::Developer => 4,
+            Panel::Egpu => 5,
         };
         if index != self.current {
             self.panels[self.current].widget.borrow_mut()?.hide(frame);

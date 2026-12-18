@@ -23,7 +23,6 @@ impl Device {
             |path, size| paint::texture(canvas, path, size),
         )?))?;
         scroller.add(Box::new(updater::Updater::new(context.clone(), canvas)?))?;
-        scroller.add(Box::new(pair::Pair::new(context.clone(), canvas)?))?;
         for (text, page, icon, offroad) in [
             ("review\ntraining guide", Page::Training, "info", true),
             (

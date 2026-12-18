@@ -9,7 +9,7 @@ With the variable absent (the default), or set to any other value:
 | Authenticated comma API | Requests fail locally before reaching the HTTP transport, including when `API_HOST` is overridden. |
 | Athena and uploader | Do not start, including direct module invocation. Connect remote access, remote SSH, requested file uploads and automatic route uploads are unavailable. |
 | Error reports | The comma Sentry client is not initialized. Local crash logging remains. |
-| Pairing and Prime | Pairing shows a disabled message without generating a token/QR code. Prime and firehose status are not fetched; saved Prime state is preserved but may become stale. |
+| Pairing, Prime and Firehose UI | Pairing, comma prime, Firehose Mode and Connect status entries are removed from C3, C4 and web settings/home UI. Retained internal pairing/firehose guard modules still stay fail-closed without generating tokens/QR codes or polling cloud status. |
 | comma-hosted map tiles | Unavailable because acquiring their download URL requires authenticated device information. Without a personal Mapbox key, map rendering and the corresponding map input to navigation-aware models are unavailable. The existing mapsd unavailable-map handling remains active. |
 | Driving and local data | Control code, Panda safety, calibration, saved settings, keys, local routes and pending upload queues are unchanged. Normal local log deletion still applies when storage fills. |
 | Downloads and other services | Public software/model/OS downloads and Git updates remain available. Carrot services, user-configured map providers and independent SSH/Tailscale access are unchanged. |

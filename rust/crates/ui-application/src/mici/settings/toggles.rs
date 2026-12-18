@@ -38,14 +38,14 @@ const DEFINITIONS: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "RecordFront",
-        "record & upload driver camera",
-        "운전자 영상 녹화 및 업로드",
+        "record driver camera",
+        "운전자 영상 녹화",
         true,
     ),
     (
         "RecordAudio",
-        "record & upload mic audio",
-        "마이크 녹음 및 업로드",
+        "record mic audio",
+        "마이크 녹음",
         true,
     ),
     (

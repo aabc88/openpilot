@@ -1,7 +1,7 @@
 mod button;
 use super::{
     developer::Developer,
-    device::{pair::Pair, Device},
+    device::Device,
     egpu::Egpu,
     network::{Connection, Network},
     toggles::Toggles,
@@ -11,7 +11,6 @@ use crate::{
     paint,
     params::Read,
     settings::resources::Resources,
-    widgets::firehose::Firehose,
 };
 use button::{Button, Icon};
 use openpilot_ui_framework::{
@@ -44,7 +43,6 @@ impl Settings {
         );
         let device = Device::create(context.clone(), canvas)?;
         let developer = WidgetHandle::new(Developer::new(context.clone(), canvas)?.navigation());
-        let firehose = WidgetHandle::new(Firehose::new(context.clone())?.navigation(canvas));
         let egpu =
             WidgetHandle::new(Egpu::new(context.clone(), canvas, resources.egpu)?.navigation());
         let fps = context.target_fps();
@@ -78,13 +76,6 @@ impl Settings {
                 device,
             ),
             (
-                "firehose",
-                "파이어호스",
-                "icons_mici/settings/firehose.png",
-                (52, 62),
-                firehose,
-            ),
-            (
                 "eGPU",
                 "외장 GPU",
                 "icons_mici/settings/network/wifi_strength_full.png",
@@ -99,9 +90,6 @@ impl Settings {
                 developer,
             ),
         ] {
-            if title == "firehose" {
-                scroller.add(Box::new(Pair::new(context.clone(), canvas)?))?;
-            }
             let mut button = Button::new(
                 canvas,
                 if korean { translated } else { title },
