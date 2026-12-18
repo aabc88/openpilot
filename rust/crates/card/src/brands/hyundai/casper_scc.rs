@@ -8,6 +8,8 @@ const CONFIRM_NS: u64 = 100_000_000;
 const LOSS_LIMIT_NS: u64 = 200_000_000;
 const WINDOW_NS: u64 = 1_000_000_000;
 const REACQUIRE_NS: u64 = 400_000_000;
+// Normal no-target evidence required on both sides of an interruption.
+const STABLE_EMPTY_NS: u64 = 400_000_000;
 const FROZEN_NS: u64 = 1_500_000_000;
 
 #[derive(Clone, Copy)]
@@ -33,6 +35,9 @@ pub(super) struct CasperSccMonitor {
     loss_limit: u64,
     losses: VecDeque<(u64, u64)>,
     unavailable: bool,
+    empty_since: Option<u64>,
+    empty_loss: Option<u64>,
+    empty_paired: bool,
     track: Option<(f64, f64, f64)>,
     track_since: u64,
     frozen: bool,
@@ -72,9 +77,81 @@ impl CasperSccMonitor {
             loss_limit: LOSS_LIMIT_NS,
             losses: VecDeque::new(),
             unavailable: false,
+            empty_since: None,
+            empty_loss: None,
+            empty_paired: false,
             track: None,
             track_since: 0,
             frozen: false,
+        }
+    }
+
+    fn reset_empty_recovery(&mut self) {
+        self.empty_since = None;
+        self.empty_loss = None;
+        self.empty_paired = false;
+    }
+
+    fn update_empty_recovery(
+        &mut self,
+        stamp: u64,
+        obj: SccObject,
+        fca_status: f64,
+        fca_fail: f64,
+        ret: car_state::Reader<'_>,
+        eligible: bool,
+    ) {
+        // Only retire a single, unconfirmed no-target interruption. Never clear
+        // the rolling history of a tracked lead, a stale stream or a confirmed fault.
+        if !eligible
+            || ret.get_stock_scc_fault()
+            || ret.get_stock_fca_fault_confirmed()
+            || ret.get_stock_scc_lead_unavailable()
+            || ret.get_stock_scc_lead_frozen()
+            || obj.valid != 0.
+            || (fca_status != 2. && fca_status != 3.)
+            || (fca_fail != 0. && fca_fail != 3.)
+        {
+            self.reset_empty_recovery();
+            return;
+        }
+
+        let raw = (
+            obj.status,
+            (obj.dist * 10.).round(),
+            (obj.rel_spd * 10.).round(),
+        );
+        if raw == (2., 2047., 2395.) {
+            if let Some(since) = self.empty_since.filter(|_| self.loss_since == Some(stamp)) {
+                self.empty_loss =
+                    (stamp.saturating_sub(since) >= STABLE_EMPTY_NS).then_some(stamp);
+                self.empty_paired = false;
+            }
+            self.empty_since = None;
+            self.empty_paired |= fca_fail == 3.;
+        } else if raw == (0., 2046., 2394.) {
+            if ret.get_stock_fca_fault() {
+                self.empty_since = None; // FCA11 can trail SCC11 by one frame
+            } else if let Some(since) = self.empty_since {
+                if let Some(empty_loss) = self
+                    .empty_loss
+                    .filter(|_| stamp.saturating_sub(since) >= STABLE_EMPTY_NS)
+                {
+                    if self.empty_paired
+                        && self
+                            .losses
+                            .back()
+                            .is_some_and(|&(begin, _)| begin == empty_loss)
+                    {
+                        self.losses.pop_back();
+                    }
+                    self.empty_loss = None;
+                }
+            } else {
+                self.empty_since = Some(stamp);
+            }
+        } else {
+            self.reset_empty_recovery();
         }
     }
 
@@ -116,6 +193,7 @@ impl CasperSccMonitor {
         }
         if self.last_object != 0 && stamp - self.last_object > FRESH_NS {
             self.reset_track();
+            self.reset_empty_recovery();
             self.loss_since = None;
         }
         self.last_object = stamp;
@@ -247,22 +325,31 @@ impl CasperSccMonitor {
         {
             self.last_paired = Some(now);
         }
+        let warning = acc_takeover_req != 0.
+            || acc_aeb_cmd_act != 0.
+            || fca_vsm_warn != 0.
+            || fca_cmd_act != 0.
+            || fca_vsm_dec_cmd_act != 0.;
         let paired = fresh
             && self
                 .last_paired
                 .is_some_and(|t| now >= t && now - t <= FRESH_NS)
             && (fca_fail == 0. || fca_fail == 3.)
-            && acc_takeover_req == 0.
-            && acc_aeb_cmd_act == 0.
-            && fca_vsm_warn == 0.
-            && fca_cmd_act == 0.
-            && fca_vsm_dec_cmd_act == 0.;
+            && !warning;
         let limit = if paired { LOSS_LIMIT_NS } else { CONFIRM_NS };
         let fca_fault_confirmed = acc_aeb_fail != 0.
             || self
                 .fca_since
                 .is_some_and(|since| now.saturating_sub(since) >= limit);
         ret.set_stock_fca_fault_confirmed(fca_fault_confirmed);
+        self.update_empty_recovery(
+            stamp,
+            obj,
+            fca_status,
+            fca_fail,
+            ret.reborrow_as_reader(),
+            fresh && stamp == self.counter_stamp && !warning,
+        );
         Ok(())
     }
 }
@@ -301,6 +388,7 @@ mod tests {
         aeb_error: f64,
         aeb_cmd: f64,
         takeover: f64,
+        scc11_age_ms: u64,
         send_scc11: bool,
         send_other: bool,
     }
@@ -324,6 +412,7 @@ mod tests {
                 aeb_error: 0.0,
                 aeb_cmd: 0.0,
                 takeover: 0.0,
+                scc11_age_ms: 0,
                 send_scc11: true,
                 send_other: true,
             }
@@ -376,16 +465,14 @@ mod tests {
             let obj_valid = if obj_status == 1.0 { 1.0 } else { 0.0 };
             let counter = sample.counter.unwrap_or(((ms / 20) % 16) as f64);
 
-            let mut frames = Vec::new();
-            let mut add = |name: &str, values: &[(&str, f64)]| {
-                frames.push(Frame {
-                    bus: 2,
-                    address: self.dbc.message(name).unwrap().address,
-                    data: self.packer.pack(name, values, None).unwrap(),
-                });
+            let mut pack = |name: &str, values: &[(&str, f64)]| Frame {
+                bus: 2,
+                address: self.dbc.message(name).unwrap().address,
+                data: self.packer.pack(name, values, None).unwrap(),
             };
+            let mut now_frames = Vec::new();
             if sample.send_other {
-                add(
+                now_frames.push(pack(
                     "FCA11",
                     &[
                         ("FCA_Status", sample.status),
@@ -394,8 +481,8 @@ mod tests {
                         ("CF_VSM_DecCmdAct", sample.vsm_dec),
                         ("FCA_CmdAct", sample.fca_cmd),
                     ],
-                );
-                add(
+                ));
+                now_frames.push(pack(
                     "SCC12",
                     &[
                         ("ACCFailInfo", sample.scc_error),
@@ -404,10 +491,11 @@ mod tests {
                         ("AEB_CmdAct", sample.aeb_cmd),
                         ("TakeOverReq", sample.takeover),
                     ],
-                );
+                ));
             }
+            let mut packets = Vec::new();
             if sample.send_scc11 {
-                add(
+                let scc11 = pack(
                     "SCC11",
                     &[
                         ("ACC_ObjStatus", obj_status),
@@ -418,13 +506,20 @@ mod tests {
                         ("AliveCounterACC", counter),
                     ],
                 );
+                if sample.scc11_age_ms > 0 {
+                    packets.push(Packet {
+                        mono_time: now.saturating_sub(sample.scc11_age_ms * MS),
+                        frames: vec![scc11],
+                    });
+                } else {
+                    now_frames.push(scc11);
+                }
             }
-            self.parser
-                .update(&[Packet {
-                    mono_time: now,
-                    frames,
-                }])
-                .unwrap();
+            packets.push(Packet {
+                mono_time: now,
+                frames: now_frames,
+            });
+            self.parser.update(&packets).unwrap();
 
             let mut msg = capnp::message::Builder::new_default();
             let mut cs = msg.init_root::<car_state::Builder<'_>>();
@@ -623,6 +718,179 @@ mod tests {
             );
             assert_eq!(out.unavailable, ms >= 880, "ms={ms}");
         }
+    }
+
+    #[test]
+    fn recovered_empty_interruptions_do_not_combine() {
+        // Two all-ones bursts with a one-frame FCA tail and 560 ms of no target between them.
+        let mut h = Harness::new();
+        for ms in (0..1800).step_by(20) {
+            let missing = (600..700).contains(&ms) || (1260..1380).contains(&ms);
+            let fca_active = missing || matches!(ms, 700 | 1380);
+            let out = h.step(
+                ms,
+                Sample {
+                    state: if missing {
+                        TrackState::Missing
+                    } else {
+                        TrackState::Empty
+                    },
+                    fail: if missing { 3.0 } else { 0.0 },
+                    status: if fca_active { 3.0 } else { 2.0 },
+                    ..Sample::default()
+                },
+            );
+            assert!(!out.unavailable, "ms={ms}");
+            assert!(!out.fca_confirmed, "ms={ms}");
+            assert_eq!(out.fca_fault, fca_active, "ms={ms}");
+        }
+    }
+
+    #[test]
+    fn loss_history_requires_clean_no_target_evidence() {
+        for case in [
+            "lead",
+            "short_gap",
+            "counter",
+            "unpaired",
+            "scc_error",
+            "startup",
+            "stale",
+            "warning",
+            "fca",
+            "aeb",
+        ] {
+            let mut h = Harness::new();
+            let start = if case == "startup" { 600 } else { 0 };
+            let second = if case == "short_gap" { 1000 } else { 1260 };
+            let mut last = None;
+            for ms in (start..second + 120).step_by(20) {
+                let missing = (600..700).contains(&ms) || ms >= second;
+                let state = if missing {
+                    TrackState::Missing
+                } else if case == "lead" && ms < 600 {
+                    TrackState::Lead
+                } else {
+                    TrackState::Empty
+                };
+                let counter = if case == "counter" && ms == 900 {
+                    Some(((ms / 20 - 1) % 16) as f64)
+                } else {
+                    None
+                };
+                last = Some(h.step(
+                    ms,
+                    Sample {
+                        state,
+                        fail: if missing && case != "unpaired" {
+                            3.0
+                        } else {
+                            0.0
+                        },
+                        scc_error: if case == "scc_error" && ms == 900 {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        scc11_age_ms: if case == "stale" && ms == 900 { 80 } else { 0 },
+                        counter,
+                        vsm_warn: if case == "warning" && ms == 660 {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        aeb_error: if case == "aeb" && ms == 900 { 1.0 } else { 0.0 },
+                        status: if case == "fca" && ms == 900 { 3.0 } else { 2.0 },
+                        ..Sample::default()
+                    },
+                ));
+            }
+            assert!(last.unwrap().unavailable, "case={case}");
+        }
+    }
+
+    #[test]
+    fn track_loss_uses_last_fresh_lead_not_an_old_track() {
+        for (empty_ms, limit) in [(20, 100), (380, 200)] {
+            let mut h = Harness::new();
+            h.step(0, Sample::default());
+            let start = empty_ms + 20;
+            for ms in (20..start).step_by(20) {
+                h.step(
+                    ms,
+                    Sample {
+                        state: TrackState::Empty,
+                        ..Sample::default()
+                    },
+                );
+            }
+            for ms in (start..start + limit + 20).step_by(20) {
+                let out = h.step(
+                    ms,
+                    Sample {
+                        state: TrackState::Missing,
+                        fail: 3.0,
+                        ..Sample::default()
+                    },
+                );
+                assert_eq!(
+                    out.unavailable,
+                    ms >= start + limit,
+                    "empty_ms={empty_ms} limit={limit} ms={ms}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_clear_confirmed_loss() {
+        let mut h = Harness::new();
+        for ms in (0..1400).step_by(20) {
+            let missing = (600..820).contains(&ms);
+            let out = h.step(
+                ms,
+                Sample {
+                    state: if missing {
+                        TrackState::Missing
+                    } else {
+                        TrackState::Empty
+                    },
+                    fail: if missing { 3.0 } else { 0.0 },
+                    ..Sample::default()
+                },
+            );
+            assert_eq!(out.unavailable, ms >= 800, "ms={ms}");
+        }
+    }
+
+    #[test]
+    fn rolling_window_expires_only_elapsed_part_of_old_loss() {
+        let mut h = Harness::new();
+        for ms in (0..1140).step_by(20) {
+            let missing = ms < 120 || ms >= 940;
+            let out = h.step(
+                ms,
+                Sample {
+                    state: if missing {
+                        TrackState::Missing
+                    } else {
+                        TrackState::Empty
+                    },
+                    ..Sample::default()
+                },
+            );
+            assert!(!out.unavailable, "ms={ms}"); // at most 180 ms within any one second
+        }
+        assert!(
+            h.step(
+                1140,
+                Sample {
+                    state: TrackState::Missing,
+                    ..Sample::default()
+                },
+            )
+            .unavailable
+        );
     }
 
     #[test]
