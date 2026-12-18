@@ -31,6 +31,10 @@ _LANE_CHANGE_ACTIVE_EVENTS = (
 SET_SPEED_NA = 255
 VNAVI_COLOR = rl.Color(199, 125, 255, 230)
 NAVI_COLOR = rl.Color(244, 172, 54, 230)
+# DrawRectangleRoundedLinesEx expands 1.7 px outward on each badge; 8 px between inner
+# bounds leaves ~4.6 px of visible gap between stacked outlines instead of 0.6 px.
+CORNER_BADGE_GAP = 8
+CORNER_BADGE_OUTLINE_MARGIN = 2
 _OBD_RED = rl.Color(255, 70, 70, 255)
 _OBD_UNIT_COLOR = rl.Color(170, 170, 170, 235)
 _OBD_UNIT_SIDE_COLOR = rl.Color(170, 170, 170, 140)
@@ -354,13 +358,13 @@ class HudRenderer(Widget):
     if status is not None:
       wordmark, color = (self._navi_wordmark, NAVI_COLOR) if status[0] == "NAVI" else (self._vnavi_wordmark, VNAVI_COLOR)
       bounds = draw_jetlink_badge(wordmark, color, right, bottom, opacity)
-      bottom = bounds.y - 4
+      bottom = bounds.y - CORNER_BADGE_GAP
 
     if ui_state.jetlink_badge and not ui_state.usbgpu_active and not ui_state.usbgpu_recovery_badge:
       color = JETLINK_COLORS.get(ui_state.jetlink_badge[1])
       if color is not None:
         bounds = draw_jetlink_badge(self._jetson_wordmark, color, right, bottom, opacity)
-    return math.ceil(rect.y + rect.height - bounds.y + 1) if bounds is not None else 0
+    return math.ceil(rect.y + rect.height - bounds.y + CORNER_BADGE_OUTLINE_MARGIN) if bounds is not None else 0
 
   def show_side_labels(self) -> bool:
     """Start the OBD_SIDE_LABEL_SEC labels. False when they are already up, so a tap then does its normal job."""

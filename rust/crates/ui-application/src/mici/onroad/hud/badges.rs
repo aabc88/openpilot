@@ -17,6 +17,10 @@ use openpilot_ui_framework::{
 };
 
 pub(crate) const BADGE_SCALE: f64 = 1.0;
+// DrawRectangleRoundedLinesEx expands 1.7 px outward on each badge; 8 px between inner
+// bounds leaves ~4.6 px of visible gap between stacked outlines instead of 0.6 px.
+pub(crate) const BADGE_GAP: f64 = 8.0;
+const BADGE_OUTLINE_MARGIN: f64 = 2.0;
 pub(crate) const VNAVI_COLOR: u32 = color(199, 125, 255, 230);
 pub(crate) const NAVI_COLOR: u32 = color(244, 172, 54, 230);
 
@@ -158,7 +162,7 @@ pub(crate) fn draw_wordmark(
 /// The height to reserve on the right rail above the lowest badge top.
 pub(crate) fn reserved_height(rect: Rect, top: Option<f64>) -> f64 {
     top.map_or(0., |top| {
-        (f64::from(rect.y) + f64::from(rect.height) - top + 1.).ceil()
+        (f64::from(rect.y) + f64::from(rect.height) - top + BADGE_OUTLINE_MARGIN).ceil()
     })
 }
 
@@ -331,11 +335,15 @@ mod tests {
             width: 536.,
             height: 240.,
         };
-        // One badge: ceil(240 - 201.75 + 1) = 40.
-        assert_eq!(reserved_height(view, Some(240. - 8. - height)), 40.);
-        // A second badge 4 px above the first: ceil(240 - 167.5 + 1) = 74.
-        let second = 240. - 8. - height - 4. - height;
-        assert_eq!(reserved_height(view, Some(second)), 74.);
+        // One badge: ceil(240 - 201.75 + 2) = 41.
+        assert_eq!(reserved_height(view, Some(240. - 8. - height)), 41.);
+        // A second badge BADGE_GAP (8 px) above the first: ceil(240 - 163.5 + 2) = 79.
+        let second = 240. - 8. - height - BADGE_GAP - height;
+        assert_eq!(reserved_height(view, Some(second)), 79.);
+        // DrawRectangleRoundedLinesEx expands outward by 2 * 0.85 * BADGE_SCALE on each badge.
+        let outline = 2. * 0.85 * BADGE_SCALE;
+        let outer_gap = BADGE_GAP - 2. * outline;
+        assert!(outer_gap >= 4.0, "outer border gap {outer_gap} too tight");
         assert_eq!(reserved_height(view, None), 0.);
         assert_eq!(faded(NAVI_COLOR, 0.5), color(244, 172, 54, 115));
         assert_eq!(faded(NAVI_COLOR, 1.), NAVI_COLOR);

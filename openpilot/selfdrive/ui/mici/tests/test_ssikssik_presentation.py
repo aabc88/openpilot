@@ -27,7 +27,7 @@ def test_jetson_uses_one_wordmark_in_the_bottom_corner(monkeypatch, phase, state
   monkeypatch.setattr(hud_renderer, "draw_jetlink_badge", draw)
   hud = NS(_jetson_wordmark=object(), _status_timer_visible=False, _wayon_hud=NS(corner_badge_opacity=lambda: 1.))
   rect = rl.Rectangle(12, 4, 536, 240)
-  assert hud_renderer.HudRenderer.draw_corner_badges(hud, rect) == (40 if state else 0)
+  assert hud_renderer.HudRenderer.draw_corner_badges(hud, rect) == (41 if state else 0)
   if state:
     draw.assert_called_once_with(hud._jetson_wordmark, hud_renderer.JETLINK_COLORS[state], 540, 236, 1.)
   else:
@@ -61,20 +61,25 @@ def test_navigation_anchors_the_corner_and_only_moves_jetson_when_visible(monkey
            _navi_wordmark=NS(width=246, height=87, label="NAVI"),
            _vnavi_wordmark=NS(width=246, height=87, label="vNAVI"), _status_timer_visible=False)
   rect = rl.Rectangle(12, 4, 536, 240)
-  frames, labels = [], []
+  frames, thicks, labels = [], [], []
   monkeypatch.setattr(rl, "draw_rectangle_rounded", lambda *args: None)
-  monkeypatch.setattr(rl, "draw_rectangle_rounded_lines_ex", lambda bounds, *args: frames.append(bounds))
+  monkeypatch.setattr(rl, "draw_rectangle_rounded_lines_ex",
+                      lambda bounds, roundness, segs, thick, color: (frames.append(bounds), thicks.append(thick)))
   monkeypatch.setattr(rl, "draw_texture_ex", lambda texture, pos, angle, scale, color: labels.append((texture.label, color)))
   draw = hud_renderer.HudRenderer.draw_corner_badges
-  assert draw(hud, rect) == (0, 40, 74)[len(expected)]
+  assert draw(hud, rect) == (0, 41, 79)[len(expected)]
   assert [label for label, _ in labels] == expected
   for i, (label, color) in enumerate(labels):
     assert frames[i].width == pytest.approx(78.5)
     assert frames[i].height == pytest.approx(30.25)
     assert frames[i].x + frames[i].width == pytest.approx(540)
-    assert frames[i].y + frames[i].height == pytest.approx(236 if i == 0 else frames[0].y - 4)
+    assert frames[i].y + frames[i].height == pytest.approx(236 if i == 0 else frames[0].y - 8)
     rgba = {"vNAVI": (199, 125, 255, 230), "NAVI": (244, 172, 54, 230), "jetSON": (0, 255, 0, 230)}[label]
     assert (color.r, color.g, color.b, color.a) == rgba
+  if len(frames) == 2:
+    # DrawRectangleRoundedLinesEx expands outward by thick on each badge; keep clear separation.
+    outer_gap = (frames[0].y - thicks[0]) - (frames[1].y + frames[1].height + thicks[1])
+    assert outer_gap >= 4.0
 
   labels.clear()
   assert not draw(hud, rect, alert=object())
@@ -114,7 +119,7 @@ def test_corner_badges_follow_right_blindspot_fade(monkeypatch, fps, mode, exter
     if mode == "wayon":
       wayon._blind_spots.update()
     height = hud_renderer.HudRenderer.draw_corner_badges(hud, rect)
-    assert height == (74 if alphas else 0)
+    assert height == (79 if alphas else 0)
     if not alphas:
       return 0
     # Background, border and text fade together without changing the ready colour's lower alpha.

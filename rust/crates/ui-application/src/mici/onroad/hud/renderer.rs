@@ -438,7 +438,7 @@ impl Hud {
             };
             let bounds = badges::draw_wordmark(draw, wordmark, tint, right, bottom, opacity)?;
             top = Some(f64::from(bounds.y));
-            bottom = f64::from(bounds.y) - 4.0;
+            bottom = f64::from(bounds.y) - badges::BADGE_GAP;
         }
         let slow = &ui.slow;
         if let Some(badge) = &slow.jetlink_badge {
