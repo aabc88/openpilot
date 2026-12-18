@@ -211,6 +211,9 @@ def test_pedal_init_skips_scc_disable_but_keeps_existing_vehicle_init(stale_peda
     def put_int(self, key, value):
       pass
 
+    def put_int_nonblocking(self, key, value):
+      pass
+
   pedal_cp = car_params(CAR.KIA_RAY_EV, True, pedal_fingerprint())
   standard_cp = car_params(CAR.HYUNDAI_ELANTRA, True, pedal_fingerprint())
   standard_cp.openpilotLongitudinalControl = True
@@ -242,6 +245,9 @@ def test_selected_interface_runs_real_state_controller_and_releases_on_override(
       return 0.0
 
     def put_int(self, *args):
+      pass
+
+    def put_int_nonblocking(self, *args):
       pass
 
     def put_bool(self, *args):
