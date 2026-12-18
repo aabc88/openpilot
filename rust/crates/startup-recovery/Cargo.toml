@@ -10,7 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
-openpilot-carrot-navi = { path = "../carrot-navi", default-features = false }
+openpilot-ssikssik-navi = { path = "../ssikssik-navi", default-features = false }
 rustix = { version = "1", features = ["time"] }
 serde = { version = "1", features = ["derive"] }
 regex = "1"

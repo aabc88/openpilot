@@ -1,6 +1,6 @@
 use super::{integer, text, unsigned, Error, Projection};
 use crate::{media::request::Request, models::NaviMediaFrame};
-use openpilot_carrot_navi::{manifest::CATALOG, receiver::Dashboard};
+use openpilot_ssikssik_navi::{manifest::CATALOG, receiver::Dashboard};
 use std::sync::Arc;
 
 impl Projection {

@@ -27,7 +27,7 @@ native-media = ["device", "dep:openpilot-encoderd"]
 [dependencies]
 openpilot-cluster-wifi = { path = "../cluster-wifi" }
 openpilot-can = { path = "../can" }
-openpilot-carrot-navi = { path = "../carrot-navi", features = ["native"] }
+openpilot-ssikssik-navi = { path = "../ssikssik-navi", features = ["native"] }
 openpilot-jpeg = { path = "../jpeg" }
 openpilot-encoderd = { path = "../encoderd", features = ["native"], optional = true }
 base64 = "=0.22.1"

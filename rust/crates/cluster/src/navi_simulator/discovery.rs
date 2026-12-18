@@ -40,9 +40,9 @@ impl Beacon {
         target: SocketAddr,
         interval: Duration,
     ) -> Result<Self, std::io::Error> {
-        let body = openpilot_carrot_navi::json::Value::object([
-            ("ip", openpilot_carrot_navi::json::Value::text(advertised)),
-            ("navi_debug", openpilot_carrot_navi::json::Value::integer(1)),
+        let body = openpilot_ssikssik_navi::json::Value::object([
+            ("ip", openpilot_ssikssik_navi::json::Value::text(advertised)),
+            ("navi_debug", openpilot_ssikssik_navi::json::Value::integer(1)),
         ])
         .encode()
         .map_err(std::io::Error::other)?

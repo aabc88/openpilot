@@ -4,7 +4,7 @@ Use tmpfs mounts for /data and /dev/shm, a private IPC namespace, loopback
 only, Xvfb and a private session bus. Requires the desktop test dependencies
 of ui_transition.py, ffmpeg, aiohttp >= 3.12, psutil and Playwright with Chromium.
 Run dbus-run-session -- xvfb-run -a python3 rust/tools/ssikssik_web_soak.py
-/path/to/openpilot-carrot-server /path/to/openpilot-ui >samples.jsonl
+/path/to/openpilot-ssikssik-server /path/to/openpilot-ui >samples.jsonl
 
 Require exit status zero and a final record with complete=true. The errors
 counter counts failed rounds. Browser errors are reported separately.

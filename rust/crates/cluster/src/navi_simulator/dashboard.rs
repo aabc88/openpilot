@@ -1,7 +1,7 @@
 use super::{integer, text, unsigned, Error, Projection};
 use crate::models::{NaviDashboardState, NaviItemStatus};
 use num_traits::ToPrimitive;
-use openpilot_carrot_navi::{json::Value, manifest::CATALOG};
+use openpilot_ssikssik_navi::{json::Value, manifest::CATALOG};
 
 impl Projection {
     pub(super) fn dashboard(

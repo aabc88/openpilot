@@ -1135,9 +1135,9 @@ def test_build_sh_offline_wires_verified_x264_rpath_link_and_rejects_corrupt(tmp
   assert not cargo_log.exists()
 
   # 2. Non-FFmpeg offline binary succeeds even when no verified libx264 exists, without adding unverified dir.
-  out_navi, res = run_build("openpilot-carrot-navi", out_name="out_navi")
+  out_navi, res = run_build("openpilot-ssikssik-navi", out_name="out_navi")
   assert res.returncode == 0, res.stderr
-  assert (out_navi / "openpilot-carrot-navi").is_file()
+  assert (out_navi / "openpilot-ssikssik-navi").is_file()
   info = json.loads(cargo_log.read_text())
   assert str(rec_lib) not in info["rustflags"]
   assert str(rec_lib) not in info["ld_library_path"]

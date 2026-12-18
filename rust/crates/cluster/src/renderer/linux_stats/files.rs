@@ -20,7 +20,7 @@ fn parts(line: &str) -> impl Iterator<Item = &str> {
     line.split(whitespace).filter(|part| !part.is_empty())
 }
 fn integer(text: &str) -> Option<BigInt> {
-    openpilot_carrot_navi::json::Value::text(text).int().ok()
+    openpilot_ssikssik_navi::json::Value::text(text).int().ok()
 }
 fn memory(path: &Path) -> Result<(Option<MemoryBytes>, Option<MemoryBytes>, Option<f64>)> {
     let Some(text) = read(path) else {

@@ -69,7 +69,7 @@ impl Compact {
     pub(super) fn new() -> Result<Self, Error> {
         Ok(Self {
             subscriptions: SubMaster::for_runtime(
-                &openpilot_carrot_state::services().collect::<Vec<_>>(),
+                &openpilot_ssikssik_state::services().collect::<Vec<_>>(),
                 Options::default(),
             )?,
             cadence: Cadence::default(),
@@ -87,7 +87,7 @@ impl Compact {
             return Ok(());
         }
         let now = monotonic_seconds()?;
-        for service in openpilot_carrot_state::services() {
+        for service in openpilot_ssikssik_state::services() {
             let topic = self
                 .subscriptions
                 .state
@@ -106,7 +106,7 @@ impl Compact {
                 return Err(Error::Contract("compact Event must be struct"));
             };
             let value = event.get_named(service)?;
-            match openpilot_carrot_state::encode_reader(service, value, sequence) {
+            match openpilot_ssikssik_state::encode_reader(service, value, sequence) {
                 Ok(frame) => {
                     if let Err(error) =
                         peer.channel

@@ -106,7 +106,7 @@ pub fn main() -> Result<(), Error> {
         .next()
         .map_or_else(|| PathBuf::from("/data/openpilot"), PathBuf::from);
     if repository.as_os_str() == "--help" || repository.as_os_str() == "-h" {
-        println!("usage: openpilot-carrot-web-watchdog [REPOSITORY]");
+        println!("usage: openpilot-ssikssik-web-watchdog [REPOSITORY]");
         return Ok(());
     }
     if args.next().is_some() {
@@ -143,7 +143,7 @@ pub fn main() -> Result<(), Error> {
         match fs::canonicalize(&repository) {
             Ok(current) => {
                 println!("[carrot_web] starting external carrot_server on port {port}");
-                let child = Command::new(current.join("rust/bin/openpilot-carrot-server"))
+                let child = Command::new(current.join("rust/bin/openpilot-ssikssik-server"))
                     .args(["--host", "0.0.0.0", "--port", &port])
                     .current_dir(&current)
                     .env("OPENPILOT_ROOT", &current)

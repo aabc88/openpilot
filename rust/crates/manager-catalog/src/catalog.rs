@@ -108,11 +108,11 @@ fn availability(name: &str) -> RustAvailability {
         "bridge" => ("openpilot-bridge", "bridge"),
         "camerad" => ("openpilot-camerad-runtime", "openpilot-camerad"),
         "calibrationd" => ("openpilot-calibrationd", "openpilot-calibrationd"),
-        "ssikssik_navi" => ("openpilot-carrot-navi", "openpilot-carrot-navi"),
-        "ssikssik_server" => ("openpilot-carrot-server", "openpilot-carrot-server"),
+        "ssikssik_navi" => ("openpilot-ssikssik-navi", "openpilot-ssikssik-navi"),
+        "ssikssik_server" => ("openpilot-ssikssik-server", "openpilot-ssikssik-server"),
         "card" => ("openpilot-card", "openpilot-card"),
         "ssikssik_bluetooth" => ("openpilot-bluetooth", "openpilot-bluetoothd"),
-        "ssikssik_man" => ("openpilot-carrot-man", "openpilot-carrot-man"),
+        "ssikssik_man" => ("openpilot-ssikssik-man", "openpilot-ssikssik-man"),
         "controlsd" => ("openpilot-controlsd", "openpilot-controlsd"),
         "cweb_push" => ("openpilot-cweb-push", "openpilot-cweb-push"),
         "deleter" => ("openpilot-deleter", "openpilot-deleter"),
@@ -163,7 +163,7 @@ fn availability(name: &str) -> RustAvailability {
         "updated" => ("openpilot-updated", "openpilot-updated"),
         "uploader" => ("openpilot-uploader", "openpilot-uploader"),
         "webrtcd" => ("openpilot-webrtc", "openpilot-webrtcd"),
-        "ssikssik_webrtcd" => ("openpilot-webrtc", "openpilot-carrot-webrtcd"),
+        "ssikssik_webrtcd" => ("openpilot-webrtc", "openpilot-ssikssik-webrtcd"),
         "webcamerad" => ("openpilot-webcam", "openpilot-webcam"),
         "webjoystick" => ("openpilot-webjoystick", "openpilot-webjoystick"),
         _ => return RustAvailability::NotPorted,
@@ -802,8 +802,8 @@ mod tests {
         assert!(matches!(
             descriptor.rust,
             RustAvailability::Candidate {
-                package: "openpilot-carrot-man",
-                binary: "openpilot-carrot-man",
+                package: "openpilot-ssikssik-man",
+                binary: "openpilot-ssikssik-man",
                 ..
             }
         ));

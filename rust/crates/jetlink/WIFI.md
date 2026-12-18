@@ -1,6 +1,6 @@
 # JetLink Wi-Fi 승인 연동
 
-[공동작업 #40](https://github.com/ssikssik/ssikssik-pilot/issues/40)의 2단계 기기 측 계약이다. `jetlinkd-rs`가 신뢰 지문과 일회성 전송을 관리한다. 3단계에서 `carrot-server`의 `rust/crates/carrot-server/src/jetlink_wifi.rs`가 HTTP 경로를 연결했다.
+[공동작업 #40](https://github.com/ssikssik/ssikssik-pilot/issues/40)의 2단계 기기 측 계약이다. `jetlinkd-rs`가 신뢰 지문과 일회성 전송을 관리한다. 3단계에서 `carrot-server`의 `rust/crates/ssikssik-server/src/jetlink_wifi.rs`가 HTTP 경로를 연결했다.
 
 ## 웹에서 호출하기
 
@@ -45,4 +45,4 @@ USB 사용 설정과 시동 OFF 상태가 명확하거나 주차 상태가 유�
 
 `SsikssikJetlinkWifi`에는 공개 지문을 `rust_peer` 필드에만 저장한다. Python의 자동 재동기화 요청과 구분하며, 기존 Python 지문은 Rust에서 다시 확인해야 한다. 확인 대기와 전송 허가는 메모리에만 둔다. 재접속·재시작·기능 광고로는 전송을 시작하지 않는다.
 
-ARM64 오프라인 빌드 환경에서 `openpilot-jetlink`의 라이브러리·실행 파일 시험과 `openpilot-carrot-server`의 라이브러리 시험을 실행한다. 3단계에서는 `rust/tools/ssikssik_wifi_screen.py`의 기존 404·405 전제를 모의 기기 계약에 맞게 바꾸고, 자동 POST가 없고 잘못된 지문이 거절되는지 확인한다. 모의 접수와 실제 기기 연결 결과는 따로 기록한다.
+ARM64 오프라인 빌드 환경에서 `openpilot-jetlink`의 라이브러리·실행 파일 시험과 `openpilot-ssikssik-server`의 라이브러리 시험을 실행한다. 3단계에서는 `rust/tools/ssikssik_wifi_screen.py`의 기존 404·405 전제를 모의 기기 계약에 맞게 바꾸고, 자동 POST가 없고 잘못된 지문이 거절되는지 확인한다. 모의 접수와 실제 기기 연결 결과는 따로 기록한다.

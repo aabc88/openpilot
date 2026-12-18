@@ -11,7 +11,7 @@ use crate::{
 };
 use capnp::{message::ReaderOptions, serialize};
 use num_traits::ToPrimitive;
-use openpilot_carrot_navi::{json::Value, native::wire, receiver::Dashboard};
+use openpilot_ssikssik_navi::{json::Value, native::wire, receiver::Dashboard};
 use openpilot_cereal::log_capnp::event;
 pub use source::{Config, Source};
 use std::{collections::BTreeMap, sync::Arc};
@@ -19,7 +19,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
-    Receiver(#[from] openpilot_carrot_navi::Error),
+    Receiver(#[from] openpilot_ssikssik_navi::Error),
     #[error(transparent)]
     Cereal(#[from] capnp::Error),
     #[error(transparent)]

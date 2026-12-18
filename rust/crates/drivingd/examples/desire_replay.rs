@@ -32,7 +32,7 @@ use openpilot_driving_modeld::{bus::NavLane, wire};
 use std::{env, fs, io::Write};
 
 #[allow(dead_code)]
-#[path = "../../carrot-man/src/serv/fork_cancel.rs"]
+#[path = "../../ssikssik-man/src/serv/fork_cancel.rs"]
 mod fork_cancel;
 
 type Owned = capnp::message::Reader<capnp::serialize::OwnedSegments>;

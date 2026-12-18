@@ -4,7 +4,7 @@ use crate::{
     geometry::{Point, Rect},
     Error,
 };
-use openpilot_carrot_recovery::{
+use openpilot_ssikssik_recovery::{
     actions::startup_worker::{self, Worker},
     config::Config,
 };

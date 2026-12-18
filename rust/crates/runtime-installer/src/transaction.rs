@@ -2126,14 +2126,14 @@ mod tests {
             .unwrap()
             .ino();
 
-        // 2. v2 changes ONLY 1 binary (openpilot-carrot-server): must reuse companions + 15 binaries
-        //    via hardlink and download ONLY runtime-release.json, runtime-manifest.json, bin-openpilot-carrot-server.gz!
+        // 2. v2 changes ONLY 1 binary (openpilot-ssikssik-server): must reuse companions + 15 binaries
+        //    via hardlink and download ONLY runtime-release.json, runtime-manifest.json, bin-openpilot-ssikssik-server.gz!
         let v2 = commit_file(&source, "README.md", "v2\n", "v2");
         publish_v2_release(
             &mut dl,
             &v2,
             "runtime-companions-1111222233334444",
-            |name| if name == "openpilot-carrot-server" { "v2".into() } else { "v1".into() },
+            |name| if name == "openpilot-ssikssik-server" { "v2".into() } else { "v1".into() },
             b"BO_ 100 MSG: 8 XXX\n",
             &lib_elf,
         );
@@ -2157,7 +2157,7 @@ mod tests {
         .unwrap();
         let reqs_v2 = dl.take_requested();
         assert_eq!(reqs_v2.len(), 3, "expected release+manifest+1 delta, got {reqs_v2:?}");
-        assert!(reqs_v2[2].ends_with("/bin-openpilot-carrot-server.gz"));
+        assert!(reqs_v2[2].ends_with("/bin-openpilot-ssikssik-server.gz"));
         assert!(!reqs_v2.iter().any(|u| u.contains("companions")));
         assert!(!reqs_v2.iter().any(|u| u.contains("openpilot-binaries-")));
 
@@ -2181,7 +2181,7 @@ mod tests {
             &mut dl,
             &v3,
             "runtime-companions-1111222233334444",
-            |name| if name == "openpilot-carrot-server" { "v2".into() } else { "v1".into() },
+            |name| if name == "openpilot-ssikssik-server" { "v2".into() } else { "v1".into() },
             b"BO_ 100 MSG: 8 UPDATED_DBC\n",
             &lib_elf,
         );
@@ -2302,12 +2302,12 @@ mod tests {
             &mut dl,
             &v2,
             "runtime-companions-aaaa222233334444",
-            |name| if name == "openpilot-carrot-server" { "v2".into() } else { "v1".into() },
+            |name| if name == "openpilot-ssikssik-server" { "v2".into() } else { "v1".into() },
             b"BO_ 100 MSG: 8 XXX\n",
             &lib_elf,
         );
         let tampered_url = format!(
-            "https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-{v2}/bin-openpilot-carrot-server.gz"
+            "https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-{v2}/bin-openpilot-ssikssik-server.gz"
         );
         let orig = dl.assets.get(&tampered_url).unwrap().clone();
         let mut bad = orig;
@@ -2915,7 +2915,7 @@ mod tests {
             .unwrap()
             .ino();
 
-        // 2. v2 updates ONLY openpilot-carrot-server in runtime-bins-v2: downloads ONLY 3 assets!
+        // 2. v2 updates ONLY openpilot-ssikssik-server in runtime-bins-v2: downloads ONLY 3 assets!
         let v2 = commit_file(&source, "README.md", "v2\n", "v2");
         publish_v3_release(
             &mut dl,
@@ -2924,14 +2924,14 @@ mod tests {
             "runtime-metadata-aaaa1111bbbb2222",
             &extra_bins,
             |name| {
-                if name == "openpilot-carrot-server" {
+                if name == "openpilot-ssikssik-server" {
                     "v2".into()
                 } else {
                     "v1".into()
                 }
             },
             |name| {
-                if name == "openpilot-carrot-server" || name.starts_with("openpilot-extra-") {
+                if name == "openpilot-ssikssik-server" || name.starts_with("openpilot-extra-") {
                     "runtime-bins-v2".into()
                 } else {
                     "runtime-bins-v1".into()
@@ -2960,7 +2960,7 @@ mod tests {
         .unwrap();
         let reqs_v2 = dl.take_requested();
         assert_eq!(reqs_v2.len(), 3, "expected release+manifest+1 delta, got {reqs_v2:?}");
-        assert!(reqs_v2[2].contains("/runtime-bins-v2/bin-openpilot-carrot-server-"));
+        assert!(reqs_v2[2].contains("/runtime-bins-v2/bin-openpilot-ssikssik-server-"));
         assert!(activate(&root, &staging, &params).unwrap());
         assert_eq!(checkout_sha(&root).unwrap(), v2);
         assert_eq!(
@@ -2985,14 +2985,14 @@ mod tests {
             "runtime-metadata-cccc3333dddd4444",
             &extra_bins,
             |name| {
-                if name == "openpilot-carrot-server" {
+                if name == "openpilot-ssikssik-server" {
                     "v2".into()
                 } else {
                     "v1".into()
                 }
             },
             |name| {
-                if name == "openpilot-carrot-server" || name.starts_with("openpilot-extra-") {
+                if name == "openpilot-ssikssik-server" || name.starts_with("openpilot-extra-") {
                     "runtime-bins-v2".into()
                 } else {
                     "runtime-bins-v1".into()

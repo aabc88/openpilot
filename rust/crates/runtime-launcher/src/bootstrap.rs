@@ -63,9 +63,9 @@ fn verified_package_identity(repository: &std::path::Path) -> Result<(String, Op
             "rust/bin/openpilot-process-child",
             "rust/bin/openpilot-reboot",
             "rust/bin/openpilot-startup-recovery",
-            "rust/bin/openpilot-carrot-recovery",
-            "rust/bin/openpilot-carrot-web-watchdog",
-            "rust/bin/openpilot-carrot-server",
+            "rust/bin/openpilot-ssikssik-recovery",
+            "rust/bin/openpilot-ssikssik-web-watchdog",
+            "rust/bin/openpilot-ssikssik-server",
             "rust/bin/openpilot-agnos",
             "rust/bin/openpilot-agnos-updater",
             "rust/bin/openpilot-text-window",
@@ -116,7 +116,7 @@ fn ready(
     if env::var("CARROT_WEB_EXTERNAL").is_ok_and(|value| value == "1") {
         background(
             paths,
-            "openpilot-carrot-web-watchdog",
+            "openpilot-ssikssik-web-watchdog",
             vec![paths.repository.clone().into_os_string()],
             "carrot_server.log",
         )?;

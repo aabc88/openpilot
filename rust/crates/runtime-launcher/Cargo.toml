@@ -30,5 +30,5 @@ name = "openpilot-launch"
 path = "src/main.rs"
 
 [[bin]]
-name = "openpilot-carrot-web-watchdog"
+name = "openpilot-ssikssik-web-watchdog"
 path = "src/watchdog_main.rs"

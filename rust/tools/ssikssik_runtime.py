@@ -357,7 +357,7 @@ def _optional_libraries(bin_dir):
     libraries.append(checked(path, expected))
 
   geos = bin_dir / "carrot-geos"
-  pins = json.loads((ROOT / "rust/crates/carrot-man/geos-aarch64.json").read_bytes())
+  pins = json.loads((ROOT / "rust/crates/ssikssik-man/geos-aarch64.json").read_bytes())
   data = json.loads((geos / "manifest.json").read_bytes())
   if (not isinstance(data, dict) or type(data.get("schemaVersion")) is not int
       or any(data.get(k) != pins[k] for k in ("schemaVersion", "architecture", "geosVersion"))
@@ -464,7 +464,7 @@ def check_web(root):
     with socket.socket() as listener:
       listener.bind(("127.0.0.1", 0))
       port = listener.getsockname()[1]
-    args = [directory / "openpilot-carrot-server", "--host", "127.0.0.1", "--port", str(port)]
+    args = [directory / "openpilot-ssikssik-server", "--host", "127.0.0.1", "--port", str(port)]
     with subprocess.Popen(args, cwd=root, env=env) as proc:
       try:
         for _ in range(100):

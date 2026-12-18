@@ -13,7 +13,7 @@ native = ["openpilot-msgq/native-skip-miri", "openpilot-messaging/native", "dep:
 [dependencies]
 openpilot-managed-entry = { path = "../managed-entry" }
 openpilot-cereal = { path = "../cereal" }
-openpilot-carrot-state = { path = "../carrot-state" }
+openpilot-ssikssik-state = { path = "../ssikssik-state" }
 openpilot-msgq = { path = "../msgq", default-features = false }
 openpilot-messaging = { path = "../messaging", default-features = false }
 openpilot-runtime-core = { path = "../runtime-core" }
@@ -60,6 +60,6 @@ path = "src/webrtcd.rs"
 required-features = ["native"]
 
 [[bin]]
-name = "openpilot-carrot-webrtcd"
+name = "openpilot-ssikssik-webrtcd"
 path = "src/carrot_webrtcd.rs"
 required-features = ["native"]

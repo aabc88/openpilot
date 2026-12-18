@@ -49,6 +49,14 @@ SOURCE_ASSETS = (
 )
 TRACKED_SOURCE_ASSETS = tuple(p for p in SOURCE_ASSETS if not p.startswith("panda/board/obj/"))
 SOURCE_ASSET_SET = frozenset(SOURCE_ASSETS)
+# Keep transition ELF copies of the 3 old REQUIRED binary names so existing
+# devices running an older openpilot-runtime-install can validate and stage
+# this renamed release cleanly before rebooting into openpilot-ssikssik-*.
+LEGACY_REQUIRED_BINARY_ALIASES = {
+  "openpilot-carrot-recovery": "openpilot-ssikssik-recovery",
+  "openpilot-carrot-server": "openpilot-ssikssik-server",
+  "openpilot-carrot-web-watchdog": "openpilot-ssikssik-web-watchdog",
+}
 BINS_POOL_TAG_RE = re.compile(r"^runtime-bins-v([1-9][0-9]*)$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_POOL_ASSETS = 750
@@ -675,6 +683,10 @@ def stage_overlay(
     dst = bin_dir / name
     shutil.copyfile(release / name, dst)
     dst.chmod(0o755)
+  for legacy_name, target_name in sorted(LEGACY_REQUIRED_BINARY_ALIASES.items()):
+    dst = bin_dir / legacy_name
+    shutil.copyfile(release / target_name, dst)
+    dst.chmod(0o755)
   model_cfg = bin_dir / "ssikssik-internal-model.json"
   model_cfg.write_text(json.dumps({"selected": model}) + "\n", encoding="utf-8")
   model_cfg.chmod(0o644)
@@ -763,7 +775,7 @@ def main() -> None:
     descriptor = pack_release_from_stage(
       stage,
       commit,
-      manager.binary_names(),
+      manager.binary_names() | set(LEGACY_REQUIRED_BINARY_ALIASES),
       output_dir,
       schema=args.schema,
       reuse_companions_meta=args.reuse_companions_meta,

@@ -3,7 +3,7 @@
 On a disposable Linux build host, run in a private network namespace with only
 loopback up. The *driver* uses Python, git, ldd, strace and bubblewrap. The
 server sees only tracked web assets, its executable, its libraries and tmpfs.
-Example: python3 rust/tools/ssikssik_web_offline.py /path/to/openpilot-carrot-server
+Example: python3 rust/tools/ssikssik_web_offline.py /path/to/openpilot-ssikssik-server
 """
 import argparse
 import gzip
@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WEB = Path("openpilot/selfdrive/ssikssik/web")
-SERVER = Path("rust/bin/openpilot-carrot-server")
+SERVER = Path("rust/bin/openpilot-ssikssik-server")
 STATIC = ("/js/generated/app.js", "/js/generated/drive.js", "/js/generated/settings.js",
           "/css/generated/settings.css", "/js/pages/obd_diag.js", "/js/realtime/vision_state.js")
 

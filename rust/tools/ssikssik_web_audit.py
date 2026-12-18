@@ -7,7 +7,7 @@ import re
 ROOT = Path(__file__).resolve().parents[2]
 FORK = ROOT / "openpilot/selfdrive/ssikssik"
 CRATES = ROOT / "rust/crates"
-SERVER = CRATES / "carrot-server/src"
+SERVER = CRATES / "ssikssik-server/src"
 
 
 def endpoints(source):

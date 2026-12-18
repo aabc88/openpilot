@@ -1,6 +1,6 @@
 use super::{discovery::Beacon, Error, Projection};
 use crate::models::ClusterUiState;
-use openpilot_carrot_navi::{json::Value, manifest::MapConfig, native::EmbeddedServer};
+use openpilot_ssikssik_navi::{json::Value, manifest::MapConfig, native::EmbeddedServer};
 
 pub struct Config {
     pub host: String,

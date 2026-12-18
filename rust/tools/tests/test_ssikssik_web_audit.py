@@ -30,7 +30,7 @@ def sources(tmp_path, monkeypatch):
   server = fork / "server"
   tools = fork / "web/src/features/tools"
   crates = tmp_path / "crates"
-  rust = crates / "carrot-server/src"
+  rust = crates / "ssikssik-server/src"
   for directory in (server / "tests", tools, rust, crates / "ssikssik/src"):
     directory.mkdir(parents=True)
   monkeypatch.setattr(web, "FORK", fork)

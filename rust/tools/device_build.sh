@@ -62,7 +62,10 @@ start_ui() {
   ui=$!
   tail -n +1 -F "$status_file" 2>/dev/null > "$fifo" &
   feeder=$!
-  if [[ -x rust/bin/openpilot-carrot-recovery ]]; then
+  if [[ -x rust/bin/openpilot-ssikssik-recovery ]]; then
+    rust/bin/openpilot-ssikssik-recovery --port 6999 >> "$log" 2>&1 &
+    recovery=$!
+  elif [[ -x rust/bin/openpilot-carrot-recovery ]]; then
     rust/bin/openpilot-carrot-recovery --port 6999 >> "$log" 2>&1 &
     recovery=$!
   fi

@@ -164,9 +164,9 @@ case $mode in
   offline-test)
     [[ ! -e /TICI ]] || { echo "Isolated ARM64 host required" >&2; exit 1; }
     command=test
-    args=(-p openpilot-bluetooth -p openpilot-carrot-navi -p openpilot-loggerd -p openpilot-bridge
+    args=(-p openpilot-bluetooth -p openpilot-ssikssik-navi -p openpilot-loggerd -p openpilot-bridge
           -p openpilot-webcam -p openpilot-webrtc
-          --features openpilot-carrot-navi/native,openpilot-webcam/native,openpilot-webrtc/native) ;;
+          --features openpilot-ssikssik-navi/native,openpilot-webcam/native,openpilot-webrtc/native) ;;
   offline)
     [[ ! -e /TICI || -n ${SSIKSSIK_UPDATE_OUT:-} ]] || { echo "Isolated ARM64 host required" >&2; exit 1; }
     # Keep the same native features and SDK as the standalone runtime.
@@ -182,10 +182,10 @@ case $mode in
     command=test
     args=(--lib "${peripheral_bins[@]}" --no-fail-fast)
     for crate in desire ssikssik-services runtime-launcher proclogd logmessaged statsd jetlink driving-modeld card \
-                 selfdrived controlsd carrot-man carrot-navi plannerd radard managed-entry; do
+                 selfdrived controlsd ssikssik-man ssikssik-navi plannerd radard managed-entry; do
       args+=(-p "openpilot-$crate")
     done
-    args+=(--features openpilot-card/native,openpilot-carrot-man/native-skip-miri,openpilot-carrot-navi/native,openpilot-controlsd/native,openpilot-plannerd/native-skip-miri,openpilot-radard/native-skip-miri
+    args+=(--features openpilot-card/native,openpilot-ssikssik-man/native-skip-miri,openpilot-ssikssik-navi/native,openpilot-controlsd/native,openpilot-plannerd/native-skip-miri,openpilot-radard/native-skip-miri
            -- --include-ignored) ;;
   sensor-compare) args=(-p openpilot-ssikssik --example ssikssik_sensors) ;;
   replay) args=(-p openpilot-driving-modeld --example desire_replay) ;;

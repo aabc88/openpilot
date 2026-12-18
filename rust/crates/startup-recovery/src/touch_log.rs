@@ -1,5 +1,5 @@
 //! Bounded recovery input records. Logging failures never block recovery actions.
-pub use openpilot_carrot_navi::json::Value;
+pub use openpilot_ssikssik_navi::json::Value;
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,

@@ -75,7 +75,7 @@ HDA1 CCNC 차량에서 `CcncLaneTypeDetection`이 1·2·3일 때만 [차선 메�
 
 ### Rust 웹 OBD 진단기
 
-기존 **도구 › OBD 진단기** 화면과 [Rust 웹 서버](crates/carrot-server/src/obd/mod.rs)를 연결했습니다. 동글 통신은 `obdd`가 담당합니다. 서버와 동글은 [같은 요청 규칙](crates/ssikssik/src/obd.rs)을 적용합니다.
+기존 **도구 › OBD 진단기** 화면과 [Rust 웹 서버](crates/ssikssik-server/src/obd/mod.rs)를 연결했습니다. 동글 통신은 `obdd`가 담당합니다. 서버와 동글은 [같은 요청 규칙](crates/ssikssik/src/obd.rs)을 적용합니다.
 
 | 경로 | 처리 |
 | --- | --- |

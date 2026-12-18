@@ -1,7 +1,7 @@
 """Compare the two web implementations on fresh, synthetic settings.
 
 Run on a disposable Linux host with only loopback and a private tmpfs at
-/data. Example: python3 rust/tools/ssikssik_settings_check.py /path/to/openpilot-carrot-server
+/data. Example: python3 rust/tools/ssikssik_settings_check.py /path/to/openpilot-ssikssik-server
 Requires aiohttp, numpy and pycapnp. Build the original params_pyx module first. --extension-dir can point at
 an out-of-tree build. Does not start the manager or device service registry.
 """

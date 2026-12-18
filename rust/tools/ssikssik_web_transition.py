@@ -155,7 +155,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
       transition(Path(temp), args.binary.resolve(strict=True))
   else:
-    parser.error("path to openpilot-carrot-server is required")
+    parser.error("path to openpilot-ssikssik-server is required")
 
 
 if __name__ == "__main__":

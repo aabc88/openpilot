@@ -42,7 +42,7 @@ ssikssik_offline_needs_x264() {
   fi
   for bin in $bins; do
     case $bin in
-      openpilot-loggerd|openpilot-webcam|openpilot-webrtcd|openpilot-carrot-webrtcd) return 0 ;;
+      openpilot-loggerd|openpilot-webcam|openpilot-webrtcd|openpilot-ssikssik-webrtcd) return 0 ;;
     esac
   done
   return 1

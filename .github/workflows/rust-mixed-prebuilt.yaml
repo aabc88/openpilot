@@ -63,8 +63,8 @@ jobs:
           run_recipe obd ssikssik-obdd
           run_recipe ccnc ssikssik-ccnc-lane-type
           run_recipe xiaoge openpilot-xiaoge
-          run_recipe offline openpilot-carrot-navi openpilot-bluetoothd bridge \
-            openpilot-loggerd openpilot-webrtcd openpilot-carrot-webrtcd openpilot-webcam
+          run_recipe offline openpilot-ssikssik-navi openpilot-bluetoothd bridge \
+            openpilot-loggerd openpilot-webrtcd openpilot-ssikssik-webrtcd openpilot-webcam
 
       - name: Stage 31 executables, verify ldd -r, 29+2 recovery, and pack compact prebuilt archive
         run: |

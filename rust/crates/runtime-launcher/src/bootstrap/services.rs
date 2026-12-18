@@ -18,9 +18,9 @@ pub(super) fn background(
     if running(&paths.binary(binary))? {
         return Ok(());
     }
-    if binary == "openpilot-carrot-web-watchdog" {
+    if binary == "openpilot-ssikssik-web-watchdog" {
         // A forcibly retired watchdog may leave its old server behind.
-        running(&paths.binary("openpilot-carrot-server"))?;
+        running(&paths.binary("openpilot-ssikssik-server"))?;
     }
     let output = OpenOptions::new()
         .create(true)
@@ -45,7 +45,7 @@ pub(super) fn background(
 pub(super) fn recovery(paths: &Paths) {
     if let Err(error) = background(
         paths,
-        "openpilot-carrot-recovery",
+        "openpilot-ssikssik-recovery",
         vec!["--port".into(), "6999".into()],
         "carrot_recovery.log",
     ) {

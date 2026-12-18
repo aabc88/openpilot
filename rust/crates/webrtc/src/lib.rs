@@ -69,7 +69,7 @@ pub enum Error {
     #[error(transparent)]
     Params(#[from] openpilot_params::Error),
     #[error(transparent)]
-    Compact(#[from] openpilot_carrot_state::Error),
+    Compact(#[from] openpilot_ssikssik_state::Error),
     #[cfg(feature = "native")]
     #[error(transparent)]
     Codec(#[from] ffmpeg_next::Error),

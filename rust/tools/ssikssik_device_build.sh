@@ -141,7 +141,10 @@ start_ui() {
     tail -n +1 -F "$status_file" 2>/dev/null > "$fifo" &
     feeder=$!
   fi
-  recovery_bin=$(helper_bin openpilot-carrot-recovery)
+  recovery_bin=$(helper_bin openpilot-ssikssik-recovery)
+  if [[ -z $recovery_bin ]]; then
+    recovery_bin=$(helper_bin openpilot-carrot-recovery)
+  fi
   if [[ -z $recovery && -n $recovery_bin ]]; then
     LD_LIBRARY_PATH="$root/rust/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
       "$recovery_bin" --port 6999 >> "$log" 2>&1 &

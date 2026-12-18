@@ -20,7 +20,7 @@ pub mod text_window;
 pub enum Error {
     #[cfg(feature = "native")]
     #[error(transparent)]
-    Recovery(#[from] openpilot_carrot_recovery::Error),
+    Recovery(#[from] openpilot_ssikssik_recovery::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("startup UI: {0}")]

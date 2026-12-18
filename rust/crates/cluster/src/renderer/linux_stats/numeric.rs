@@ -110,7 +110,7 @@ impl<'de> serde::Deserialize<'de> for MemoryBytes {
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        openpilot_carrot_navi::json::Value::text(raw.get())
+        openpilot_ssikssik_navi::json::Value::text(raw.get())
             .int()
             .map(Self)
             .map_err(serde::de::Error::custom)

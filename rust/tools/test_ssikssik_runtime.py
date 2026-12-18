@@ -335,7 +335,7 @@ def test_documentation_and_shell_mentioning_python_are_not_interpreters(tmp_path
 @pytest.fixture
 def optional_bundle(tmp_path, monkeypatch):
   monkeypatch.setattr(runtime, "ROOT", tmp_path)
-  pins = tmp_path / "rust/crates/carrot-man/geos-aarch64.json"
+  pins = tmp_path / "rust/crates/ssikssik-man/geos-aarch64.json"
   pins.parent.mkdir(parents=True)
   bin_dir = tmp_path / "rust/bin"
   brotli, geos = bin_dir / "brotli", bin_dir / "carrot-geos"

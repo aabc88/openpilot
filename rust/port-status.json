@@ -139,7 +139,7 @@
       "source_kind": "PythonProcess",
       "source_entrypoint": "openpilot.selfdrive.carrot.carrot_man",
       "status": "native_owner_host_and_arm_compared",
-      "implementation": "rust/crates/carrot-man; openpilot-carrot-man native owner, CarrotServ, navigation ingress/source arbitration, route/GEOS, diagnostic and upload boundaries; reuses native cereal/msgq/Params, Navd helpers and web-upload transport",
+      "implementation": "rust/crates/ssikssik-man; openpilot-ssikssik-man native owner, CarrotServ, navigation ingress/source arbitration, route/GEOS, diagnostic and upload boundaries; reuses native cereal/msgq/Params, Navd helpers and web-upload transport",
       "native_dependencies": [
         "libzmq",
         "optional GEOS 3.13.1 / GEOS C 1.19.2 from pinned Shapely 2.1.2 artifacts, verified before loading",
@@ -154,7 +154,7 @@
       "source_kind": "PythonProcess",
       "source_entrypoint": "openpilot.selfdrive.carrot.carrot_navi",
       "status": "native_runtime_host_validated",
-      "implementation": "rust/crates/carrot-navi; original session policy, HTTP/WebSocket receiver, Cereal publication, discovery and lifecycle",
+      "implementation": "rust/crates/ssikssik-navi; original session policy, HTTP/WebSocket receiver, Cereal publication, discovery and lifecycle",
       "native_dependencies": [
         "Linux sockets, threads and clocks",
         "Params",
@@ -169,7 +169,7 @@
       "source_kind": "PythonProcess",
       "source_entrypoint": "openpilot.selfdrive.carrot.carrot_server",
       "status": "native_runtime_host_candidate",
-      "implementation": "rust/crates/carrot-server; installed native HTTP/WebSocket owner, active route/features and owned subprocess lifecycles",
+      "implementation": "rust/crates/ssikssik-server; installed native HTTP/WebSocket owner, active route/features and owned subprocess lifecycles",
       "runtime_scope": "Native feature, actual HTTP/WebSocket and whole owner startup/cleanup controls are recorded in docs/naver/rust-carrot-server-225.md. Integrated package carries native Brotli, media and source web assets. The original dashcam/__init__.py registers routes.py only: legacy server-side replay scan/query/cache modules remain inactive and unported. Active replay-source file routes and unchanged browser-side replay assets remain in scope; final sealed runtime, exact-SHA CI and device acceptance remain pending.",
       "evidence": "docs/naver/rust-carrot-server-225.md",
       "production_replaced": false
@@ -1242,7 +1242,7 @@
         "name": "standalone_carrot_recovery",
         "source_entrypoint": "openpilot/selfdrive/carrot/recovery/server.py",
         "status": "native_runtime_host_candidate",
-        "implementation": "rust/crates/carrot-recovery; independent HTTP/WebSocket, persistent PTY/support owners, native Git/tools recovery, tmux destinations and CwebPush recovery boot",
+        "implementation": "rust/crates/ssikssik-recovery; independent HTTP/WebSocket, persistent PTY/support owners, native Git/tools recovery, tmux destinations and CwebPush recovery boot",
         "evidence": "docs/naver/rust-carrot-recovery-263.md",
         "remaining": "Installed launcher repository-lock handoff and recovery-before-update order, required exact-SHA CI and full normal startup/log-upload composition. Host minimal-package and pinned AGNOS loader/library checks pass; runtime/kernel/hardware and complete-runtime acceptance remain pending.",
         "native_dependencies_to_package": [
@@ -1262,7 +1262,7 @@
         "name": "external_carrot_web_watchdog",
         "source_entrypoint": "scripts/carrot_web_watchdog.sh",
         "status": "native_owner_host_candidate",
-        "implementation": "rust/crates/runtime-launcher; openpilot-carrot-web-watchdog",
+        "implementation": "rust/crates/runtime-launcher; openpilot-ssikssik-web-watchdog",
         "remaining": "Owned duplicate-start/flock, physical checkout replacement, absent checkout retry and resistant child cleanup checks pass; complete main-server native package and normal startup selection remain pending.",
         "issues": [
           116,
