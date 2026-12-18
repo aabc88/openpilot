@@ -149,7 +149,7 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
         None
     };
     let selfdrive_topic = state.topic("selfdriveState")?;
-    let selfdrive_alive = selfdrive_topic.alive && selfdrive_topic.valid;
+    let selfdrive_alive = selfdrive_topic.alive;
     let selfdrive = topic!(state, "selfdriveState", SelfdriveState);
     let model = topic!(state, "modelV2", ModelV2);
     let model_topic = state.topic("modelV2")?;
@@ -287,4 +287,68 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
         lane_change_wait,
         speed_calib,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read;
+    use openpilot_cereal::log_capnp::event;
+    use openpilot_messaging::state::{Options, State};
+
+    fn test_state() -> State {
+        State::new(
+            &[
+                "deviceState",
+                "carState",
+                "controlsState",
+                "radarState",
+                "longitudinalPlan",
+                "modelV2",
+                "selfdriveState",
+                "carControl",
+                "navRouteNavd",
+                "gpsLocation",
+                "navInstruction",
+                "carrotNavi",
+            ],
+            Options::default(),
+        )
+        .unwrap()
+    }
+
+    fn selfdrive_event(valid: bool, active: bool, distance_traveled: f32, mono_ns: u64) -> Vec<u8> {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut ev = msg.init_root::<event::Builder<'_>>();
+        ev.set_valid(valid);
+        ev.set_log_mono_time(mono_ns);
+        let mut sd = ev.init_selfdrive_state();
+        sd.set_active(active);
+        sd.set_distance_traveled(distance_traveled);
+        capnp::serialize::write_message_to_words(&msg)
+    }
+
+    #[test]
+    fn selfdrive_state_gates_on_alive_even_when_valid_is_false() {
+        let mut state = test_state();
+        state.update(100.0, &[]).unwrap();
+        let initial = read(&state, "gpsLocation").unwrap();
+        assert!(!initial.selfdrive_alive);
+        assert!(!initial.selfdrive_active);
+
+        let bytes = selfdrive_event(false, true, 42.5, 100_100_000_000);
+        state.update(100.1, &[bytes]).unwrap();
+        let topic = state.topic("selfdriveState").unwrap();
+        assert!(topic.alive);
+        assert!(!topic.valid);
+
+        let inputs = read(&state, "gpsLocation").unwrap();
+        assert!(inputs.selfdrive_alive);
+        assert!(inputs.selfdrive_active);
+        assert!((inputs.distance_traveled - 42.5).abs() < 1e-6);
+
+        state.update(110.0, &[]).unwrap();
+        let stale = read(&state, "gpsLocation").unwrap();
+        assert!(!stale.selfdrive_alive);
+        assert!(!stale.selfdrive_active);
+    }
 }

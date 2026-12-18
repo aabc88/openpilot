@@ -5,6 +5,13 @@ use std::collections::VecDeque;
 pub const NO_LIMIT_KPH: f64 = 250.;
 /// Fastest descent (m/s2) of the published curve target.
 pub const FALL_RATE: f64 = 1.5;
+pub const RESPONSE_TIME: f64 = 1.0;
+pub const RESPONSE_TIME_MIN: f64 = 0.5;
+pub const RESPONSE_TIME_MAX: f64 = 3.0;
+
+const fn default_response_time() -> f64 {
+    RESPONSE_TIME
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ModelPath {
@@ -22,6 +29,8 @@ pub struct CurveInput {
     pub lower_limit_kph: f64,
     pub speed_ratio: f64,
     pub a_ego: f64,
+    #[serde(default = "default_response_time")]
+    pub response_time: f64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -50,10 +59,18 @@ pub fn curve_speed(model: &ModelPath, input: CurveInput) -> Option<CurveSpeed> {
         lower_limit_kph,
         speed_ratio,
         a_ego,
+        response_time,
     } = input;
-    if [v_ego, sensitivity, lower_limit_kph, speed_ratio, a_ego]
-        .iter()
-        .any(|v| !v.is_finite())
+    if [
+        v_ego,
+        sensitivity,
+        lower_limit_kph,
+        speed_ratio,
+        a_ego,
+        response_time,
+    ]
+    .iter()
+    .any(|v| !v.is_finite())
         || sensitivity <= 0.
         || v_ego < 0.
         || [
@@ -106,12 +123,11 @@ pub fn curve_speed(model: &ModelPath, input: CurveInput) -> Option<CurveSpeed> {
         })
         .collect();
     let max_distance = 180_f64.min(30_f64.max(v_ego * 6.));
-    // carrot reserved 1.6-2.4 s of travel (v * (1 + (a + 1) / 1.6)) before
-    // the 1 m/s2 approach: at 76 km/h it ignored the first ~36 m of a curve
-    // it already saw and left the rest to a late, steep drop. One second
-    // covers the planner's response.
-    let _ = a_ego;
-    let response_distance = v_ego;
+    // Include time to unwind acceleration and build gentle braking, plus
+    // controller/actuator base response from AutoCurveSpeedResponse.
+    let base_response = response_time.clamp(RESPONSE_TIME_MIN, RESPONSE_TIME_MAX);
+    let response_time = base_response + (a_ego.max(0.) + 1.) / 1.6;
+    let response_distance = v_ego * response_time;
     let floor = lower_limit_kph.max(5.) * ratio / 3.6;
     let lateral_budget = 1.9 / sensitivity.clamp(0.5, 3.);
     let mut best = CurveSpeed::default();
@@ -293,7 +309,10 @@ impl VisionCurveSpeed {
 
 #[cfg(test)]
 mod tests {
-    use super::{CurveSpeed, VisionCurveSpeed, FALL_RATE, NO_LIMIT_KPH};
+    use super::{
+        curve_speed, CurveInput, CurveSpeed, ModelPath, VisionCurveSpeed, FALL_RATE, NO_LIMIT_KPH,
+        RESPONSE_TIME,
+    };
 
     fn curve(kph: f64) -> Option<CurveSpeed> {
         Some(CurveSpeed {
@@ -302,6 +321,86 @@ mod tests {
             distance: 50.,
             direction: 1.,
         })
+    }
+
+    fn test_model(speed: f64, curvature: f64, start_dist: f64) -> ModelPath {
+        let mut x = Vec::with_capacity(33);
+        let mut yaw_rate = Vec::with_capacity(33);
+        for i in 0_u32..33 {
+            let t = f64::from(i).powi(2) / 1024. * 10.;
+            let dist = speed * t;
+            x.push(dist);
+            yaw_rate.push(if dist >= start_dist {
+                curvature * speed
+            } else {
+                0.
+            });
+        }
+        ModelPath {
+            x,
+            y: vec![0.; 33],
+            z: vec![0.; 33],
+            velocity: vec![speed; 33],
+            yaw_rate,
+        }
+    }
+
+    fn curve_input(v_ego: f64, a_ego: f64, response_time: f64) -> CurveInput {
+        CurveInput {
+            v_ego,
+            sensitivity: 1.0,
+            lower_limit_kph: 30.0,
+            speed_ratio: 1.0,
+            a_ego,
+            response_time,
+        }
+    }
+
+    #[test]
+    fn longer_response_lowers_far_ceiling_but_not_curve_target() {
+        let m = test_model(20., 0.025, 60.);
+        let base = curve_speed(&m, curve_input(15., 0., RESPONSE_TIME)).unwrap();
+        let longer = curve_speed(&m, curve_input(15., 0., 2.0)).unwrap();
+        assert!(longer.approach_kph < base.approach_kph);
+        assert!((longer.curve_kph - base.curve_kph).abs() < 1e-9);
+
+        // Inside the curve there is no braking distance left: both equal the curve target.
+        let here = test_model(20., 0.025, 0.);
+        let here_base = curve_speed(&here, curve_input(15., 0., RESPONSE_TIME)).unwrap();
+        let here_longer = curve_speed(&here, curve_input(15., 0., 2.0)).unwrap();
+        assert!((here_longer.approach_kph - here_base.approach_kph).abs() < 1e-9);
+    }
+
+    #[test]
+    fn response_time_is_clamped_and_validated() {
+        let m = test_model(20., 0.025, 60.);
+        let hi = curve_speed(&m, curve_input(15., 0., 99.)).unwrap();
+        let max = curve_speed(&m, curve_input(15., 0., 3.0)).unwrap();
+        assert!((hi.approach_kph - max.approach_kph).abs() < 1e-9);
+
+        let lo = curve_speed(&m, curve_input(15., 0., 0.)).unwrap();
+        let min = curve_speed(&m, curve_input(15., 0., 0.5)).unwrap();
+        assert!((lo.approach_kph - min.approach_kph).abs() < 1e-9);
+
+        assert!(curve_speed(&m, curve_input(15., 0., f64::NAN)).is_none());
+        assert!(curve_speed(&m, curve_input(15., 0., f64::INFINITY)).is_none());
+    }
+
+    #[test]
+    fn a_ego_margin_extends_response_time_and_clamps_negative_accel_to_zero() {
+        let m = test_model(20., 0.025, 60.);
+        // base_response + (a_ego.max(0.0) + 1.0) / 1.6:
+        // (1.0, a_ego=1.6) => 1.0 + 2.6/1.6 = 2.625 s
+        // (2.0, a_ego=0.0) => 2.0 + 1.0/1.6 = 2.625 s
+        // (2.0, a_ego=-2.0) => 2.0 + 1.0/1.6 = 2.625 s
+        let accel = curve_speed(&m, curve_input(15., 1.6, 1.0)).unwrap();
+        let zero = curve_speed(&m, curve_input(15., 0.0, 2.0)).unwrap();
+        let decel = curve_speed(&m, curve_input(15., -2.0, 2.0)).unwrap();
+        assert!((accel.approach_kph - zero.approach_kph).abs() < 1e-9);
+        assert!((decel.approach_kph - zero.approach_kph).abs() < 1e-9);
+
+        let base = curve_speed(&m, curve_input(15., 0.0, 1.0)).unwrap();
+        assert!(accel.approach_kph < base.approach_kph);
     }
 
     #[test]

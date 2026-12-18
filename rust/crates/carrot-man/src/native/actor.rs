@@ -63,12 +63,17 @@ impl Handle {
     }
 }
 
+fn core_affinity_set() -> rustix::thread::CpuSet {
+    let mut cores = rustix::thread::CpuSet::new();
+    for core in 0..3 {
+        cores.set(core);
+    }
+    cores
+}
+
 pub fn run(config: Config) -> Result<(), Error> {
     if std::path::Path::new("/TICI").is_file() {
-        let mut cores = rustix::thread::CpuSet::new();
-        for core in 0..4 {
-            cores.set(core);
-        }
+        let cores = core_affinity_set();
         if let Err(error) = rustix::thread::sched_setaffinity(None, &cores) {
             eprintln!("carrot_man failed to set core affinity: {error}");
         }
@@ -216,4 +221,19 @@ fn dispatch(
         }
     }
     Ok(Response::Unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::core_affinity_set;
+
+    #[test]
+    fn core_affinity_restricts_to_cores_0_to_2() {
+        let cores = core_affinity_set();
+        let enabled: Vec<usize> = (0..rustix::thread::CpuSet::MAX_CPU)
+            .filter(|&core| cores.is_set(core))
+            .collect();
+        assert_eq!(enabled, vec![0, 1, 2]);
+        assert!(!cores.is_set(3));
+    }
 }

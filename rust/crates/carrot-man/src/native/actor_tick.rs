@@ -26,6 +26,7 @@ use std::{
 const PARAMS_EVERY: u32 = 20;
 static PARAMS_TICK: AtomicU32 = AtomicU32::new(0);
 static CURVE_FACTOR_BITS: AtomicU64 = AtomicU64::new(0);
+static CURVE_RESPONSE_BITS: AtomicU64 = AtomicU64::new(1.0_f64.to_bits());
 static ONROAD: AtomicBool = AtomicBool::new(false);
 pub(super) struct Tick<'a> {
     pub owner: &'a mut Owner,
@@ -67,6 +68,10 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
         );
         CURVE_FACTOR_BITS.store(
             crate::serv::settings::Settings::curve_factor(params)?.to_bits(),
+            Ordering::Relaxed,
+        );
+        CURVE_RESPONSE_BITS.store(
+            crate::serv::settings::Settings::curve_response(params)?.to_bits(),
             Ordering::Relaxed,
         );
     }
@@ -148,6 +153,7 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
         )?;
     }
     let factor = f64::from_bits(CURVE_FACTOR_BITS.load(Ordering::Relaxed));
+    let response_time = f64::from_bits(CURVE_RESPONSE_BITS.load(Ordering::Relaxed));
     let curve = if inputs.model_usable {
         inputs.car.as_ref().and_then(|car| {
             curve_speed(
@@ -158,6 +164,7 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
                     lower_limit_kph: owner.serv.curve_floor(mono),
                     speed_ratio: car.v_clu_ratio,
                     a_ego: car.a_ego,
+                    response_time,
                 },
             )
         })

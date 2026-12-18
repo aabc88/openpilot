@@ -6,10 +6,10 @@ pub(crate) fn field<'a>(value: &'a Value, name: &'static str) -> Result<&'a Valu
 }
 
 pub(crate) fn number(value: &Value, name: &'static str) -> Result<f64, Error> {
-    match value {
-        Value::Bool(value) => Ok(f64::from(u8::from(*value))),
-        _ => value.as_f64().ok_or(Error::Field(name)),
-    }
+    value
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .ok_or(Error::Field(name))
 }
 
 pub(crate) fn text(value: &Value, name: &'static str) -> Result<String, Error> {

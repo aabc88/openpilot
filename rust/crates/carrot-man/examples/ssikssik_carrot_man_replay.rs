@@ -108,6 +108,7 @@ struct ReplayRuntime {
     gps: &'static str,
     onroad: bool,
     curve_factor: f64,
+    curve_response: f64,
     last_tick_ns: u64,
 }
 
@@ -140,6 +141,7 @@ impl ReplayRuntime {
         };
         let onroad = params.get_bool("IsOnroad").unwrap_or(false);
         let curve_factor = Settings::curve_factor(&params)?;
+        let curve_response = Settings::curve_response(&params)?;
         let settings = Settings::read(&params)?;
         let topics = [
             "deviceState",
@@ -164,6 +166,7 @@ impl ReplayRuntime {
             gps,
             onroad,
             curve_factor,
+            curve_response,
             last_tick_ns: 0,
         })
     }
@@ -265,6 +268,7 @@ impl ReplayRuntime {
                         lower_limit_kph: self.owner.serv.curve_floor(mono),
                         speed_ratio: car.v_clu_ratio,
                         a_ego: car.a_ego,
+                        response_time: self.curve_response,
                     },
                 )
             })

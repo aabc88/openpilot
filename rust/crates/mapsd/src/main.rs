@@ -86,6 +86,15 @@ fn should_write_map(wanted: bool, ready: bool, action: Render) -> bool {
     wanted || ready || matches!(action, Render::Blank)
 }
 
+fn should_write_preview(
+    wanted: bool,
+    idle_preview_pending: bool,
+    finished: f64,
+    next_preview: f64,
+) -> bool {
+    (wanted && finished >= next_preview) || (!wanted && idle_preview_pending)
+}
+
 enum Source {
     Mapbox(Mapbox),
     Archive(Archive),
@@ -563,6 +572,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut next_render, mut next_config, mut was_ready) = (0f64, 0f64, false);
     let (mut demand_checked, mut wanted, mut display, mut retry_at, mut next_preview) =
         (0f64, false, false, 0f64, 0f64);
+    let mut idle_preview_pending = false;
     let mut next_turn_probe = 0f64;
     let (mut vehicle_navi_route_drive, mut experimental) = (false, false);
     let (mut car_heading, mut route_align) = (true, false);
@@ -629,7 +639,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .is_some_and(|t| instruction_fresh(t, now));
         if now >= demand_checked {
+            let was_wanted = wanted;
             (wanted, display) = demand_flags(&params);
+            if was_wanted && !wanted {
+                idle_preview_pending = true;
+            } else if wanted {
+                idle_preview_pending = false;
+            }
             let mode = text(&params, "MapCarHeading");
             (car_heading, route_align) = heading(&mode);
             vehicle_navi_route_drive = params.get_bool("VehicleNaviRouteDrive").unwrap_or(false);
@@ -870,9 +886,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             // The shared preview for Carrot Web and the cluster HUD, twice a
-            // second. Both of its readers create demand, so with none nobody can
-            // be looking and the PNG work is skipped.
-            if wanted && finished >= next_preview {
+            // second while demanded, plus one final "idle" preview when demand
+            // drops so readers do not keep showing a stale frame or status.
+            if should_write_preview(wanted, idle_preview_pending, finished, next_preview) {
                 let mut preview_img: Option<Vec<u8>> = None;
                 let mut preview_status = reason;
                 if area && matches!(reason, "route" | "route_match") {
@@ -912,6 +928,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = preview::write(img_bytes, 256, 256, preview_status, preview_dir)
                 {
                     eprintln!("mapsd: write preview: {error}");
+                }
+                if !wanted {
+                    idle_preview_pending = false;
                 }
                 next_preview = finished + 0.5;
             }
@@ -1067,6 +1086,42 @@ mod tests {
         assert_eq!(flushed.image, vec![0; MAP_BYTES]);
         assert!(!output::live(&path, 1_200_000_000));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dropping_demand_writes_final_idle_preview_once() {
+        let dir = std::env::temp_dir().join(format!("mapsd-idle-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // While demanded, preview writes follow the 2 Hz cadence.
+        assert!(should_write_preview(true, false, 10.0, 10.0));
+        assert!(!should_write_preview(true, false, 10.2, 10.5));
+        let ready_img = vec![7u8; MAP_BYTES];
+        preview::write(&ready_img, 256, 256, "ready", &dir).unwrap();
+        assert_eq!(
+            preview::reason(&dir.join("carrot_nav_status.json")).as_deref(),
+            Some("ready")
+        );
+
+        // Transitioning wanted -> !wanted emits one final "idle" preview even before next_preview.
+        let mut idle_preview_pending = true;
+        assert!(should_write_preview(false, idle_preview_pending, 10.2, 10.5));
+        let blank_img = vec![0u8; MAP_BYTES];
+        preview::write(&blank_img, 256, 256, "idle", &dir).unwrap();
+        idle_preview_pending = false;
+        assert_eq!(
+            preview::reason(&dir.join("carrot_nav_status.json")).as_deref(),
+            Some("idle")
+        );
+
+        // Steady !wanted skips further preview writes.
+        assert!(!should_write_preview(
+            false,
+            idle_preview_pending,
+            11.0,
+            10.7
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

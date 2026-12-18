@@ -105,7 +105,52 @@ fn state_wire_contains_full_empty_projection_and_valid_event() {
     assert!(!body.get_connected());
     assert_eq!(body.get_guidance_current().unwrap().get_turn_type(), -1);
     assert_eq!(body.get_lane_current().unwrap().get_current_lane(), -1);
+    assert!(!body.get_lane_current().unwrap().get_road_category_valid());
     assert_eq!(body.get_speed().unwrap().get_sdi_type(), -1);
     assert_eq!(body.get_lane_ahead().unwrap().len(), 0);
     assert_eq!(body.get_route().unwrap().get_polyline().unwrap().len(), 0);
+}
+
+#[test]
+fn lane_current_wire_round_trips_road_category_valid_and_etc_info_guard() {
+    let decode = |snapshot_json: &str| {
+        let snapshot = Value::parse(snapshot_json).unwrap();
+        let bytes = wire::state(&snapshot).unwrap();
+        let message = capnp::serialize::read_message(
+            &mut bytes.as_slice(),
+            capnp::message::ReaderOptions::new(),
+        )
+        .unwrap();
+        let event = message.get_root::<event::Reader<'_>>().unwrap();
+        let event::Which::CarrotNavi(body) = event.which().unwrap() else {
+            panic!("wrong event union");
+        };
+        let lane = body.unwrap().get_lane_current().unwrap();
+        let etc: Vec<i16> = lane.get_etc_info().unwrap().iter().collect();
+        (
+            lane.get_road_category(),
+            lane.get_road_category_valid(),
+            etc,
+        )
+    };
+
+    let (cat, valid, etc) = decode(
+        r#"{"connected": true, "items": {"lane_current": {"present": true, "sequence": 1, "value": {
+            "visible": true, "count": 2, "distance_m": 120, "road_category": 0,
+            "turn_info": [1, 2], "available": [1, 1], "etc_info": [0, 128]
+        }}}}"#,
+    );
+    assert_eq!(cat, 0);
+    assert!(valid);
+    assert_eq!(etc, vec![0, 128]);
+
+    let (cat, valid, etc) = decode(
+        r#"{"connected": true, "items": {"lane_current": {"present": true, "sequence": 2, "value": {
+            "visible": "false", "count": 2, "road_category": 13,
+            "etc_info": [128, 0]
+        }}}}"#,
+    );
+    assert_eq!(cat, 13);
+    assert!(!valid);
+    assert!(etc.is_empty());
 }

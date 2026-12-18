@@ -36,11 +36,13 @@ impl Endpoint {
     pub fn from_json(value: &Value) -> Result<Self, Error> {
         let latitude = field(value, "latitude")?;
         let longitude = field(value, "longitude")?;
+        let lat = number(latitude, "latitude")?;
+        let lon = number(longitude, "longitude")?;
+        if !lat.is_finite() || !lon.is_finite() || lat.abs() > MAX_LATITUDE || lon.abs() > 180. {
+            return Err(Error::Field("coordinate"));
+        }
         Ok(Self {
-            point: Coordinate::new(
-                number(latitude, "latitude")?,
-                number(longitude, "longitude")?,
-            ),
+            point: Coordinate::new(lat, lon),
             latitude: number_text(latitude)?,
             longitude: number_text(longitude)?,
         })
@@ -91,7 +93,6 @@ fn number_text(value: &Value) -> Result<String, Error> {
     match value {
         Value::Number(value) if value.is_i64() || value.is_u64() => Ok(value.to_string()),
         Value::Number(value) => float_text(value.as_f64().ok_or(Error::Field("coordinate"))?),
-        Value::Bool(value) => Ok(if *value { "True" } else { "False" }.to_owned()),
         _ => Err(Error::Field("coordinate")),
     }
 }

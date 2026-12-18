@@ -1,27 +1,14 @@
 //! The driver's cancel of a fork (highway exit) lane change.
 //!
-//! carrot latched a cancel on the first frame the wheel was pressed against
-//! the fork and kept it to the fork: on the Hanam drive (00000d0c 60:01,
-//! 동서울; 00000d0e 75:08, 문막) the hand that steadied the wheel while the
-//! car began the change read as a cancel, the change never came back and the
-//! exit was missed. A cancel now needs the press held against the fork for
-//! `HOLD_S`, and once the wheel is let go for `REARM_S` the fork lane change
-//! is armed again while the fork is still ahead, once per fork: a second
-//! cancel holds to the fork.
+//! Matches `ssikssik_serv.py` (`atc_paused`): while armed inside a fork window,
+//! opposing driver steering torque latches cancellation on the first frame and
+//! holds it for the remainder of the fork until leaving the fork window.
 //!
 //! Plain std only: the desire replay tool includes this file by path.
-
-/// Press against the fork held this long cancels it (s).
-pub const HOLD_S: f64 = 0.5;
-/// Wheel let go this long after a cancel arms the fork again (s).
-pub const REARM_S: f64 = 3.0;
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct ForkCancel {
     pub paused: bool,
-    rearmed: bool,
-    against_since: Option<f64>,
-    released_since: Option<f64>,
 }
 
 impl ForkCancel {
@@ -30,32 +17,18 @@ impl ForkCancel {
     /// from carState, torque > 0 to the left. Returns whether it is cancelled.
     pub fn update(
         &mut self,
-        now: f64,
+        _now: f64,
         armed: bool,
         left: bool,
         pressed: bool,
         torque: f64,
     ) -> bool {
         if !armed {
-            *self = Self::default();
+            self.paused = false;
             return false;
         }
-        if self.paused {
-            if pressed {
-                self.released_since = None;
-            } else if !self.rearmed && now - *self.released_since.get_or_insert(now) >= REARM_S {
-                *self = Self {
-                    rearmed: true,
-                    ..Self::default()
-                };
-            }
-        } else if pressed && if left { torque < 0. } else { torque > 0. } {
-            if now - *self.against_since.get_or_insert(now) >= HOLD_S {
-                self.paused = true;
-                self.against_since = None;
-            }
-        } else {
-            self.against_since = None;
+        if !self.paused && pressed && if left { torque < 0. } else { torque > 0. } {
+            self.paused = true;
         }
         self.paused
     }
@@ -65,59 +38,44 @@ impl ForkCancel {
 mod tests {
     use super::ForkCancel;
 
-    fn run(
-        cancel: &mut ForkCancel,
-        from: f64,
-        to: f64,
-        armed: bool,
-        pressed: bool,
-        torque: f64,
-    ) -> bool {
-        let mut t = from;
-        let mut paused = false;
-        while t < to {
-            paused = cancel.update(t, armed, false, pressed, torque);
-            t += 0.05;
-        }
-        paused
+    #[test]
+    fn opposing_torque_cancels_on_first_frame_for_right_and_left_forks() {
+        let mut right = ForkCancel::default();
+        assert!(right.update(0., true, false, true, 0.5));
+        assert!(right.paused);
+
+        let mut left = ForkCancel::default();
+        assert!(left.update(0., true, true, true, -0.5));
+        assert!(left.paused);
     }
 
     #[test]
-    fn a_short_steadying_press_does_not_cancel() {
+    fn cancel_stays_latched_for_remainder_of_fork_after_release() {
         let mut c = ForkCancel::default();
-        assert!(!run(&mut c, 0., 0.4, true, true, 0.5));
-        assert!(!run(&mut c, 0.4, 2., true, false, 0.));
+        assert!(c.update(0., true, false, true, 0.5));
+        // Releasing the wheel for > 3 s does not re-arm the cancelled fork.
+        assert!(c.update(1.0, true, false, false, 0.));
+        assert!(c.update(5.0, true, false, false, 0.));
+        assert!(c.update(20.0, true, false, false, 0.));
+        assert!(c.paused);
     }
 
     #[test]
-    fn a_held_press_against_the_fork_cancels_until_let_go() {
+    fn neutral_unpressed_or_same_side_torque_never_cancels() {
         let mut c = ForkCancel::default();
-        assert!(run(&mut c, 0., 0.8, true, true, 0.5));
-        assert!(run(&mut c, 0.8, 3.0, true, true, 0.5), "still held");
-        assert!(run(&mut c, 3.0, 5.9, true, false, 0.), "let go under 3 s");
-        assert!(!run(&mut c, 5.9, 6.2, true, false, 0.), "armed again");
-    }
-
-    #[test]
-    fn a_second_cancel_holds_to_the_fork() {
-        let mut c = ForkCancel::default();
-        assert!(run(&mut c, 0., 0.8, true, true, 0.5));
-        assert!(!run(&mut c, 0.8, 4.0, true, false, 0.), "armed again once");
-        assert!(run(&mut c, 4.0, 4.8, true, true, 0.5));
-        assert!(run(&mut c, 4.8, 20., true, false, 0.), "not again");
-    }
-
-    #[test]
-    fn a_press_toward_the_fork_never_cancels() {
-        let mut c = ForkCancel::default();
-        assert!(!run(&mut c, 0., 3., true, true, -0.5));
+        assert!(!c.update(0., true, false, false, 0.5));
+        assert!(!c.update(0.1, true, false, true, 0.));
+        assert!(!c.update(0.2, true, false, true, -0.5));
+        assert!(!c.update(0.3, true, true, true, 0.5));
+        assert!(!c.update(0.4, true, true, false, -0.5));
+        assert!(!c.paused);
     }
 
     #[test]
     fn leaving_the_fork_window_clears_it() {
         let mut c = ForkCancel::default();
-        assert!(run(&mut c, 0., 1., true, true, 0.5));
-        assert!(!run(&mut c, 1., 1.1, false, true, 0.5));
+        assert!(c.update(0., true, false, true, 0.5));
+        assert!(!c.update(0.1, false, false, true, 0.5));
         assert_eq!(c, ForkCancel::default());
     }
 }

@@ -87,6 +87,8 @@ pub struct Settings {
     pub is_metric: bool,
     pub road_limit_offset: f64,
     pub curve_factor: f64,
+    #[serde(default = "default_one")]
+    pub curve_response: f64,
     pub language: String,
 }
 
@@ -98,6 +100,18 @@ impl Settings {
             _ => 100,
         };
         Ok(f64::from(value) * 0.01)
+    }
+    pub fn curve_response(params: &openpilot_params::Params) -> Result<f64, crate::Error> {
+        let value = match params.get("AutoCurveSpeedResponse")? {
+            Some(raw) if !raw.is_empty() => openpilot_beepd::integer(&raw)
+                .map_err(|_| crate::Error::Contract("invalid curve response"))?,
+            _ => 10,
+        };
+        Ok(if value > 0 {
+            f64::from(value) * 0.1
+        } else {
+            1.0
+        })
     }
     pub fn read(params: &openpilot_params::Params) -> Result<Self, crate::Error> {
         let integer_or = |key: &str, default: i64| -> Result<i64, crate::Error> {
@@ -227,6 +241,7 @@ impl Settings {
             is_metric: bool_or("IsMetric", true)?,
             road_limit_offset: value_or("AutoRoadSpeedLimitOffset", -1)?,
             curve_factor: value_or("AutoCurveSpeedFactor", 100)? * 0.01,
+            curve_response: Self::curve_response(params)?,
             language: language.into(),
         })
     }
@@ -328,6 +343,7 @@ mod tests {
         let params = Params::open(dir.path(), "d").unwrap();
 
         assert!((Settings::curve_factor(&params).unwrap() - 1.0).abs() < 1e-9);
+        assert!((Settings::curve_response(&params).unwrap() - 1.0).abs() < 1e-9);
         let s = Settings::read(&params).unwrap();
         assert!(!s.is_ev4);
         assert_eq!(s.gps_speed_ratio, 0.0);
@@ -370,6 +386,7 @@ mod tests {
         assert!(s.is_metric);
         assert_eq!(s.road_limit_offset, -1.0);
         assert!((s.curve_factor - 1.0).abs() < 1e-9);
+        assert!((s.curve_response - 1.0).abs() < 1e-9);
         assert_eq!(s.language, "en");
 
         // Empty files must also fall back to params_keys.h defaults rather than 0/false/Err.
@@ -379,6 +396,7 @@ mod tests {
             "IsMetric",
             "MapTurnSpeedFactor",
             "AutoCurveSpeedFactor",
+            "AutoCurveSpeedResponse",
             "AutoNaviSpeedCtrlMode",
             "VehicleSpeedCameraControlMode",
             "AtcLaneCount",
@@ -388,16 +406,42 @@ mod tests {
             params.put(key, b"").unwrap();
         }
         assert!((Settings::curve_factor(&params).unwrap() - 1.0).abs() < 1e-9);
+        assert!((Settings::curve_response(&params).unwrap() - 1.0).abs() < 1e-9);
         let empty = Settings::read(&params).unwrap();
         assert_eq!(empty.curve_lower_limit, 30.0);
         assert_eq!(empty.road_limit_offset, -1.0);
         assert!(empty.is_metric);
         assert!((empty.map_turn_factor - 1.0).abs() < 1e-9);
         assert!((empty.curve_factor - 1.0).abs() < 1e-9);
+        assert!((empty.curve_response - 1.0).abs() < 1e-9);
         assert_eq!(empty.control_mode, 2);
         assert_eq!(empty.camera_control_mode, 1);
         assert!(empty.atc_lane_count);
         assert!(empty.atc_turn_point_shift);
         assert!(empty.atc_merge);
+    }
+
+    #[test]
+    fn curve_response_scales_tenths_and_defaults_non_positive() {
+        let (_dir, params) = test_params();
+        for (raw, expected) in [
+            (&b"5"[..], 0.5),
+            (&b"10"[..], 1.0),
+            (&b"15"[..], 1.5),
+            (&b"30"[..], 3.0),
+            (&b"0"[..], 1.0),
+            (&b"-5"[..], 1.0),
+            (&b""[..], 1.0),
+        ] {
+            params.put("AutoCurveSpeedResponse", raw).unwrap();
+            let direct = Settings::curve_response(&params).unwrap();
+            let settings = Settings::read(&params).unwrap();
+            assert!(
+                (direct - expected).abs() < 1e-9,
+                "raw={:?} got={direct} expected={expected}",
+                std::str::from_utf8(raw),
+            );
+            assert!((settings.curve_response - expected).abs() < 1e-9);
+        }
     }
 }

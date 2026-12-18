@@ -573,10 +573,8 @@ mod uturn_arrive_tests {
         assert_eq!(before.kind, "fork right");
         assert!(before.desired < 250., "expected fork braking: {}", before.desired);
 
-        // Hold opposing steering torque past HOLD_S (0.5 s) to cancel the fork.
+        // Opposing steering torque latches fork cancellation on the first frame.
         s.speed.tick_now = 1.1;
-        let _ = s.auto_turn((4, 100.), Some(&against), true);
-        s.speed.tick_now = 1.7;
         let canceled = s.auto_turn((4, 100.), Some(&against), true);
         assert_eq!(canceled.kind, "fork right canceled");
         assert!(s.speed.fork_cancel.paused);
@@ -586,14 +584,18 @@ mod uturn_arrive_tests {
         let next = s.auto_turn((1, 50.), Some(&against), false);
         assert!(next.desired < 250., "next turn still slows: {}", next.desired);
 
-        // Releasing the wheel past REARM_S (3.0 s) re-arms fork braking.
-        s.speed.tick_now = 2.0;
-        let _ = s.auto_turn((4, 100.), Some(&neutral), true);
+        // Releasing the wheel keeps the fork cancelled for the remainder of the fork.
         s.speed.tick_now = 5.1;
-        let rearmed = s.auto_turn((4, 100.), Some(&neutral), true);
-        assert_eq!(rearmed.kind, "fork right");
+        let still_canceled = s.auto_turn((4, 100.), Some(&neutral), true);
+        assert_eq!(still_canceled.kind, "fork right canceled");
+        assert!(s.speed.fork_cancel.paused);
+        assert_eq!(still_canceled.desired, 250.);
+
+        // Leaving the fork window clears the latched cancellation.
+        s.speed.tick_now = 6.0;
+        let cleared = s.auto_turn((4, 1000.), Some(&neutral), true);
         assert!(!s.speed.fork_cancel.paused);
-        assert!(rearmed.desired < 250.);
+        assert!(!cleared.kind.ends_with(" canceled"));
     }
 }
 

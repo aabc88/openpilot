@@ -227,3 +227,46 @@ fn persistent_last_gps_position_uses_quiet_coordinate_parameter() {
     );
     assert_eq!(ports.coordinate_calls, vec!["LastGPSPosition"]);
 }
+
+#[test]
+fn coordinate_from_rejects_booleans_out_of_range_and_non_finite() {
+    let (valid, place) =
+        coordinate_from(Some(r#"{"latitude": 37.5, "longitude": 127.1, "place_name": "Seoul"}"#.into()))
+            .unwrap();
+    let valid = valid.expect("valid coordinate");
+    assert_eq!(valid.point.latitude, 37.5);
+    assert_eq!(valid.point.longitude, 127.1);
+    assert_eq!(place, Some(serde_json::json!("Seoul")));
+
+    for boundary in [
+        r#"{"latitude": 85.05112878, "longitude": 180.0}"#,
+        r#"{"latitude": -85.05112878, "longitude": -180.0}"#,
+    ] {
+        let (ep, _) = coordinate_from(Some(boundary.into())).unwrap();
+        assert!(ep.is_some(), "boundary should be accepted: {boundary}");
+    }
+
+    for invalid in [
+        r#"{"latitude": true, "longitude": 127.0}"#,
+        r#"{"latitude": 37.0, "longitude": false}"#,
+        r#"{"latitude": 85.05112879, "longitude": 127.0}"#,
+        r#"{"latitude": -85.05112879, "longitude": 127.0}"#,
+        r#"{"latitude": 90.0, "longitude": 0.0}"#,
+        r#"{"latitude": 37.0, "longitude": 180.0001}"#,
+        r#"{"latitude": 37.0, "longitude": -180.0001}"#,
+        r#"{"latitude": 1e309, "longitude": 127.0}"#,
+        r#"{"latitude": 37.0, "longitude": -1e309}"#,
+        r#"{"latitude": "37.0", "longitude": 127.0}"#,
+        r#"{"latitude": null, "longitude": 127.0}"#,
+    ] {
+        let (ep, place) = coordinate_from(Some(invalid.into())).unwrap();
+        assert!(ep.is_none(), "expected None endpoint for {invalid}");
+        assert!(place.is_none(), "expected None place for {invalid}");
+        if let Ok(parsed) = serde_json::from_str::<Value>(invalid) {
+            assert!(
+                Endpoint::from_json(&parsed).is_err(),
+                "Endpoint::from_json should reject {invalid}"
+            );
+        }
+    }
+}
