@@ -24,10 +24,17 @@ pub fn strength_scale(level: i32) -> f64 {
 }
 
 pub fn braking_a_change_cost(level: i32) -> f64 {
+    braking_a_change_cost_from(level, crate::longitudinal_mpc::A_CHANGE_COST)
+}
+
+fn braking_a_change_cost_from(level: i32, base_cost: f64) -> f64 {
     match level.clamp(0, 10) {
-        0 => 200.0,
-        l @ 1..=5 => 200.0 - 30.0 * f64::from(l),
-        l => 50.0 - 6.0 * f64::from(l - 5),
+        0 => base_cost,
+        l @ 1..=5 => {
+            let frac = f64::from(l) / 5.0;
+            base_cost + (BRAKING_A_CHANGE_COST - base_cost) * frac
+        }
+        l => BRAKING_A_CHANGE_COST - 6.0 * f64::from(l - 5),
     }
 }
 
@@ -88,7 +95,7 @@ pub fn a_change_cost_factor_scaled(v_ego: f64, lead: &Lead, base_cost: f64, leve
     if level.clamp(0, 10) == 0 || !(lead.status && lead.a_lead_k < LEAD_BRAKING_ACCEL) {
         return 1.0;
     }
-    let cost = braking_a_change_cost(level);
+    let cost = braking_a_change_cost_from(level, base_cost);
     1.0 - speed_fade(v_ego) * (1.0 - cost / base_cost)
 }
 
@@ -153,5 +160,23 @@ mod tests {
         assert_eq!(a_change_cost_factor_scaled(10.0, &closing, 200.0, 0), 1.0);
         assert!((a_change_cost_factor_scaled(10.0, &closing, 200.0, 5) - 0.25).abs() < 1e-9);
         assert!((a_change_cost_factor_scaled(10.0, &closing, 200.0, 10) - 0.10).abs() < 1e-9);
+
+        // With main's A_CHANGE_COST = 300.0, levels 0..=5 interpolate linearly from 300.0 to 50.0.
+        assert_eq!(braking_a_change_cost(0), 300.0);
+        for (level, expected_cost) in [
+            (1, 250.0),
+            (2, 200.0),
+            (3, 150.0),
+            (4, 100.0),
+            (5, 50.0),
+            (10, 20.0),
+        ] {
+            assert!((braking_a_change_cost(level) - expected_cost).abs() < 1e-9);
+            assert!(
+                (a_change_cost_factor_scaled(10.0, &closing, 300.0, level) - expected_cost / 300.0)
+                    .abs()
+                    < 1e-9
+            );
+        }
     }
 }

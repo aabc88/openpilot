@@ -131,7 +131,7 @@ pub(crate) struct ForkCancel {
     released: bool,
     cancelled_cue: bool,
     handoff: Option<(f64, f64)>,
-    pub(super) confirm_left: bool,
+    pub(crate) confirm_left: bool,
 }
 
 impl ForkCancel {

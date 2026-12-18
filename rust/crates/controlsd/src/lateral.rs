@@ -49,6 +49,7 @@ pub struct Lateral {
     pub custom: i32,
     pub frame: u64,
     pub neural: Option<Neural>,
+    meb: bool,
 }
 
 // The physical response path divides by the acceleration factor. Apply
@@ -85,6 +86,7 @@ impl Lateral {
             custom: 0,
             frame: 0,
             neural: None,
+            meb: config.meb(),
         };
         if !config.angle {
             match &config.tuning {
@@ -138,7 +140,15 @@ impl Lateral {
         }
         if input.delay_estimated {
             if let Some(neural) = &mut self.neural {
-                neural.update_live_delay(input.delay);
+                let delay = if !self.meb
+                    && input.delay_from_controls_target
+                    && input.delay.is_finite()
+                {
+                    (input.delay - crate::controller::LANELESS_SMOOTH_S).max(0.)
+                } else {
+                    input.delay
+                };
+                neural.update_live_delay(delay);
             }
         }
     }
@@ -339,6 +349,7 @@ mod tests {
             custom: 0,
             frame: 9,
             neural: None,
+            meb: false,
         }
     }
 
@@ -450,6 +461,29 @@ mod tests {
         assert!((lateral.neural.as_ref().unwrap().jerk_time - expected_init).abs() < 1e-12);
 
         input.delay_estimated = true;
+        lateral.live(&input);
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.65).abs() < 1e-12);
+
+        // Legacy pre-smoothing logs (`fromControlsTarget = true`) include LANELESS_SMOOTH_S
+        // on non-MEB cars and subtract it to match actuator delay units.
+        input.delay_from_controls_target = true;
+        input.delay = 0.40;
+        lateral.live(&input);
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.60).abs() < 1e-12);
+
+        // Subtracted delay <= 0 is ignored and preserves the last valid actuator delay.
+        input.delay = 0.05;
+        lateral.live(&input);
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.60).abs() < 1e-12);
+
+        // MEB vehicles do not apply laneless smoothing, so raw lateralDelay is retained.
+        lateral.meb = true;
+        input.delay = 0.40;
+        lateral.live(&input);
+        assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.70).abs() < 1e-12);
+        lateral.meb = false;
+        input.delay_from_controls_target = false;
+        input.delay = 0.35;
         lateral.live(&input);
         assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.65).abs() < 1e-12);
 

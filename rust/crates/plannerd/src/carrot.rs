@@ -536,7 +536,7 @@ mod stop_release_tests {
     }
 
     #[test]
-    fn red_target_survives_off_and_green_candidates_until_release() -> Result<(), Error> {
+    fn green_releases_e2e_stop_after_five_start_frames() -> Result<(), Error> {
         let car = CarState {
             v_ego: 11.,
             ..CarState::default()
@@ -557,27 +557,25 @@ mod stop_release_tests {
         }
         assert_eq!(planner.traffic_state, TrafficState::Red);
         assert_eq!(planner.x_state, XState::E2eStop);
-        let mut remaining = planner.stop_distance;
-        assert!((20. ..25.).contains(&remaining));
+        assert!((20. ..25.).contains(&planner.stop_distance));
         input.model = &go;
         // Four frames for the ten-sample speed average to reach 4.8 m/s,
-        // then twenty distinct start observations above 5 m/s.
-        for frame in 1_u64..=24 {
+        // then five distinct start observations (> 0.2 s) to reach TrafficState::Green
+        // and immediately release E2eStop -> E2eCruise (matching origin/main).
+        for frame in 1_u64..=9 {
             input.model_ns += 50_000_000;
-            remaining -= 11. * 0.05;
             for _ in 0..2 {
                 input.radar_ns += 25_000_000;
                 step(&mut planner, &input)?;
                 let count = frame.saturating_sub(4);
                 assert_eq!(planner.start_sign_count, count);
-                if count < 20 {
+                assert_eq!(planner.stop_distance, 1000.);
+                if count <= 4 {
+                    assert_eq!(planner.traffic_state, TrafficState::Off);
                     assert_eq!(planner.x_state, XState::E2eStop);
-                    assert_eq!(planner.stop_distance, remaining);
-                    assert_eq!(planner.x_stop, 25.);
-                    assert!(planner.cruise_speed < 11.);
                 } else {
+                    assert_eq!(planner.traffic_state, TrafficState::Green);
                     assert_eq!(planner.x_state, XState::E2eCruise);
-                    assert_eq!(planner.stop_distance, 1000.);
                 }
             }
         }
@@ -669,9 +667,50 @@ mod stop_release_tests {
     }
 
     #[test]
-    fn an_inconclusive_frame_cannot_move_or_erase_an_active_stop() -> Result<(), Error> {
+    fn slow_roll_holds_stop_target_while_higher_speed_releases_on_off_and_green() -> Result<(), Error>
+    {
         let radar = Radar::default();
-        for speed in [2., 11.] {
+        // Below 3 m/s (origin/main stop_hold): off/green go frames keep the stop target
+        // dead-reckoning without jumping to 140 m or exiting E2eStop.
+        {
+            let speed = 2.;
+            let car = CarState {
+                v_ego: speed,
+                ..CarState::default()
+            };
+            let mut red = Model::default();
+            red.position.x = vec![40.; 33];
+            red.position.y = vec![0.; 33];
+            red.velocity.x = vec![speed, 0.];
+            let mut go = red.clone();
+            go.position.x.fill(140.);
+            go.velocity.x[1] = 12.;
+            let mut planner = CarrotPlanner::new(&mut Settings)?;
+            let mut input = observation(&car, &red, &radar);
+            for _ in 0..10 {
+                input.model_ns += 50_000_000;
+                step(&mut planner, &input)?;
+            }
+            assert_eq!(planner.traffic_state, TrafficState::Red);
+            assert_eq!(planner.x_state, XState::E2eStop);
+            let mut remaining = planner.stop_distance;
+            input.model = &go;
+            for _ in 0..12 {
+                input.model_ns += 50_000_000;
+                remaining -= speed * 0.05;
+                for _ in 0..2 {
+                    input.radar_ns += 25_000_000;
+                    step(&mut planner, &input)?;
+                    assert_eq!(planner.x_state, XState::E2eStop);
+                    assert!((planner.stop_distance - remaining).abs() < 1e-9);
+                }
+            }
+            assert_eq!(planner.traffic_state, TrafficState::Green);
+        }
+        // At 11 m/s (>= 3 m/s, no stop_hold): an Off frame drops the MPC stop target to 1000 m,
+        // and five green start frames exit E2eStop -> E2eCruise immediately.
+        {
+            let speed = 11.;
             let car = CarState {
                 v_ego: speed,
                 ..CarState::default()
@@ -692,11 +731,9 @@ mod stop_release_tests {
             }
             assert_eq!(planner.traffic_state, TrafficState::Red);
             assert_eq!(planner.x_state, XState::E2eStop);
-            let mut remaining = planner.stop_distance;
-            for frame in 0..=25 {
+            for frame in 0..=9 {
                 input.model = if frame == 0 { &uncertain } else { &go };
                 input.model_ns += 50_000_000;
-                remaining -= speed * 0.05;
                 for _ in 0..2 {
                     input.radar_ns += 25_000_000;
                     step(&mut planner, &input)?;
@@ -704,24 +741,22 @@ mod stop_release_tests {
                         assert_eq!(planner.traffic_state, TrafficState::Off);
                         assert_eq!(planner.start_sign_count, 0);
                     }
-                    if speed < 3. || planner.start_sign_count < 20 {
+                    assert_eq!(planner.stop_distance, 1000.);
+                    if planner.start_sign_count <= 4 {
                         assert_eq!(planner.x_state, XState::E2eStop);
-                        assert_eq!(planner.stop_distance, remaining);
-                        assert_eq!(planner.x_stop, 40.);
                     } else {
                         assert_eq!(planner.x_state, XState::E2eCruise);
-                        assert_eq!(planner.stop_distance, 1000.);
                     }
                 }
             }
-            assert!(planner.start_sign_count >= 20);
+            assert_eq!(planner.start_sign_count, 5);
         }
         Ok(())
     }
     #[test]
     fn a_pedal_or_near_lead_still_overrides_a_pending_green() -> Result<(), Error> {
         let car = CarState {
-            v_ego: 11.,
+            v_ego: 2.,
             ..CarState::default()
         };
         let gas = CarState {
@@ -735,7 +770,7 @@ mod stop_release_tests {
         let mut go = Model::default();
         go.position.x = vec![140.; 33];
         go.position.y = vec![0.; 33];
-        go.velocity.x = vec![11., 12.];
+        go.velocity.x = vec![2., 12.];
         for (driver, leads, expected) in [
             (&gas, &radar, XState::E2eCruise),
             (&car, &near, XState::Lead),
@@ -797,13 +832,13 @@ mod stop_release_tests {
     #[test]
     fn camera_loss_restarts_green_confirmation_and_keeps_the_line() -> Result<(), Error> {
         let car = CarState {
-            v_ego: 11.,
+            v_ego: 2.,
             ..CarState::default()
         };
         let mut go = Model::default();
         go.position.x = vec![140.; 33];
         go.position.y = vec![0.; 33];
-        go.velocity.x = vec![11., 12.];
+        go.velocity.x = vec![2., 12.];
         let radar = Radar::default();
         for explicit_loss in [false, true] {
             let mut planner = CarrotPlanner::new(&mut Settings)?;
@@ -812,11 +847,11 @@ mod stop_release_tests {
             planner.stop_distance = 40.;
             planner.x_stop = 40.;
             let mut input = observation(&car, &go, &radar);
-            for _ in 0..19 {
+            for _ in 0..4 {
                 input.model_ns += 50_000_000;
                 step(&mut planner, &input)?;
             }
-            assert_eq!(planner.start_sign_count, 19);
+            assert_eq!(planner.start_sign_count, 4);
             let distance = planner.stop_distance;
             if explicit_loss {
                 planner.interrupt_model();
@@ -827,8 +862,7 @@ mod stop_release_tests {
             step(&mut planner, &input)?;
             assert_eq!(planner.start_sign_count, 1);
             assert_eq!(planner.x_state, XState::E2eStop);
-            assert_eq!(planner.stop_distance, distance - 11. * 0.05);
-            assert_eq!(planner.x_stop, 40.);
+            assert!((planner.stop_distance - (distance - 2. * 0.05)).abs() < 1e-9);
         }
         Ok(())
     }
@@ -868,7 +902,7 @@ mod stop_release_tests {
     }
 
     #[test]
-    fn two_planner_ticks_per_camera_frame_still_require_twenty_greens() -> Result<(), Error> {
+    fn two_planner_ticks_per_camera_frame_still_require_five_greens() -> Result<(), Error> {
         let mut planner = CarrotPlanner::new(&mut Settings)?;
         planner.x_state = XState::E2eStop;
         planner.stop_distance = 1000.;
@@ -885,7 +919,7 @@ mod stop_release_tests {
         shorter.velocity.x[1] = 10.;
         let radar = Radar::default();
         let mut input = observation(&car, &model, &radar);
-        for frame in 1..=20 {
+        for frame in 1..=5 {
             input.model = if frame == 2 { &shorter } else { &model };
             input.model_ns = frame * 50_000_000;
             for _ in 0..2 {
@@ -897,7 +931,7 @@ mod stop_release_tests {
                     assert_eq!(planner.velocity_filter.mean()?, 11.);
                 }
                 assert_eq!(planner.start_sign_count, frame);
-                assert_eq!(planner.x_state == XState::E2eCruise, frame == 20);
+                assert_eq!(planner.x_state == XState::E2eCruise, frame == 5);
             }
         }
         planner.observe_model(input.model_ns - 50_000_000);
@@ -907,7 +941,7 @@ mod stop_release_tests {
     }
 
     #[test]
-    fn a_brief_green_does_not_release_a_stop_being_approached() {
+    fn green_releases_e2e_stop_immediately_unless_stop_hold_is_active() {
         let mut planner = CarrotPlanner::new(&mut Settings).unwrap();
         let car = CarState {
             v_ego: 11.,
@@ -915,12 +949,13 @@ mod stop_release_tests {
         };
         let (model, radar) = (Model::default(), Radar::default());
         let input = observation(&car, &model, &radar);
-        // carrot 00d9cae3b: rolling to a red line below 3 m/s, even a steady
-        // green does not release the stop.
+        // origin/main: TrafficState::Green releases E2eStop immediately (start_sign_count > 4)
+        // unless stop_hold (paddle_stop or slow_roll < 3 m/s) is active.
         for (count, hold, released) in [
-            (5, false, false),
-            (19, false, false),
+            (5, false, true),
+            (19, false, true),
             (20, false, true),
+            (5, true, false),
             (40, true, false),
         ] {
             planner.x_state = XState::E2eStop;

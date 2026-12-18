@@ -182,8 +182,6 @@ fn constructor_parameters(
             params.integer("AutoEngage")?;
             params.boolean("DisengageOnAccelerator")?;
             params.boolean("SoftHoldOnCancel")?;
-            params.integer("AutoEngage")?;
-            params.integer("UseLaneLineSpeed")?;
         }
         _ => {}
     }
@@ -192,7 +190,10 @@ fn constructor_parameters(
 
 #[cfg(test)]
 mod tests {
-    use super::extract_flux_model_id;
+    use super::{constructor_parameters, extract_flux_model_id};
+    use crate::{config::Config, parameters::Parameters, Error};
+    use openpilot_cereal::car_capnp::car_params;
+    use openpilot_control_policy::identity::Interface;
 
     #[test]
     fn extract_flux_model_id_reads_current_date_and_time_or_none() {
@@ -206,5 +207,46 @@ mod tests {
             extract_flux_model_id(br#"{"current_date_and_time":null}"#),
             None
         );
+    }
+
+    #[test]
+    fn gm_constructor_parameters_omits_retired_use_lane_line_speed_and_duplicate_auto_engage(
+    ) -> Result<(), Error> {
+        #[derive(Default)]
+        struct RecordingParams {
+            reads: Vec<&'static str>,
+        }
+        impl Parameters for RecordingParams {
+            fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+                self.reads.push(key);
+                Ok(0)
+            }
+            fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+                unreachable!()
+            }
+            fn boolean(&mut self, key: &'static str) -> Result<bool, Error> {
+                self.reads.push(key);
+                Ok(false)
+            }
+            fn string(&mut self, _: &'static str) -> Result<Option<String>, Error> {
+                unreachable!()
+            }
+            fn put_integer(&mut self, _: &'static str, _: i32) -> Result<(), Error> {
+                unreachable!()
+            }
+            fn put_boolean(&mut self, _: &'static str, _: bool) -> Result<(), Error> {
+                unreachable!()
+            }
+        }
+        let mut msg = capnp::message::Builder::new_default();
+        msg.init_root::<car_params::Builder<'_>>();
+        let config = Config::decode(&capnp::serialize::write_message_to_words(&msg))?;
+        let mut params = RecordingParams::default();
+        constructor_parameters(&config, Interface::Gm, &mut params)?;
+        assert_eq!(
+            params.reads,
+            vec!["AutoEngage", "DisengageOnAccelerator", "SoftHoldOnCancel"]
+        );
+        Ok(())
     }
 }
