@@ -21,6 +21,9 @@ pub const SHUTDOWN_REQUEST_PATH: &str = "/dev/shm/jetlink-shutdown";
 
 /// Owner startup timestamps for crash-loop backoff (`gadget.py:165`, `owner.py:87-95`).
 pub const STARTS_PATH: &str = "/dev/shm/jetlink/starts.json";
+/// Last observed server hello fields (`gadget.py:178`, `owner.py:440-460`), so
+/// `sleep_after=0` survives daemon restarts during the same boot.
+pub const SERVER_PATH: &str = "/dev/shm/jetlink/server.json";
 pub const CRASH_WINDOW_S: f64 = 600.0;
 pub const CRASH_FREE: usize = 3;
 pub const CRASH_BACKOFF_S: f64 = 10.0;
@@ -217,6 +220,35 @@ pub fn finish_shutdown(path: &Path) {
     }
 }
 
+/// Read the persisted peer metadata record from `/dev/shm/jetlink/server.json`,
+/// if present and a JSON object (`gadget.py:178`, `owner.py:440-460`).
+pub fn read_server_record(path: &Path) -> Option<Value> {
+    let bytes = fs::read(path).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.is_object().then_some(value)
+}
+
+/// Atomically persist the peer metadata record (`sleep_after`, `device`, etc.)
+/// so restarts retain whether the far end suspends on UDC release.
+pub fn write_server_record(path: &Path, peer: &Value) {
+    if !peer.is_object() {
+        return;
+    }
+    if let Err(error) = write_atomic_json(path, peer) {
+        eprintln!(
+            "jetlink: could not record server info in {}: {error}",
+            path.display()
+        );
+    }
+}
+
+/// Resolve whether the far end suspends when the gadget is released from the
+/// persisted server record, defaulting to `true` when absent/unreadable.
+pub fn persisted_server_sleeps(path: &Path) -> bool {
+    let record = read_server_record(path);
+    server_sleeps(record.as_ref().and_then(|value| value.get("sleep_after")))
+}
+
 fn write_atomic_json(path: &Path, value: &Value) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path
@@ -380,6 +412,34 @@ mod tests {
         assert!(!server_sleeps(Some(&json!(-5))));
         assert!(!server_sleeps(Some(&json!("0"))));
         assert!(!server_sleeps(Some(&json!(false))));
+    }
+
+    #[test]
+    fn server_record_persists_sleep_after_zero_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jetlink/server.json");
+
+        // Absent record defaults to sleeping (matches owner.py).
+        assert!(read_server_record(&path).is_none());
+        assert!(persisted_server_sleeps(&path));
+
+        // Persisting sleep_after=0 keeps the gadget bound across daemon restarts.
+        let stay_awake = json!({"device": "Orin-sm87", "sleep_after": 0});
+        write_server_record(&path, &stay_awake);
+        assert_eq!(read_server_record(&path), Some(stay_awake));
+        assert!(!persisted_server_sleeps(&path));
+
+        // Persisting sleep_after=300 re-enables dormancy.
+        let sleeps = json!({"device": "Orin-sm87", "sleep_after": 300});
+        write_server_record(&path, &sleeps);
+        assert!(persisted_server_sleeps(&path));
+
+        // Non-object writes are ignored and corrupt records fail closed to true.
+        write_server_record(&path, &json!("invalid"));
+        assert_eq!(read_server_record(&path), Some(sleeps));
+        fs::write(&path, "not-json").unwrap();
+        assert!(read_server_record(&path).is_none());
+        assert!(persisted_server_sleeps(&path));
     }
 
     #[test]

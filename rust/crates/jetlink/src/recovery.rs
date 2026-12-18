@@ -1,7 +1,7 @@
 //! C4 C-to-C recovery. Only the cable owner runs this state machine.
 //! Never reset a USB host or disturb a configured or suspended bus.
 use crate::gadget::{egpu_present, GADGET};
-use std::{fs, io, path::Path};
+use std::{fs, io, path::Path, thread, time::Duration};
 
 const USB: &str = "/sys/bus/usb/devices";
 const VOTER: &str = "/sys/kernel/debug/pmic-votable/DISABLE_POWER_ROLE_SWITCH";
@@ -33,6 +33,9 @@ pub const HOT_C: f64 = 90.0;
 const HOT_SMOOTHING: f64 = 0.2;
 const SWAP_TRIES: u8 = 3;
 const RETRY_AFTER: f64 = 2.0;
+/// Settle interval between `mode=none` and `mode=peripheral` so DWC3 enters
+/// low-power mode, resets QMP SuperSpeed PHY, and presents a clean edge.
+const RESTART_SETTLE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub enum Role {
@@ -72,6 +75,9 @@ pub enum Action {
     Release,
     Off,
     Restart,
+    /// Cold-reset the peripheral/QMP SuperSpeed PHY (`none` -> settle -> `peripheral`)
+    /// after an unbound UDC teardown when a Jetson fell back to USB 2.0 `high-speed`.
+    RestartPhy,
     Start,
     Stop,
     Device,
@@ -88,6 +94,7 @@ impl Action {
             Self::Release => "release",
             Self::Off => "off",
             Self::Restart => "restart",
+            Self::RestartPhy => "restart-phy",
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Device => "device",
@@ -245,7 +252,7 @@ impl Recovery {
                 {
                     self.next_start = now + 10.;
                     apply(Action::Start);
-                } else if self.held && !self.restarted && now >= self.next_probe {
+                } else if !self.restarted && now >= self.next_probe {
                     self.next_probe = now + 2.;
                     if c.stalled
                         && now - *self.unattached.get_or_insert(now) >= 12.
@@ -270,6 +277,13 @@ impl Recovery {
 
     pub fn cleared(&self) -> bool {
         self.cleared
+    }
+
+    /// Re-arms the single bounded parked peripheral restart when waking from
+    /// offroad dormancy so a host waking with a wedged PHY gets one fresh edge.
+    pub fn on_wake(&mut self) {
+        self.restarted = false;
+        self.unattached = None;
     }
 
     /// Clear any stale role hold left behind by an owner killed mid-hold,
@@ -470,6 +484,21 @@ pub fn observe_with_charging(parked: bool, connected: bool, charge_phone: bool) 
     }
 }
 
+fn restart_peripheral(
+    mode_path: &Path,
+    role_check: impl Fn() -> Role,
+    settle: Duration,
+) -> io::Result<()> {
+    fs::write(mode_path, "none\n")?;
+    if !settle.is_zero() {
+        thread::sleep(settle);
+    }
+    if role_check() == Role::Sink {
+        fs::write(mode_path, "peripheral\n")?;
+    }
+    Ok(())
+}
+
 // The parent supplies a short-lived positive park observation. Re-read the
 // physical interlocks here after sudo, before changing a fixed sysfs node.
 pub fn apply(name: &str, observed: u64) -> io::Result<()> {
@@ -500,12 +529,9 @@ pub fn apply(name: &str, observed: u64) -> io::Result<()> {
         "reset" if c.role == Role::SinkDfp => fs::write(HARD_RESET, "1\n"),
         "start" if c.peripheral_off => fs::write(MODE, "peripheral\n"),
         "stop" if c.role == Role::Empty && c.peripheral_on => fs::write(MODE, "none\n"),
-        "restart" if c.stalled => {
-            fs::write(MODE, "none\n")?;
-            if roles() == Role::Sink {
-                fs::write(MODE, "peripheral\n")?;
-            }
-            Ok(())
+        "restart" if c.stalled => restart_peripheral(Path::new(MODE), roles, RESTART_SETTLE),
+        "restart-phy" if c.role == Role::Sink && c.peripheral_on => {
+            restart_peripheral(Path::new(MODE), roles, RESTART_SETTLE)
         }
         "source" if c.role == Role::Sink && c.configured && read(CONTRACT) == "explicit" => {
             fs::write(DUAL_ROLE_POWER, "source\n")
@@ -629,7 +655,7 @@ mod tests {
             },
             Cable {
                 role: Role::Sink,
-                stalled: true,
+                stalled: false,
                 ..Default::default()
             },
         ] {
@@ -640,6 +666,68 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn stalled_sink_restarts_peripheral_once_without_prior_hold_and_resets_on_wake() {
+        let mut recovery = Recovery::default();
+        let mut actions = Vec::new();
+        let stalled_unparked = Cable {
+            role: Role::Sink,
+            parked: false,
+            stalled: true,
+            ..Default::default()
+        };
+        // Unparked stalled sink never triggers Restart.
+        for t in [0., 5., 15., 30.] {
+            recovery.step(t, stalled_unparked, |a| {
+                actions.push((t, a));
+                true
+            });
+        }
+        assert!(actions.is_empty());
+
+        // Parked stalled sink without a prior C-to-C role hold triggers Restart once
+        // once stalled >= 12 s (accumulated continuously while stalled; fresh timer after busy).
+        let stalled_parked = Cable {
+            parked: true,
+            ..stalled_unparked
+        };
+        recovery.step(31., Cable { busy: true, ..stalled_parked }, |a| {
+            actions.push((31., a));
+            true
+        });
+        for t in [32., 40., 42., 44., 46., 60.] {
+            recovery.step(t, stalled_parked, |a| {
+                actions.push((t, a));
+                true
+            });
+        }
+        assert_eq!(actions, [(44., Action::Restart)]);
+
+        // Dormancy wake re-arms the single bounded Restart attempt.
+        recovery.on_wake();
+        for t in [62., 70., 74., 76., 90.] {
+            recovery.step(t, stalled_parked, |a| {
+                actions.push((t, a));
+                true
+            });
+        }
+        assert_eq!(actions, [(44., Action::Restart), (74., Action::Restart)]);
+    }
+
+    #[test]
+    fn restart_peripheral_cycles_none_then_peripheral_only_while_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = dir.path().join("mode");
+        fs::write(&mode, "peripheral\n").unwrap();
+
+        restart_peripheral(&mode, || Role::Sink, Duration::ZERO).unwrap();
+        assert_eq!(fs::read_to_string(&mode).unwrap(), "peripheral\n");
+
+        // If the cable detached while settling, leave controller in none.
+        restart_peripheral(&mode, || Role::Empty, Duration::ZERO).unwrap();
+        assert_eq!(fs::read_to_string(&mode).unwrap(), "none\n");
     }
 
     #[test]

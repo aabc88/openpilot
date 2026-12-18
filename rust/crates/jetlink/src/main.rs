@@ -92,7 +92,35 @@ fn usb_helper(args: &[&str]) -> std::io::Result<bool> {
 const EP0_BUSY_RETRY: Duration = Duration::from_secs(1);
 const GADGET_HELD_RETRY: Duration = Duration::from_secs(2);
 const GADGET_SETUP_BACKOFF: Duration = Duration::from_secs(60);
+const TUNE_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 const SHUTDOWN_HOST_WAIT: Duration = Duration::from_secs(15);
+
+fn is_unsupported_usb_speed(detail: &str) -> bool {
+    detail.contains("unsupported USB speed")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_restart_phy_for_speed(
+    agnos: bool,
+    lost: bool,
+    attached: bool,
+    model_switch: bool,
+    selected_tcp: bool,
+    dormant: bool,
+    already_restarted: bool,
+    detail: &str,
+    is_parked: bool,
+) -> bool {
+    agnos
+        && lost
+        && attached
+        && !model_switch
+        && !selected_tcp
+        && !dormant
+        && !already_restarted
+        && is_parked
+        && is_unsupported_usb_speed(detail)
+}
 
 fn is_ep0_busy_detail(detail: &str) -> bool {
     detail.contains(ffs::EP0_BUSY) || detail.contains("Device or resource busy")
@@ -355,10 +383,14 @@ impl Link {
         if let Some(cable) = &self.cable {
             cable.close()?;
         }
-        self.session.teardown()?;
-        self.stop_inference()?;
+        // Unbind UDC first so blocked ep1/ep2 I/O wakes with ESHUTDOWN, join
+        // the worker so ep1/ep2 close cleanly, and only then release ep0.
+        self.session.begin_teardown()?;
+        let stop_result = self.stop_inference();
+        let finish_result = self.session.finish_teardown();
         self.cable = None;
-        Ok(())
+        stop_result?;
+        finish_result
     }
 }
 fn publish_link(
@@ -622,6 +654,7 @@ fn run() -> Result<(), EntryError> {
     let mut rps = RpsSteerer::default();
     let shutdown_path = Path::new(lifecycle::SHUTDOWN_REQUEST_PATH);
     let starts_path = Path::new(lifecycle::STARTS_PATH);
+    let server_path = Path::new(lifecycle::SERVER_PATH);
     // Never replay a stale power-off queued by a previous run (`jetlink_adapter.py:145`).
     lifecycle::finish_shutdown(shutdown_path);
     lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), false);
@@ -652,13 +685,16 @@ fn run() -> Result<(), EntryError> {
     };
     let mut presence = PresenceHold::default();
     let mut dormancy = Dormancy::default();
-    let mut server_sleeps = true;
+    let mut persisted_server = lifecycle::read_server_record(server_path);
+    let mut server_sleeps = lifecycle::persisted_server_sleeps(server_path);
     let agnos = Path::new("/AGNOS").is_file();
     let mut tuned = false;
+    let mut tune_retry_at = Instant::now();
     let mut draw_restored = false;
     let mut tuning_restored = false;
     let mut link: Option<Link> = None;
     let mut usb_probes = 0usize;
+    let mut speed_phy_restarted = false;
     let mut grace = Duration::from_secs(5);
     let mut failed = false;
     let mut failure_detail = String::new();
@@ -669,6 +705,8 @@ fn run() -> Result<(), EntryError> {
         let usb_devices = Path::new("/sys/bus/usb/devices");
         if link_disabled(&params, usb_devices) {
             retrying = None;
+            speed_phy_restarted = false;
+            tune_retry_at = Instant::now();
             if owner.enabled() {
                 if let Some(current) = link.as_mut() {
                     owner.disable(|| current.teardown())?;
@@ -725,6 +763,21 @@ fn run() -> Result<(), EntryError> {
                     .map(str::trim),
                 cut_input,
             );
+            // Apply UDC compliance modes (`Y/Y`) and VM sysctls before the first
+            // Sink-attach / role-hold edge, matching `owner.py:659`.
+            if !tuned && Instant::now() >= tune_retry_at {
+                tuning_restored = false;
+                match usb_helper(&["--tune-apply"]) {
+                    Ok(true) => tuned = true,
+                    Ok(false) => {
+                        tune_retry_at = Instant::now() + TUNE_RETRY_BACKOFF;
+                    }
+                    Err(err) => {
+                        eprintln!("Jetlink kernel tuning apply: {err}");
+                        tune_retry_at = Instant::now() + TUNE_RETRY_BACKOFF;
+                    }
+                }
+            }
         }
         if let Some(peer) = link
             .as_ref()
@@ -733,6 +786,10 @@ fn run() -> Result<(), EntryError> {
         {
             if peer.get("sleep_after").is_some() {
                 server_sleeps = lifecycle::server_sleeps(peer.get("sleep_after"));
+                if persisted_server.as_ref() != Some(&peer) {
+                    lifecycle::write_server_record(server_path, &peer);
+                    persisted_server = Some(peer);
+                }
             }
         }
         let offroad = params.get("IsOffroad").ok().flatten().as_deref() == Some(b"1")
@@ -777,6 +834,8 @@ fn run() -> Result<(), EntryError> {
             }
             DormancyAction::Wake => {
                 lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), false);
+                recovery.on_wake();
+                speed_phy_restarted = false;
                 reconnect_at = Instant::now();
                 failed = false;
             }
@@ -863,6 +922,14 @@ fn run() -> Result<(), EntryError> {
         let attached = presence.observe(now, raw_attached);
         if !attached && !owner.enabled() {
             retrying = None;
+            speed_phy_restarted = false;
+        }
+        if link
+            .as_ref()
+            .and_then(|current| current.server.as_ref())
+            .is_some_and(|server| server.ready.load(Ordering::Acquire))
+        {
+            speed_phy_restarted = false;
         }
         let lost = link
             .as_ref()
@@ -919,12 +986,13 @@ fn run() -> Result<(), EntryError> {
                 .and_then(|value| value.get("peer").filter(|peer| peer.is_object()).cloned());
             if lost && attached && !model_switch && !lost_detail.is_empty() {
                 retrying = Some(RetryContext {
-                    detail: lost_detail,
+                    detail: lost_detail.clone(),
                     peer: lost_peer,
                 });
             } else {
                 retrying = None;
             }
+            let mut phy_restarted_now = false;
             if attached && selected_tcp && current.session.configured()? {
                 // An established NCM selection never triggers a USB probe until
                 // physical detach; reconnect over the retained cable owner.
@@ -951,23 +1019,59 @@ fn run() -> Result<(), EntryError> {
                     )?;
                     effective_transport = transport_mode;
                     usb_probes = 0;
+                    speed_phy_restarted = false;
                     grace = Duration::from_secs(5);
-                } else if !model_switch && hello_attempted && hello_failed && !selected_tcp {
-                    protocol.handshake_failed();
-                    usb_probes += 1;
-                    if transport_mode == TransportMode::Auto
-                        && protocol_setting == "auto"
-                        && usb_probes >= 2
-                    {
-                        usb_probes = 0;
-                        grace = Duration::from_secs(30);
-                    } else {
-                        grace = Duration::from_secs(5);
+                } else {
+                    if should_restart_phy_for_speed(
+                        agnos,
+                        lost,
+                        attached,
+                        model_switch,
+                        selected_tcp,
+                        dormancy.is_dormant(),
+                        speed_phy_restarted,
+                        &lost_detail,
+                        parked(&params),
+                    ) {
+                        // A Jetson that fell back to USB 2.0 high-speed while UDC
+                        // was unbound stays stuck there across UDC rebinds until
+                        // the QMP SuperSpeed PHY is cold-restarted (`none -> peripheral`).
+                        speed_phy_restarted = true;
+                        let stamp = openpilot_jetlink::now_ns();
+                        match usb_helper(&[
+                            "--recover-cable",
+                            Action::RestartPhy.name(),
+                            &stamp.to_string(),
+                        ]) {
+                            Ok(true) => {
+                                eprintln!(
+                                    "jetlink: USB 2.0 high-speed fallback detected while parked; restarted SuperSpeed PHY"
+                                );
+                                phy_restarted_now = true;
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                eprintln!("Jetlink SuperSpeed PHY restart: {err}");
+                            }
+                        }
+                    }
+                    if !model_switch && hello_attempted && hello_failed && !selected_tcp {
+                        protocol.handshake_failed();
+                        usb_probes += 1;
+                        if transport_mode == TransportMode::Auto
+                            && protocol_setting == "auto"
+                            && usb_probes >= 2
+                        {
+                            usb_probes = 0;
+                            grace = Duration::from_secs(30);
+                        } else {
+                            grace = Duration::from_secs(5);
+                        }
                     }
                 }
             }
             reconnect_at = Instant::now()
-                + if model_switch && !lost && attached {
+                + if phy_restarted_now || (model_switch && !lost && attached) {
                     Duration::from_secs(1)
                 } else {
                     Duration::from_secs(5)
@@ -1057,13 +1161,6 @@ fn run() -> Result<(), EntryError> {
             Ok(())
         };
         let attempt_error = result.is_err();
-        if agnos && owner.enabled() && !tuned {
-            tuned = true;
-            tuning_restored = false;
-            if let Err(err) = usb_helper(&["--tune-apply"]) {
-                eprintln!("Jetlink kernel tuning apply: {err}");
-            }
-        }
         if let Err(error) = result {
             failed = true;
             failure_detail = error.to_string();
@@ -1678,5 +1775,40 @@ mod tests {
         assert_eq!(written["error"], "park before preparing the Orin model");
         assert_eq!(written["peer"]["device"], "NVIDIA Orin");
         assert_eq!(written["configured_transport"], "usb");
+    }
+
+    #[test]
+    fn speed_phy_restart_triggers_only_once_for_parked_high_speed_rejection() {
+        let speed_err = "Jetlink contract: unsupported USB speed; use USB3 data cable";
+        assert!(should_restart_phy_for_speed(
+            true, true, true, false, false, false, false, speed_err, true
+        ));
+        // Already restarted, driving (unparked), dormant, TCP, detached, or other error must not trigger.
+        assert!(!should_restart_phy_for_speed(
+            true, true, true, false, false, false, true, speed_err, true
+        ));
+        assert!(!should_restart_phy_for_speed(
+            true, true, true, false, false, false, false, speed_err, false
+        ));
+        assert!(!should_restart_phy_for_speed(
+            true, true, true, false, false, true, false, speed_err, true
+        ));
+        assert!(!should_restart_phy_for_speed(
+            true, true, true, false, true, false, false, speed_err, true
+        ));
+        assert!(!should_restart_phy_for_speed(
+            true, true, false, false, false, false, false, speed_err, true
+        ));
+        assert!(!should_restart_phy_for_speed(
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            "Jetlink contract: host disconnected",
+            true
+        ));
     }
 }

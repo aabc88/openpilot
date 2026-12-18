@@ -216,18 +216,32 @@ impl Session {
         thread::park_timeout(Duration::from_millis(5));
         Ok(true)
     }
-    pub fn teardown(&self) -> Result<(), Error> {
+    /// Unbinds UDC and marks the session stopped while keeping `ep0` open so
+    /// in-flight `ep1`/`ep2` endpoint I/O completes with ESHUTDOWN and closes
+    /// before `ep0` is released (`jetlink/transport/ffs.py:395-400`).
+    pub fn begin_teardown(&self) -> Result<(), Error> {
         self.stopped.store(true, Ordering::Release);
         let _role = self
             .usb_role
             .lock()
             .map_err(|_| Error::Contract("USB role mutex poisoned"))?;
-        unbind(&self.gadget)?;
+        unbind(&self.gadget)
+    }
+    /// Releases `ep0` after all endpoint files (`ep1`/`ep2`) have been closed.
+    pub fn finish_teardown(&self) -> Result<(), Error> {
+        let _role = self
+            .usb_role
+            .lock()
+            .map_err(|_| Error::Contract("USB role mutex poisoned"))?;
         self.ep0
             .lock()
             .map_err(|_| Error::Contract("ep0 mutex poisoned"))?
             .take();
         Ok(())
+    }
+    pub fn teardown(&self) -> Result<(), Error> {
+        self.begin_teardown()?;
+        self.finish_teardown()
     }
     fn abort_write(&self) -> Result<(), Error> {
         let _role = self
@@ -642,5 +656,32 @@ mod tests {
 
         session.teardown().unwrap();
         assert!(!session.bound().unwrap());
+    }
+
+    #[test]
+    fn begin_teardown_unbinds_udc_before_finish_teardown_closes_ep0() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_session(
+            dir.path(),
+            "configured\n",
+            "1\n",
+            Duration::from_millis(20),
+        );
+        assert!(session.bound().unwrap());
+        assert!(session.ep0.lock().unwrap().is_some());
+
+        session.begin_teardown().unwrap();
+        assert!(!session.bound().unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("gadget/UDC")).unwrap().trim(),
+            ""
+        );
+        assert!(
+            session.ep0.lock().unwrap().is_some(),
+            "ep0 must remain open until endpoint workers finish closing ep1/ep2"
+        );
+
+        session.finish_teardown().unwrap();
+        assert!(session.ep0.lock().unwrap().is_none());
     }
 }
