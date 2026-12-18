@@ -8,7 +8,7 @@ use rustix::process::{kill_process, Pid, Signal};
 use std::{
     env,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -158,7 +158,7 @@ impl Drop for BootSpinner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
     fn write_script(path: &Path, body: &str) {
         fs::write(path, body).unwrap();

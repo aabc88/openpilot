@@ -128,6 +128,64 @@ class TestOnDeviceBuildScripts(unittest.TestCase):
     self.assertLess(check_pos, commit_pos)
     self.assertLess(check_pos, cleanup_pos)
 
+  def test_device_build_boot_clocks_fifo_closes_on_exit(self) -> None:
+    import re
+    import tempfile
+
+    text = DEVICE_BUILD.read_text(encoding="utf-8")
+    m_start = re.search(r"(start_boot_clocks\(\) \{.*?\n\})", text, re.S)
+    m_clean = re.search(r"(cleanup_all\(\) \{.*?\n\})", text, re.S)
+    self.assertIsNotNone(m_start)
+    self.assertIsNotNone(m_clean)
+    # UI helpers must not inherit the boot-clocks FIFO (FD 7) or build.lock (FD 8).
+    start_ui_block = text.split("start_ui() {", 1)[1].split("\n}", 1)[0]
+    self.assertEqual(start_ui_block.count("7>&- 8>&-"), 3)
+
+    with tempfile.TemporaryDirectory() as td:
+      tmp = Path(td)
+      store = tmp / "store"
+      root = tmp / "repo"
+      (root / "rust/bin/lib").mkdir(parents=True)
+      store.mkdir()
+      events = tmp / "events.log"
+      fake_launch = root / "rust/bin/openpilot-launch"
+      fake_launch.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ ${1:-} == --help ]]; then echo 'usage: openpilot-launch [--boot-clocks]'; exit 0; fi\n"
+        "fd8=closed; if { true >&8; } 2>/dev/null; then fd8=open; fi\n"
+        f"echo START:fd8=$fd8:$* >> {shlex.quote(str(events))}\n"
+        "cat >/dev/null\n"
+        f"echo RESTORED >> {shlex.quote(str(events))}\n",
+        encoding="utf-8",
+      )
+      fake_launch.chmod(stat.S_IRWXU)
+
+      script = "\n".join([
+        "set -euo pipefail",
+        f"root={shlex.quote(str(root))}",
+        f"store={shlex.quote(str(store))}",
+        f"log={shlex.quote(str(tmp / 'build.log'))}",
+        'exec 8>"$store/build.lock"',
+        "ui= feeder= recovery= x264_stage= cpu_boosted=0 clocks_pid= clocks_fifo= clocks_fd_open=0",
+        "helper_bin() { echo \"$root/rust/bin/$1\"; }",
+        "set_cpu_limit() { :; }",
+        m_start.group(1),
+        m_clean.group(1),
+        "trap cleanup_all EXIT",
+        "SSIKSSIK_BOOT_CLOCKS_TEST=1 start_boot_clocks",
+        "echo lock-held >&8",
+        "sleep 0.15",
+        f"echo WORK_DONE >> {shlex.quote(str(events))}",
+      ])
+      res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+      self.assertEqual(res.returncode, 0, res.stderr)
+      lines = events.read_text(encoding="utf-8").splitlines()
+      self.assertEqual(lines[0], f"START:fd8=closed:--boot-clocks --root {root}")
+      self.assertEqual(lines[1], "WORK_DONE")
+      self.assertEqual(lines[2], "RESTORED")
+      self.assertEqual((store / "build.lock").read_text(encoding="utf-8").strip(), "lock-held")
+      self.assertFalse((store / "boot-clocks.fifo").exists())
+
 
 if __name__ == "__main__":
   unittest.main()

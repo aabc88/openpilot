@@ -1,11 +1,13 @@
 mod capture;
 mod clock;
+mod clocks;
 mod failure;
 mod model;
 mod paths;
 mod services;
 mod spinner;
 mod system;
+use clocks::BootClocksGuard;
 use paths::acquire;
 pub use paths::Paths;
 use services::{background, model_update, recovery};
@@ -105,6 +107,7 @@ fn ready(
     if stopped.load(Ordering::Relaxed) {
         return Ok(());
     }
+    let boot_clocks = BootClocksGuard::start(paths);
     let (package_digest, stamp) = verified_package_identity(&paths.repository)?;
     clock::prepare(paths, stamp)?;
     if paths
@@ -153,6 +156,8 @@ fn ready(
         .args(["capture-pane", "-pq", "-S-1500"])
         .stdout(Stdio::from(capture))
         .status();
+    // Restore saved clock modes and boot fan GPIO before post-boot background tasks and manager/hardwared start.
+    drop(boot_clocks);
     model_update(paths)?;
     let mut manager = manager_command(paths, &package_digest, startup_failed)?;
     let capture = capture::Capture::start(
@@ -264,11 +269,13 @@ pub fn main() -> Result<(), Error> {
     let mut paths = Paths::default();
     let mut verification_only = false;
     let mut services_only = false;
+    let mut boot_clocks_only = false;
     let mut arguments = env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("--check-services") => services_only = true,
             Some("--verify-package") => verification_only = true,
+            Some("--boot-clocks") => boot_clocks_only = true,
             Some("--paths") => {
                 let file = arguments
                     .next()
@@ -282,11 +289,19 @@ pub fn main() -> Result<(), Error> {
                     .into()
             }
             Some("--help" | "-h") => {
-                println!("usage: openpilot-launch [--root REPOSITORY] [--paths PATHS_JSON] [--verify-package | --check-services]");
+                println!("usage: openpilot-launch [--root REPOSITORY] [--paths PATHS_JSON] [--verify-package | --check-services | --boot-clocks]");
                 return Ok(());
             }
             _ => return Err(Error::Configuration("unexpected launcher argument".into())),
         }
+    }
+    if boot_clocks_only {
+        if verification_only || services_only {
+            return Err(Error::Configuration(
+                "--boot-clocks cannot be combined with verification modes".into(),
+            ));
+        }
+        return clocks::run_cli(&paths);
     }
     paths.repository = paths.repository.canonicalize()?;
     if services_only {
@@ -319,10 +334,13 @@ pub fn main() -> Result<(), Error> {
     };
     system::check_platform(&paths)?;
     let staging = paths.data.join("safe_staging");
-    let update_spinner = overlay::has_pending_update(&paths.repository, &staging)
-        .then(|| BootSpinner::start(&paths, "Applying update..."));
+    let pending_update = overlay::has_pending_update(&paths.repository, &staging);
+    let update_clocks = pending_update.then(|| BootClocksGuard::start(&paths));
+    let update_spinner =
+        pending_update.then(|| BootSpinner::start(&paths, "Applying update..."));
     let activation = overlay::activate(&paths.repository, &staging);
     drop(update_spinner);
+    drop(update_clocks);
     if activation? == overlay::Outcome::Activated {
         if needs_device_build(&paths.repository) && !stopped.load(Ordering::Relaxed) {
             if let Err(error) = run_device_build(&paths, &stopped) {

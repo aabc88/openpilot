@@ -96,6 +96,9 @@ recovery=
 status_file=$store/spinner.status
 x264_stage=
 cpu_boosted=0
+clocks_pid=
+clocks_fifo=
+clocks_fd_open=0
 
 set_cpu_limit() {
   [[ -f /AGNOS ]] || return 0
@@ -109,10 +112,63 @@ set_cpu_limit() {
   done
 }
 
+start_boot_clocks() {
+  [[ -f /AGNOS || "${SSIKSSIK_BOOT_CLOCKS_TEST:-0}" == "1" ]] || return 0
+  local launch_bin
+  launch_bin=$(helper_bin openpilot-launch)
+  if [[ -n $launch_bin ]] && "$launch_bin" --help 2>&1 | grep -q -- '--boot-clocks'; then
+    clocks_fifo=$store/boot-clocks.fifo
+    rm -f "$clocks_fifo" && mkfifo "$clocks_fifo" || return 0
+    # Open O_RDWR on FD 6 first so the child open(O_RDONLY) and parent open(O_WRONLY)
+    # on FD 7 never block; closing FD 6 leaves FD 7 as the sole writer so child gets EOF
+    # immediately on cleanup or crash, while preserving FD 8 ($store/build.lock).
+    exec 6<> "$clocks_fifo"
+    LD_LIBRARY_PATH="$root/rust/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+      "$launch_bin" --boot-clocks --root "$root" < "$clocks_fifo" 6>&- 8>&- >> "$log" 2>&1 &
+    clocks_pid=$!
+    exec 7> "$clocks_fifo"
+    exec 6>&-
+    clocks_fd_open=1
+    return 0
+  fi
+  # Fallback for older seed launchers lacking --boot-clocks.
+  if [[ -f /AGNOS ]]; then
+    local core
+    for core in 4 5 6 7; do
+      if [[ -w "/sys/devices/system/cpu/cpu$core/online" ]] || sudo -n true >/dev/null 2>&1; then
+        echo 1 | sudo -n tee "/sys/devices/system/cpu/cpu$core/online" >/dev/null 2>&1 || true
+      fi
+    done
+    set_cpu_limit max
+    cpu_boosted=1
+  fi
+}
+
 cleanup_all() {
   if [[ -n ${x264_stage:-} ]]; then
     rm -rf -- "$x264_stage"
     x264_stage=
+  fi
+  if [[ $clocks_fd_open == 1 ]]; then
+    exec 7>&- 2>/dev/null || true
+    clocks_fd_open=0
+  fi
+  if [[ -n ${clocks_pid:-} ]]; then
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      kill -0 "$clocks_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$clocks_pid" 2>/dev/null; then
+      kill -TERM "$clocks_pid" 2>/dev/null || true
+      sleep 0.2
+    fi
+    wait "$clocks_pid" 2>/dev/null || true
+    clocks_pid=
+  fi
+  if [[ -n ${clocks_fifo:-} ]]; then
+    rm -f "$clocks_fifo" 2>/dev/null || true
+    clocks_fifo=
   fi
   if [[ $cpu_boosted == 1 ]]; then
     set_cpu_limit 1689600
@@ -136,9 +192,9 @@ start_ui() {
     rm -f "$fifo" && mkfifo "$fifo" || return 0
     : > "$status_file"
     LD_LIBRARY_PATH="$root/rust/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-      "$spinner_bin" --source-root "$root" < "$fifo" >> "$log" 2>&1 &
+      "$spinner_bin" --source-root "$root" < "$fifo" 7>&- 8>&- >> "$log" 2>&1 &
     ui=$!
-    tail -n +1 -F "$status_file" 2>/dev/null > "$fifo" &
+    tail -n +1 -F "$status_file" 2>/dev/null > "$fifo" 7>&- 8>&- &
     feeder=$!
   fi
   recovery_bin=$(helper_bin openpilot-ssikssik-recovery)
@@ -147,7 +203,7 @@ start_ui() {
   fi
   if [[ -z $recovery && -n $recovery_bin ]]; then
     LD_LIBRARY_PATH="$root/rust/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-      "$recovery_bin" --port 6999 >> "$log" 2>&1 &
+      "$recovery_bin" --port 6999 7>&- 8>&- >> "$log" 2>&1 &
     recovery=$!
   fi
 }
@@ -234,16 +290,8 @@ if [[ $setup_only == 0 ]]; then
   ensure_panda_firmware
 fi
 
-# Bring offline CPUs 4-7 online and lift the onroad 1689 MHz cap during offroad compiles.
-if [[ -f /AGNOS ]]; then
-  for core in 4 5 6 7; do
-    if [[ -w "/sys/devices/system/cpu/cpu$core/online" ]] || sudo -n true >/dev/null 2>&1; then
-      echo 1 | sudo -n tee "/sys/devices/system/cpu/cpu$core/online" >/dev/null 2>&1 || true
-    fi
-  done
-  set_cpu_limit max
-  cpu_boosted=1
-fi
+# Unlock comma four CPU/GPU clocks with boot fan and 80C/70C thermal guard during offroad compiles.
+start_boot_clocks
 
 # Advance RTC clock past commit/index/Cargo.lock timestamps so Cargo never re-compiles unchanged units.
 clock_floor() {
