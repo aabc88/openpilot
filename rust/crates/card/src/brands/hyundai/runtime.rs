@@ -91,6 +91,11 @@ impl Hyundai {
         })
     }
 
+    pub fn apply_prepared_params(&mut self, params_bytes: &[u8]) -> Result<(), Error> {
+        self.controller.ev4_safety = super::controller::Ev4Safety::from_params_bytes(params_bytes)?;
+        Ok(())
+    }
+
     pub fn update(
         &mut self,
         packets: &[Packet],
@@ -1035,5 +1040,85 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(bytes, initial_bytes);
         assert!(bytes < 2048, "unexpected Hyundai state.out arena growth: {bytes} bytes");
+    }
+
+    #[test]
+    fn ev4_safety_refreshes_keep_on_gas_and_passive_after_startup_prepare() {
+        let params_dir = tempfile::tempdir().unwrap();
+        let settings = Params::open(params_dir.path(), "d").unwrap();
+        settings.put_bool("AlwaysLateral", true).unwrap();
+        settings.put_bool("OpenpilotEnabledToggle", true).unwrap();
+        settings.put_bool("DisengageOnAccelerator", false).unwrap();
+
+        let make_raw_cp = || {
+            Hyundai::parameters(super::super::ParamsInput {
+                candidate: "KIA_EV4",
+                fingerprints: &[],
+                firmware: &[],
+                alpha_long: false,
+                is_release: false,
+                settings: &settings,
+            })
+            .unwrap()
+        };
+        let raw_cp = make_raw_cp();
+        let raw_bytes = capnp::serialize::write_message_to_words(&raw_cp);
+        let dbc_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../opendbc_repo/opendbc/dbc");
+        let mut hyundai = Hyundai::new(Setup {
+            params_bytes: &raw_bytes,
+            dbc_root: &dbc_root,
+            settings: Params::open(params_dir.path(), "d").unwrap(),
+            fingerprints: &[],
+            now_ns: 9_000_000_000,
+        })
+        .unwrap();
+
+        // Raw CarParams before startup::prepare has alternativeExperience == 0.
+        assert!(hyundai.controller.ev4_safety.alt2);
+        assert!(hyundai.controller.ev4_safety.always_lateral);
+        assert!(!hyundai.controller.ev4_safety.keep_on_gas);
+
+        let identification = crate::identification::Identification {
+            candidate: "KIA_EV4".into(),
+            observed: Vec::new(),
+            vin: "00000000000000000".into(),
+            firmware: Vec::new(),
+            source: crate::identification::FingerprintSource::Can,
+            exact_match: true,
+            cached: false,
+            vin_rx_address: None,
+            vin_rx_bus: None,
+            ecu_responses: Vec::new(),
+            fw_query_time: 0.0,
+            packets: 0,
+        };
+
+        // DisengageOnAccelerator=false -> startup::prepare sets bit 0 -> keep_on_gas=true.
+        let prepared =
+            crate::startup::prepare(&settings, &identification, raw_cp, true, None).unwrap();
+        hyundai.apply_prepared_params(&prepared.bytes).unwrap();
+        assert!(hyundai.controller.ev4_safety.alt2);
+        assert!(hyundai.controller.ev4_safety.always_lateral);
+        assert!(hyundai.controller.ev4_safety.keep_on_gas);
+
+        // DisengageOnAccelerator=true -> keep_on_gas=false.
+        settings.put_bool("DisengageOnAccelerator", true).unwrap();
+        let prepared_disengage =
+            crate::startup::prepare(&settings, &identification, make_raw_cp(), true, None).unwrap();
+        hyundai
+            .apply_prepared_params(&prepared_disengage.bytes)
+            .unwrap();
+        assert!(hyundai.controller.ev4_safety.alt2);
+        assert!(!hyundai.controller.ev4_safety.keep_on_gas);
+
+        // OpenpilotEnabledToggle=false (passive) -> alt2=false.
+        settings.put_bool("OpenpilotEnabledToggle", false).unwrap();
+        let prepared_passive =
+            crate::startup::prepare(&settings, &identification, make_raw_cp(), true, None).unwrap();
+        hyundai
+            .apply_prepared_params(&prepared_passive.bytes)
+            .unwrap();
+        assert!(!hyundai.controller.ev4_safety.alt2);
     }
 }

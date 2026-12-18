@@ -156,6 +156,7 @@ pub fn initialize(
         },
         |message| io.warning(message).unwrap_or_else(drop),
     )?;
+    vehicle.apply_prepared_params(&prepared.bytes)?;
     if let Some(key) = &prepared.secoc_key {
         vehicle.set_secoc_key(key)?;
     }

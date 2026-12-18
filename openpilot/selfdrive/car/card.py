@@ -188,6 +188,8 @@ class Car:
       if ev4_gas_resume_enabled(self.CP, auto_cruise_mode, disengage_on_accelerator):
         self.CP.alternativeExperience |= ALTERNATIVE_EXPERIENCE.EV4_GAS_RESUME
     self._panda_safety_index = panda_safety_index(self.CP)
+    if getattr(self.CI, "CC", None) is not None and hasattr(self.CI.CC, "refresh_ev4_safety"):
+      self.CI.CC.refresh_ev4_safety()
     self.tesla_signals = TeslaTurnSignals.from_car_params(self.CP, enabled=self.params.get_bool("TeslaAutoTurnSignals"))
     if self.CP.brand == "tesla":
       self.tesla_signals.lane_assistance = TeslaLaneSignals(

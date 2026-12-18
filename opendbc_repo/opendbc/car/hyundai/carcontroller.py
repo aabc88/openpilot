@@ -137,6 +137,14 @@ SPAS_MAX_SPEED_MS = 7.5  # Panda vehicle_speed.max <= 7500 (7.5 m/s = 27.0 kph)
 ALT_EXP_DISABLE_DISENGAGE_ON_GAS = 1
 
 
+def _ev4_safety_key(CP) -> tuple:
+  return (
+    bool(getattr(CP, "passive", False)),
+    int(getattr(CP, "alternativeExperience", 0)),
+    tuple((str(cfg.safetyModel), int(cfg.safetyParam)) for cfg in getattr(CP, "safetyConfigs", ())),
+  )
+
+
 def _ev4_safety_config(CP) -> tuple[bool, bool, bool]:
   if getattr(CP, "passive", False) or not (CP.flags & _HF.CANFD):
     return False, False, True
@@ -502,7 +510,8 @@ class CarController(CarControllerBase):
     )
     self.ev4_park_dtc_dirty = self.ev4_park_dtc_clear_enabled
     self.ev4_park_dtc_start_frame = None
-    self.ev4_alt2, self.ev4_always_lateral, self.ev4_keep_on_gas = _ev4_safety_config(CP)
+    self._ev4_safety_key = None
+    self.refresh_ev4_safety()
     self.ev4_angle_last_ns = None
     self.ev4_lateral_cancelled = False
     self.camera_scc_params = Params().get_int("HyundaiCameraSCC")
@@ -513,6 +522,16 @@ class CarController(CarControllerBase):
     self.steerMaxOrg = self.params.STEER_MAX
     self.steerDeltaUpOrg = self.steerDeltaUp = self.steerDeltaUpLC = self.params.STEER_DELTA_UP
     self.steerDeltaDownOrg = self.steerDeltaDown = self.steerDeltaDownLC = self.params.STEER_DELTA_DOWN
+
+  def refresh_ev4_safety(self) -> None:
+    self.ev4_alt2, self.ev4_always_lateral, self.ev4_keep_on_gas = _ev4_safety_config(self.CP)
+    self._ev4_safety_key = _ev4_safety_key(self.CP)
+
+  def _sync_ev4_safety(self) -> None:
+    key = _ev4_safety_key(self.CP)
+    if key != self._ev4_safety_key:
+      self.ev4_alt2, self.ev4_always_lateral, self.ev4_keep_on_gas = _ev4_safety_config(self.CP)
+      self._ev4_safety_key = key
 
   def stalk_blinkers(self, CS):
     # BlinkerStalkTest 1/2 hold the lever, 3/4 replay GV80's momentary tap. Both start with the BLINKER_TAP edge.
@@ -949,6 +968,7 @@ class CarController(CarControllerBase):
       CC.latActive = False
       CC = CC.as_reader()
 
+    self._sync_ev4_safety()
     panda_controls_allowed = getattr(CS, "panda_controls_allowed", None)
     if self.ev4_alt2:
       vehicle_moving = _ev4_vehicle_moving(CS)

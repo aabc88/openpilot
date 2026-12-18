@@ -53,6 +53,12 @@ impl Interface {
         }
         Ok(())
     }
+    pub fn apply_prepared_params(&mut self, params_bytes: &[u8]) -> Result<(), Error> {
+        if let Self::Hyundai(vehicle) = self {
+            vehicle.apply_prepared_params(params_bytes)?;
+        }
+        Ok(())
+    }
     pub fn constructor_diagnostics(&self) -> Result<Vec<String>, Error> {
         diagnostics::constructor(self)
     }

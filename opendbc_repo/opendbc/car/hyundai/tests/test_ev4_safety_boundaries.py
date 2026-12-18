@@ -301,3 +301,44 @@ def test_case_c_ev4_lfa_alt_drops_synchronously_on_revocation(monkeypatch, reaso
   # Even while CC.latActive is still True (1-frame lag), 0xCB drops immediately to active=1, limit=0.
   _, msgs_off = ctrl.update(cc.as_reader(), cs, 20_000_000)
   assert decode_lfa_alt(msgs_off) == (1, 0)
+
+
+def test_ev4_safety_refreshes_when_card_sets_alternative_experience_after_init(monkeypatch):
+  # Mirrors card.py startup order: get_car() constructs CarController while
+  # CP.alternativeExperience is still 0, then card.py sets DISABLE_DISENGAGE_ON_GAS (bit 0).
+  ctrl, cs, cc = make_ev4_controller(monkeypatch, alternative_experience=0)
+  assert ctrl.ev4_alt2 is True
+  assert ctrl.ev4_keep_on_gas is False
+
+  # card.py updates CP.alternativeExperience after CarController.__init__.
+  ctrl.CP.alternativeExperience = 1 | 32 | 128
+
+  # Pressing gas while moving in Drive must keep both 0xCB lateral steering (active=2)
+  # and 0x1A0 SCC override (ACCMode=2), not drop steering or idle SCC to ACCMode=0.
+  cs.out.gasPressed = True
+  cc.enabled = True
+  cc.latActive = True
+  cc.longActive = True
+  cc.cruiseControl.override = False
+  _, msgs = ctrl.update(cc.as_reader(), cs, 10_000_000)
+  assert ctrl.ev4_keep_on_gas is True
+  active, limit = decode_lfa_alt(msgs)
+  assert active == 2 and limit > 0
+  scc = decode_scc(msgs)
+  assert scc["ACCMode"] == 2
+  assert scc["aReqRaw"] == pytest.approx(0.0)
+  assert scc["aReqValue"] == pytest.approx(0.0)
+
+  # AlwaysLateral (cruise disengaged) also keeps 0xCB active=2 while pressing gas.
+  cc.enabled = False
+  cc.longActive = False
+  cs.panda_controls_allowed = False
+  ctrl.frame = 2
+  _, msgs_always = ctrl.update(cc.as_reader(), cs, 30_000_000)
+  active_always, limit_always = decode_lfa_alt(msgs_always)
+  assert active_always == 2 and limit_always > 0
+
+  # Passive transition disables ev4_alt2 on refresh.
+  ctrl.CP.passive = True
+  ctrl.refresh_ev4_safety()
+  assert ctrl.ev4_alt2 is False

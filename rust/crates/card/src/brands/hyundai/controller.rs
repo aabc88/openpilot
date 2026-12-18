@@ -736,5 +736,31 @@ mod tests {
                 170_000_000,
             )
             .unwrap());
+
+        // Gas press while moving keeps lateral steering when keep_on_gas=true,
+        // and inhibits lateral steering only when keep_on_gas=false.
+        let mut cs_gas = make_cs(30.0, false, false, car_state::GearShifter::Drive);
+        cs_gas
+            .get_root::<car_state::Builder<'_>>()
+            .unwrap()
+            .set_gas_pressed(true);
+        ctrl.ev4_safety.keep_on_gas = true;
+        assert!(ctrl
+            .ev4_angle_allowed(
+                cc_always.get_root_as_reader().unwrap(),
+                cs_gas.get_root_as_reader().unwrap(),
+                Some(false),
+                180_000_000,
+            )
+            .unwrap());
+        ctrl.ev4_safety.keep_on_gas = false;
+        assert!(!ctrl
+            .ev4_angle_allowed(
+                cc_always.get_root_as_reader().unwrap(),
+                cs_gas.get_root_as_reader().unwrap(),
+                Some(false),
+                190_000_000,
+            )
+            .unwrap());
     }
 }
