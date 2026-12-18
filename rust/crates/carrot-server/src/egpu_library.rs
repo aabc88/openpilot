@@ -206,16 +206,15 @@ fn read_boot_id(path: &Path) -> String {
 fn selected_sha_with_additions(
     params: &openpilot_params::Params,
     additions: &[jetlink_catalog::Addition],
-) -> Result<Option<String>, String> {
-    if let Some(builtin) = openpilot_ssikssik::selected(params).map_err(|e| e.to_string())? {
-        return Ok(Some(builtin.0.to_owned()));
-    }
+) -> Result<String, String> {
     if let Some(sha) = read_slot_sha(params, openpilot_ssikssik::ACTIVE)? {
-        if additions.iter().any(|row| row.sha == sha) {
-            return Ok(Some(sha));
+        if openpilot_ssikssik::model(&sha).is_some_and(|m| m.0 == sha)
+            || additions.iter().any(|row| row.sha == sha)
+        {
+            return Ok(sha);
         }
     }
-    Ok(None)
+    Ok(openpilot_ssikssik::catalog::FAIRY_SHA.to_owned())
 }
 
 fn requested_sha_with_additions(
@@ -252,7 +251,7 @@ fn merge_orin_additions(
     if let Ok(active) = selected_sha_with_additions(params, &additions) {
         value["orin_model"] = serde_json::json!(active);
         if let Ok(next) = requested_sha_with_additions(params, &additions) {
-            let pending = next.filter(|sha| active.as_deref() != Some(sha.as_str()));
+            let pending = next.filter(|sha| active != *sha);
             value["orin_next_model"] = serde_json::json!(pending);
         }
     }
@@ -394,7 +393,7 @@ fn handle_action_with(
             } else {
                 return Err("enable Jetlink USB and select a listed model".into());
             };
-            if current.as_deref() == Some(target_sha.as_str()) {
+            if current == target_sha {
                 // Re-selecting the active model must wake the parked worker even without a slot change.
                 request_park_service(parked, park_request_path);
             }
@@ -899,6 +898,10 @@ mod tests {
             fallback_status["orin_models"].as_array().unwrap().len(),
             openpilot_ssikssik::MODELS.len()
         );
+        assert_eq!(
+            fallback_status["orin_model"],
+            openpilot_ssikssik::catalog::FAIRY_SHA
+        );
         let unlisted = "44".repeat(32);
         for sha in [&extra_sha, &unlisted] {
             let pick = serde_json::json!({"action": "orin", "model": sha}).to_string();
@@ -912,5 +915,84 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn unknown_or_malformed_active_orin_model_falls_back_to_fairy() {
+        let (dir, library, repo) = test_library();
+        let params = openpilot_params::Params::open(&dir.path().join("params"), "d").unwrap();
+        let request_path = dir.path().join("ssikssik-jetlink-request");
+        params.put_bool("IsOffroad", true).unwrap();
+        params.put_bool(openpilot_ssikssik::USB, true).unwrap();
+
+        let fairy = openpilot_ssikssik::catalog::FAIRY_SHA;
+        let stale_sha = "55".repeat(32);
+        let other = openpilot_ssikssik::model("n16-kr-v8").unwrap();
+
+        // Missing slot falls back to FAIRY.
+        assert_eq!(selected_sha_with_additions(&params, &[]).unwrap(), fairy);
+
+        // Malformed JSON, non-object JSON, missing/non-string sha256, alias, and unknown/stale SHA
+        // all fall back to FAIRY matching openpilot/jetlink_models.py:selected_sha().
+        let invalid_payloads = [
+            b"{broken".to_vec(),
+            b"null".to_vec(),
+            b"[]".to_vec(),
+            b"{}".to_vec(),
+            br#"{"sha256":123}"#.to_vec(),
+            br#"{"sha256":"default"}"#.to_vec(),
+            serde_json::json!({"sha256": stale_sha, "displayName": "Removed Model"})
+                .to_string()
+                .into_bytes(),
+        ];
+        for payload in invalid_payloads {
+            params.put(openpilot_ssikssik::ACTIVE, &payload).unwrap();
+            assert_eq!(selected_sha_with_additions(&params, &[]).unwrap(), fairy);
+
+            let status = status_with_parked(&library, &repo, Some(&params), false);
+            assert_eq!(status["orin_model"], fairy);
+        }
+
+        // With stale ACTIVE and NEXT == FAIRY, orin_next_model is suppressed as already active;
+        // with NEXT == other valid model, orin_next_model reports other.
+        params
+            .put(
+                openpilot_ssikssik::NEXT,
+                serde_json::json!({"sha256": fairy, "boot": "boot-test"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let status = status_with_parked(&library, &repo, Some(&params), false);
+        assert_eq!(status["orin_model"], fairy);
+        assert_eq!(status["orin_next_model"], serde_json::Value::Null);
+
+        params
+            .put(
+                openpilot_ssikssik::NEXT,
+                serde_json::json!({"sha256": other.0, "boot": "boot-test"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let status = status_with_parked(&library, &repo, Some(&params), false);
+        assert_eq!(status["orin_model"], fairy);
+        assert_eq!(status["orin_next_model"], other.0);
+
+        // Re-selecting FAIRY while parked when ACTIVE is stale still wakes the parked worker.
+        let pick_fairy = serde_json::json!({"action": "orin", "model": fairy}).to_string();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_fairy.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["library"]["orin_model"], fairy);
+        assert_eq!(reply["library"]["orin_next_model"], serde_json::Value::Null);
+        assert!(request_path.exists());
     }
 }

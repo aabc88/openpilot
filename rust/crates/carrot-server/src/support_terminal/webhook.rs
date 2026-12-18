@@ -66,7 +66,7 @@ fn message(session: &Session, metadata: &Metadata) -> Result<Value, Error> {
         )
     };
     let mut points: Vec<u32> = format!(
-        "# Carrot Remote Terminal\n### Session\n- Time: {created}\n- Session ID: {}\n### Access\n- Link: {}\n- PIN: **__{}__**\n- Expires: {} min\n- Permission: {permission}",
+        "# ssikssik Remote Terminal\n### Session\n- Time: {created}\n- Session ID: {}\n### Access\n- Link: {}\n- PIN: **__{}__**\n- Expires: {} min\n- Permission: {permission}",
         session.id, session.url, session.pin, (session.options.ttl / 60).max(1),
     ).chars().map(u32::from).collect();
     if session.options.permission == Permission::ApproveEach {
@@ -127,7 +127,7 @@ pub(super) async fn send(
     }
     let body = message(session, metadata).and_then(|content| {
         Ok(Value::object([
-            ("username", Value::text("Carrot Support")),
+            ("username", Value::text("ssikssik Support")),
             ("content", content),
             (
                 "allowed_mentions",

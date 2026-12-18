@@ -91,7 +91,7 @@ fn request(address: &str) -> Result<(u16, Vec<u8>), String> {
         .max_idle_connections(0)
         .accept("")
         .accept_encoding("identity")
-        .user_agent("CarrotPilot Mapbox token check")
+        .user_agent("ssikssik pilot Mapbox token check")
         .build();
     let agent = openpilot_http_transport::socket_timeout_agent(config, timeout);
     let mut address = url::Url::parse(address).map_err(|error| error.to_string())?;

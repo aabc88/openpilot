@@ -173,7 +173,7 @@ fn geocode(query: &str, token: &str) -> Result<Vec<Value>, String> {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(8)))
-        .user_agent("CarrotPilot navigation search")
+        .user_agent("ssikssik pilot navigation search")
         .build();
     let agent = ureq::Agent::new_with_config(config);
     // Never let the URL (it carries the token) reach a message.
