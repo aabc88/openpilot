@@ -275,14 +275,6 @@ impl ReplayRuntime {
         } else {
             None
         };
-        self.vision.ego_kph = inputs.car.as_ref().map(|car| {
-            let ratio = if car.v_clu_ratio > 0.5 && car.v_clu_ratio <= 1.2 {
-                car.v_clu_ratio
-            } else {
-                1.
-            };
-            car.v_ego * 3.6 / ratio
-        });
         let vturn = self.vision.update_nanos(
             curve,
             mono,

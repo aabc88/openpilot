@@ -86,6 +86,8 @@ fn should_write_map(wanted: bool, ready: bool, action: Render) -> bool {
     wanted || ready || matches!(action, Render::Blank)
 }
 
+const INITIAL_IDLE_PREVIEW_PENDING: bool = true;
+
 fn should_write_preview(
     wanted: bool,
     idle_preview_pending: bool,
@@ -572,7 +574,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut next_render, mut next_config, mut was_ready) = (0f64, 0f64, false);
     let (mut demand_checked, mut wanted, mut display, mut retry_at, mut next_preview) =
         (0f64, false, false, 0f64, 0f64);
-    let mut idle_preview_pending = false;
+    let mut idle_preview_pending = INITIAL_IDLE_PREVIEW_PENDING;
     let mut next_turn_probe = 0f64;
     let (mut vehicle_navi_route_drive, mut experimental) = (false, false);
     let (mut car_heading, mut route_align) = (true, false);
@@ -886,8 +888,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             // The shared preview for Carrot Web and the cluster HUD, twice a
-            // second while demanded, plus one final "idle" preview when demand
-            // drops so readers do not keep showing a stale frame or status.
+            // second while demanded, plus one initial/final "idle" preview on
+            // startup or when demand drops so readers do not keep showing a
+            // stale frame or status.
             if should_write_preview(wanted, idle_preview_pending, finished, next_preview) {
                 let mut preview_img: Option<Vec<u8>> = None;
                 let mut preview_status = reason;
@@ -1121,6 +1124,28 @@ mod tests {
             11.0,
             10.7
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_without_demand_writes_initial_idle_preview_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "mapsd-startup-idle-preview-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut idle_preview_pending = INITIAL_IDLE_PREVIEW_PENDING;
+        assert!(idle_preview_pending);
+        assert!(should_write_preview(false, idle_preview_pending, 0.0, 0.5));
+        let blank_img = vec![0u8; MAP_BYTES];
+        preview::write(&blank_img, 256, 256, "idle", &dir).unwrap();
+        idle_preview_pending = false;
+        assert_eq!(
+            preview::reason(&dir.join("carrot_nav_status.json")).as_deref(),
+            Some("idle")
+        );
+        assert!(!should_write_preview(false, idle_preview_pending, 1.0, 0.5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

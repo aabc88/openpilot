@@ -50,9 +50,6 @@ fn interpolate(x: f64, bp: &[f64], values: &[f64]) -> f64 {
     }
     values[values.len() - 1]
 }
-/// Metres before a U-turn where ATC announces it with the turn chime.
-const UTURN_NOTICE: f64 = 150.;
-
 /// Seconds of travel per lane to cross before a turn when AtcLaneChangeTime is
 /// unset (the setting defaults to 8 s: room to wait for a gap in traffic).
 pub const LANE_CHANGE_S: f64 = 5.;
@@ -292,18 +289,8 @@ impl CarrotServ {
                 self.settings.auto_turn_end * tg_speed / 3.6,
                 fork_start,
             ),
-            // U-turn: openpilot cannot steer one; the driver turns. carrot slowed
-            // to 1 km/h, a crawl in the middle of the lane; ATC now slows to the
-            // turn speed and chimes UTURN_NOTICE m before (kind "uturn").
-            7 => (
-                "uturn",
-                turn_speed,
-                self.settings.auto_turn_end * turn_speed / 3.6,
-                fork_start,
-            ),
-            // Arrival: no slowdown. The destination may be mid-lane or inside a
-            // car park; the navigation announces it and the driver stops.
-            8 => ("none", 0., 0., 1000.),
+            7 => ("straight", 1., 5., 1000.),
+            8 => ("straight", 1., 5., 1000.),
             _ => ("none", 0., 0., 1000.),
         };
         let mut kind = kind.to_owned();
@@ -315,10 +302,6 @@ impl CarrotServ {
         } else {
             if check {
                 self.speed.atc_activate_count = (self.speed.atc_activate_count + 1).max(0);
-            }
-            // The chime plays on a change into a "turn" kind from one without it.
-            if kind == "uturn" && distance > UTURN_NOTICE.max(turn_start) {
-                kind = "straight".into();
             }
             if matches!(kind.as_str(), "turn left" | "turn right") && distance > turn_start {
                 kind = if kind == "turn left" {
@@ -515,28 +498,42 @@ mod uturn_arrive_tests {
     }
 
     #[test]
-    fn a_uturn_chimes_near_and_slows_only_to_the_turn_speed() {
+    fn uturn_uses_origin_main_stop_speed_and_straight_kind() {
         let mut s = serv();
-        assert_eq!(s.auto_turn((7, 400.), None, false).kind, "uturn prepare");
-        assert_eq!(s.auto_turn((7, 180.), None, false).kind, "straight");
-        let near = s.auto_turn((7, 100.), None, false);
-        assert_eq!(near.kind, "uturn");
-        let at = s.auto_turn((7, 1.), None, false);
-        assert!(
-            at.desired >= 19.,
-            "turn speed, not a 1 km/h crawl: {}",
-            at.desired
-        );
+        let far = s.auto_turn((7, 1200.), None, false);
+        assert_eq!(far.kind, "straight prepare");
+        assert_eq!(far.speed, 1.);
+        assert_eq!(far.distance, 5.);
+
+        let mid = s.auto_turn((7, 400.), None, false);
+        assert_eq!(mid.kind, "straight");
+        assert_eq!(mid.speed, 1.);
+        assert_eq!(mid.distance, 5.);
+
+        let near = s.auto_turn((7, 50.), None, false);
+        assert_eq!(near.kind, "straight");
+        assert!(near.desired < 40., "expected slowdown near U-turn: {}", near.desired);
+
+        let at = s.auto_turn((7, 5.), None, false);
+        assert_eq!(at.kind, "straight");
+        assert_eq!(at.desired, 1.);
     }
 
     #[test]
-    fn arrival_neither_slows_nor_signals() {
+    fn arrival_uses_origin_main_stop_speed_and_straight_kind() {
         let mut s = serv();
-        for distance in [300., 50., 5.] {
-            let result = s.auto_turn((8, distance), None, false);
-            assert!(result.kind.starts_with("none"), "{}", result.kind);
-            assert_eq!(result.desired, 250.);
-        }
+        let far = s.auto_turn((8, 1200.), None, false);
+        assert_eq!(far.kind, "straight prepare");
+        assert_eq!(far.speed, 1.);
+        assert_eq!(far.distance, 5.);
+
+        let near = s.auto_turn((8, 50.), None, false);
+        assert_eq!(near.kind, "straight");
+        assert!(near.desired < 40., "expected slowdown near arrival: {}", near.desired);
+
+        let at = s.auto_turn((8, 5.), None, false);
+        assert_eq!(at.kind, "straight");
+        assert_eq!(at.desired, 1.);
     }
 
     #[test]

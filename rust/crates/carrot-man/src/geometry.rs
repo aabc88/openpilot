@@ -55,6 +55,13 @@ pub fn path_after_distance(
         };
     };
     let mut points = vec![closest];
+    if distance <= 0. {
+        return ExtractedPath {
+            points,
+            start_index: i64::try_from(index).unwrap_or(i64::MAX),
+            closest: Some(closest),
+        };
+    }
     let next = coordinates[index + 1];
     let mut total = haversine(closest, next);
     if total >= distance && total > 0. {

@@ -59,10 +59,10 @@ pub struct Settings {
     pub stock_city_distance: f64,
     #[serde(default)]
     pub stock_city_pre_lane: bool,
-    /// AtcLaneCount (default on): start ATC lane changes earlier on wide roads.
+    /// AtcLaneCount (default off): start ATC lane changes earlier on wide roads.
     #[serde(default)]
     pub atc_lane_count: bool,
-    /// AtcTurnPointShift (default on): where the car turns, not TMAP's point
+    /// AtcTurnPointShift (default off): where the car turns, not TMAP's point
     /// (left turns start before it, right turns after it); see turn.rs.
     #[serde(default)]
     pub atc_turn_point_shift: bool,
@@ -75,7 +75,7 @@ pub struct Settings {
     /// ATC lane change toward a turn; see gap.rs.
     #[serde(default)]
     pub atc_gap_seek: bool,
-    /// AtcMerge (default on): one ATC lane change from an on-ramp into the
+    /// AtcMerge (default off): one ATC lane change from an on-ramp into the
     /// main line where the node-link's ramp meets it; see merge.rs.
     #[serde(default)]
     pub atc_merge: bool,
@@ -219,8 +219,8 @@ impl Settings {
             auto_turn_end: value_or("AutoTurnControlTurnEnd", 6)?,
             stock_city_distance,
             stock_city_pre_lane,
-            atc_lane_count: integer_or("AtcLaneCount", 1)? == 1,
-            atc_turn_point_shift: integer_or("AtcTurnPointShift", 1)? == 1,
+            atc_lane_count: integer_or("AtcLaneCount", 0)? == 1,
+            atc_turn_point_shift: integer_or("AtcTurnPointShift", 0)? == 1,
             atc_lane_change_time: params
                 .get("AtcLaneChangeTime")?
                 .and_then(|v| std::str::from_utf8(&v).ok()?.trim().parse::<f64>().ok())
@@ -228,7 +228,7 @@ impl Settings {
                 .unwrap_or(8.)
                 .clamp(3., 15.),
             atc_gap_seek: integer_or("AtcGapSeek", 0)? == 1,
-            atc_merge: integer_or("AtcMerge", 1)? == 1,
+            atc_merge: integer_or("AtcMerge", 0)? == 1,
             curve_lower_limit: num_traits::ToPrimitive::to_f64(&curve_lower)
                 .ok_or(crate::Error::Contract("curve lower limit conversion"))?,
             // Unset or unreadable means off: the ordinary floor everywhere.
@@ -376,11 +376,11 @@ mod tests {
         assert_eq!(s.auto_turn_end, 6.0);
         assert_eq!(s.stock_city_distance, 500.0);
         assert!(!s.stock_city_pre_lane);
-        assert!(s.atc_lane_count);
-        assert!(s.atc_turn_point_shift);
+        assert!(!s.atc_lane_count);
+        assert!(!s.atc_turn_point_shift);
         assert_eq!(s.atc_lane_change_time, 8.0);
         assert!(!s.atc_gap_seek);
-        assert!(s.atc_merge);
+        assert!(!s.atc_merge);
         assert_eq!(s.curve_lower_limit, 30.0);
         assert_eq!(s.turn_lower_limit, 0.0);
         assert!(s.is_metric);
@@ -416,9 +416,18 @@ mod tests {
         assert!((empty.curve_response - 1.0).abs() < 1e-9);
         assert_eq!(empty.control_mode, 2);
         assert_eq!(empty.camera_control_mode, 1);
-        assert!(empty.atc_lane_count);
-        assert!(empty.atc_turn_point_shift);
-        assert!(empty.atc_merge);
+        assert!(!empty.atc_lane_count);
+        assert!(!empty.atc_turn_point_shift);
+        assert!(!empty.atc_merge);
+
+        // Opting in explicitly enables each Rust-only ATC feature.
+        for key in ["AtcLaneCount", "AtcTurnPointShift", "AtcMerge"] {
+            params.put(key, b"1").unwrap();
+        }
+        let opted_in = Settings::read(&params).unwrap();
+        assert!(opted_in.atc_lane_count);
+        assert!(opted_in.atc_turn_point_shift);
+        assert!(opted_in.atc_merge);
     }
 
     #[test]

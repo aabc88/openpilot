@@ -3,8 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const NO_LIMIT_KPH: f64 = 250.;
-/// Fastest descent (m/s2) of the published curve target.
-pub const FALL_RATE: f64 = 1.5;
 pub const RESPONSE_TIME: f64 = 1.0;
 pub const RESPONSE_TIME_MIN: f64 = 0.5;
 pub const RESPONSE_TIME_MAX: f64 = 3.0;
@@ -170,11 +168,6 @@ pub struct VisionCurveSpeed {
     pub release_since: Option<f64>,
     pub geometry: VecDeque<(f64, f64)>,
     pub last_model_time: Option<f64>,
-    /// Published target after the fall-rate limit.
-    pub output: f64,
-    /// Current speed (km/h) the limited target descends from; None skips it.
-    #[serde(skip)]
-    pub ego_kph: Option<f64>,
     #[serde(skip)]
     last_model_nanos: Option<u64>,
 }
@@ -188,8 +181,6 @@ impl Default for VisionCurveSpeed {
             release_since: None,
             geometry: VecDeque::new(),
             last_model_time: None,
-            output: NO_LIMIT_KPH,
-            ego_kph: None,
             last_model_nanos: None,
         }
     }
@@ -223,31 +214,8 @@ impl VisionCurveSpeed {
         }
         self.update_frame(result, now, fresh)
     }
-    /// The model sees a far curve as gentler than it is and sharpens it as the
-    /// car closes in, so the raw target fell in steps of 7-10 m/s2 just before
-    /// the curve (route 00000cb1), which the planner followed as a hard, late
-    /// brake. The published target descends from the current speed at most
-    /// FALL_RATE; it still rises at once.
+    /// Tighten immediately; release against a short history of fresh geometry.
     fn update_frame(&mut self, result: Option<CurveSpeed>, now: f64, fresh: bool) -> f64 {
-        let previous = self.last_time;
-        self.target_frame(result, now, fresh);
-        let target = self.speed;
-        let dt = previous.map_or(0., |p| (now - p).clamp(0., 0.2));
-        self.output = match self.ego_kph.filter(|v| v.is_finite()) {
-            Some(ego) if now.is_finite() => {
-                let from = self.output.min(ego + 3.);
-                if target >= from {
-                    target
-                } else {
-                    target.max(from - FALL_RATE * 3.6 * dt)
-                }
-            }
-            _ => target,
-        };
-        self.output * self.direction
-    }
-
-    fn target_frame(&mut self, result: Option<CurveSpeed>, now: f64, fresh: bool) -> f64 {
         if !now.is_finite() {
             return self.speed * self.direction;
         }
@@ -310,7 +278,7 @@ impl VisionCurveSpeed {
 #[cfg(test)]
 mod tests {
     use super::{
-        curve_speed, CurveInput, CurveSpeed, ModelPath, VisionCurveSpeed, FALL_RATE, NO_LIMIT_KPH,
+        curve_speed, CurveInput, CurveSpeed, ModelPath, VisionCurveSpeed, NO_LIMIT_KPH,
         RESPONSE_TIME,
     };
 
@@ -404,29 +372,29 @@ mod tests {
     }
 
     #[test]
-    fn the_published_target_descends_from_the_current_speed_at_the_fall_rate() {
-        let mut vision = VisionCurveSpeed {
-            ego_kph: Some(76.),
-            ..Default::default()
-        };
-        // A step from no limit to 60 km/h starts at the current speed (+3).
-        let first = vision.update_nanos(curve(60.), 0.0, Some(1));
-        assert!((first - 79.).abs() < 1e-9, "{first}");
-        let second = vision.update_nanos(curve(60.), 0.05, Some(2));
+    fn vision_curve_speed_tightens_immediately_and_releases_after_confirmation() {
+        let mut vision = VisionCurveSpeed::default();
+        assert_eq!(vision.speed, NO_LIMIT_KPH);
+        // Tightens immediately with no fall-rate descent ramp (matching origin/main).
+        assert_eq!(vision.update_nanos(curve(60.), 0.0, Some(1)), 60.);
+        assert_eq!(vision.speed, 60.);
+
+        // Stale model frame can still tighten immediately, never release.
+        assert_eq!(vision.update_nanos(curve(90.), 0.05, Some(1)), 60.);
+        assert_eq!(vision.update_nanos(curve(50.), 0.10, Some(1)), 50.);
+
+        // Fresh rising frames hold until >= 3 frames span >= 0.20 s, then release to window min.
+        assert_eq!(vision.update_nanos(curve(80.), 0.20, Some(2)), 50.);
+        assert_eq!(vision.update_nanos(curve(90.), 0.30, Some(3)), 50.);
+        assert_eq!(vision.update_nanos(curve(100.), 0.40, Some(4)), 80.);
+
+        // Missing geometry holds for 0.35 s, then releases at 7.2 km/h per second.
+        assert_eq!(vision.update_nanos(None, 0.50, None), 80.);
+        assert_eq!(vision.update_nanos(None, 0.70, None), 80.);
+        let released = vision.update_nanos(None, 0.85, None);
         assert!(
-            (second - (79. - FALL_RATE * 3.6 * 0.05)).abs() < 1e-9,
-            "{second}"
+            (released - (80. + 7.2 * 0.15)).abs() < 1e-9,
+            "got {released}"
         );
-        // It never falls below the raw target and rises again at once.
-        for i in 3..200 {
-            vision.update_nanos(curve(60.), f64::from(i) * 0.05, Some(i as u64));
-        }
-        assert!((vision.output - 60.).abs() < 1e-9);
-        let up = vision.update_nanos(None, 10.0, Some(300));
-        assert!(up >= 60.);
-        // Without a current speed the raw target is published unchanged.
-        let mut raw = VisionCurveSpeed::default();
-        assert_eq!(raw.update_nanos(curve(60.), 0.0, Some(1)), 60.);
-        assert_eq!(VisionCurveSpeed::default().output, NO_LIMIT_KPH);
     }
 }

@@ -1,31 +1,8 @@
 use super::{CarState, CarrotServ};
 
-/// Near a junction turn the gas floor is at most this much above the curve cap
-/// (1.3 = 1.7 times the cap's lateral acceleration, about 3 m/s2).
-const TURN_GAS_RATIO: f64 = 1.3;
-/// Distance to the turn point from which that holds.
-const TURN_GAS_DIST_M: f64 = 150.;
 const BUMP_GAS_FLOOR_RESUME_MAX_KPH: f64 = 60.;
 
 impl CarrotServ {
-    /// One press of the pedal under a curve cap keeps that speed as the floor
-    /// until the cap's source changes or the brake is pressed. Before a junction
-    /// turn the cap keeps falling, so the floor hid the whole slowdown and the
-    /// driver had to brake (00000cf5: 9 of 15 such floors were within 150 m of a
-    /// turn, e.g. 58 km/h held to 28 m before a right turn whose cap was 29).
-    /// Once the pedal is released, the floor there follows the cap down and
-    /// stays down for the rest of that cap.
-    fn hold_gas_floor_to_turn(&mut self, car: &CarState, desired: f64, source: &str) {
-        let curve = matches!(source, "vturn" | "atc" | "atc2" | "hda_atc");
-        // left, right, U-turn
-        let turn = matches!(self.nav.turn_info, 1 | 2 | 7)
-            && self.nav.x_turn_distance > 0.
-            && self.nav.x_turn_distance <= TURN_GAS_DIST_M;
-        if curve && turn && !car.gas_pressed {
-            self.speed.gas_override = self.speed.gas_override.min(desired * TURN_GAS_RATIO);
-        }
-    }
-
     pub fn gas_floor(
         &mut self,
         car: &CarState,
@@ -124,7 +101,6 @@ impl CarrotServ {
         } else {
             self.speed.gas_pressed_state = false;
         }
-        self.hold_gas_floor_to_turn(car, desired, source);
         self.speed.last_source = source.into();
         if desired < self.speed.gas_override {
             (self.speed.gas_override, "gas".into())
@@ -185,47 +161,68 @@ mod tests {
     }
 
     #[test]
-    fn the_floor_follows_the_cap_down_before_a_junction_turn() {
+    fn curve_gas_floor_stays_until_source_change_or_brake_even_near_turn() {
         let mut s = pressed(2, 140.);
-        // a small margin over the cap stays the driver's
         assert_eq!(at(&mut s, 58., false, 50.), (58., "gas".into()));
         s.nav.x_turn_distance = 60.;
-        assert_eq!(at(&mut s, 56., false, 40.), (52., "gas".into()));
+        assert_eq!(at(&mut s, 56., false, 40.), (58., "gas".into()));
         s.nav.x_turn_distance = 28.;
-        assert_eq!(at(&mut s, 50., false, 30.), (39., "gas".into()));
-        // past the turn point, still in the corner: the floor does not come back
-        s.nav.x_turn_distance = -3.;
-        assert_eq!(at(&mut s, 40., false, 20.), (39., "gas".into()));
-        // the pedal itself is never limited
-        s.nav.x_turn_distance = 20.;
-        assert_eq!(at(&mut s, 45., true, 25.), (45., "gas".into()));
+        assert_eq!(at(&mut s, 50., false, 30.), (58., "gas".into()));
+        // Brake clears the retained gas floor.
+        let brake_car = CarState {
+            v_ego: 50. / 3.6,
+            brake_pressed: true,
+            ..CarState::default()
+        };
+        assert_eq!(
+            s.gas_floor(&brake_car, 30., "vturn", false, 0.3),
+            (30., "vturn".into())
+        );
     }
 
     #[test]
-    fn away_from_a_turn_or_at_a_fork_the_floor_stays() {
-        for (turn_info, distance) in [(2, 300.), (4, 60.), (-1, 60.), (2, -3.)] {
-            let mut s = pressed(turn_info, distance);
-            assert_eq!(
-                at(&mut s, 58., false, 30.),
-                (58., "gas".into()),
-                "{turn_info} {distance}"
-            );
-        }
+    fn route_gas_override_lasts_only_while_pedal_is_pressed() {
+        let mut s = serv(2, 80.);
+        let mut car = CarState {
+            v_ego: 65. / 3.6,
+            gas_pressed: true,
+            ..CarState::default()
+        };
+        assert_eq!(
+            s.gas_floor(&car, 48.8, "route", false, 0.),
+            (65., "gas".into())
+        );
+        // Releasing the accelerator immediately resumes the route speed ceiling.
+        car.gas_pressed = false;
+        assert_eq!(
+            s.gas_floor(&car, 48.8, "route", false, 0.1),
+            (48.8, "route".into())
+        );
+        assert_eq!(s.speed.gas_override, 0.);
     }
 
     #[test]
-    fn hda_atc_gas_floor_follows_the_cap_down_before_a_turn() {
+    fn hda_atc_gas_floor_stays_without_turn_clamp() {
         let mut s = serv(2, 100.);
         let mut car = CarState {
             v_ego: 58. / 3.6,
             gas_pressed: false,
             ..CarState::default()
         };
-        assert_eq!(s.gas_floor(&car, 55., "hda_atc", false, 0.), (55., "hda_atc".into()));
+        assert_eq!(
+            s.gas_floor(&car, 55., "hda_atc", false, 0.),
+            (55., "hda_atc".into())
+        );
         car.gas_pressed = true;
-        assert_eq!(s.gas_floor(&car, 50., "hda_atc", false, 0.1), (58., "gas".into()));
+        assert_eq!(
+            s.gas_floor(&car, 50., "hda_atc", false, 0.1),
+            (58., "gas".into())
+        );
         car.gas_pressed = false;
         s.nav.x_turn_distance = 50.;
-        assert_eq!(s.gas_floor(&car, 30., "hda_atc", false, 0.2), (39., "gas".into()));
+        assert_eq!(
+            s.gas_floor(&car, 30., "hda_atc", false, 0.2),
+            (58., "gas".into())
+        );
     }
 }
