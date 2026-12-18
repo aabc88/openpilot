@@ -102,6 +102,13 @@ impl Session {
         Ok(fs::read_to_string(&self.speed)?.trim().to_owned())
     }
     pub fn bound(&self) -> Result<bool, Error> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let _role = self
+            .usb_role
+            .lock()
+            .map_err(|_| Error::Contract("USB role mutex poisoned"))?;
         Ok(!self.stopped.load(Ordering::Acquire)
             && !fs::read_to_string(self.gadget.join("UDC"))?
                 .trim()
@@ -210,11 +217,11 @@ impl Session {
         Ok(true)
     }
     pub fn teardown(&self) -> Result<(), Error> {
+        self.stopped.store(true, Ordering::Release);
         let _role = self
             .usb_role
             .lock()
             .map_err(|_| Error::Contract("USB role mutex poisoned"))?;
-        self.stopped.store(true, Ordering::Release);
         unbind(&self.gadget)?;
         self.ep0
             .lock()
@@ -601,5 +608,39 @@ mod tests {
             libc::ENODEV
         ))));
         assert!(!is_ep0_busy(&Error::Closed));
+    }
+
+    #[test]
+    fn bound_waits_across_rebind_and_stays_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("ffs");
+        let gadget = dir.path().join("gadget");
+        let udc = dir.path().join("udc/a600000.dwc3");
+        fs::create_dir_all(&mount).unwrap();
+        fs::create_dir_all(&gadget).unwrap();
+        fs::create_dir_all(&udc).unwrap();
+        fs::write(mount.join("ep0"), b"").unwrap();
+        fs::write(udc.join("state"), "default\n").unwrap();
+        fs::write(udc.join("current_speed"), "super-speed\n").unwrap();
+        let mut session = Arc::try_unwrap(
+            Session::open(&mount, &gadget, &dir.path().join("udc")).unwrap(),
+        )
+        .ok()
+        .unwrap();
+        session.rebind_settle = Duration::from_millis(60);
+        let session = Arc::new(session);
+
+        let rebinder = Arc::clone(&session);
+        let handle = thread::spawn(move || rebinder.rebind().unwrap());
+        thread::sleep(Duration::from_millis(15));
+        assert!(
+            session.bound().unwrap(),
+            "bound() must not transiently report false while rebind() holds usb_role"
+        );
+        handle.join().unwrap();
+        assert!(session.bound().unwrap());
+
+        session.teardown().unwrap();
+        assert!(!session.bound().unwrap());
     }
 }

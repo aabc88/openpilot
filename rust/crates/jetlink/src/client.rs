@@ -100,6 +100,7 @@ pub struct Client<T: Transport> {
     server_version_dir: Option<std::path::PathBuf>,
     pub status: std::sync::Arc<std::sync::Mutex<Value>>,
     pub hello_complete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub hello_attempted: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 struct AppSelection {
     cache: std::path::PathBuf,
@@ -211,6 +212,7 @@ impl<T: Transport> Client<T> {
             server_version_dir: None,
             status: std::sync::Arc::new(std::sync::Mutex::new(json!({}))),
             hello_complete: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hello_attempted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
     pub fn app(transport: T, cache: std::path::PathBuf) -> Self {
@@ -774,6 +776,8 @@ impl<T: Transport> Client<T> {
         let nonce: String = nonce.iter().map(|v| format!("{v:02x}")).collect();
         self.client_nonce = Some(nonce.clone());
         let (payload, pick) = self.hello_payload(&nonce)?;
+        self.hello_attempted
+            .store(true, std::sync::atomic::Ordering::Release);
         let seq = self.send(1, &payload, deadline)?;
         let mut hello: Value = serde_json::from_slice(&self.expect(2, seq, deadline)?.payload)?;
         if hello["protocol"].as_u64() != Some(self.transport.version() as u64) {
@@ -1133,6 +1137,8 @@ impl<T: Transport> Client<T> {
         let nonce: String = nonce.iter().map(|v| format!("{v:02x}")).collect();
         self.client_nonce = Some(nonce.clone());
         let deadline = Deadline::after(self.hello_timeout)?;
+        self.hello_attempted
+            .store(true, std::sync::atomic::Ordering::Release);
         let seq = self.send(
             1,
             &serde_json::to_vec(&json!({"client":{"name":"jetlinkd-rs","nonce":nonce}}))?,

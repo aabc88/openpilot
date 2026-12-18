@@ -51,6 +51,7 @@ pub struct MobileBackend {
     grace: Duration,
     cache: PathBuf,
     pub hello_complete: Arc<AtomicBool>,
+    pub hello_attempted: Arc<AtomicBool>,
     pub selected_tcp: Arc<AtomicBool>,
     pub cancel: Arc<Cancel>,
     client: Option<Client<Box<dyn Transport>>>,
@@ -77,6 +78,7 @@ impl MobileBackend {
             grace: options.grace,
             cache: options.cache,
             hello_complete: Arc::new(AtomicBool::new(false)),
+            hello_attempted: Arc::new(AtomicBool::new(false)),
             selected_tcp: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(Cancel::default()),
             client: None,
@@ -87,10 +89,24 @@ impl MobileBackend {
     }
     fn choose(&self) -> Result<Box<dyn Transport>, Error> {
         if matches!(self.mode, Mode::Usb | Mode::Android) {
-            return Ok(Box::new(FfsTransport::with_version(
-                Arc::clone(&self.owner),
-                self.version,
-            )));
+            // Keep the FunctionFS gadget bound on the bus until the host actually
+            // enumerates (`configured`) instead of burning the 5 s HELLO timeout
+            // and tearing down UDC every 5 s while a Jetson boots.
+            loop {
+                if self.cancel.stopped.load(Ordering::Acquire) || !self.owner.bound()? {
+                    return Err(Error::Closed);
+                }
+                if self.owner.configured()? {
+                    return Ok(Box::new(FfsTransport::with_version(
+                        Arc::clone(&self.owner),
+                        self.version,
+                    )));
+                }
+                if let Err(error) = self.owner.check_stalled_enumeration() {
+                    eprintln!("jetlink stalled enumeration bounce: {error}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         let cable = self
             .cable
@@ -173,6 +189,7 @@ impl Backend for MobileBackend {
         client
             .set_hello_check(move |peer| crate::physical::admit(&owner.speed()?, mode, peer, tcp));
         client.hello_complete = Arc::clone(&self.hello_complete);
+        client.hello_attempted = Arc::clone(&self.hello_attempted);
         if self.mode == Mode::Auto && !tcp {
             client.set_hello_timeout(Duration::from_secs(3))?;
         }

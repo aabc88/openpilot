@@ -219,6 +219,12 @@ fn setup_plain_gadget() -> Result<(), Error> {
     }
 }
 
+fn needs_ncm_teardown(gadget: &Path, state_dir: &Path) -> bool {
+    gadget.join("configs/c.1/ncm.jetlink").is_symlink()
+        || state_dir.join("interface").exists()
+        || state_dir.join("dnsmasq.pid").exists()
+}
+
 fn setup_gadget(mode: TransportMode) -> Result<(), Error> {
     let gadget = Path::new(openpilot_jetlink::gadget::GADGET);
     let mount = Path::new(openpilot_jetlink::gadget::FFS_MOUNT);
@@ -228,9 +234,7 @@ fn setup_gadget(mode: TransportMode) -> Result<(), Error> {
     if mode.composite() {
         return mobile::root("gadget");
     }
-    if gadget.join("functions/ncm.jetlink").exists()
-        || gadget.join("configs/c.1/ncm.jetlink").is_symlink()
-    {
+    if needs_ncm_teardown(gadget, Path::new("/dev/shm/jetlink-mobile")) {
         mobile::root("--teardown")?;
     }
     setup_plain_gadget()
@@ -306,8 +310,14 @@ struct Link {
     server: Option<Server>,
     cancel: Option<Arc<Cancel>>,
     hello: Arc<AtomicBool>,
+    hello_attempted: Arc<AtomicBool>,
     tcp: Arc<AtomicBool>,
     status: Arc<Mutex<serde_json::Value>>,
+}
+#[derive(Clone, Debug, PartialEq)]
+struct RetryContext {
+    detail: String,
+    peer: Option<serde_json::Value>,
 }
 impl Link {
     fn spawn(&mut self, socket: &Path, mut options: BackendOptions) -> Result<(), Error> {
@@ -321,6 +331,7 @@ impl Link {
             MobileBackend::new(Arc::clone(&self.session), self.cable.clone(), options);
         backend.wifi = self.wifi.clone();
         self.hello = Arc::clone(&backend.hello_complete);
+        self.hello_attempted = Arc::clone(&backend.hello_attempted);
         self.tcp = Arc::clone(&backend.selected_tcp);
         self.cancel = Some(Arc::clone(&backend.cancel));
         self.server = Some(Server::spawn(backend, socket)?);
@@ -357,9 +368,25 @@ fn publish_link(
     state: &str,
     detail: &str,
 ) -> Result<(), Error> {
+    publish_link_with_peer(socket, link, None, configured, state, detail)
+}
+
+fn publish_link_with_peer(
+    socket: &Path,
+    link: Option<&Link>,
+    preserved_peer: Option<&serde_json::Value>,
+    configured: TransportMode,
+    state: &str,
+    detail: &str,
+) -> Result<(), Error> {
     let mut value = link
         .and_then(|link| link.status.lock().ok().map(|value| value.clone()))
         .unwrap_or_else(|| serde_json::json!({}));
+    if value.get("peer").is_none_or(serde_json::Value::is_null) {
+        if let Some(peer) = preserved_peer.filter(|peer| peer.is_object()) {
+            value["peer"] = peer.clone();
+        }
+    }
     let transport = if link.is_some_and(|link| link.tcp.load(Ordering::Acquire)) {
         "ios"
     } else {
@@ -557,10 +584,14 @@ fn run() -> Result<(), EntryError> {
     let cache = env::var_os("JETLINK_MODEL_CACHE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/data/jetlink"));
+    // ssikssik-pilot exposes USB Jetlink (`SsikssikJetlinkUSB`, matching
+    // `openpilot/jetlink_adapter.py:83` and `jetlink/comma/gadget.py`). Default
+    // to plain FunctionFS USB unless `JETLINK_TRANSPORT` or `/data/jetlink-transport`
+    // explicitly selects composite `auto`/`ios` or `android`.
     let transport_mode = if legacy_native {
         TransportMode::Usb
     } else {
-        TransportMode::device()?
+        TransportMode::device_with_default(TransportMode::Usb)?
     };
     if matches!(transport_mode, TransportMode::Ios | TransportMode::Android) {
         if protocol_setting == "2" {
@@ -631,11 +662,13 @@ fn run() -> Result<(), EntryError> {
     let mut grace = Duration::from_secs(5);
     let mut failed = false;
     let mut failure_detail = String::new();
+    let mut retrying: Option<RetryContext> = None;
     let mut count = 0;
     while !stop.load(Ordering::Acquire) {
         let now = clock.elapsed().as_secs_f64();
         let usb_devices = Path::new("/sys/bus/usb/devices");
         if link_disabled(&params, usb_devices) {
+            retrying = None;
             if owner.enabled() {
                 if let Some(current) = link.as_mut() {
                     owner.disable(|| current.teardown())?;
@@ -731,6 +764,7 @@ fn run() -> Result<(), EntryError> {
             },
         ) {
             DormancyAction::GoDormant => {
+                retrying = None;
                 lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), true);
                 if owner.enabled() {
                     if let Some(current) = link.as_mut() {
@@ -811,7 +845,11 @@ fn run() -> Result<(), EntryError> {
         }
         if owner.enabled() {
             if let Some(current) = &link {
-                if !current.tcp.load(Ordering::Acquire)
+                // Never bounce UDC in-place while a composite NCM cable owns the
+                // netdev: unbinding destroys the NCM interface and crashes
+                // MobileCable with ENODEV mid-enumeration (`owner.py:16-18`).
+                if current.cable.is_none()
+                    && !current.tcp.load(Ordering::Acquire)
                     && !current.session.configured().unwrap_or(true)
                 {
                     let _ = current.session.check_stalled_enumeration();
@@ -823,6 +861,9 @@ fn run() -> Result<(), EntryError> {
         }
         let raw_attached = openpilot_jetlink::physical::device_attached(transport_mode);
         let attached = presence.observe(now, raw_attached);
+        if !attached && !owner.enabled() {
+            retrying = None;
+        }
         let lost = link
             .as_ref()
             .and_then(|link| link.server.as_ref())
@@ -865,6 +906,25 @@ fn run() -> Result<(), EntryError> {
                 .ok_or(Error::Contract("owned Jetlink session missing"))?;
             let selected_tcp = current.tcp.load(Ordering::Acquire);
             let hello_failed = !current.hello.load(Ordering::Acquire);
+            let hello_attempted = current.hello_attempted.load(Ordering::Acquire);
+            let lost_detail = current
+                .server
+                .as_ref()
+                .and_then(|server| server.error.lock().ok().map(|v| v.clone()))
+                .unwrap_or_default();
+            let lost_peer = current
+                .status
+                .lock()
+                .ok()
+                .and_then(|value| value.get("peer").filter(|peer| peer.is_object()).cloned());
+            if lost && attached && !model_switch && !lost_detail.is_empty() {
+                retrying = Some(RetryContext {
+                    detail: lost_detail,
+                    peer: lost_peer,
+                });
+            } else {
+                retrying = None;
+            }
             if attached && selected_tcp && current.session.configured()? {
                 // An established NCM selection never triggers a USB probe until
                 // physical detach; reconnect over the retained cable owner.
@@ -892,7 +952,7 @@ fn run() -> Result<(), EntryError> {
                     effective_transport = transport_mode;
                     usb_probes = 0;
                     grace = Duration::from_secs(5);
-                } else if !model_switch && hello_failed && !selected_tcp {
+                } else if !model_switch && hello_attempted && hello_failed && !selected_tcp {
                     protocol.handshake_failed();
                     usb_probes += 1;
                     if transport_mode == TransportMode::Auto
@@ -920,7 +980,7 @@ fn run() -> Result<(), EntryError> {
             if owner.enabled() {
                 if let Some(link) = &mut link {
                     if link.server.is_none() {
-                        link.spawn(
+                        let spawned = link.spawn(
                             &socket,
                             options(
                                 TransportMode::Ios,
@@ -930,7 +990,11 @@ fn run() -> Result<(), EntryError> {
                                 &cache,
                                 legacy_native,
                             ),
-                        )
+                        );
+                        if spawned.is_ok() {
+                            retrying = None;
+                        }
+                        spawned
                     } else {
                         Ok(())
                     }
@@ -952,6 +1016,7 @@ fn run() -> Result<(), EntryError> {
                         server: None,
                         cancel: None,
                         hello: Arc::new(AtomicBool::new(false)),
+                        hello_attempted: Arc::new(AtomicBool::new(false)),
                         tcp: Arc::new(AtomicBool::new(false)),
                         status: Arc::new(Mutex::new(serde_json::json!({}))),
                     };
@@ -983,6 +1048,7 @@ fn run() -> Result<(), EntryError> {
                         return Err(error);
                     }
                     rps.reset();
+                    retrying = None;
                     link = Some(candidate);
                     Ok(())
                 })
@@ -1039,7 +1105,7 @@ fn run() -> Result<(), EntryError> {
         }
         if !failed && !attempt_error {
             let server = link.as_ref().and_then(|link| link.server.as_ref());
-            let detail = server
+            let mut detail = server
                 .map(|s| {
                     s.error
                         .lock()
@@ -1048,8 +1114,22 @@ fn run() -> Result<(), EntryError> {
                 })
                 .unwrap_or_default();
             let ready = server.is_some_and(|s| s.ready.load(Ordering::Acquire));
+            let preserved_peer = if !owner.enabled() {
+                if let Some(retry) = &retrying {
+                    detail = retry.detail.clone();
+                    retry.peer.as_ref()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let phase = if !owner.enabled() {
-                "OFF"
+                if retrying.is_some() {
+                    "LOST"
+                } else {
+                    "OFF"
+                }
             } else if ready {
                 "READY"
             } else if !detail.is_empty() {
@@ -1058,9 +1138,10 @@ fn run() -> Result<(), EntryError> {
                 "PREPARING"
             };
             params.put("JetlinkStatus",&serde_json::to_vec(&serde_json::json!({"phase":phase,"detail":detail,"generation":server.as_ref().map(|s|openpilot_jetlink::rpc::encode_generation(s.generation)).unwrap_or_default()}))?)?;
-            publish_link(
+            publish_link_with_peer(
                 &socket,
                 link.as_ref(),
+                preserved_peer,
                 transport_mode,
                 match phase {
                     "OFF" => "waiting",
@@ -1540,5 +1621,62 @@ mod tests {
             );
         }
         assert_eq!(guard_actions, [Action::Hold]);
+    }
+
+    #[test]
+    fn ncm_teardown_triggers_only_for_active_symlink_or_mobile_state() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let gadget = dir.path().join("gadget");
+        let state = dir.path().join("state");
+        fs::create_dir_all(gadget.join("configs/c.1")).unwrap();
+        fs::create_dir_all(gadget.join("functions/ncm.jetlink")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        // Retained detached functions/ncm.jetlink directory alone needs no teardown.
+        assert!(!needs_ncm_teardown(&gadget, &state));
+
+        // Active NCM symlink requires teardown.
+        symlink(
+            gadget.join("functions/ncm.jetlink"),
+            gadget.join("configs/c.1/ncm.jetlink"),
+        )
+        .unwrap();
+        assert!(needs_ncm_teardown(&gadget, &state));
+        fs::remove_file(gadget.join("configs/c.1/ncm.jetlink")).unwrap();
+        assert!(!needs_ncm_teardown(&gadget, &state));
+
+        // Active mobile interface or dnsmasq pid file also requires teardown.
+        fs::write(state.join("interface"), "usb1 7\n").unwrap();
+        assert!(needs_ncm_teardown(&gadget, &state));
+        fs::remove_file(state.join("interface")).unwrap();
+        fs::write(state.join("dnsmasq.pid"), "1234\n").unwrap();
+        assert!(needs_ncm_teardown(&gadget, &state));
+    }
+
+    #[test]
+    fn publish_link_with_peer_preserves_jetson_identity_during_retry_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("carrot-jetlink.sock");
+        let peer = serde_json::json!({
+            "protocol": 3,
+            "backend": "trt",
+            "device": "NVIDIA Orin",
+            "carrot_host": "jetson"
+        });
+        publish_link_with_peer(
+            &socket,
+            None,
+            Some(&peer),
+            TransportMode::Usb,
+            "retrying",
+            "park before preparing the Orin model",
+        )
+        .unwrap();
+        let written = openpilot_jetlink::status::read_json(&dir.path().join("carrot-jetlink.json"));
+        assert_eq!(written["state"], "retrying");
+        assert_eq!(written["error"], "park before preparing the Orin model");
+        assert_eq!(written["peer"]["device"], "NVIDIA Orin");
+        assert_eq!(written["configured_transport"], "usb");
     }
 }

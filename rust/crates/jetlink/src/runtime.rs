@@ -422,7 +422,15 @@ impl Runtime {
             }
             Err(error) => {
                 if was_connecting {
-                    self.detail = error.to_string().chars().take(240).collect();
+                    // A missing link socket (`ENOENT`) means jetlinkd has not bound
+                    // its local IPC listener yet (waiting/connecting/loading), not
+                    // an inference fault. Recording it in `carrot-jetlink-model.json`
+                    // masked jetlinkd's real state behind a red os error 2 banner.
+                    if matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound) {
+                        self.detail.clear();
+                    } else {
+                        self.detail = error.to_string().chars().take(240).collect();
+                    }
                     self.retry_at = Instant::now() + Duration::from_secs(5);
                 } else {
                     self.lost(error);
@@ -430,6 +438,21 @@ impl Runtime {
                 None
             }
         }
+    }
+    /// Match `openpilot/selfdrive/modeld/jetlink/model.py:201,233`: only connect
+    /// to `/dev/shm/carrot-jetlink.sock` once `carrot-jetlink.json` reports
+    /// `ready` (or, in isolated unit tests without a status file, when the
+    /// socket path itself exists).
+    fn link_ready_for_connect(&self) -> bool {
+        let status_path = self.path.with_file_name("carrot-jetlink.json");
+        let saved = crate::status::read_json(&status_path);
+        if saved.as_object().is_some_and(|obj| !obj.is_empty()) {
+            let now = crate::now_ns() as f64 * 1e-9;
+            return crate::status::fresh(&saved, now)
+                && saved["state"] == "ready"
+                && self.path.exists();
+        }
+        self.path.exists()
     }
     /// Whether frames should carry N16 navigation inputs.
     pub fn navigation_model(&self) -> bool {
@@ -486,6 +509,7 @@ impl Runtime {
             && !self.pending
             && !self.connecting
             && Instant::now() >= self.retry_at
+            && self.link_ready_for_connect()
         {
             self.abandoned = false;
             match self.send(Work::Connect(self.path.clone())) {
@@ -902,6 +926,49 @@ mod tests {
             .expect("ready drop handback must write carrot-jetlink-fault");
         let ts: f64 = written.trim().parse().expect("finite monotonic seconds");
         assert!(ts.is_finite() && ts >= 0.0);
+    }
+
+    #[test]
+    fn missing_link_socket_never_records_spurious_enoent_error() {
+        let root = tempfile::tempdir().unwrap();
+        let sock = root.path().join("carrot-jetlink.sock");
+        let status = root.path().join("carrot-jetlink.json");
+        let now = crate::now_ns() as f64 * 1e-9;
+        crate::status::write(
+            &status,
+            &serde_json::json!({
+                "state": "connecting",
+                "updated": now,
+                "transport": "usb",
+                "error": "",
+            }),
+        )
+        .unwrap();
+
+        let mut runtime = Runtime::new(&sock).unwrap();
+        assert!(!runtime.link_ready_for_connect());
+        runtime.begin(test_frame_input(true), |_| Ok(()));
+        assert!(!runtime.connecting, "must not connect while jetlinkd is not ready");
+        assert!(
+            runtime.detail.is_empty(),
+            "must not record os error 2 while socket is absent: {:?}",
+            runtime.detail
+        );
+
+        // Even if a race unlinks the socket mid-connect, ENOENT clears detail
+        // instead of poisoning carrot-jetlink-model.json.
+        runtime.connecting = true;
+        runtime.detail = "stale".into();
+        let enoent = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(runtime.collect(Err(Error::Io(enoent))).is_none());
+        assert!(runtime.detail.is_empty());
+
+        // Real non-NotFound connect errors are still reported.
+        runtime.connecting = true;
+        assert!(runtime
+            .collect(Err(Error::Contract("owner handshake")))
+            .is_none());
+        assert!(runtime.detail.contains("owner handshake"));
     }
 }
 
