@@ -9,6 +9,7 @@ pub const LANE_CHANGE_ACCEL_FALL_S: f64 = 1.5;
 pub const COMFORT_BRAKE_DEFAULT: f64 = 2.4;
 pub const COMFORT_BRAKE_MIN: f64 = 1.0;
 pub const COMFORT_BRAKE_MAX: f64 = 5.0;
+pub const CRUISE_MAX_ACCEL_VALUES: [f64; 7] = [1.60, 1.60, 1.20, 1.00, 0.80, 0.70, 0.60];
 
 pub fn read_comfort_brake(parameters: &mut impl Parameters) -> Result<f64, Error> {
     match parameters.optional_float("ComfortBrake")? {
@@ -39,11 +40,9 @@ pub struct Config {
     pub traffic_light_mode: i32,
     pub gaps: GapParameters,
     pub response_base: i32,
-    pub response_overrides: [i32; 4],
     pub lane_change_ratio: f64,
     pub lane_change_fast_accel: bool,
     pub lane_change_ignore_lead: bool,
-    pub cruise_maximum: [f64; 7],
     pub comfort_brake: f64,
     pub stop_distance: f64,
     pub eco_over_speed: i32,
@@ -64,11 +63,9 @@ impl Default for Config {
             traffic_light_mode: 2,
             gaps: GapParameters::default(),
             response_base: 0,
-            response_overrides: [-1; 4],
             lane_change_ratio: 1.,
             lane_change_fast_accel: false,
             lane_change_ignore_lead: true,
-            cruise_maximum: [1.6, 1.6, 1.2, 1., 0.8, 0.7, 0.6],
             comfort_brake: COMFORT_BRAKE_DEFAULT,
             stop_distance: 6.,
             eco_over_speed: 2,
@@ -112,19 +109,6 @@ impl CarrotPlanner {
             }
             20 => {
                 self.config.response_base = parameters.integer("LeadAccelResponse")?.clamp(0, 5);
-                for (index, key) in [
-                    "LeadAccelResponseTF1",
-                    "LeadAccelResponseTF2",
-                    "LeadAccelResponseTF3",
-                    "LeadAccelResponseTF4",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    self.config.response_overrides[index] = parameters
-                        .optional_integer(key)?
-                        .map_or(-1, |value| value.clamp(-1, 5));
-                }
                 if let Some(raw) = parameters.optional_float("DynamicTFollowLC")? {
                     let ratio = raw / 100.;
                     self.config.lane_change_ratio = if ratio.is_finite() { ratio } else { 1. };
@@ -137,30 +121,6 @@ impl CarrotPlanner {
                 if boost.is_finite() && boost >= 0. {
                     self.config.gaps.decel_boost =
                         crate::following::decel_boost(boost, self.is_ev4);
-                }
-            }
-            30 => {
-                let mut limits = [0.; 7];
-                let mut all_present = true;
-                for (index, key) in [
-                    "CruiseMaxVals0",
-                    "CruiseMaxVals1",
-                    "CruiseMaxVals2",
-                    "CruiseMaxVals3",
-                    "CruiseMaxVals4",
-                    "CruiseMaxVals5",
-                    "CruiseMaxVals6",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    match parameters.optional_float(key)? {
-                        Some(raw) => limits[index] = raw / 100.,
-                        None => all_present = false,
-                    }
-                }
-                if all_present && limits.iter().all(|limit| limit.is_finite() && *limit > 0.) {
-                    self.config.cruise_maximum = limits;
                 }
             }
             40 => {
@@ -218,7 +178,7 @@ impl CarrotPlanner {
                 110. * (1. / 3.6),
                 140. * (1. / 3.6),
             ],
-            &self.config.cruise_maximum,
+            &CRUISE_MAX_ACCEL_VALUES,
         )? * factor;
         accel = lane_change_accel_limit(accel, self.lane_change_accel_scale);
         if self.vehicle_navi_junction_accel_limited {
@@ -377,7 +337,7 @@ mod tests {
             if self.corrupt {
                 return Ok(match key {
                     "StopDistanceCarrot" => 0.,
-                    "CruiseMaxVals4" | "TrafficStopDistanceAdjust" => f64::NAN,
+                    "TrafficStopDistanceAdjust" => f64::NAN,
                     "TFollowDecelBoost" | "AChangeCostStarting" => f64::INFINITY,
                     "DynamicTFollowLC" => f64::NAN,
                     _ => 50.,
@@ -409,7 +369,8 @@ mod tests {
             assert_eq!(planner.config.gaps.decel_boost, 0.75);
             let ratio = if corrupt { 1. } else { 0.9 };
             assert_eq!(planner.config.lane_change_ratio, ratio);
-            assert_eq!(planner.config.cruise_maximum, [1.25; 7]);
+            assert!((planner.acceleration(0.)? - 1.60).abs() < 1e-12);
+            assert!((planner.acceleration(80. / 3.6)? - 0.80).abs() < 1e-12);
             assert_eq!(planner.config.stop_distance, 5.5);
             assert_eq!(planner.config.change_cost_starting, 10.);
             assert_eq!(planner.config.traffic_stop_adjust, -1.5);
@@ -422,22 +383,38 @@ mod tests {
         struct MissingLegacy;
         impl Parameters for MissingLegacy {
             fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+                assert!(
+                    !key.starts_with("LeadAccelResponseTF"),
+                    "retired key {key} must not be read"
+                );
                 Ok(match key {
                     "MyDrivingMode" => 3,
                     "LeadAccelResponse" => 3,
                     _ => 0,
                 })
             }
-            fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+            fn float(&mut self, key: &'static str) -> Result<f64, Error> {
+                assert!(
+                    !key.starts_with("CruiseMaxVals"),
+                    "retired key {key} must not be read"
+                );
                 Ok(0.)
             }
             fn optional_integer(&mut self, key: &'static str) -> Result<Option<i32>, Error> {
+                assert!(
+                    !key.starts_with("LeadAccelResponseTF"),
+                    "retired key {key} must not be read"
+                );
                 Ok(match key {
                     "LeadAccelResponse" => Some(3),
                     _ => None,
                 })
             }
-            fn optional_float(&mut self, _: &'static str) -> Result<Option<f64>, Error> {
+            fn optional_float(&mut self, key: &'static str) -> Result<Option<f64>, Error> {
+                assert!(
+                    !key.starts_with("CruiseMaxVals"),
+                    "retired key {key} must not be read"
+                );
                 Ok(None)
             }
         }
@@ -448,21 +425,21 @@ mod tests {
             planner.params_count = frame;
             planner.parameters_update(&mut params)?;
         }
-        assert_eq!(
-            planner.config.cruise_maximum,
-            [1.6, 1.6, 1.2, 1., 0.8, 0.7, 0.6]
-        );
-        assert!(planner.acceleration(5.)? > 1.0);
+        for (kph, expected) in [
+            (0., 1.60),
+            (10., 1.60),
+            (40., 1.20),
+            (60., 1.00),
+            (80., 0.80),
+            (110., 0.70),
+            (140., 0.60),
+        ] {
+            assert!(
+                (planner.acceleration(kph / 3.6)? - expected).abs() < 1e-12,
+                "fixed accel mismatch at {kph} kph"
+            );
+        }
         assert_eq!(planner.config.response_base, 3);
-        assert_eq!(planner.config.response_overrides, [-1; 4]);
-        assert_eq!(
-            crate::following::response_for_gap(
-                planner.config.response_base,
-                &planner.config.response_overrides,
-                crate::types::Personality::Aggressive,
-            ),
-            3
-        );
         assert_eq!(planner.config.lane_change_ratio, 1.);
         assert_eq!(planner.config.navigation_decel, 1.5);
         assert_eq!(planner.config.traffic_light_mode, 2);

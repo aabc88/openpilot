@@ -234,7 +234,7 @@ impl LongitudinalMpc {
                 response_a_change_factor.min(lead_close_brake::a_change_cost_factor_scaled(
                     speed,
                     &input.radar.lead_one,
-                    200.,
+                    super::A_CHANGE_COST,
                     stop_strength,
                 ))
             } else {

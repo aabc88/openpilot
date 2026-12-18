@@ -17,10 +17,10 @@ use openpilot_control_policy::{
 };
 
 /// The laneless smoothing of the model's curvature in controlsd (carrot c4-v1).
-/// lagd measures the lateral delay from the curvature before this filter
-/// (`desiredCurvatureTarget`), so `liveDelay` includes it; places that need
-/// the actuator alone subtract it. Same value as
-/// `openpilot_torqued::CONTROLS_LATERAL_SMOOTH_S`.
+/// `lagd` correlates against post-smoothing `controlsState.desiredCurvature`
+/// (`fromControlsTarget = false`), matching `origin/main`; only older logs with
+/// `fromControlsTarget = true` include this filter and must subtract it. Same
+/// value as `openpilot_torqued::CONTROLS_LATERAL_SMOOTH_S`.
 pub const LANELESS_SMOOTH_S: f64 = drive::LANELESS_CURVATURE_SMOOTH_TAU;
 
 // Mirror resolve_vehicle_model_steer_ratio, including the manual override.
@@ -110,9 +110,17 @@ fn lane_signals(input: &Inputs, lateral: bool, reboot: bool) -> (bool, bool, &st
     (model.lane_left, model.lane_right, id)
 }
 
-// liveDelay includes laneless smoothing. The lane path has its own time
-// constant. The nominal actuator delay already excludes that filter.
-fn lane_timing(smooth: f64, setting: f64, live: f64, nominal: f64, meb: bool) -> (f64, f64) {
+// When liveDelay comes from post-smoothing desiredCurvature (`from_controls_target == false`),
+// it already excludes laneless smoothing. Only older `from_controls_target == true` logs
+// include that filter and subtract LANELESS_SMOOTH_S on non-MEB vehicles.
+fn lane_timing(
+    smooth: f64,
+    setting: f64,
+    live: f64,
+    from_controls_target: bool,
+    nominal: f64,
+    meb: bool,
+) -> (f64, f64) {
     let tau = if smooth.is_finite() && smooth > 0. {
         smooth * 0.01
     } else {
@@ -126,7 +134,7 @@ fn lane_timing(smooth: f64, setting: f64, live: f64, nominal: f64, meb: bool) ->
         } else {
             0.
         }
-    } else if meb {
+    } else if meb || !from_controls_target {
         live
     } else {
         maximum(live - LANELESS_SMOOTH_S, 0.)
@@ -195,6 +203,7 @@ fn step_lateral_path(
             params.float("LatSmoothSec")?,
             params.float("SteerActuatorDelay")?,
             input.delay,
+            input.delay_from_controls_target,
             config.steer_delay,
             meb,
         );
@@ -810,11 +819,15 @@ mod tests {
     fn lane_timing_uses_actuator_units_and_ignores_bad_overrides() {
         let live = 0.25;
         let nominal = 0.16;
-        assert_eq!(lane_timing(15., 30., live, nominal, false), (0.3, 0.15));
-        assert_eq!(lane_timing(0., 0., live, nominal, true), (0.25, 0.));
-        let normal = lane_timing(0., f64::NAN, live, nominal, false);
-        assert_eq!(normal, (0.15, 0.));
-        let missing = lane_timing(f64::INFINITY, -2., f64::NAN, nominal, false);
+        assert_eq!(lane_timing(15., 30., live, false, nominal, false), (0.3, 0.15));
+        assert_eq!(lane_timing(0., 0., live, false, nominal, true), (0.25, 0.));
+        assert_eq!(lane_timing(0., 0., live, true, nominal, true), (0.25, 0.));
+        // Post-smoothing liveDelay (from_controls_target == false) uses raw lateralDelay.
+        assert_eq!(lane_timing(0., f64::NAN, live, false, nominal, false), (0.25, 0.));
+        // Legacy pre-smoothing liveDelay (from_controls_target == true) subtracts LANELESS_SMOOTH_S.
+        assert_eq!(lane_timing(0., f64::NAN, live, true, nominal, false), (0.15, 0.));
+        assert_eq!(lane_timing(0., 0., 0.05, true, nominal, false), (0., 0.));
+        let missing = lane_timing(f64::INFINITY, -2., f64::NAN, false, nominal, false);
         assert_eq!(missing, (nominal, 0.));
     }
 

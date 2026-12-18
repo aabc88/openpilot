@@ -167,10 +167,14 @@ fn navigation(
         controls.turn_speed = params.integer("AutoTurnControlSpeedTurn")?;
     }
     let (kind, speed) = navigation_event(input, controls.turn_speed)?;
-    hud.set_lead_limiting(false);
+    hud.set_lead_limiting(lead_limiting(input));
     hud.set_navi_event_type(kind);
     hud.set_navi_event_speed(narrow(speed)?);
     Ok(())
+}
+
+fn lead_limiting(input: &Inputs) -> bool {
+    input.longitudinal.has_lead && input.longitudinal.x_state == 0
 }
 
 fn navigation_event(input: &Inputs, turn_speed: i32) -> Result<(i16, i32), Error> {
@@ -220,7 +224,7 @@ fn narrow(value: i32) -> Result<i16, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lat_hud_state_step, navigation_event, Inputs};
+    use super::{lat_hud_state_step, lead_limiting, navigation_event, Inputs};
 
     #[test]
     fn lat_hud_state_matches_python_0_1_3_4_states() {
@@ -246,6 +250,26 @@ mod tests {
             assert_eq!(navigation_event(&input, 35).unwrap(), (3, 80), "{turn_type}");
             input.carrot.road_limit = 0.;
             assert_eq!(navigation_event(&input, 35).unwrap(), (0, 0), "{turn_type}");
+        }
+    }
+
+    #[test]
+    fn vw_meb_lead_limiting_matches_has_lead_and_x_state_zero() {
+        for (has_lead, x_state, expected) in [
+            (true, 0, true),
+            (true, 1, false),
+            (true, 3, false),
+            (false, 0, false),
+            (false, 3, false),
+        ] {
+            let mut input = Inputs::default();
+            input.longitudinal.has_lead = has_lead;
+            input.longitudinal.x_state = x_state;
+            assert_eq!(
+                lead_limiting(&input),
+                expected,
+                "has_lead={has_lead}, x_state={x_state}"
+            );
         }
     }
 }

@@ -355,6 +355,7 @@ pub struct Policy {
     prepare_side: u8,
     last_busy: f64,
     dashed_frames: [u8; 2],
+    city_dashed_now: Option<f64>,
     city_dashed_since: [Option<f64>; 2],
 }
 #[derive(PartialEq, Eq)]
@@ -863,22 +864,7 @@ impl Policy {
         let pre_dist = pre_lane_distance_m(cfg, pre);
         let route_prep_limit = pre_dist.max(2000.);
         let hold_route = self.hold_route_lane(i, state, true, self.lane_position());
-        let ev4_right_interior = i.car.can_valid && r.known() && r.lane < r.count;
         for s in 0..2 {
-            let city_dashed = if s == 1 && ev4_right_interior {
-                matches!(lines[s], 10 | 15 | 20 | 25)
-            } else {
-                matches!(lines[s], 10 | 15)
-            };
-            self.city_dashed_since[s] = if fresh_line(i) && city_dashed {
-                Some(
-                    self.city_dashed_since[s]
-                        .filter(|_| continuous)
-                        .unwrap_or(now),
-                )
-            } else {
-                None
-            };
             let active = fork == s as u8 + 1
                 && (if kind.ends_with(" prepare") {
                     pre && pre_dist > 0. && r.controlled && d > 0. && d <= pre_dist
@@ -1510,8 +1496,37 @@ impl Policy {
 
         request
     }
+    pub(crate) fn update_city_dashed(&mut self, i: &Input, ev4_enabled: bool) {
+        let now = i.indicator.now;
+        let continuous = self
+            .city_dashed_now
+            .is_some_and(|t| (0.0..=0.15).contains(&(now - t)));
+        self.city_dashed_now = Some(now);
+        let lines = [i.car.left_lane_line, i.car.right_lane_line];
+        let ev4_right_interior = ev4_enabled
+            && i.car.can_valid
+            && i.ev4.as_ref().is_some_and(|r| r.known() && r.lane < r.count);
+        for s in 0..2 {
+            let city_dashed = if s == 1 && ev4_right_interior {
+                matches!(lines[s], 10 | 15 | 20 | 25)
+            } else {
+                matches!(lines[s], 10 | 15)
+            };
+            self.city_dashed_since[s] = if fresh_line(i) && city_dashed {
+                Some(
+                    self.city_dashed_since[s]
+                        .filter(|_| continuous)
+                        .unwrap_or(now),
+                )
+            } else {
+                None
+            };
+        }
+    }
     pub fn city_line_ready(&self, now: f64, direction: u8) -> bool {
-        self.city_dashed_since[usize::from(direction - 1)].is_some_and(|t| now - t >= 0.3)
+        matches!(direction, 1 | 2)
+            && self.city_dashed_since[usize::from(direction - 1)]
+                .is_some_and(|t| now - t >= 0.3)
     }
     pub(crate) fn oem_until(&self, s: usize) -> f64 {
         self.oem_until[s]
@@ -1594,7 +1609,7 @@ impl Policy {
                     Move::RampOpening
                 } else if opening
                     && s == 1
-                    && r.controlled
+                    && (r.controlled || side.lane_line_info_raw == 12)
                     && fresh_line(i)
                     && !matches!(side.lane_line_info_raw, 10 | 15 | 20 | 25 | 30 | 35)
                 {
@@ -2277,6 +2292,30 @@ mod tests {
             exit_observation(&mut p, &mut i, &mut sides[1], t, true);
         }
         assert!(p.atc_clear(&i, &sides[1], 2, true));
+
+        // EV4 LaneLineCheck=0 allows non-highway right-side line == 12 opening,
+        // while keeping LaneLineCheck>=1 (lane_change_available_geom == false)
+        // and non-12 non-highway lines (e.g. 14) blocked.
+        let (mut city_in, _, mut city_sides) = scene();
+        city_in.ev4.as_mut().unwrap().controlled = false;
+        city_in.indicator.now = 10.0;
+        city_in.car.lane_line_info_mono_time = 9_950_000_000;
+        let mut p = Policy::default();
+        city_sides[1].update_line(12);
+        city_sides[1].lane_change_available = true;
+        city_sides[1].lane_change_available_geom = true;
+        assert!(p.atc_clear(&city_in, &city_sides[1], 2, true));
+        // Solid hold still blocks even line == 12 opening on EV4.
+        p.solid_until[1] = 11.0;
+        assert!(!p.atc_clear(&city_in, &city_sides[1], 2, true));
+        p.solid_until[1] = 0.0;
+        // LaneLineCheck >= 1 sets lane_change_available_geom = false -> blocked.
+        city_sides[1].lane_change_available_geom = false;
+        assert!(!p.atc_clear(&city_in, &city_sides[1], 2, true));
+        // Non-highway line == 14 stays blocked even with opening=true.
+        city_sides[1].update_line(14);
+        city_sides[1].lane_change_available_geom = true;
+        assert!(!p.atc_clear(&city_in, &city_sides[1], 2, true));
     }
 
     #[test]

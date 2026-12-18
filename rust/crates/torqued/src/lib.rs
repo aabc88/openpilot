@@ -13,6 +13,10 @@ pub mod platform;
 pub mod random;
 pub mod wire;
 
+/// controlsd laneless curvature smoothing time constant (seconds).
+/// Subtracted from `liveDelay.lateralDelay` only when `fromControlsTarget == true`.
+pub const CONTROLS_LATERAL_SMOOTH_S: f64 = 0.10;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("torqued contract: {0}")]

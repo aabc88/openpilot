@@ -107,9 +107,10 @@ pub struct DesireHelper {
     pub city_lane_signal_request_ns: u64,
     #[serde(skip)]
     finishing_timer: f64,
-    /// Seconds the driver has been steering against an ATC fork change.
     #[serde(skip)]
-    fork_against: f64,
+    lane_change_busy_time: f64,
+    #[serde(skip)]
+    atc_pre_lane_cancel_time: f64,
     #[serde(skip)]
     queued_wait: f64,
     #[serde(skip)]
@@ -283,7 +284,6 @@ impl Default for DesireHelper {
             merge_done: false,
             atc_retry_timer: 0.0,
             atc_cancels: 0,
-            fork_against: 0.0,
             stalk_counts: None,
             queued_lane_change: 0,
             double_tap_side: 0,
@@ -295,6 +295,8 @@ impl Default for DesireHelper {
             keep_right_lane_change: false,
             city_lane_signal_request_ns: 0,
             finishing_timer: 0.0,
+            lane_change_busy_time: -1e9,
+            atc_pre_lane_cancel_time: -1e9,
             queued_wait: 0.0,
             lever_wait: LeverRequestWait::default(),
             driver_press: DriverPress::default(),
@@ -908,6 +910,40 @@ impl DesireHelper {
         }
     }
 
+    fn freeway_pre_lane_direction(&self, input: &Input, enabled: bool, max_distance: f64) -> u8 {
+        if !enabled || !input.lateral_active || max_distance <= 0.0 {
+            return 0;
+        }
+        let Some(r) = &input.ev4 else {
+            return 0;
+        };
+        if !r.controlled {
+            return 0;
+        }
+        let atc_type = input.navigation.atc_type.as_str();
+        if atc_type.ends_with(" canceled") {
+            return 0;
+        }
+        let base = atc_type.strip_suffix(" prepare").unwrap_or(atc_type);
+        let left = match base {
+            "fork left" | "atc left" => true,
+            "fork right" | "atc right" => false,
+            _ => return 0,
+        };
+        if input.car.can_valid && r.known() {
+            if r.lane == if left { 1 } else { r.count } {
+                return 0;
+            }
+        } else if last_lane(if left { &self.left } else { &self.right }) {
+            return 0;
+        }
+        let d = input.navigation.x_dist_to_turn;
+        if !(d.is_finite() && d > 0.0 && d <= max_distance) {
+            return 0;
+        }
+        if left { 1 } else { 2 }
+    }
+
     fn city_pre_lane_direction(&mut self, input: &Input, enabled: bool, max_distance: f64) -> u8 {
         const CITY_PRE_LANE_MIN_DIST_M: f64 = 40.0;
         let turn = input.navigation.atc_type.as_str();
@@ -985,7 +1021,7 @@ impl DesireHelper {
         driver: u8,
         remote: Option<&str>,
         ev4: crate::ev4::Request,
-        city_pre_lane: u8,
+        pre_lane: u8,
     ) -> (u8, bool) {
         let kind = navigation.atc_type.as_str();
         let tesla = self.tesla.enabled;
@@ -1081,9 +1117,9 @@ impl DesireHelper {
                 };
                 self.atc_active = 1;
             }
-        } else if city_pre_lane != 0 {
+        } else if pre_lane != 0 {
             if self.atc_active != 2 {
-                blinker = city_pre_lane;
+                blinker = pre_lane;
                 self.atc_active = 1;
             }
         } else {
@@ -1110,7 +1146,7 @@ impl DesireHelper {
             // The FSM now owns execution: keep the side for torque cancel only.
             enabled = false;
         }
-        if driver == 0 {
+        if driver == 0 && self.atc_active != 2 {
             self.blinker_ignore = false;
         }
         if self.blinker_ignore {
@@ -1304,10 +1340,19 @@ impl DesireHelper {
             lamp
         };
         let previous_state = self.lane_change_state;
-        let city_distance = if self.config.ev4.pre_lane {
-            f64::from(self.config.ev4.city_pre_lane_distance.clamp(0, 1000))
+        let (highway_distance, city_distance) = if self.config.ev4.pre_lane {
+            (
+                f64::from(self.config.ev4.pre_lane_distance.clamp(0, 3500)),
+                f64::from(self.config.ev4.city_pre_lane_distance.clamp(0, 1000)),
+            )
         } else {
-            0.0
+            (0.0, 0.0)
+        };
+        let atc_controlled = input.ev4.as_ref().is_some_and(|r| r.controlled);
+        let pre_lane_enabled = if atc_controlled {
+            highway_distance > 0.0
+        } else {
+            city_distance > 0.0
         };
         let city_signal_enabled = self
             .indicator_config
@@ -1594,6 +1639,7 @@ impl DesireHelper {
                 previously_crossed,
             )
         };
+        self.ev4.update_city_dashed(input, self.ev4_enabled);
         self.update_centerline_return_guard(
             input,
             below_speed,
@@ -1602,9 +1648,14 @@ impl DesireHelper {
             stalk_press,
             remote.as_deref(),
         );
+        let mut non_ev4_freeway_pre_dir = if !self.ev4_enabled {
+            self.freeway_pre_lane_direction(input, pre_lane_enabled, highway_distance)
+        } else {
+            0
+        };
         let mut city_direction = self.city_pre_lane_direction(
             input,
-            self.config.ev4.pre_lane
+            pre_lane_enabled
                 && input.indicator.navigation_valid
                 && input.lateral_active
                 && !below_speed
@@ -1612,18 +1663,39 @@ impl DesireHelper {
                 && !driver_enabled,
             city_distance,
         );
+        let mut pre_lane_direction = if city_direction != 0 {
+            city_direction
+        } else {
+            non_ev4_freeway_pre_dir
+        };
         if lane_satisfied
             && self.atc_active != 2
             && !matches!(input.navigation.atc_type.as_str(), "turn left" | "turn right")
         {
+            pre_lane_direction = 0;
             city_direction = 0;
+            non_ev4_freeway_pre_dir = 0;
+        }
+        let pre_lane_earlier_exit = pre_lane_direction != 0
+            && input
+                .ev4
+                .as_ref()
+                .is_some_and(|r| r.earlier_exit(input.navigation.x_dist_to_turn, pre_lane_direction));
+        if pre_lane_earlier_exit
+            || !input.indicator.navigation_valid
+            || trailer
+            || driver_enabled
+        {
+            pre_lane_direction = 0;
+            city_direction = 0;
+            non_ev4_freeway_pre_dir = 0;
         }
         let (atc, atc_enabled) = self.atc_blinker(
             &input.navigation,
             driver,
             remote.as_deref(),
             ev4,
-            city_direction,
+            pre_lane_direction,
         );
         let lever_side = if physical_stalk_press != 0 {
             physical_stalk_press
@@ -1654,7 +1726,7 @@ impl DesireHelper {
             2 => Some(&self.right),
             _ => None,
         };
-        let stock_last_lane = self.ev4_enabled
+        let stock_last_lane = car.can_valid
             && input.ev4.as_ref().is_some_and(|r| {
                 r.known()
                     && match blinker {
@@ -1671,13 +1743,21 @@ impl DesireHelper {
             && !ev4.passing
             && ev4.side == atc
             && self.ev4.prepare_direction == atc;
+        let non_ev4_freeway_pre_move = !self.ev4_enabled
+            && atc_enabled
+            && !driver_enabled
+            && self.tesla.app_direction == 0
+            && self.carrot_lane_change_count == 0
+            && non_ev4_freeway_pre_dir != 0
+            && atc == non_ev4_freeway_pre_dir;
         let city_pre_lane_move = atc_enabled
             && !driver_enabled
             && self.tesla.app_direction == 0
             && self.carrot_lane_change_count == 0
             && city_direction != 0
             && atc == city_direction;
-        let atc_pre_lane_move = freeway_pre || city_pre_lane_move;
+        let non_ev4_pre_lane_move = non_ev4_freeway_pre_move || city_pre_lane_move;
+        let atc_pre_lane_move = freeway_pre || non_ev4_freeway_pre_move || city_pre_lane_move;
         let atc_requested = atc_enabled
             && self.tesla.app_direction == 0
             && matches!(
@@ -1796,8 +1876,12 @@ impl DesireHelper {
         let right_atc_lane_change = atc_only
             && blinker == 2
             && matches!(self.atc_type.as_str(), "fork right" | "atc right");
+        let city_atc_auto =
+            pre_lane_enabled && atc_only && !atc_controlled && !atc_pre_lane_move;
+        let city_dashed_ok = side.is_some() && self.ev4.city_line_ready(now, blinker);
+        let non_ev4_left_auto = !self.ev4_enabled && atc_only && blinker == 1 && pre_lane_enabled;
         let target_idx = usize::from(blinker == 2);
-        let atc_inputs_clear = (right_atc_lane_change || city_pre_lane_move)
+        let atc_inputs_clear = (right_atc_lane_change || non_ev4_pre_lane_move || non_ev4_left_auto)
             && !hold_route_lane
             && side.is_some_and(|side| {
                 self.lane_change_state == State::PreLaneChange
@@ -1805,7 +1889,7 @@ impl DesireHelper {
                     && (!self.next_lane_change || self.atc_repeat_crossed)
                     && input.indicator.valid
                     && input.indicator.assistant_valid
-                    && (!city_pre_lane_move || input.indicator.navigation_valid)
+                    && (!non_ev4_pre_lane_move || input.indicator.navigation_valid)
                     && input.lateral_active
                     && car.can_valid
                     && !trailer
@@ -1934,7 +2018,7 @@ impl DesireHelper {
         let mut auto_trigger = false;
         if let Some(side) = side.filter(|_| enabled && !trailer) {
             auto_trigger = if ev4_automatic && ev4.passing
-                || city_pre_lane_move
+                || non_ev4_pre_lane_move
                 || self.carrot_lane_change_count > 0
                 || (self.tesla.enabled && self.tesla.app_direction != 0)
             {
@@ -1959,7 +2043,32 @@ impl DesireHelper {
             self.auto_lane_change_enable = false;
             self.next_lane_change = false;
         }
+        // The fork cue may already say "canceled" when modeld samples the
+        // driver's countersteer. The live blinker side is then gone. Use the
+        // executing ATC maneuver's direction, never a new lamp, for this veto.
+        let mut cancel_atc_change = false;
+        if self.atc_lane_change && matches!(previous_state, State::Starting | State::Finishing) {
+            let left = self.lane_change_direction == 1;
+            let right = self.lane_change_direction == 2;
+            cancel_atc_change = (left && self.atc_type == "fork left canceled")
+                || (right && self.atc_type == "fork right canceled")
+                || (car.steering_pressed
+                    && ((left && car.steering_torque < 0.0)
+                        || (right && car.steering_torque > 0.0)));
+        }
+        if risk_veto {
+            cancel_atc_change |= self.atc_lane_change;
+        }
+        if cancel_atc_change {
+            self.atc_active = 2;
+            self.blinker_ignore = true;
+            self.atc_dashed_count = 0;
+            self.atc_repeat_crossed = false;
+            self.next_lane_change = false;
+            self.lane_change_ll_prob = 1.0;
+        }
         let blocked = risk_veto
+            || cancel_atc_change
             || veto_overtake != 0
             || !input.lateral_active
             || self.lane_change_timer > 10.0
@@ -2007,7 +2116,7 @@ impl DesireHelper {
             if (self.tesla.enabled && self.tesla.app_direction != 0)
                 || remote_low
                 || pocket_request
-                || city_pre_lane_move
+                || non_ev4_pre_lane_move
             {
                 new_type = Maneuver::LaneChange;
             }
@@ -2109,8 +2218,32 @@ impl DesireHelper {
                 match self.lane_change_state {
                     State::Off => {
                         if let Some(side) = side.filter(|side| {
+                            let non_ev4_pre_lane_retry = non_ev4_freeway_pre_move
+                                && atc_controlled
+                                && !driver_enabled
+                                && now - self.lane_change_busy_time >= 3.0
+                                && now - self.atc_pre_lane_cancel_time >= 10.0
+                                && crate::ev4::fresh_line(input)
+                                && side.lane_change_available
+                                && {
+                                    let has_navi = car.can_valid
+                                        && input.ev4.as_ref().is_some_and(|r| r.known());
+                                    if has_navi {
+                                        if blinker == 2 {
+                                            matches!(
+                                                side.lane_line_info_raw,
+                                                10 | 15 | 20 | 25 | 35
+                                            )
+                                        } else {
+                                            matches!(side.lane_line_info_raw, 10 | 15 | 20 | 25)
+                                        }
+                                    } else {
+                                        matches!(side.lane_line_info_raw, 15 | 35)
+                                    }
+                                };
                             let new_request = !self.prev_desire_enabled
                                     || pocket_request
+                                    || non_ev4_pre_lane_retry
                                     || (self.ev4.merge_active() && ev4_automatic)
                                     || (driver_enabled
                                         && (driver_changed || stalk_press == blinker))
@@ -2179,12 +2312,14 @@ impl DesireHelper {
                                 || ((atc_requested && driver_enabled && !unverified)
                                     || atc_geometry_release)
                                     && clear)
+                                && !(city_atc_auto && !city_dashed_ok)
                                 && !in_tunnel;
                             // A fresh opening can also admit a repeat after a confirmed crossing. Keep
                             // dashed confirmation separate and never count a remote command as an opening.
                             let atc_repeat_ready = atc_dashed_ready
                                 || (right_atc_lane_change
                                     && !atc_pre_lane_move
+                                    && !(city_atc_auto && !city_dashed_ok)
                                     && atc_geometry_release
                                     && atc_inputs_clear
                                     && self.carrot_lane_change_count == 0
@@ -2271,16 +2406,20 @@ impl DesireHelper {
                                 if self.noo_line_blocked {
                                     can_start = false;
                                 }
-                                if can_start && city_pre_lane_move && !driver_enabled && !torque {
+                                if can_start && non_ev4_pre_lane_move && !driver_enabled && !torque {
                                     let oem_bsd = input
                                         .ev4
                                         .as_ref()
                                         .is_some_and(|r| r.oem_blind[usize::from(blinker == 2)]);
+                                    let earlier = input.ev4.as_ref().is_some_and(|r| {
+                                        r.earlier_exit(input.navigation.x_dist_to_turn, blinker)
+                                    });
                                     let solid_hold_clear = !self.ev4_enabled
                                         || now >= self.ev4.solid_until(usize::from(blinker == 2));
                                     can_start = atc_dashed_ready
                                         && self.lane_change_delay == 0.0
                                         && !hold_route_lane
+                                        && !earlier
                                         && !oem_bsd
                                         && solid_hold_clear;
                                 }
@@ -2320,12 +2459,10 @@ impl DesireHelper {
                                             && (blinker == 1
                                                 || (side.lane_line_info_raw != 0
                                                     && matches!(side.lane_line_info_mod, 0 | 5)));
-                                    let city = pure_atc
-                                        && !ramp_ready
-                                        && input.ev4.as_ref().is_some_and(|r| !r.controlled);
+                                    let city = city_atc_auto && !ramp_ready;
                                     can_start = !hold_route_lane
                                         && (!stable_required || atc_auto)
-                                        && (!city || self.ev4.city_line_ready(now, blinker))
+                                        && (!city || city_dashed_ok)
                                         && self.ev4.atc_clear_for(
                                             input,
                                             side,
@@ -2587,16 +2724,6 @@ impl DesireHelper {
         let against = car.steering_pressed
             && ((car.steering_torque < 0.0 && indicates(1))
                 || (car.steering_torque > 0.0 && indicates(2)));
-        // An ATC fork change ends only on a held push (carrot-man fork_cancel.rs uses
-        // the same 0.5 s): a one-frame touch on the wheel at the start of the change
-        // dropped the 문막 exit (00000d0e 75:09, closed-loop lane sim). A driver's own
-        // lane change still ends on the first push.
-        let fork = !self.ev4_enabled && atc_only && self.atc_type.starts_with("fork");
-        self.fork_against = if against && fork {
-            self.fork_against + DT
-        } else {
-            0.0
-        };
         if !city_checked && self.ev4.city.pending() {
             self.ev4.city.clear(true);
             self.auto_turn_signal = 0;
@@ -2605,11 +2732,13 @@ impl DesireHelper {
                 self.lane_change_direction = 0;
             }
         }
-        if self.ev4_enabled && self.lane_change_state != State::Off {
-            self.ev4.note_busy(now);
+        if self.lane_change_state != State::Off {
+            self.lane_change_busy_time = now;
+            if self.ev4_enabled {
+                self.ev4.note_busy(now);
+            }
         }
-        let cancel = against && (!fork || self.fork_against >= FORK_CANCEL_HOLD_S);
-        let cancelled_maneuver = cancel && self.lane_change_state != State::Off;
+        let cancelled_maneuver = against && self.lane_change_state != State::Off;
         if cancelled_maneuver {
             if self.carrot_lane_change_count > 0 && self.carrot_blinker_state != 0 {
                 self.vetoed_pulse_side = self.carrot_blinker_state;
@@ -2625,6 +2754,9 @@ impl DesireHelper {
             if atc_only {
                 self.atc_cancels = self.atc_cancels.saturating_add(1);
             }
+        }
+        if (cancelled_maneuver || cancel_atc_change) && atc_pre_lane_move {
+            self.atc_pre_lane_cancel_time = now;
         }
         if matches!(self.lane_change_state, State::Off | State::PreLaneChange) {
             self.crossing = LaneCrossing::default();
@@ -2799,7 +2931,10 @@ impl DesireHelper {
                 self.auto_turn_signal_lane_change = false;
             } else if city_waiting
                 || (self.lane_change_state == State::Starting
-                    && (atc_only || city_side != 0 || city_direction != 0))
+                    && (atc_only
+                        || city_side != 0
+                        || city_direction != 0
+                        || non_ev4_freeway_pre_move))
             {
                 self.auto_turn_signal = self.lane_change_direction;
                 self.auto_turn_signal_lane_change = true;
@@ -2838,13 +2973,13 @@ impl DesireHelper {
             }
         }
         if self.ev4_enabled {
-            if cancelled_maneuver {
+            if cancelled_maneuver || cancel_atc_change {
                 self.ev4
                     .fork_cancel
                     .oppose(input, self.driver_blinker_state);
                 self.ev4.driver_cancel(now, freeway_pre);
             }
-        } else if cancelled_maneuver {
+        } else if cancelled_maneuver || cancel_atc_change {
             self.ev4.cancel_by_countersteer(&self.config.ev4);
         }
         if matches!(previous_state, State::Starting | State::Finishing)
@@ -3034,8 +3169,6 @@ fn pocket_start_allowed(v_ego: f64, side: &SideState, blindspot: bool) -> bool {
 /// the legal 30 m before the turn with room to spare. At 100 m the Hanam
 /// queue still blinked toward the curb for 28 s (00000d0c 116 min, 90 m).
 const LAST_LANE_WAIT_M: f64 = 60.0;
-/// A driver push against an ATC fork change must last this long to end it.
-const FORK_CANCEL_HOLD_S: f64 = 0.5;
 
 /// No lane to change into on this side now: the last lane, or less than a
 /// lane's width (2.5 m, held over frames) to the road edge.
@@ -4436,7 +4569,7 @@ mod pocket_tests {
     }
 
     #[test]
-    fn a_fork_change_ends_only_on_a_held_push() {
+    fn a_fork_change_cancels_immediately_on_countersteer_or_fork_canceled_cue() {
         let keep = || Config {
             atc_without_bsd: true,
             ..Config::default()
@@ -4455,63 +4588,102 @@ mod pocket_tests {
         let mut back = middle_lane(300., "fork right");
         back.car.steering_pressed = true;
         back.car.steering_torque = 1.;
-        // 00000d0e 75:09: one frame on the wheel at the start of the change
+        // Immediate single-frame countersteer cancel (origin/main fc3d9d1468, no 0.5 s hold).
         let mut helper = atc_ready();
         start(&mut helper);
+        assert!(helper.atc_lane_change);
         helper.update(&back, keep, |_| None).expect("valid model");
+        assert_eq!(helper.lane_change_state, State::Off);
+        assert_eq!(helper.lane_change_direction, 0);
+        assert_eq!(helper.desire, 0);
+        assert_eq!(helper.atc_active, 2);
+        assert!(helper.blinker_ignore);
+        assert_eq!(helper.lane_change_ll_prob, 1.0);
+        assert!(!helper.atc_lane_change);
+        assert_eq!(helper.auto_turn_signal, 0);
+        // Subsequent frames while fork cue stays on keep atc_active == 2 and blinker_ignore == true.
+        for _ in 0..5 {
+            helper
+                .update(&middle_lane(300., "fork right"), keep, |_| None)
+                .expect("valid model");
+            assert_eq!(helper.lane_change_state, State::Off);
+            assert_eq!(helper.atc_active, 2);
+            assert!(helper.blinker_ignore);
+            assert_eq!(helper.desire, 0);
+        }
+        // Once ATC cue drops to "none", atc_active and blinker_ignore reset cleanly.
+        helper
+            .update(&middle_lane(300., "none"), keep, |_| None)
+            .expect("valid model");
+        assert_eq!(helper.atc_active, 0);
+        assert!(!helper.blinker_ignore);
+
+        // Explicit "fork right canceled" cue during Finishing cancels before FSM transitions.
+        let mut helper = atc_ready();
+        start(&mut helper);
+        let mut finish_in = middle_lane(300., "fork right");
+        finish_in.lane_change_prob = 0.0;
+        for _ in 0..40 {
+            helper
+                .update(&finish_in, keep, |_| None)
+                .expect("valid model");
+            if helper.lane_change_state == State::Finishing {
+                break;
+            }
+        }
+        assert_eq!(helper.lane_change_state, State::Finishing);
+        assert!(helper.atc_lane_change);
+        helper
+            .update(&middle_lane(300., "fork right canceled"), keep, |_| None)
+            .expect("valid model");
+        assert_eq!(helper.lane_change_state, State::Off);
+        assert_eq!(helper.lane_change_direction, 0);
+        assert_eq!(helper.atc_active, 2);
+        assert!(helper.blinker_ignore);
+        assert_eq!(helper.lane_change_ll_prob, 1.0);
+        assert!(!helper.next_lane_change);
+        // One-frame skewed "fork right" after cancellation stays suppressed.
         helper
             .update(&middle_lane(300., "fork right"), keep, |_| None)
             .expect("valid model");
-        assert_eq!(helper.lane_change_state, State::Starting);
-        // a held push still ends it
-        let mut helper = atc_ready();
-        start(&mut helper);
-        for _ in 0..12 {
-            helper.update(&back, keep, |_| None).expect("valid model");
-        }
         assert_eq!(helper.lane_change_state, State::Off);
+        assert_eq!(helper.atc_active, 2);
+        assert!(helper.blinker_ignore);
     }
 
     #[test]
-    fn an_atc_change_cancelled_by_the_driver_waits_again_twice_at_most() {
+    fn an_executing_atc_change_cancelled_by_countersteer_stays_suppressed_until_cue_drops() {
         let mut helper = atc_ready();
-        // step() would reload the defaults (no change without BSD) at frame 100
         let keep = || Config {
             atc_without_bsd: true,
             ..Config::default()
         };
-        let mut cancels = 0;
-        for _ in 0..3 {
-            let mut started = false;
-            for _ in 0..200 {
-                helper
-                    .update(&middle_lane(60., "atc right"), keep, |_| None)
-                    .expect("valid model");
-                if helper.lane_change_state == State::Starting {
-                    started = true;
-                    break;
-                }
-            }
-            if !started {
+        let mut started = false;
+        for _ in 0..200 {
+            helper
+                .update(&middle_lane(60., "atc right"), keep, |_| None)
+                .expect("valid model");
+            if helper.lane_change_state == State::Starting {
+                started = true;
                 break;
             }
-            let mut back = middle_lane(60., "atc right");
-            back.car.steering_pressed = true;
-            back.car.steering_torque = 1.;
-            step(&mut helper, &back);
-            assert_eq!(helper.lane_change_state, State::Off);
-            cancels += 1;
         }
-        assert_eq!(
-            cancels, 2,
-            "retried once after 3 s, then left to the driver"
-        );
+        assert!(started && helper.atc_lane_change);
+        let mut back = middle_lane(60., "atc right");
+        back.car.steering_pressed = true;
+        back.car.steering_torque = 1.;
+        helper.update(&back, keep, |_| None).expect("valid model");
+        assert_eq!(helper.lane_change_state, State::Off);
+        assert_eq!(helper.atc_active, 2);
+        assert!(helper.blinker_ignore);
         for _ in 0..300 {
             helper
                 .update(&middle_lane(60., "atc right"), keep, |_| None)
                 .expect("valid model");
+            assert_eq!(helper.lane_change_state, State::Off);
+            assert_eq!(helper.atc_active, 2);
+            assert!(helper.blinker_ignore);
         }
-        assert_eq!(helper.lane_change_state, State::Off);
     }
 
     #[test]
@@ -4550,6 +4722,10 @@ mod pocket_tests {
         assert_eq!(helper.lane_change_state, State::Off);
         assert_eq!(helper.lane_change_direction, 0);
         assert_eq!(helper.desire, 0);
+        assert_eq!(helper.atc_active, 2);
+        assert!(helper.blinker_ignore);
+        assert_eq!(helper.lane_change_ll_prob, 1.0);
+        assert!(!helper.atc_lane_change);
     }
 }
 
@@ -5231,6 +5407,53 @@ mod atc_lane_line_check_tests {
             assert_eq!(
                 drive.helper.atc_lane_change,
                 expected == State::Starting,
+                "mode={mode}, closed={closed_line}, open={open_line}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_ev4_city_dashed_hold_gates_repeat_opening_and_stabilizes_at_0_3s() {
+        let mut drive = AtcDrive::new(false);
+        drive.config.ev4.pre_lane = true;
+        drive.config.ev4.city_pre_lane_distance = 400;
+        drive.helper.config.ev4 = drive.config.ev4.clone();
+        drive.input.ev4.as_mut().unwrap().controlled = false;
+        drive.input.car.right_lane_line = 10;
+        drive.step(1);
+        assert!(!drive.helper.ev4.city_line_ready(drive.now, 2));
+        drive.step(4);
+        assert!(!drive.helper.ev4.city_line_ready(drive.now, 2));
+        drive.step(3);
+        assert!(drive.helper.ev4.city_line_ready(drive.now, 2));
+
+        // Repeat opening under city_atc_auto is blocked when line is not 10/15 for 0.3 s.
+        let mut drive = AtcDrive::new(false);
+        drive.config.ev4.pre_lane = true;
+        drive.config.ev4.city_pre_lane_distance = 400;
+        drive.helper.config.ev4 = drive.config.ev4.clone();
+        drive.input.ev4.as_mut().unwrap().controlled = false;
+        drive.input.car.right_lane_line = 10;
+        assert_eq!(drive.step(10), State::Starting);
+        drive.finish_right_atc(true);
+        drive.open_right_lane(0, 12);
+        assert_eq!(drive.step(10), State::PreLaneChange);
+    }
+
+    #[test]
+    fn ev4_non_highway_line_12_opening_obeys_lane_line_check_and_solid_hold() {
+        for (mode, closed_line, open_line, expected) in [
+            (0, 12, 12, State::Starting),
+            (1, 12, 12, State::PreLaneChange),
+            (0, 11, 12, State::PreLaneChange), // EV4 solid_until hold still applies
+            (0, 14, 14, State::PreLaneChange), // non-highway line 14 stays blocked
+        ] {
+            let mut drive = AtcDrive::new(true);
+            drive.input.ev4.as_mut().unwrap().controlled = false;
+            drive.open_right_lane_from(mode, closed_line, open_line);
+            assert_eq!(
+                drive.step(10),
+                expected,
                 "mode={mode}, closed={closed_line}, open={open_line}"
             );
         }
@@ -6003,5 +6226,95 @@ mod domain3_parity_tests {
         assert!(helper.atc_lane_change);
         assert!(!helper.right.edge_available);
         assert!(!helper.right.lane_available);
+    }
+
+    #[test]
+    fn non_ev4_freeway_pre_lane_starts_and_respects_stock_last_lane() {
+        let mut helper = DesireHelper::new(false, None);
+        let cfg = || Config {
+            ev4: Settings {
+                pre_lane: true,
+                pre_lane_distance: 2000,
+                ..Settings::default()
+            },
+            ..Config::default()
+        };
+        let mut now = 10.0;
+        for _ in 0..25 {
+            now += DT;
+            let mut input = open_road_input(now);
+            if let Some(r) = input.ev4.as_mut() {
+                r.controlled = true;
+                r.lane = 1;
+                r.count = 3;
+            }
+            helper.update(&input, cfg, |_| None).unwrap();
+        }
+        let mut started = false;
+        for _ in 0..15 {
+            now += DT;
+            let mut input = open_road_input(now);
+            input.navigation.atc_type = "fork right prepare".into();
+            input.navigation.x_turn_info = 4;
+            input.navigation.x_dist_to_turn = 1200.0;
+            if let Some(r) = input.ev4.as_mut() {
+                r.controlled = true;
+                r.lane = 1;
+                r.count = 3;
+            }
+            helper.update(&input, cfg, |_| None).unwrap();
+            if helper.lane_change_state == State::Starting {
+                started = true;
+                break;
+            }
+        }
+        assert!(started);
+        assert!(helper.atc_lane_change);
+        assert_eq!(helper.auto_turn_signal, 2);
+        assert!(helper.auto_turn_signal_lane_change);
+
+        // Already in the rightmost stock lane: freeway pre-lane stays off, and
+        // active "fork right" arms auto_lane_change_enable via stock_last_lane even on non-EV4.
+        let mut last_helper = DesireHelper::new(false, None);
+        let mut now = 10.0;
+        for _ in 0..25 {
+            now += DT;
+            let mut input = open_road_input(now);
+            if let Some(r) = input.ev4.as_mut() {
+                r.controlled = true;
+                r.lane = 3;
+                r.count = 3;
+            }
+            last_helper.update(&input, cfg, |_| None).unwrap();
+        }
+        for _ in 0..10 {
+            now += DT;
+            let mut input = open_road_input(now);
+            input.navigation.atc_type = "fork right prepare".into();
+            input.navigation.x_turn_info = 4;
+            input.navigation.x_dist_to_turn = 1200.0;
+            if let Some(r) = input.ev4.as_mut() {
+                r.controlled = true;
+                r.lane = 3;
+                r.count = 3;
+            }
+            last_helper.update(&input, cfg, |_| None).unwrap();
+            assert_eq!(last_helper.lane_change_state, State::Off);
+        }
+        for _ in 0..3 {
+            now += DT;
+            let mut input = open_road_input(now);
+            input.navigation.atc_type = "fork right".into();
+            input.navigation.x_turn_info = 4;
+            input.navigation.x_dist_to_turn = 300.0;
+            if let Some(r) = input.ev4.as_mut() {
+                r.controlled = true;
+                r.lane = 3;
+                r.count = 3;
+            }
+            last_helper.update(&input, cfg, |_| None).unwrap();
+        }
+        assert_eq!(last_helper.lane_change_state, State::PreLaneChange);
+        assert!(last_helper.auto_lane_change_enable);
     }
 }

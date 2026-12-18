@@ -1,7 +1,7 @@
 use super::{CarrotPlanner, DrivingMode, Input, Parameters, PlannerMode, TrafficState, XState};
 use crate::{
     driving_mode::TrafficSample,
-    following::{self, FollowingInput},
+    following::FollowingInput,
     traffic_stop::ModelLeadInput,
     Error,
 };
@@ -65,11 +65,7 @@ impl CarrotPlanner {
         if self.config.automatic_mode > 0 && !self.disable_auto {
             self.driving_mode = self.detector.mode(self.config.automatic_mode);
         }
-        self.lead_response = self.driving_mode.lead_response(following::response_for_gap(
-            self.config.response_base,
-            &self.config.response_overrides,
-            input.personality,
-        ));
+        self.lead_response = self.driving_mode.lead_response(self.config.response_base);
         self.update_desire(input)?;
         self.events.clear();
         self.soft_hold_active = input.car.soft_hold_active;

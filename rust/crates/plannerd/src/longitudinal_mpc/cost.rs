@@ -2,6 +2,17 @@ use super::{LongitudinalMpc, PlannerMode, TIMES};
 use crate::{solver::Field, Error};
 use openpilot_control_policy::math::{clip, interp};
 
+pub const A_CHANGE_COST: f64 = 300.;
+
+pub fn acc_change_cost(input: Weights) -> f64 {
+    let base = if input.previous_accel_constraint {
+        A_CHANGE_COST
+    } else {
+        input.change_cost_starting
+    };
+    base * clip(input.change_cost_factor, 0., 1.)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Weights {
     pub previous_accel_constraint: bool,
@@ -29,11 +40,7 @@ impl LongitudinalMpc {
     pub fn set_weights(&mut self, input: Weights) -> Result<(), Error> {
         let costs = match self.mode {
             PlannerMode::Acc => {
-                self.change_cost = (if input.previous_accel_constraint {
-                    200.
-                } else {
-                    input.change_cost_starting
-                }) * clip(input.change_cost_factor, 0., 1.);
+                self.change_cost = acc_change_cost(input);
                 self.jerk_cost_factor = clip(input.jerk_cost_factor, 0., 1.);
                 [
                     5. * input.obstacle_cost_factor,
@@ -87,5 +94,46 @@ impl LongitudinalMpc {
         }
         self.cost_key = key;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{acc_change_cost, Weights, A_CHANGE_COST};
+
+    #[test]
+    fn acc_change_cost_uses_300_base_and_clips_factor() {
+        assert_eq!(A_CHANGE_COST, 300.);
+        assert_eq!(acc_change_cost(Weights::default()), 300.);
+        assert_eq!(
+            acc_change_cost(Weights {
+                change_cost_factor: 0.5,
+                ..Weights::default()
+            }),
+            150.
+        );
+        assert_eq!(
+            acc_change_cost(Weights {
+                change_cost_factor: 2.0,
+                ..Weights::default()
+            }),
+            300.
+        );
+        assert_eq!(
+            acc_change_cost(Weights {
+                change_cost_factor: -0.5,
+                ..Weights::default()
+            }),
+            0.
+        );
+        assert_eq!(
+            acc_change_cost(Weights {
+                previous_accel_constraint: false,
+                change_cost_starting: 10.,
+                change_cost_factor: 0.4,
+                ..Weights::default()
+            }),
+            4.
+        );
     }
 }

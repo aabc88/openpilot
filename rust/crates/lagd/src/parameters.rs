@@ -8,8 +8,8 @@ use std::{
     sync::mpsc,
     thread::{self, JoinHandle},
 };
-// Keep the pre-smoothing estimate separate when a user switches back to Python lagd.
-const TARGET_DELAY: &str = "LiveDelayRust";
+// Shared cache key matching origin/main openpilot/selfdrive/locationd/lagd.py.
+const TARGET_DELAY: &str = "LiveDelay";
 
 pub fn read(params: &Params, key: &str) -> Result<Option<Vec<u8>>, Error> {
     match params.get(key) {
@@ -92,7 +92,7 @@ impl Drop for Writer {
 
 #[cfg(test)]
 mod tests {
-    use super::{read, retrieve, TARGET_DELAY};
+    use super::{read, retrieve, Writer, TARGET_DELAY};
     use crate::{wire, Error};
     use openpilot_cereal::{
         car_capnp::car_params,
@@ -149,49 +149,42 @@ mod tests {
     }
 
     #[test]
-    fn legacy_from_controls_target_false_deletes_only_live_delay_rust() -> Result<(), Error> {
+    fn incompatible_from_controls_target_true_cache_is_deleted_while_false_restores()
+    -> Result<(), Error> {
         let dir = TempDir::new("legacy")?;
         let params = Params::open(dir.path(), "d")?;
         let previous = car_bytes("test car");
         let current = wire::car(&previous)?;
-        let python_delay = b"python-live-delay";
         params.put("CarParamsPrevRoute", &previous)?;
-        params.put("LiveDelay", python_delay)?;
-        params.put(TARGET_DELAY, &delay_bytes(false))?;
+        params.put(TARGET_DELAY, &delay_bytes(true))?;
 
         let mut logger = Factory::new(format!("ipc://{}/l.sock", dir.path().display()))?.logger();
         assert_eq!(retrieve(&params, &current, &mut logger)?, None);
-        assert_eq!(params.get(TARGET_DELAY)?, None);
-        assert_eq!(
-            params.get("LiveDelay")?.as_deref(),
-            Some(python_delay.as_slice())
-        );
+        assert_eq!(params.get("LiveDelay")?, None);
         assert_eq!(
             params.get("CarParamsPrevRoute")?.as_deref(),
             Some(previous.as_slice())
         );
+
+        let writer = Writer::new(params.clone())?;
+        writer.put(delay_bytes(false))?;
+        drop(writer);
+        assert_eq!(retrieve(&params, &current, &mut logger)?, Some((0.25, 5)));
         Ok(())
     }
 
     #[test]
-    fn corrupt_cache_deletes_only_live_delay_rust_and_read_tolerates_io_errors() -> Result<(), Error>
-    {
+    fn corrupt_cache_deletes_live_delay_and_read_tolerates_io_errors() -> Result<(), Error> {
         let dir = TempDir::new("corrupt")?;
         let params = Params::open(dir.path(), "d")?;
         let previous = car_bytes("test car");
         let current = wire::car(&previous)?;
-        let python_delay = b"keep-python-delay";
         params.put("CarParamsPrevRoute", &previous)?;
-        params.put("LiveDelay", python_delay)?;
         params.put(TARGET_DELAY, b"corrupt-cache")?;
 
         let mut logger = Factory::new(format!("ipc://{}/l.sock", dir.path().display()))?.logger();
         assert_eq!(retrieve(&params, &current, &mut logger)?, None);
-        assert_eq!(params.get(TARGET_DELAY)?, None);
-        assert_eq!(
-            params.get("LiveDelay")?.as_deref(),
-            Some(python_delay.as_slice())
-        );
+        assert_eq!(params.get("LiveDelay")?, None);
         assert_eq!(
             params.get("CarParamsPrevRoute")?.as_deref(),
             Some(previous.as_slice())

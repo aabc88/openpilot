@@ -14,8 +14,10 @@ mod gaps;
 mod obstacles;
 mod trajectory;
 mod update;
-pub use cost::Weights;
-pub use trajectory::{desired_distance, safe_distance, stopped_equivalence, TIMES};
+pub use cost::{acc_change_cost, Weights, A_CHANGE_COST};
+pub use trajectory::{
+    desired_distance, safe_distance, stopped_equivalence, COMFORT_BRAKE, TIMES,
+};
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct Reference {
@@ -111,7 +113,7 @@ impl LongitudinalMpc {
             base_desired_distances: [0.; 2],
             danger_factor: 0.8,
             predicted_danger_margin: 1000.,
-            change_cost: 200.,
+            change_cost: A_CHANGE_COST,
             jerk_cost_factor: 1.,
             response_active: false,
             response_level: 0,

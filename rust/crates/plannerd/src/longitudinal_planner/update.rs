@@ -306,12 +306,8 @@ impl LongitudinalPlanner {
     ) -> Result<Option<i32>, Error> {
         let previous_a_target = self.target_acceleration;
         let signal_owner = signals.is_some();
-        self.coasting_param_time += self.dt;
-        if self.coasting_param_time >= 1. {
-            self.coasting_param_time = 0.;
-            self.coasting_percent = parameters.integer("CruiseCoastingPercent")?.clamp(0, 10);
-            self.lead2_predecel_enabled = parameters.boolean("Lead2PreDecelEnable")?;
-            self.smooth_lead_stop_enabled = parameters.boolean("SmoothLeadStop")?;
+        if self.slow_params.refresh_if_due(self.dt, parameters)? {
+            self.coasting_percent = self.slow_params.coasting_percent;
         }
         self.mpc.mode = if input.experimental {
             PlannerMode::Blended
@@ -460,7 +456,7 @@ impl LongitudinalPlanner {
             None
         };
         self.lead2_predecel_decision = self.lead2_predecel.update(&Lead2PreDecelInput {
-            enabled: self.lead2_predecel_enabled,
+            enabled: self.slow_params.lead2_predecel_enabled,
             reset_state: reset || input.force_deceleration,
             dt: self.dt,
             v_ego: speed,
@@ -527,11 +523,11 @@ impl LongitudinalPlanner {
             },
             mono_clock,
         )?;
-        let action_time = self.targets(input, carrot, reset, parameters)?;
+        let action_time = self.targets(input, carrot, reset)?;
         if let Some(smooth) = evaluate_smooth_lead_stop(&SmoothLeadStopContext {
             smooth_lead_stop_car: self.vehicle.smooth_lead_stop_car,
             longitudinal_control: self.vehicle.longitudinal_control,
-            smooth_lead_stop_enabled: self.smooth_lead_stop_enabled,
+            smooth_lead_stop_enabled: self.slow_params.smooth_lead_stop_enabled,
             mode: self.mpc.mode,
             source: self.mpc.source,
             solution_status: self.mpc.solution_status,

@@ -443,6 +443,8 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         output_angle: f64::from(output.get_steering_angle_deg()),
         output_curvature: f64::from(output.get_curvature()),
         delay: f64::from(service!(state, "liveDelay", LiveDelay).get_lateral_delay()),
+        delay_from_controls_target: service!(state, "liveDelay", LiveDelay)
+            .get_from_controls_target(),
         delay_estimated: state.all_checks(&["liveDelay"])?
             && service!(state, "liveDelay", LiveDelay).get_status()
                 == Ok(log_capnp::live_delay_data::Status::Estimated),
@@ -792,13 +794,17 @@ mod tests {
     #[test]
     fn live_delay_estimated_requires_checks_and_estimated_status() {
         let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
-        let make = |valid: bool, status: log_capnp::live_delay_data::Status, delay: f32| {
+        let make = |valid: bool,
+                    status: log_capnp::live_delay_data::Status,
+                    delay: f32,
+                    from_controls_target: bool| {
             let mut message = capnp::message::Builder::new_default();
             let mut event = message.init_root::<event::Builder>();
             event.set_valid(valid);
             let mut ld = event.init_live_delay();
             ld.set_status(status);
             ld.set_lateral_delay(delay);
+            ld.set_from_controls_target(from_controls_target);
             capnp::serialize::write_message_to_words(&message)
         };
         // Seed 4 Hz liveDelay cadence (0.25 s intervals) so FrequencyTracker marks it healthy.
@@ -809,6 +815,7 @@ mod tests {
                     true,
                     log_capnp::live_delay_data::Status::Unestimated,
                     0.25,
+                    false,
                 )],
             )
             .unwrap();
@@ -821,12 +828,14 @@ mod tests {
                     true,
                     log_capnp::live_delay_data::Status::Unestimated,
                     0.25,
+                    false,
                 )],
             )
             .unwrap();
         assert!(state.all_checks(&["liveDelay"]).unwrap());
         let unestimated = decode(&state, 1.25).unwrap();
         assert!((unestimated.delay - 0.25).abs() < 1e-6);
+        assert!(!unestimated.delay_from_controls_target);
         assert!(!unestimated.delay_estimated);
 
         state
@@ -836,11 +845,13 @@ mod tests {
                     true,
                     log_capnp::live_delay_data::Status::Estimated,
                     0.35,
+                    true,
                 )],
             )
             .unwrap();
         let estimated = decode(&state, 1.50).unwrap();
         assert!((estimated.delay - 0.35).abs() < 1e-6);
+        assert!(estimated.delay_from_controls_target);
         assert!(estimated.delay_estimated);
 
         state
@@ -850,10 +861,12 @@ mod tests {
                     false,
                     log_capnp::live_delay_data::Status::Estimated,
                     0.45,
+                    false,
                 )],
             )
             .unwrap();
         let invalid = decode(&state, 1.75).unwrap();
+        assert!(!invalid.delay_from_controls_target);
         assert!(!invalid.delay_estimated);
     }
 }

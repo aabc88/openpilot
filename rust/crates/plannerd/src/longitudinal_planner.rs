@@ -104,6 +104,49 @@ impl TrackHistory {
     }
 }
 
+// Slow settings are refreshed once per second (every 20 ticks at 20 Hz, plus
+// the first update because elapsed_s starts at 1.0), matching longitudinal_planner.py.
+#[derive(Debug)]
+pub(super) struct SlowParams {
+    elapsed_s: f64,
+    pub(super) coasting_percent: i32,
+    pub(super) lead2_predecel_enabled: bool,
+    pub(super) long_actuator_delay_cs: f64,
+    pub(super) v_ego_stopping: f64,
+    pub(super) smooth_lead_stop_enabled: bool,
+}
+
+impl SlowParams {
+    fn new() -> Self {
+        Self {
+            elapsed_s: 1.,
+            coasting_percent: 0,
+            lead2_predecel_enabled: false,
+            long_actuator_delay_cs: 0.,
+            v_ego_stopping: 0.5,
+            smooth_lead_stop_enabled: false,
+        }
+    }
+
+    pub(super) fn refresh_if_due(
+        &mut self,
+        dt: f64,
+        parameters: &mut impl Parameters,
+    ) -> Result<bool, Error> {
+        self.elapsed_s += dt;
+        if self.elapsed_s >= 1. {
+            self.elapsed_s = 0.;
+            self.coasting_percent = parameters.integer("CruiseCoastingPercent")?.clamp(0, 10);
+            self.lead2_predecel_enabled = parameters.boolean("Lead2PreDecelEnable")?;
+            self.long_actuator_delay_cs = parameters.float("LongActuatorDelay")?;
+            self.v_ego_stopping = parameters.stopping_speed()?;
+            self.smooth_lead_stop_enabled = parameters.boolean("SmoothLeadStop")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 pub struct LongitudinalPlanner {
     vehicle: Vehicle,
     pub mpc: LongitudinalMpc,
@@ -119,7 +162,6 @@ pub struct LongitudinalPlanner {
     pub smooth_lead_min_range: f64,
     pub smooth_lead_accel: f64,
     pub smooth_lead_jerk: f64,
-    smooth_lead_stop_enabled: bool,
     pub target_speed: f64,
     pub target_jerk: f64,
     pub should_stop: bool,
@@ -137,10 +179,9 @@ pub struct LongitudinalPlanner {
     pub cruise_kph: f64,
     coasting: CruiseCoastingPlan,
     pub coasting_percent: i32,
-    coasting_param_time: f64,
+    slow_params: SlowParams,
     pub coasting_target: f64,
     lead2_predecel: crate::lead2_predecel::Lead2PreDecelTracker,
-    lead2_predecel_enabled: bool,
     pub lead2_predecel_decision: crate::lead2_predecel::Lead2PreDecelDecision,
     since_standstill: f64,
     signal_constraints: crate::signal::longitudinal::Constraints,
@@ -188,7 +229,6 @@ impl LongitudinalPlanner {
             smooth_lead_min_range: 0.,
             smooth_lead_accel: 0.,
             smooth_lead_jerk: 0.,
-            smooth_lead_stop_enabled: false,
             target_speed: 0.,
             target_jerk: 0.,
             should_stop: false,
@@ -206,10 +246,9 @@ impl LongitudinalPlanner {
             cruise_kph: 0.,
             coasting: CruiseCoastingPlan::default(),
             coasting_percent: 0,
-            coasting_param_time: 1.,
+            slow_params: SlowParams::new(),
             coasting_target: 0.,
             lead2_predecel: crate::lead2_predecel::Lead2PreDecelTracker::default(),
-            lead2_predecel_enabled: false,
             lead2_predecel_decision: crate::lead2_predecel::Lead2PreDecelDecision::default(),
             // No standstill seen yet: StopGo departure assist needs a real stop first.
             since_standstill: f64::INFINITY,
@@ -331,5 +370,64 @@ mod tests {
             assert!(history.observe(&mut frames, &recovered, 150, true));
             assert_eq!(frames, [1, 0]);
         }
+    }
+
+    #[test]
+    fn slow_params_cache_actuator_delay_and_stopping_speed_at_1hz() {
+        struct CountingParams {
+            delay_cs: f64,
+            stopping_mps: f64,
+            delay_reads: usize,
+            stopping_reads: usize,
+        }
+        impl Parameters for CountingParams {
+            fn integer(&mut self, _key: &'static str) -> Result<i32, Error> {
+                Ok(3)
+            }
+            fn float(&mut self, key: &'static str) -> Result<f64, Error> {
+                if key == "LongActuatorDelay" {
+                    self.delay_reads += 1;
+                    return Ok(self.delay_cs);
+                }
+                Ok(0.)
+            }
+            fn stopping_speed(&mut self) -> Result<f64, Error> {
+                self.stopping_reads += 1;
+                Ok(self.stopping_mps)
+            }
+        }
+
+        let mut cache = SlowParams::new();
+        let mut params = CountingParams {
+            delay_cs: 20.,
+            stopping_mps: 0.4,
+            delay_reads: 0,
+            stopping_reads: 0,
+        };
+        // First update refreshes immediately (elapsed_s starts at 1.0).
+        assert!(cache.refresh_if_due(0.05, &mut params).unwrap());
+        assert_eq!(params.delay_reads, 1);
+        assert_eq!(params.stopping_reads, 1);
+        assert_eq!(cache.long_actuator_delay_cs, 20.);
+        assert_eq!(cache.v_ego_stopping, 0.4);
+        assert_eq!(cache.coasting_percent, 3);
+
+        // Mutate underlying params; next 19 ticks at 20 Hz must reuse cached values.
+        params.delay_cs = 35.;
+        params.stopping_mps = 0.6;
+        for _ in 0..19 {
+            assert!(!cache.refresh_if_due(0.05, &mut params).unwrap());
+        }
+        assert_eq!(params.delay_reads, 1);
+        assert_eq!(params.stopping_reads, 1);
+        assert_eq!(cache.long_actuator_delay_cs, 20.);
+        assert_eq!(cache.v_ego_stopping, 0.4);
+
+        // 20th tick reaches 1.0 s and refreshes both values.
+        assert!(cache.refresh_if_due(0.05, &mut params).unwrap());
+        assert_eq!(params.delay_reads, 2);
+        assert_eq!(params.stopping_reads, 2);
+        assert_eq!(cache.long_actuator_delay_cs, 35.);
+        assert_eq!(cache.v_ego_stopping, 0.6);
     }
 }

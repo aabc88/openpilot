@@ -45,12 +45,10 @@ pub fn saved(bytes: &[u8], previous: &[u8], current: &Car) -> Result<(f64, i32),
     if !event.get_valid() || value.get_status()? == live_delay_data::Status::Invalid {
         return Err(Error::Contract("Lag estimate is invalid"));
     }
-    // Learnt from controlsState.desiredCurvature, after controlsd's laneless
-    // smoothing: the filter's delay is missing, start over.
-    if !value.get_from_controls_target() {
-        return Err(Error::Contract(
-            "Lag estimate predates desiredCurvatureTarget",
-        ));
+    // Pre-smoothing caches (`fromControlsTarget == true`) include controlsd's
+    // laneless filter and are incompatible with post-smoothing `desiredCurvature`.
+    if value.get_from_controls_target() {
+        return Err(Error::Contract("Incompatible cached delay"));
     }
     let estimate = f64::from(value.get_lateral_delay_estimate());
     // Completed blocks are means of delays searched in the 0.15..=1 s interval.
@@ -100,11 +98,9 @@ pub fn input(value: event::Reader<'_>) -> Result<(f64, Input), Error> {
             };
             Input::Controls {
                 saturated,
-                // Before controlsd's own smoothing, so the delay runs from what the
-                // model asked for to the car's response (carrot smooths again
-                // after the model; measured after it, the delay came out short
-                // and EV6 never accepted an estimate).
-                curvature: f64::from(value.get_desired_curvature_target()),
+                // Correlate against post-smoothing controlsState.desiredCurvature,
+                // matching origin/main openpilot/selfdrive/locationd/lagd.py.
+                curvature: f64::from(value.get_desired_curvature()),
             }
         }
         event::LiveCalibration(value) => {
@@ -155,7 +151,7 @@ pub fn encode(packet: &Packet, timestamp: u64, valid: bool) -> Result<Vec<u8>, E
     target.set_lateral_delay_estimate_std(float(packet.std)?);
     target.set_valid_blocks(packet.valid_blocks);
     target.set_cal_perc(packet.percent);
-    target.set_from_controls_target(true);
+    target.set_from_controls_target(false);
     target.set_status(match packet.status {
         Status::Unestimated => live_delay_data::Status::Unestimated,
         Status::Estimated => live_delay_data::Status::Estimated,
@@ -249,7 +245,7 @@ mod tests {
         let previous = capnp::serialize::write_message_to_words(&cp);
         let current = car(&previous)?;
 
-        // Legacy LiveDelay without from_controls_target must be rejected.
+        // Legacy pre-smoothing LiveDelay with from_controls_target == true must be rejected.
         let mut legacy = capnp::message::Builder::new_default();
         {
             let mut root = legacy.init_root::<event::Builder<'_>>();
@@ -259,14 +255,12 @@ mod tests {
             delay.set_lateral_delay_estimate(0.25);
             delay.set_valid_blocks(5);
             delay.set_status(live_delay_data::Status::Estimated);
-            delay.set_from_controls_target(false);
+            delay.set_from_controls_target(true);
         }
         let legacy_bytes = capnp::serialize::write_message_to_words(&legacy);
         assert!(matches!(
             saved(&legacy_bytes, &previous, &current),
-            Err(Error::Contract(
-                "Lag estimate predates desiredCurvatureTarget"
-            ))
+            Err(Error::Contract("Incompatible cached delay"))
         ));
 
         let good = encode(
@@ -315,6 +309,55 @@ mod tests {
         let other = capnp::serialize::write_message_to_words(&other_cp);
         assert!(saved(&good, &other, &current).is_err());
         assert!(saved(&good, &[], &current).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn controls_state_uses_post_smoothing_curvature_and_encodes_from_controls_target_false()
+    -> Result<(), Error> {
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut root = msg.init_root::<event::Builder<'_>>();
+            root.set_log_mono_time(1_000_000_000);
+            let mut cs = root.init_controls_state();
+            cs.set_desired_curvature(0.0125);
+            cs.set_desired_curvature_target(0.05);
+            cs.init_lateral_control_state()
+                .init_torque_state()
+                .set_saturated(true);
+        }
+        let (_, sample) = input(msg.get_root_as_reader::<event::Reader>()?)?;
+        let Input::Controls {
+            saturated,
+            curvature,
+        } = sample
+        else {
+            panic!("expected Controls sample");
+        };
+        assert!(saturated);
+        assert!((curvature - 0.0125).abs() < 1e-6);
+
+        let encoded = encode(
+            &Packet {
+                delay: 0.22,
+                estimate: 0.22,
+                std: 0.01,
+                valid_blocks: 3,
+                percent: 60,
+                status: Status::Estimated,
+                points: None,
+            },
+            42,
+            true,
+        )?;
+        let reader = capnp::serialize::read_message(
+            std::io::Cursor::new(encoded),
+            capnp::message::ReaderOptions::new(),
+        )?;
+        let event::LiveDelay(ld) = reader.get_root::<event::Reader>()?.which()? else {
+            panic!("expected LiveDelay");
+        };
+        assert!(!ld?.get_from_controls_target());
         Ok(())
     }
 }

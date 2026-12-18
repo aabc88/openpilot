@@ -136,6 +136,10 @@ mod tests {
         assert!((obstacle_cost_factor(TF_EXTRA) - OBSTACLE_COST_MAX).abs() < 1e-9);
         let braking = lead(10.0, 5.0, -1.0, true);
         assert!((a_change_cost_factor(10.0, &braking, 200.0) - 0.25).abs() < 1e-9);
+        assert!(
+            (a_change_cost_factor(10.0, &braking, 300.0) - (BRAKING_A_CHANGE_COST / 300.0)).abs()
+                < 1e-9
+        );
     }
 
     #[test]

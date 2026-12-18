@@ -195,13 +195,9 @@ mod tests {
         for _ in 0..50 {
             planner.parameters_update(&mut settings).unwrap();
         }
-        assert_eq!(
-            planner.config.cruise_maximum,
-            [1.6, 1.6, 1.2, 1., 0.8, 0.7, 0.6]
-        );
-        assert!(planner.acceleration(10.).unwrap() > 1.0);
+        assert!((planner.acceleration(0.).unwrap() - 1.6).abs() < 1e-12);
+        assert!((planner.acceleration(80. / 3.6).unwrap() - 0.8).abs() < 1e-12);
         assert_eq!(planner.config.response_base, 3);
-        assert_eq!(planner.config.response_overrides, [-1, 1, -1, -1]);
         assert_eq!(planner.config.stop_go_stop_strength, 5);
         assert_eq!(planner.config.stop_go_start_strength, 5);
     }

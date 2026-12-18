@@ -144,7 +144,16 @@ pub fn input(event: event::Reader<'_>) -> Result<Input, Error> {
                 pressed: value.get_steering_pressed(),
             }
         }
-        event::LiveDelay(value) => Input::Delay(f64::from(value?.get_lateral_delay())),
+        event::LiveDelay(value) => {
+            let value = value?;
+            let raw = f64::from(value.get_lateral_delay());
+            let lag = if value.get_from_controls_target() && raw.is_finite() {
+                (raw - crate::CONTROLS_LATERAL_SMOOTH_S).max(0.)
+            } else {
+                raw
+            };
+            Input::Delay(lag)
+        }
         event::LiveCalibration(value) => {
             Input::Calibration(value?.get_rpy_calib()?.iter().map(f64::from).collect())
         }
@@ -392,6 +401,29 @@ mod tests {
         let pid_good = encode(&pid_good_pkt, 2, true)?;
         assert!(restore(&mut pid_est, Some(&pid_prev), Some(&pid_good))?.is_none());
         assert_eq!(pid_est.buckets.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn live_delay_subtracts_smoothing_only_when_from_controls_target() -> Result<(), Error> {
+        let decode_delay = |lateral_delay: f32, from_controls_target: bool| -> Result<f64, Error> {
+            let mut msg = Builder::new_default();
+            {
+                let root = msg.init_root::<event::Builder<'_>>();
+                let mut ld = root.init_live_delay();
+                ld.set_lateral_delay(lateral_delay);
+                ld.set_from_controls_target(from_controls_target);
+            }
+            let Input::Delay(lag) = input(msg.get_root_as_reader::<event::Reader>()?)? else {
+                panic!("expected Delay");
+            };
+            Ok(lag)
+        };
+
+        assert!((decode_delay(0.25, false)? - 0.25).abs() < 1e-6);
+        assert!((decode_delay(0.25, true)? - 0.15).abs() < 1e-6);
+        assert_eq!(decode_delay(0.05, true)?, 0.0);
+        assert!(decode_delay(f32::NAN, true)?.is_nan());
         Ok(())
     }
 }
