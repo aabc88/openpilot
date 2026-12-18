@@ -157,22 +157,22 @@ def package_x264(bin_dir, usr=Path("/usr")):
     checked(dest, expected)
 
 
-SPRINGBOCK_GRAPH = "e8151dfd7ae49771f58720cd330b573f065f60e884d36b50cc7d4e91fa5e6481"
+SCARAB_GRAPH = "e8151dfd7ae49771f58720cd330b573f065f60e884d36b50cc7d4e91fa5e6481"
 
 
-def springbock(bin_dir, source):
+def scarab(bin_dir, source):
   """Package only the pinned C4 worker graph, never the surrounding cache."""
-  target = bin_dir / "driving-models-springbock"
+  target = bin_dir / "driving-models-scarab"
   target.mkdir()
 
   def copy(name, expected):
     path = source / name
     if path.is_symlink() or not path.is_file():
-      raise ValueError(f"missing or invalid Springbock asset: {path}")
+      raise ValueError(f"missing or invalid Scarab asset: {path}")
     shutil.copyfile(path, target / name)
     return checked(target / name, expected)
 
-  graph = json.loads(copy("graph.json", SPRINGBOCK_GRAPH).read_bytes())
+  graph = json.loads(copy("graph.json", SCARAB_GRAPH).read_bytes())
   copy("weights.bin", graph["weights_sha256"])
   for i, kernel in enumerate(graph["kernels"]):
     copy(f"kernel-{i}.bin", kernel["binary_sha256"])
@@ -253,9 +253,9 @@ def optional_assets(root, local, model):
   fonts = Path(os.environ.get("SSIKSSIK_FONT_ATLAS_DIR") or local / "font-atlas")
   if os.environ.get("SSIKSSIK_FONT_ATLAS_DIR") or fonts.exists():
     font_atlases(root, fonts)
-  spring = Path(os.environ.get("SSIKSSIK_SPRINGBOCK_DIR") or local / "springbock")
-  if model == "springbock" or os.environ.get("SSIKSSIK_SPRINGBOCK_DIR") or spring.exists():
-    springbock(root / "rust/bin", spring)
+  graph = Path(os.environ.get("SSIKSSIK_SCARAB_DIR") or local / "scarab")
+  if model == "scarab" or os.environ.get("SSIKSSIK_SCARAB_DIR") or graph.exists():
+    scarab(root / "rust/bin", graph)
 
 
 def copy_source(root):
@@ -504,7 +504,7 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("release", type=Path)
   modes = parser.add_mutually_exclusive_group(required=True)
-  modes.add_argument("--model", choices=("cd210", "cheddar", "dtr6", "springbock"))
+  modes.add_argument("--model", choices=("cd210", "cheddar", "dtr6", "scarab"))
   modes.add_argument("--check", type=Path)
   parser.add_argument("--base")
   parser.add_argument("--check-web", action="store_true", help="also start an isolated loopback server on the build host")

@@ -82,9 +82,9 @@ fn run(options: Options) -> Result<(), Error> {
     if options.check {
         use openpilot_driving_modeld::ssikssik;
         let model = ssikssik::selected()?;
-        if model.id == "springbock" {
-            ssikssik::load_springbock(&options.catalog)?;
-            println!("springbock verified, pinned C4 graph");
+        if model.id == "scarab" {
+            ssikssik::load_scarab(&options.catalog)?;
+            println!("scarab verified, pinned C4 graph");
             return Ok(());
         }
         let catalog = ssikssik::load(&options.catalog, model)?;

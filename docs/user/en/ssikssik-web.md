@@ -262,11 +262,11 @@ If only video is missing, check whether another browser owns the stream, whether
 
 ### Driving model selection
 
-In **Tools → Change model**, choose Scarab (1.0), CD210, Cheddar or DTR6 as the internal model for the next boot. Scarab is the default. Park, turn the ignition off and reboot comma to apply the choice. The first boot with a new choice may take longer while the device compiles the model.
+In **Tools → Change model**, choose Scarab (1.0), CD210, Cheddar or DTR6 as the internal model for the next boot. Scarab is the default. A model marked "not in this version" is not included in the installed package and cannot be selected. Park, turn the ignition off and reboot comma to apply the choice. The first boot with a new choice may take longer while the device compiles the model.
 
 DTR6 is bundled and needs no separate download. The CD210 traffic light comparison stays off with DTR6. The internal driving model runs when no external model is active and serves as a fallback after an external model failure.
 
-Jetson and eGPU choices are independent of the internal selection. A Jetson choice queued during a drive applies on the next drive. A new Jetson model may need time to download and prepare its engine. The eGPU choices are N16 Nav (default), Flip Flop, Light speed, Light speed 2 and Springbock, and the eGPU downloads the official precompiled PKL without recompiling the driving model itself.
+Jetson and eGPU choices are independent of the internal selection. A Jetson choice queued during a drive applies on the next drive. A new Jetson model may need time to download and prepare its engine. The eGPU choices are N16 Nav (default), Flip Flop, Light speed, Light speed 2 and Springbok, and the eGPU downloads the official precompiled PKL without recompiling the driving model itself.
 
 `NOO supported` identifies models accepting route images and navigation inputs. Currently
 only N16 Nav supports these inputs. This label does not establish current

@@ -790,7 +790,7 @@ mod tests {
         assert_eq!(release["model"]["sha256"], spec.sha256);
         assert_eq!(release["model"]["size"], spec.nbytes);
 
-        // Dynamic URL resolution prefers matching selected release (e.g. Springbock) and preserves legacy Cinque v2.
+        // Dynamic URL resolution prefers matching selected release (e.g. Springbok) and preserves legacy Cinque v2.
         let sb_release: Value = serde_json::from_slice(
             &fs::read(
                 Path::new(env!("CARGO_MANIFEST_DIR"))

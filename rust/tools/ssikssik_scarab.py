@@ -30,17 +30,17 @@ def capture(compile_fn, count):
   with patch.object(compiler, 'hcq_compile', record):
     artifact = compile_fn()
   if len(graphs) != 1:
-    raise ValueError('unexpected number of Springbock kernel groups')
+    raise ValueError('unexpected number of Scarab kernel groups')
   return graphs[0], artifact['run'].captured, artifact
 
 
 def build(destination):
   from openpilot.common.internal_model_catalog import effective_id, onnx_path, pkl_path
-  from openpilot.selfdrive.modeld.cheddar_runtime import SPRINGBOCK, activate
-  if effective_id() != 'springbock' or hashlib.sha256(onnx_path().read_bytes()).hexdigest() != SPRINGBOCK.model_sha256:
-    raise ValueError('expected the pinned Springbock ONNX')
+  from openpilot.selfdrive.modeld.cheddar_runtime import SCARAB, activate
+  if effective_id() != 'scarab' or hashlib.sha256(onnx_path().read_bytes()).hexdigest() != SCARAB.model_sha256:
+    raise ValueError('expected the pinned Scarab ONNX')
   os.environ.update(DEV='QCOM', IMAGE='1', FLOAT16='1', NOLOCALS='1', JIT_BATCH_SIZE='0', OPENPILOT_HACKS='1')
-  activate(pkl_path().parent / '.cheddar-runtime', SPRINGBOCK)
+  activate(pkl_path().parent / '.cheddar-runtime', SCARAB)
   from examples.openpilot.compile_warp import NV12Frame
   from openpilot.selfdrive.modeld.precompiled_artifact import compile_warp
   from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
@@ -56,7 +56,7 @@ def build(destination):
   model_graph, model, specs = capture(policy, 253)
   warp_graph, warp, _ = capture(lambda: compile_warp(camera, (512, 256), layout='yuv420', frames=2, benchmark_runs=1), 7)
   if warp.expected_names != ['M_inv', 'input_frame'] or warp.ret.uop.base != warp._externs[4] or model.expected_names != sorted(specs['input_specs']):
-    raise ValueError('changed Springbock input order or warp output')
+    raise ValueError('changed Scarab input order or warp output')
   destination.mkdir(mode=0o700)
   export(destination, warp_graph, warp, model_graph, model, specs)
 
@@ -80,7 +80,7 @@ def export(dest, warp_graph, warp, model_graph, model, specs):
 
   def view(index, offset, size):
     if offset < 0 or size <= 0 or offset + size > g['allocations'][index]['bytes']:
-      raise ValueError('invalid Springbock buffer range')
+      raise ValueError('invalid Scarab buffer range')
     item = dict(allocation=index, offset=offset, bytes=size)
     if item not in g['views']:
       g['views'].append(item)

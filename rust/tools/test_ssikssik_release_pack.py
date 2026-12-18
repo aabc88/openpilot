@@ -274,6 +274,65 @@ class ReleasePackTests(unittest.TestCase):
     self.assertRegex(sha, r"^[0-9a-f]{64}$")
     self.assertTrue(name.endswith(".tar.zst"))
 
+  def test_ensure_scarab_verifies_pinned_archive_and_graph(self):
+    from unittest import mock  # noqa: TID251
+    runtime = pack.runtime
+    pin = (pack.PINS / "ssikssik-scarab.sha256").read_text(encoding="ascii")
+    self.assertRegex(pin, r"^[0-9a-f]{64}  ssikssik-scarab-v[0-9]+\.tar\.zst\n$")
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp = Path(tmp)
+      src = tmp / "src/scarab"
+      src.mkdir(parents=True)
+      (src / "weights.bin").write_bytes(b"weights")
+      (src / "kernel-0.bin").write_bytes(b"kernel")
+      digest = lambda name: hashlib.sha256((src / name).read_bytes()).hexdigest()  # noqa: E731
+      (src / "graph.json").write_text(json.dumps({"weights_sha256": digest("weights.bin"),
+                                                  "kernels": [{"binary_sha256": digest("kernel-0.bin")}]}))
+      members = ["scarab", "scarab/graph.json", "scarab/weights.bin", "scarab/kernel-0.bin"]
+
+      def archive(path, members):
+        tar = path.with_suffix("")
+        with tarfile.open(tar, "w") as tf:
+          for member in members:
+            tf.add(tmp / "src" / member, arcname=member, recursive=False)
+        subprocess.run(["zstd", "-q", "-f", str(tar), "-o", str(path)], check=True)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+      pins = tmp / "pins"
+      pins.mkdir()
+      cache = tmp / "cache"
+      cache.mkdir()
+      sha = archive(cache / "scarab.tar.zst", members)
+      (pins / "ssikssik-scarab.sha256").write_text(f"{sha}  scarab.tar.zst\n")
+      with mock.patch.object(pack, "PINS", pins), mock.patch.object(runtime, "SCARAB_GRAPH", digest("graph.json")), \
+           mock.patch.object(pack.subprocess, "run", wraps=subprocess.run) as run:
+        target = pack.ensure_scarab(cache, "https://invalid.example")
+        self.assertEqual(target, cache / "scarab")
+        self.assertEqual(sorted(x.name for x in target.iterdir()), ["graph.json", "kernel-0.bin", "weights.bin"])
+        self.assertEqual(pack.ensure_scarab(cache, "https://invalid.example"), target)
+
+        # An incomplete or corrupt cache is rebuilt from the archive, never reused.
+        (target / "kernel-0.bin").unlink()
+        self.assertTrue((pack.ensure_scarab(cache, "https://invalid.example") / "kernel-0.bin").is_file())
+        (target / "graph.json").write_bytes(b"")
+        self.assertEqual(digest("graph.json"), hashlib.sha256((pack.ensure_scarab(cache, "x") / "graph.json").read_bytes()).hexdigest())
+        shutil.rmtree(target)
+        target.write_text("stale file")
+        self.assertTrue(pack.ensure_scarab(cache, "x").is_dir())
+        self.assertFalse(any("curl" in str(c.args[0]) for c in run.call_args_list))
+
+        shutil.rmtree(target)
+        with mock.patch.object(runtime, "SCARAB_GRAPH", "0" * 64):
+          with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            pack.ensure_scarab(cache, "https://invalid.example")
+        self.assertFalse(target.exists())
+
+        (tmp / "src/link").symlink_to("scarab/graph.json")
+        sha = archive(cache / "scarab.tar.zst", ["scarab", "link"])
+        (pins / "ssikssik-scarab.sha256").write_text(f"{sha}  scarab.tar.zst\n")
+        with self.assertRaisesRegex(ValueError, "unsafe model archive member"):
+          pack.ensure_scarab(cache, "https://invalid.example")
+
   def test_launch_openpilot_prefers_native_rust_runtime(self):
     launcher = pack.ROOT / "launch_openpilot.sh"
     self.assertTrue(os.access(launcher, os.X_OK))

@@ -181,7 +181,7 @@ impl SpringFrames {
             .zip(transforms.into_iter().flatten())
         {
             if !value.is_finite() {
-                return Err(Error::Contract("invalid Springbock transform"));
+                return Err(Error::Contract("invalid Scarab transform"));
             }
             dst.copy_from_slice(&value.to_le_bytes());
         }
@@ -199,12 +199,12 @@ impl SpringFrames {
 }
 
 impl<'a> DrivingRuntime<'a> {
-    pub fn springbock(base: &std::path::Path) -> Result<Self, Error> {
-        let graph = crate::ssikssik::load_springbock(base)?;
-        let meta = crate::ssikssik::metadata("springbock")?;
+    pub fn scarab(base: &std::path::Path) -> Result<Self, Error> {
+        let graph = crate::ssikssik::load_scarab(base)?;
+        let meta = crate::ssikssik::metadata("scarab")?;
         let hidden = meta.output_slices["hidden_state"];
         let inputs = PolicyInputs::new(hidden[1] - hidden[0])?;
-        // SAFETY: only the authenticated graph from load_springbock is allowed.
+        // SAFETY: only the authenticated graph from load_scarab is allowed.
         let gpu = unsafe { QcomModel::from_bundle(graph, 8)? };
         let mut runtime = Self {
             bundle: None,
@@ -236,7 +236,7 @@ impl<'a> DrivingRuntime<'a> {
                 .chunks_exact(4)
                 .any(|b| !f32::from_le_bytes(b.try_into().unwrap()).is_finite())
             {
-                return Err(Error::Contract("invalid Springbock warmup"));
+                return Err(Error::Contract("invalid Scarab warmup"));
             }
         }
         runtime.reset_internal()?;
@@ -311,7 +311,7 @@ impl<'a> DrivingRuntime<'a> {
 
     /// The running model's id, as InternalDrivingModelStatus reports it.
     pub fn model_id(&self) -> &'static str {
-        self.bundle.map_or("springbock", |bundle| {
+        self.bundle.map_or("scarab", |bundle| {
             crate::internal_model::identify(bundle).id
         })
     }
@@ -368,7 +368,7 @@ impl<'a> DrivingRuntime<'a> {
             ) != (1344, 760, 1408, 1408 * 768)
                 || metadata.len < FRAME
             {
-                return Err(Error::Contract("expected comma 4 Springbock camera"));
+                return Err(Error::Contract("expected comma 4 Scarab camera"));
             }
             return Ok(());
         };

@@ -24,8 +24,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     QcomBundle::load(&c4.directory)?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let mut profiles = vec![None, Some("cd210"), Some("cheddar"), Some("dtr6")];
-    if bin.join("driving-models-springbock").exists() {
-        profiles.push(Some("springbock"));
+    if bin.join("driving-models-scarab").exists() {
+        profiles.push(Some("scarab"));
     }
     for id in profiles {
         let store = tempfile::tempdir()?;

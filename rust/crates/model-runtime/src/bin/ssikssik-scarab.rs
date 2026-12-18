@@ -1,4 +1,4 @@
-//! Isolated Springbock worker. Only the pinned C4 graph is executable here.
+//! Isolated Scarab worker. Only the pinned C4 graph is executable here.
 //! The modeld parent owns the camera, desire pulses, Jetlink and the parser.
 use std::{
     error::Error,
@@ -15,9 +15,9 @@ fn info() -> serde_json::Value {
     let models: serde_json::Value =
         serde_json::from_str(include_str!("../../../drivingd/models.json"))
             .expect("built-in contracts");
-    let meta = &models["springbock"]["metadata"];
+    let meta = &models["scarab"]["metadata"];
     serde_json::json!({
-        "backend":"rust-springbock", "frame_size":FRAME, "input_bytes":PACKED,
+        "backend":"rust-scarab", "frame_size":FRAME, "input_bytes":PACKED,
         "size":PACKED+OUTPUT, "output_count":OUTPUT/4, "checkpoint":meta["model_checkpoint"],
         "output_slices":meta["output_slices"],
         "layout":{
@@ -38,7 +38,7 @@ fn validate(out: &[u8]) -> Result<()> {
             .chunks_exact(4)
             .all(|s| f32::from_le_bytes(s.try_into().unwrap()).is_finite())
     {
-        return Err("invalid Springbock prediction".into());
+        return Err("invalid Scarab prediction".into());
     }
     Ok(())
 }
@@ -72,7 +72,7 @@ fn run() -> Result<()> {
         || bundle.input_size("frames") != Some(2 * FRAME)
         || bundle.output_size("model") != Some(OUTPUT)
     {
-        return Err("unexpected Springbock layout".into());
+        return Err("unexpected Scarab layout".into());
     }
     // SAFETY: the compiled-in digest pins the reviewed a630 graph and all of its
     // executable kernels and weights. No user-supplied digest or entry point.
@@ -121,7 +121,7 @@ fn run() -> Result<()> {
                 file.write_all_at(&[0; OUTPUT], PACKED as u64)?;
                 out.write_all(b"Z\n")?;
             }
-            _ => return Err("unknown Springbock command".into()),
+            _ => return Err("unknown Scarab command".into()),
         }
         out.flush()?;
     }

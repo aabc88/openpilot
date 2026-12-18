@@ -199,6 +199,7 @@ window.SsikssikTranslations.register("ko", {
     model_library_internal_next: "다음 부팅 내부 모델",
     model_library_internal_help: "내부 모델은 저장 후 재부팅하면 적용됩니다. 정차하고 시동을 끈 뒤 콤마를 재부팅하세요. 처음 선택한 모델은 컴파일이 필요합니다. 외부 Jetson·eGPU 모델 선택과는 독립적입니다.",
     model_library_internal_saved: "저장했습니다. 정차하고 시동을 끈 뒤 콤마를 재부팅하면 내부 모델이 적용됩니다.",
+    model_library_internal_missing: "이 버전에 없음",
     model_library_orin_saved: "젯슨 모델 선택을 저장했습니다.",
     model_library_orin_usb_off: "P단에 정차하거나 시동을 끈 뒤 설정 → 디바이스 → 젯슨에서 Jetlink USB를 켜세요.",
     model_library_orin_locked: "P단에 정차하거나 시동을 끈 뒤 젯슨 모델을 선택하세요.",

@@ -108,7 +108,7 @@ const INTERNAL_MODELS: [(&str, &str, &str); 6] = [
     ("popv2", "POPv2", "driving-models-popv2"),
     ("nd", "North Dakota", "driving-models-nd"),
     ("dtr6", "DTR6", "driving-models-dtr6"),
-    ("springbock", "Scarab (1.0)", "driving-models-springbock"),
+    ("scarab", "Scarab (1.0)", "driving-models-scarab"),
 ];
 
 fn internal_status(
@@ -131,7 +131,7 @@ fn internal_status(
         .iter()
         .map(|&(id, name, directory)| {
             // A bundle that failed to unpack cannot run; the web marks it.
-            let marker = if directory == "driving-models-springbock" {
+            let marker = if directory == "driving-models-scarab" {
                 "graph.json"
             } else {
                 "current.json"
@@ -152,6 +152,7 @@ fn internal_status(
 }
 
 fn select_internal(params: &openpilot_params::Params, key: &str) -> Result<(), String> {
+    let key = openpilot_ssikssik::internal_model_id(key);
     let index = INTERNAL_MODELS
         .iter()
         .position(|(id, _, _)| *id == key)
@@ -412,6 +413,7 @@ fn handle_action_with(
         return Ok(serde_json::json!({"ok": true, "library": status}));
     }
     if body["action"] == "internal" {
+        let key = openpilot_ssikssik::internal_model_id(key);
         if !INTERNAL_MODELS.iter().any(|(id, _, _)| *id == key) {
             return Err("unknown internal model".into());
         }
@@ -517,11 +519,22 @@ mod tests {
         library.storage = dir.path().join("models");
         library.boot_id_path = dir.path().join("boot_id");
         std::fs::write(&library.boot_id_path, "boot-test\n").unwrap();
+        // Every internal model packaged; the package names no default (Scarab).
+        library.binaries = dir.path().join("bin");
+        for (_, _, directory) in INTERNAL_MODELS {
+            let marker = if directory == "driving-models-scarab" {
+                "graph.json"
+            } else {
+                "current.json"
+            };
+            std::fs::create_dir_all(library.binaries.join(directory)).unwrap();
+            std::fs::write(library.binaries.join(directory).join(marker), "{}").unwrap();
+        }
         (dir, library, repo)
     }
 
     #[test]
-    fn internal_models_match_drivingd_order_and_springbock_marker() {
+    fn internal_models_match_drivingd_order_and_scarab_marker() {
         assert_eq!(
             INTERNAL_MODELS,
             [
@@ -530,51 +543,51 @@ mod tests {
                 ("popv2", "POPv2", "driving-models-popv2"),
                 ("nd", "North Dakota", "driving-models-nd"),
                 ("dtr6", "DTR6", "driving-models-dtr6"),
-                ("springbock", "Scarab (1.0)", "driving-models-springbock"),
+                ("scarab", "Scarab (1.0)", "driving-models-scarab"),
             ]
         );
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("rust/bin");
         std::fs::create_dir_all(bin.join("driving-models-dtr6")).unwrap();
         std::fs::write(bin.join("driving-models-dtr6/current.json"), "{}").unwrap();
-        std::fs::create_dir_all(bin.join("driving-models-springbock")).unwrap();
-        std::fs::write(bin.join("driving-models-springbock/current.json"), "{}").unwrap();
+        std::fs::create_dir_all(bin.join("driving-models-scarab")).unwrap();
+        std::fs::write(bin.join("driving-models-scarab/current.json"), "{}").unwrap();
 
         let status = internal_status(dir.path(), None);
         let models = status["models"].as_array().unwrap();
         let find = |id: &str| models.iter().find(|m| m["id"] == id).unwrap();
         assert_eq!(find("dtr6")["name"], "DTR6");
         assert_eq!(find("dtr6")["available"], true);
-        assert_eq!(find("springbock")["name"], "Scarab (1.0)");
-        assert_eq!(find("springbock")["available"], false);
+        assert_eq!(find("scarab")["name"], "Scarab (1.0)");
+        assert_eq!(find("scarab")["available"], false);
 
-        std::fs::write(bin.join("driving-models-springbock/graph.json"), "{}").unwrap();
+        std::fs::write(bin.join("driving-models-scarab/graph.json"), "{}").unwrap();
         let status = internal_status(dir.path(), None);
         let models = status["models"].as_array().unwrap();
-        let springbock = models.iter().find(|m| m["id"] == "springbock").unwrap();
-        assert_eq!(springbock["available"], true);
+        let scarab = models.iter().find(|m| m["id"] == "scarab").unwrap();
+        assert_eq!(scarab["available"], true);
     }
 
     #[test]
-    fn select_internal_and_legacy_internal_actions_support_springbock_and_dtr6() {
+    fn select_internal_and_legacy_internal_actions_support_scarab_and_dtr6() {
         let (dir, library, repo) = test_library();
         let params = openpilot_params::Params::open(&dir.path().join("params"), "d").unwrap();
 
         for (key, name) in [
             ("cd210", "CD210"),
             ("cheddar", "Cheddar"),
-            ("springbock", "Scarab (1.0)"),
+            ("scarab", "Scarab (1.0)"),
             ("dtr6", "DTR6"),
         ] {
             let body = serde_json::json!({"action": "select_internal", "model": key}).to_string();
             let reply = handle_action(&library, &repo, Ok(&params), body.as_bytes()).unwrap();
             assert_eq!(reply["ok"], true);
             assert_eq!(library.internal_selected(), key);
-            assert_eq!(library.internal_effective_id(), "springbock");
+            assert_eq!(library.internal_effective_id(), "scarab");
             let selection = &reply["library"]["internal_selection"];
             assert_eq!(selection["selected"], key);
-            assert_eq!(selection["effective"], "springbock");
-            assert_eq!(selection["reboot_required"], key != "springbock");
+            assert_eq!(selection["effective"], "scarab");
+            assert_eq!(selection["reboot_required"], key != "scarab");
             assert_eq!(reply["library"]["internal"], "Scarab (1.0)");
             let row = selection["models"]
                 .as_array()
@@ -592,7 +605,11 @@ mod tests {
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["library"]["internal_selection"]["selected"], "cd210");
 
-        for (key, expected_index) in [("springbock", b"5".as_slice()), ("dtr6", b"4".as_slice())] {
+        for (key, expected_index, id) in [
+            ("scarab", b"5".as_slice(), "scarab"),
+            ("springbock", b"5".as_slice(), "scarab"),
+            ("dtr6", b"4".as_slice(), "dtr6"),
+        ] {
             let body = serde_json::json!({"action": "internal", "model": key}).to_string();
             let reply = handle_action(&library, &repo, Ok(&params), body.as_bytes()).unwrap();
             assert_eq!(reply["ok"], true);
@@ -600,8 +617,13 @@ mod tests {
                 params.get(INTERNAL_KEY).unwrap().as_deref(),
                 Some(expected_index)
             );
-            assert_eq!(reply["library"]["internal_model"]["selected"], key);
+            assert_eq!(reply["library"]["internal_model"]["selected"], id);
         }
+
+        // A package without Scarab refuses to save it for the next boot.
+        std::fs::remove_file(library.binaries.join("driving-models-scarab/graph.json")).unwrap();
+        let body = serde_json::json!({"action": "select_internal", "model": "scarab"}).to_string();
+        assert!(handle_action(&library, &repo, Ok(&params), body.as_bytes()).is_err());
 
         for bad in [
             serde_json::json!({"action": "select_internal", "model": "unknown"}),
@@ -609,7 +631,7 @@ mod tests {
             serde_json::json!({"action": "select_internal", "model": "popv2"}),
             serde_json::json!({"action": "select_internal", "model": null}),
             serde_json::json!({"action": "internal", "model": "unknown"}),
-            serde_json::json!({"action": "delete", "model": "springbock"}),
+            serde_json::json!({"action": "delete", "model": "scarab"}),
         ] {
             assert!(handle_action(&library, &repo, Ok(&params), bad.to_string().as_bytes()).is_err());
         }

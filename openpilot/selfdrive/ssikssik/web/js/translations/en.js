@@ -189,6 +189,7 @@ window.SsikssikTranslations.register("en", {
     model_library_internal: "Internal model",
     model_library_help: "eGPU changes apply after a restart. Jetson model selection requires Jetlink USB.",
     model_library_internal_saved: "Saved. Park, turn ignition off and reboot comma to apply the internal model.",
+    model_library_internal_missing: "not in this version",
     model_library_internal_next: "Internal model after restart",
     model_library_internal_help: "Internal model changes apply after reboot. Park, turn ignition off and reboot comma. First use compiles the selected model. External Jetson/eGPU selection is independent.",
     model_library_current: "This boot",

@@ -53,9 +53,9 @@ pub const MODELS: [Model; 6] = [
         directory: "driving-models-dtr6",
     },
     Model {
-        id: "springbock",
+        id: "scarab",
         name: "Scarab (1.0)",
-        directory: "driving-models-springbock",
+        directory: "driving-models-scarab",
     },
 ];
 
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(selected(2).id, "popv2");
         assert_eq!(selected(3).id, "nd");
         assert_eq!(selected(4).id, "dtr6");
-        assert_eq!(selected(5).id, "springbock");
+        assert_eq!(selected(5).id, "scarab");
         assert_eq!(selected(5).name, "Scarab (1.0)");
         assert_eq!(selected(7).id, "cd210");
         assert_eq!(selected(-1).id, "cd210");

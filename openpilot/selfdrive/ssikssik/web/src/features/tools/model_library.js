@@ -4,6 +4,7 @@ const EN = {
   pick: "Change", guide: "Model guide", egpu: "eGPU model", boot: "This boot",
   after_boot: "Next boot", help: "eGPU changes apply after a restart. Jetson model selection requires Jetlink USB.",
   internal_saved: "Saved. Park, turn ignition off and reboot comma to apply the internal model.",
+  internal_missing: "not in this version",
   internal_next: "Internal model after restart", internal_help: "Internal model changes apply after reboot. Park, turn ignition off and reboot comma. First use compiles the selected model. External Jetson/eGPU selection is independent.",
   change: "Change model", close: "Close", pending_apply: "Apply after restart",
   current: "This boot", next: "eGPU models · next boot", saved: "Saved. Reboot comma and Jetson to apply.",
@@ -203,13 +204,17 @@ export function renderLibrary(library, force = false, host = null) {
     const internalSelect = document.createElement("select");
     internalSelect.setAttribute("aria-label", t("internal_next"));
     for (const model of internal.models) {
-      const option = text("option", model.name);
+      // The manager refuses to start with a model this package does not carry.
+      const missing = model.available === false;
+      const option = text("option", missing ? `${model.name} (${t("internal_missing")})` : model.name);
       option.value = model.id;
+      option.disabled = missing && model.id !== internal.selected;
       internalSelect.append(option);
     }
     internalSelect.value = internal.selected;
     internalSelect.addEventListener("change", () => save("select_internal", internalSelect.value));
-    const nextName = internal.models.find(m => m.id === internal.selected)?.name || internal.selected;
+    const next = internal.models.find(m => m.id === internal.selected);
+    const nextName = next ? (next.available === false ? `${next.name} (${t("internal_missing")})` : next.name) : internal.selected;
     const internalCard = modelCard(t("internal"), internalSelect, nextName, { pending: internal.reboot_required });
     if (internal.reboot_required) {
       note(internalCard, `${t("boot")}: ${internalName}`);

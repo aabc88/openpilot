@@ -148,7 +148,7 @@ fn package(catalog: &Catalog, assets: &Path) -> Result<assets::Package, Error> {
     Ok(package)
 }
 
-/// Models without shipped native AMD HCQ companions (such as Springbock /
+/// Models without shipped native AMD HCQ companions (such as Springbok /
 /// `persistent-buffer-v1` or `comma-run-model`) fall back to carrot's
 /// `precompiled_worker.py` instead of failing closed. Shipped-but-corrupt
 /// native manifests for standard `oob-v1` models remain fail-closed.
@@ -615,7 +615,7 @@ mod tests {
             Some(root.join("model.pkl"))
         );
 
-        // Even when assets has another model's root manifest.json, Springbock stays ready.
+        // Even when assets has another model's root manifest.json, Springbok stays ready.
         let other_sha = "d".repeat(64);
         fs::write(
             assets.join("manifest.json"),

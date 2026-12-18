@@ -51,7 +51,7 @@ def test_official_inputs_and_retired_legacy_alias():
   for key in C.catalog():
     spec = ModelSpec.from_dict(C.model_spec(key))
     assert validate_model_spec(spec) is spec
-    names = {'n16': 'N16 Nav (96244b1f)', 'springbock': 'Springbock (96459b27)',
+    names = {'n16': 'N16 Nav (96244b1f)', 'springbock': 'Springbok (96459b27)',
              'light-speed-2': 'Light speed 2 (ea2f516f)', 'light-speed': 'Light speed (f22b8b34)',
              'flip-flop': 'Flip Flop (1365126a)', 'md-v3': 'Flip Flop (1365126a)'}
     assert model_name(spec) == names[key]

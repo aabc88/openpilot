@@ -8,11 +8,11 @@ source rust/tools/ssikssik_toolchain.sh
 mode=${1:-services}
 case "$mode" in
   runtime)
-    [[ $# == 2 && ( $2 == cd210 || $2 == cheddar || $2 == dtr6 || $2 == springbock ) ]] || { echo "usage: $0 runtime cd210|cheddar|dtr6|springbock" >&2; exit 2; } ;;
+    [[ $# == 2 && ( $2 == cd210 || $2 == cheddar || $2 == dtr6 || $2 == scarab ) ]] || { echo "usage: $0 runtime cd210|cheddar|dtr6|scarab" >&2; exit 2; } ;;
   release-pack)
     shift ;;
-  services|support|guidance|offline|offline-test|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify) ;;
-  *) echo "usage: $0 [services|support|guidance|offline|offline-test|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|springbock|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime springbock|release-pack ...]" >&2; exit 2 ;;
+  services|support|guidance|offline|offline-test|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|scarab|modeld|modeld-test|all|replay|test|verify) ;;
+  *) echo "usage: $0 [services|support|guidance|offline|offline-test|obd|ccnc|xiaoge|pose|estimators|sensors|sensor-compare|peripherals|peripherals-test|scarab|modeld|modeld-test|all|replay|test|verify|runtime cd210|runtime cheddar|runtime dtr6|runtime scarab|release-pack ...]" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 store=${OPENPILOT_BUILD_STORE:-"$HOME/.cache/ssikssik-rust"}
@@ -113,8 +113,8 @@ case $mode in
     command=test
     export OPENCV_TEST_LANE_MODEL="$root/openpilot/selfdrive/ssikssik/xiaoge/assets/lane.onnx"
     args=(-p openpilot-ssikssik-services -p openpilot-xiaoge --features openpilot-xiaoge/native-skip-miri --lib --bins --tests) ;;
-  springbock)
-    args=(-p openpilot-model-runtime --features native-skip-miri --bin ssikssik-springbock) ;;
+  scarab)
+    args=(-p openpilot-model-runtime --features native-skip-miri --bin ssikssik-scarab) ;;
   modeld|modeld-test)
     args=(-p openpilot-driving-modeld -p openpilot-jetlink -p openpilot-usbgpu -p openpilot-model-runtime
           --features openpilot-driving-modeld/ssikssik,openpilot-driving-modeld/visionipc-ion,openpilot-usbgpu/native-skip-miri)
@@ -307,8 +307,8 @@ if [[ $mode == peripherals ]]; then
   printf '%s\n' "$dest/ssikssik-bt2" "$dest/ssikssik-ccnc-lane-type" "$dest/ssikssik-obdd"
   exit 0
 fi
-if [[ $mode == springbock ]]; then
-  echo "$dest/ssikssik-springbock"
+if [[ $mode == scarab ]]; then
+  echo "$dest/ssikssik-scarab"
   exit 0
 fi
 if [[ $mode == modeld ]]; then

@@ -2,7 +2,7 @@
 import pickle
 import numpy as np
 
-from openpilot.selfdrive.modeld.cheddar_runtime import CHEDDAR, SPRINGBOCK
+from openpilot.selfdrive.modeld.cheddar_runtime import CHEDDAR, SCARAB
 from openpilot.selfdrive.modeld.generic_model_runtime import GenericModelRuntime, host_input_layout, input_view, model_metadata
 from openpilot.selfdrive.modeld.precompiled_artifact import prepare_jit
 
@@ -33,7 +33,7 @@ class CheddarAdapter(GenericModelRuntime):
     self.packed, self.views, self.frames_offset = host_input_layout(self.specs, self.frame_size, self.state_pairs)
     self.queues = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize()
                    for name, (shape, dtype, device) in self.specs.items() if name in self.state_pairs}
-    self.separate_outputs = spec == SPRINGBOCK
+    self.separate_outputs = spec == SCARAB
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize()
                     for name, (shape, dtype, device) in bundle['output_specs'].items()
                     if self.separate_outputs or name not in self.state_pairs.values()}

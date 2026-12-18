@@ -134,7 +134,7 @@ class ModelState:
 
   def __new__(cls, cam_w, cam_h, usbgpu, pkl_path=None, *, enable_shadow=True):
     from openpilot.common.internal_model_catalog import effective_id
-    if not usbgpu and (kind := effective_id()) in ('cheddar', 'springbock'):
+    if not usbgpu and (kind := effective_id()) in ('cheddar', 'scarab'):
       from openpilot.selfdrive.modeld.cheddar_model import CheddarModelState
       return CheddarModelState(cam_w, cam_h, pkl_path or modeld_pkl_path(False), kind)
     return super().__new__(cls)

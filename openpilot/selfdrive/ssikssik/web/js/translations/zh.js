@@ -167,6 +167,7 @@ window.SsikssikTranslations.register("zh", {
     model_library_internal_next: "下次启动的内部模型",
     model_library_internal_help: "内部模型在重启后生效。请停车熄火后重启 comma，首次使用需要编译。外部 Jetson/eGPU 模型选择独立保留。",
     model_library_internal_saved: "已保存。请停车熄火后重启 comma 以应用内部模型。",
+    model_library_internal_missing: "此版本未包含",
     model_library_orin_label: "Jetson 模型",
     model_library_orin_saved: "已保存 Jetson 模型选择。",
     model_library_orin_usb_off: "请停车挂入 P 挡或熄火，然后在设置 → 设备 → Jetson 中开启 Jetlink USB。",

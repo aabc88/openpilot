@@ -4,14 +4,14 @@
 
 ## 콤마 4의 Scarab (1.0) 전용 실행기
 
-기존 모델 선택값과 호환되도록 내부 ID와 파일 경로에는 `springbock`을 유지합니다.
+Scarab은 이전에 `springbock`이라는 ID로 저장됐습니다. 이 값이 남아 있으면 Scarab으로 읽습니다. eGPU·젯슨용 Springbok 모델과는 다른 모델입니다.
 
-`ssikssik-springbock`은 기존 Python 매니저와 젯링크를 유지합니다. 내부 Scarab 경로에서만 영상 변환과 GPU 추론, 이전 프레임 상태 교환을 Rust가 맡습니다. 아래의 독립 실행형 `openpilot-driving-modeld`와 설치 경로가 다릅니다.
+`ssikssik-scarab`은 기존 Python 매니저와 젯링크를 유지합니다. 내부 Scarab 경로에서만 영상 변환과 GPU 추론, 이전 프레임 상태 교환을 Rust가 맡습니다. 아래의 독립 실행형 `openpilot-driving-modeld`와 설치 경로가 다릅니다.
 
 - 기존 공통 ONNX 변환기로 만든 Scarab은 콤마 4에서 기준 출력과 달랐습니다. 해당 카탈로그의 구조 검사만으로 출력 일치를 판정할 수 없습니다.
-- [전용 변환 도구](../../tools/ssikssik_springbock.py)는 기존 Python 실행기와 같은 tinygrad `9ae5c0bd`로 컴파일합니다. 영상과 특징, 방향 지시 이력은 두 버퍼를 번갈아 사용합니다. Rust 실행 파일이 고정한 그래프 SHA-256과 각 커널, 가중치 검사를 통과해야 합니다.
-- 빌드 호스트에서는 `rust/tools/ssikssik_build.sh springbock`으로 실행 파일을 만듭니다. 차량에서 분리한 시험용 콤마 4에서는 Scarab이 선택된 상태로 저장소 루트에서 `PYTHONPATH=/data/openpilot /usr/local/venv/bin/python rust/tools/ssikssik_springbock.py /data/springbock-test`를 실행합니다. 출력 폴더는 새 경로여야 합니다. 이 명령은 설치나 활성화를 수행하지 않습니다.
-- 검증한 기기에서만 `rust/bin/springbock`의 실행 파일과 `enabled.sha256`으로 선택합니다. 대상은 AGNOS 20.8-ssikssik-bt2, Adreno630v2, 1344×760, `SSIKSSIK_RUST=estimators`입니다. 모델 파일이 바뀌거나 실행기 초기화에 실패하면 기존 Python 작업자를 시작합니다. 실행 중 오류가 나면 해당 세션을 닫습니다. 주행 중 다른 모델로 바꾸지 않습니다.
+- [전용 변환 도구](../../tools/ssikssik_scarab.py)는 기존 Python 실행기와 같은 tinygrad `9ae5c0bd`로 컴파일합니다. 영상과 특징, 방향 지시 이력은 두 버퍼를 번갈아 사용합니다. Rust 실행 파일이 고정한 그래프 SHA-256과 각 커널, 가중치 검사를 통과해야 합니다.
+- 빌드 호스트에서는 `rust/tools/ssikssik_build.sh scarab`으로 실행 파일을 만듭니다. 차량에서 분리한 시험용 콤마 4에서는 Scarab이 선택된 상태로 저장소 루트에서 `PYTHONPATH=/data/openpilot /usr/local/venv/bin/python rust/tools/ssikssik_scarab.py /data/scarab-test`를 실행합니다. 출력 폴더는 새 경로여야 합니다. 이 명령은 설치나 활성화를 수행하지 않습니다.
+- 검증한 기기에서만 `rust/bin/scarab`의 실행 파일과 `enabled.sha256`으로 선택합니다. 대상은 AGNOS 20.8-ssikssik-bt2, Adreno630v2, 1344×760, `SSIKSSIK_RUST=estimators`입니다. 모델 파일이 바뀌거나 실행기 초기화에 실패하면 기존 Python 작업자를 시작합니다. 실행 중 오류가 나면 해당 세션을 닫습니다. 주행 중 다른 모델로 바꾸지 않습니다.
 - 검증 범위는 차량에서 분리한 콤마 4와 합성 영상입니다. EV4 로그 네 건에서 얻은 전방·광각 카메라 보정값 34쌍을 사용했습니다. 기존 24프레임을 포함한 240프레임에서 원시 출력 619,200개와 해석 결과를 바이트 단위로 비교했습니다. 실제 도로 영상, 젯슨 USB 연결 및 차량 제어는 포함하지 않았습니다.
 
 ### 콤마 4의 모델 선택과 출력 해석
@@ -28,7 +28,7 @@
 
 | 모델 | 파일을 찾는 디렉터리 | 입력과 출력 처리 |
 | --- | --- | --- |
-| Scarab (1.0) | `driving-models-springbock` | 콤마 4 전용 그래프에서 두 상태 버퍼를 번갈아 사용 |
+| Scarab (1.0) | `driving-models-scarab` | 콤마 4 전용 그래프에서 두 상태 버퍼를 번갈아 사용 |
 | Cheddar | `driving-models-cheddar` | Scarab과 입력 크기가 같아도 별도 모델로 검증 |
 | CD210 | `driving-models` | 이전 프레임의 특징을 다음 입력으로 전달 |
 | DTR6 | `driving-models-dtr6` | 속도와 측정 지연을 입력하고 다섯 경로에서 하나를 선택 |

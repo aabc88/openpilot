@@ -19,16 +19,16 @@ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 
-SPRINGBOCK_DIR = Path(__file__).resolve().parents[3] / 'rust/bin/springbock'
-SPRINGBOCK_PKL = '6934f1eca13fa415150729bebac95cc483ebbbba5726fc2dd5e51e922b1c1e0e'
+SCARAB_DIR = Path(__file__).resolve().parents[3] / 'rust/bin/scarab'
+SCARAB_PKL = '6934f1eca13fa415150729bebac95cc483ebbbba5726fc2dd5e51e922b1c1e0e'
 
 
-def springbock_worker(kind, device, size, pkl_path):
+def scarab_worker(kind, device, size, pkl_path):
   # Device-local opt-in. A rebuild, a different camera or a missing installation
   # keeps the original worker for the whole session, including Jetlink fallback.
-  if kind != 'springbock' or device != 'QCOM' or size != (1344, 760) or os.getenv('SSIKSSIK_RUST') != 'estimators':
+  if kind != 'scarab' or device != 'QCOM' or size != (1344, 760) or os.getenv('SSIKSSIK_RUST') != 'estimators':
     return None
-  marker = SPRINGBOCK_DIR / 'enabled.sha256'
+  marker = SCARAB_DIR / 'enabled.sha256'
   if not marker.is_file():
     return None
   from openpilot.common.file_chunker import open_file_chunked
@@ -38,13 +38,13 @@ def springbock_worker(kind, device, size, pkl_path):
       return None
     if Path('/sys/class/kgsl/kgsl-3d0/gpu_model').read_text().strip() != 'Adreno630v2':
       return None
-    worker = SPRINGBOCK_DIR / 'ssikssik-springbock'
+    worker = SCARAB_DIR / 'ssikssik-scarab'
     with worker.open('rb') as f:
       expected = hashlib.file_digest(f, 'sha256').hexdigest()
     if marker.read_text().strip() != f'{expected}  {worker.name}':
       return None
     with open_file_chunked(pkl_path) as f:
-      if hashlib.file_digest(f, 'sha256').hexdigest() != SPRINGBOCK_PKL:
+      if hashlib.file_digest(f, 'sha256').hexdigest() != SCARAB_PKL:
         return None
     return worker
   except (OSError, ValueError):
@@ -94,7 +94,7 @@ class CheddarModelState:
       self.inference_timeout = .15 if device.split(':')[0] == 'QCOM' else 10
       env = os.environ | {'DEV': device, 'IMAGE': '1', 'FLOAT16': '1', 'NOLOCALS': '1',
                           'JIT_BATCH_SIZE': '0', 'OPENPILOT_HACKS': '1'}
-      native = springbock_worker(kind, device, self.camera_size, pkl_path)
+      native = scarab_worker(kind, device, self.camera_size, pkl_path)
       if native is not None:
         try:
           self.process = subprocess.Popen([str(native), self.file.name], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env)
@@ -102,12 +102,12 @@ class CheddarModelState:
           stride, y_rows, uv_rows, _ = get_nv12_info(cam_w, cam_h)
           frame_bytes = stride * (y_rows + uv_rows)
           packed_bytes = 2 * frame_bytes + (2 * 9 + 8 + 2 + 2) * 4
-          if (not isinstance(info, dict) or info.get('backend') != 'rust-springbock' or info.get('checkpoint') != RUNTIMES[kind].checkpoint
+          if (not isinstance(info, dict) or info.get('backend') != 'rust-scarab' or info.get('checkpoint') != RUNTIMES[kind].checkpoint
               or info.get('output_count') != 2580 or info.get('frame_size') != frame_bytes or info.get('input_bytes') != packed_bytes
               or info.get('size') != packed_bytes + 2580 * 4 or os.fstat(self.file.fileno()).st_size != info['size']):
-            raise ValueError('unexpected Rust Springbock worker')
+            raise ValueError('unexpected Rust Scarab worker')
         except (OSError, ValueError, RuntimeError) as exc:
-          print(f'Springbock native startup failed, using original worker ({type(exc).__name__})', file=sys.stderr)
+          print(f'Scarab native startup failed, using original worker ({type(exc).__name__})', file=sys.stderr)
           self._stop_worker()
           self.file.truncate(0)
       if self.process is None:
@@ -118,7 +118,7 @@ class CheddarModelState:
       if info['checkpoint'] != RUNTIMES[kind].checkpoint or info['output_count'] != 2580:
         raise ValueError('internal worker model contract mismatch')
       self.shared = mmap.mmap(self.file.fileno(), info['size'])
-      if info.get('backend') == 'rust-springbock':
+      if info.get('backend') == 'rust-scarab':
         # Both processes have the file open. Never leave camera buffers behind on parent loss.
         Path(self.file.name).unlink(missing_ok=True)
       self.views = {name: np.ndarray(spec['shape'], np.dtype(spec['dtype']), buffer=self.shared, offset=spec['offset'])
@@ -156,7 +156,7 @@ class CheddarModelState:
       self._reset_pending = True
 
   def prepare_standby_reset(self):
-    if self.worker_info.get('backend') == 'rust-springbock':
+    if self.worker_info.get('backend') == 'rust-scarab':
       self._start_reset()
 
   def reset(self):

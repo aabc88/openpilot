@@ -26,6 +26,17 @@ pub fn internal_model_store() -> Option<std::path::PathBuf> {
     }
 }
 
+/// Internal model id saved before Scarab was told apart from the eGPU/Jetson
+/// Springbok model. Readers of internal-selection.json and
+/// internal-boot-selection.json map it to the current id.
+#[must_use]
+pub fn internal_model_id(saved: &str) -> &str {
+    match saved {
+        "springbock" => "scarab",
+        other => other,
+    }
+}
+
 pub const USB: &str = "SsikssikJetlinkUSB";
 pub const ACTIVE: &str = "SsikssikJetlinkModel";
 pub const NEXT: &str = "SsikssikJetlinkNextModel";
@@ -456,5 +467,16 @@ mod tests {
             listed[MODELS.len() + 1],
             json!([second_extra, "Extra Beta", second_extra])
         );
+    }
+}
+
+#[cfg(test)]
+mod internal_model_id_tests {
+    #[test]
+    fn legacy_scarab_id_maps_and_others_pass_through() {
+        assert_eq!(super::internal_model_id("springbock"), "scarab");
+        for id in ["scarab", "cd210", "cheddar", "dtr6", "", "Springbok"] {
+            assert_eq!(super::internal_model_id(id), id);
+        }
     }
 }

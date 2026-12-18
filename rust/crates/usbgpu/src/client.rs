@@ -543,7 +543,7 @@ mod worker_choice_tests {
         let (_, is_python) = worker_command_with_fallback(&worker, &oob_model, true, true).unwrap();
         assert!(is_python);
 
-        // Springbock / persistent-buffer-v1 always uses Python worker even with USBGPU_NATIVE_WORKER=1.
+        // Springbok / persistent-buffer-v1 always uses Python worker even with USBGPU_NATIVE_WORKER=1.
         let springbock = root.path().join("models/precompiled/springbock");
         fs::create_dir_all(springbock.join("runtime-0123456789abcdef")).unwrap();
         fs::write(

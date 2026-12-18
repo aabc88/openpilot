@@ -27,12 +27,13 @@ struct Selection {
 // pending UI selection on a restart in the middle of the same drive.
 fn resolve(bytes: &[u8], boot: &str) -> Result<&'static Model, Error> {
     let selection: Selection = serde_json::from_slice(bytes)?;
-    if boot.is_empty() || selection.boot != boot || !CONTRACTS.contains_key(&selection.selected) {
+    let id = openpilot_ssikssik::internal_model_id(&selection.selected);
+    if boot.is_empty() || selection.boot != boot || !CONTRACTS.contains_key(id) {
         return Err(Error::Contract("missing or stale internal boot selection"));
     }
     internal_model::MODELS
         .iter()
-        .find(|model| model.id == selection.selected)
+        .find(|model| model.id == id)
         .ok_or(Error::Contract("unsupported internal boot model"))
 }
 
@@ -97,12 +98,12 @@ fn validate(id: &str, bundle: &Bundle) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn load_springbock(base: &Path) -> Result<openpilot_model_runtime::qcom::QcomBundle, Error> {
+pub fn load_scarab(base: &Path) -> Result<openpilot_model_runtime::qcom::QcomBundle, Error> {
     if base.file_name() != Some(std::ffi::OsStr::new(internal_model::CD210.directory)) {
         return Err(Error::Contract("expected driving-models base"));
     }
-    Ok(openpilot_model_runtime::qcom::QcomBundle::springbock(
-        &base.with_file_name("driving-models-springbock"),
+    Ok(openpilot_model_runtime::qcom::QcomBundle::scarab(
+        &base.with_file_name("driving-models-scarab"),
     )?)
 }
 
@@ -140,11 +141,14 @@ mod tests {
 
     #[test]
     fn only_current_boot_and_supported_models_are_accepted() {
-        for id in ["cd210", "springbock", "cheddar", "dtr6"] {
+        for id in ["cd210", "scarab", "cheddar", "dtr6"] {
             let bytes = serde_json::to_vec(&json!({"boot":"a","selected":id})).unwrap();
             assert_eq!(resolve(&bytes, "a").unwrap().id, id);
             assert!(resolve(&bytes, "b").is_err());
         }
+        // A boot frozen by the previous release still names Scarab "springbock".
+        let legacy = br#"{"boot":"a","selected":"springbock"}"#;
+        assert_eq!(resolve(legacy, "a").unwrap().id, "scarab");
         for invalid in [
             "{}",
             r#"{"boot":"a","selected":"nd"}"#,
@@ -209,7 +213,7 @@ mod tests {
         let mut decoder = Decoder::new(meta).unwrap();
         let local = decoder.internal_controls(controls, 0.15);
         assert_eq!((local.lateral_time, local.longitudinal_time), (12., 0.25));
-        let other = Decoder::new(metadata("springbock").unwrap())
+        let other = Decoder::new(metadata("scarab").unwrap())
             .unwrap()
             .internal_controls(controls, 0.15);
         assert_eq!((other.lateral_time, other.longitudinal_time), (0.3, 0.8));
@@ -461,7 +465,7 @@ mod tests {
                 err.to_string().contains("trusted driving-models base path"),
                 "{bad_base:?}: {err}"
             );
-            assert!(load_springbock(&bad_base).is_err());
+            assert!(load_scarab(&bad_base).is_err());
         }
 
         // Valid C4 catalog with uint8 [2, 6, 128, 256] "warped" output loads cleanly.

@@ -225,12 +225,12 @@ mod tests {
         let pick = |key: &CStr, saved: &CStr| unsafe {
             ssikssik_choice(
                 key.as_ptr(),
-                c"cd210\nspringbock\ndtr6".as_ptr(),
+                c"cd210\nscarab\ndtr6".as_ptr(),
                 saved.as_ptr(),
                 c"now".as_ptr(),
             )
         };
-        assert_eq!(pick(c"springbock", c"now"), 1);
+        assert_eq!(pick(c"scarab", c"now"), 1);
         assert_eq!(pick(c"spring", c"now"), -1);
         assert_eq!(pick(c"dtr6", c"previous"), -1);
         assert_eq!(pick(c"cd210", c"now"), 0);

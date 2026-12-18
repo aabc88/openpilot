@@ -118,7 +118,7 @@ test('internal choices are independent, show pending state and survive polling w
   const { editor, root } = setupDocument();
   const payload = { ...data, internal: 'Cheddar', internal_selection: {
     models: [{ id: 'cd210', name: 'CD210' }, { id: 'cheddar', name: 'Cheddar' },
-             { id: 'springbock', name: 'Scarab (1.0)' }, { id: 'dtr6', name: 'DTR6' }],
+             { id: 'scarab', name: 'Scarab (1.0)' }, { id: 'dtr6', name: 'DTR6' }],
     effective: 'cheddar', selected: 'cheddar', reboot_required: false,
   }};
   renderLibrary(payload);
@@ -131,7 +131,7 @@ test('internal choices are independent, show pending state and survive polling w
   const selects = editor.querySelectorAll('select');
   assert.equal(selects.length, 2);
   assert.equal(selects[0].value, 'flip-flop');
-  assert.deepEqual(selects[1].children.map(x => x.value), ['cd210', 'cheddar', 'springbock', 'dtr6']);
+  assert.deepEqual(selects[1].children.map(x => x.value), ['cd210', 'cheddar', 'scarab', 'dtr6']);
   assert.equal(selects[1].children[2].textContent, 'Scarab (1.0)');
   assert.equal(selects[1].value, 'cheddar');
   let finish;
@@ -263,4 +263,31 @@ test('the model picker follows USB changes from the Jetson settings without a lo
   assert.equal(editor.querySelector('select').disabled, false);
   assert.equal(editor.querySelector('select').value, sha);
   assert.ok(reconnect());
+});
+
+
+test('internal models missing from this version are marked and cannot be chosen', () => {
+  const old = { document: globalThis.document };
+  const { editor } = setupDocument();
+  try {
+    renderLibrary({ ...data, internal: 'CD210', internal_selection: {
+      models: [{ id: 'cd210', name: 'CD210', available: true }, { id: 'scarab', name: 'Scarab (1.0)', available: false },
+               { id: 'dtr6', name: 'DTR6', available: true }],
+      effective: 'cd210', selected: 'cd210', reboot_required: false,
+    }});
+    const options = editor.querySelectorAll('select')[1].children;
+    assert.deepEqual(options.map(x => x.disabled), [false, true, false]);
+    assert.equal(options[1].textContent, 'Scarab (1.0) (not in this version)');
+
+    // A saved choice this package lacks stays selected and says so on the card.
+    renderLibrary({ ...data, internal: 'CD210', internal_selection: {
+      models: [{ id: 'cd210', name: 'CD210', available: true }, { id: 'scarab', name: 'Scarab (1.0)', available: false }],
+      effective: 'cd210', selected: 'scarab', reboot_required: true,
+    }});
+    const strong = editor.querySelectorAll('strong').map(x => x.textContent);
+    assert.ok(strong.includes('Scarab (1.0) (not in this version)'), strong.join(', '));
+    assert.equal(editor.querySelectorAll('select')[1].children[1].disabled, false);
+  } finally {
+    Object.assign(globalThis, old);
+  }
 });

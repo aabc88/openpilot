@@ -307,7 +307,7 @@ def test_library_retired_entry_cannot_be_selected(feature, monkeypatch, tmp_path
   assert not (tmp_path / 'selection.json').exists()
 
 
-@pytest.mark.parametrize('key', ['cd210', 'cheddar', 'springbock', 'dtr6'])
+@pytest.mark.parametrize('key', ['cd210', 'cheddar', 'scarab', 'dtr6'])
 def test_internal_choice_api_saves_pending_without_live_switch(feature, monkeypatch, tmp_path, key):
   from openpilot.common import big_model_catalog as C, internal_model_catalog as I
   monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path))
@@ -318,7 +318,7 @@ def test_internal_choice_api_saves_pending_without_live_switch(feature, monkeypa
   result = asyncio.run(feature.api_library(Request()))
   assert result.status == 200
   assert I.selected() == key
-  assert I.effective_id() == 'springbock'
+  assert I.effective_id() == 'scarab'
 
 
 def test_jetlink_web_selection_matches_the_device_store(feature, monkeypatch, tmp_path):

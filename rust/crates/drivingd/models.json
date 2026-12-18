@@ -313,7 +313,7 @@
     },
     "sha256": "3d284c7ff168768ce39c5328521563028e3b323844d8e91773b4550e52028d0c"
   },
-  "springbock": {
+  "scarab": {
     "metadata": {
       "input_shapes": {
         "action_t": [

@@ -12,8 +12,8 @@ from openpilot.selfdrive.modeld.parse_model_outputs import DTR6Parser, Parser
 
 class TestPolicy(unittest.TestCase):
   def test_freeze_and_dynamic_catalog(self):
-    choices = {'springbock': 1, 'dtr6': 2}
-    for key in (*choices, '', 'dtr6\x00', 'dtr6\nspringbock', None, [], 'DTR6'):
+    choices = {'scarab': 1, 'dtr6': 2}
+    for key in (*choices, '', 'dtr6\x00', 'dtr6\nscarab', None, [], 'DTR6'):
       for boot in ('current', 'old', None):
         entry = {'selected': key, 'boot': boot}
         expected = key if boot == 'current' and isinstance(key, str) and key in choices else 'fallback'

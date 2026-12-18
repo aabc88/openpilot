@@ -23,6 +23,10 @@ PINS = ROOT / "rust/ci/runtime"
 LOCAL_MODELS_RELEASE_BASE = (
   "https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-local-models-v1"
 )
+# The Scarab C4 worker graph, already compiled; its graph hash stays pinned in ssikssik_runtime.
+SCARAB_RELEASE_BASE = (
+  "https://github.com/ssikssik/ssikssik-pilot/releases/download/runtime-scarab-v1"
+)
 # Must stay aligned with rust/crates/runtime-installer/src/identity.rs:SOURCE_ASSETS.
 SOURCE_ASSETS = (
   "openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf",
@@ -74,7 +78,56 @@ def ensure_local_models(cache_dir: Path, base_url: str = LOCAL_MODELS_RELEASE_BA
   if ready:
     return cache_dir
 
-  pin_line = (PINS / "ssikssik-local-models.sha256").read_text(encoding="ascii").strip()
+  archive_path = fetch_pinned(cache_dir, "ssikssik-local-models.sha256", base_url)
+  with tempfile.TemporaryDirectory(dir=cache_dir, prefix=".unpack-models-") as tmp_dir:
+    tmp_root = Path(tmp_dir)
+    extract_archive(archive_path, tmp_root)
+    for name, (_, _, gen) in runtime.LOCAL_CATALOGS.items():
+      src = tmp_root / name / gen
+      runtime.checked(src / "index.json", gen)
+      dst = cache_dir / name / gen
+      dst.parent.mkdir(parents=True, exist_ok=True)
+      if not dst.exists():
+        shutil.move(str(src), str(dst))
+  return cache_dir
+
+
+def ensure_scarab(cache_dir: Path, base_url: str = SCARAB_RELEASE_BASE) -> Path:
+  """Fetch and verify the pinned Scarab worker graph; return its directory."""
+  target = cache_dir / "scarab"
+  if scarab_complete(target):
+    return target
+  archive_path = fetch_pinned(cache_dir, "ssikssik-scarab.sha256", base_url)
+  with tempfile.TemporaryDirectory(dir=cache_dir, prefix=".unpack-scarab-") as tmp_dir:
+    tmp_root = Path(tmp_dir)
+    extract_archive(archive_path, tmp_root)
+    if not scarab_complete(tmp_root / "scarab"):
+      raise ValueError(f"SHA-256 mismatch: Scarab assets in {archive_path.name}")
+    if target.is_symlink() or target.is_file():
+      target.unlink()
+    elif target.exists():
+      shutil.rmtree(target)
+    (tmp_root / "scarab").rename(target)
+  return target
+
+
+def scarab_complete(source: Path) -> bool:
+  """Every file the runtime packages is present and matches the pinned graph."""
+  try:
+    graph_path = source / "graph.json"
+    if graph_path.is_symlink() or runtime.digest(graph_path) != runtime.SCARAB_GRAPH:
+      return False
+    graph = json.loads(graph_path.read_bytes())
+    expected = [("weights.bin", graph["weights_sha256"])]
+    expected += [(f"kernel-{i}.bin", k["binary_sha256"]) for i, k in enumerate(graph["kernels"])]
+    return all(not (source / n).is_symlink() and runtime.digest(source / n) == sha for n, sha in expected)
+  except (OSError, ValueError, KeyError, TypeError):
+    return False
+
+
+def fetch_pinned(cache_dir: Path, pin_name: str, base_url: str) -> Path:
+  """Download one pinned archive once; never trust a cached copy without its hash."""
+  pin_line = (PINS / pin_name).read_text(encoding="ascii").strip()
   expected_sha, archive_name = pin_line.split()
   archive_path = cache_dir / archive_name
   cache_dir.mkdir(parents=True, exist_ok=True)
@@ -91,29 +144,23 @@ def ensure_local_models(cache_dir: Path, base_url: str = LOCAL_MODELS_RELEASE_BA
       tmp_path.replace(archive_path)
     finally:
       tmp_path.unlink(missing_ok=True)
-  else:
-    runtime.checked(archive_path, expected_sha)
+  return archive_path
 
-  with tempfile.TemporaryDirectory(dir=cache_dir, prefix=".unpack-models-") as tmp_dir:
-    tmp_root = Path(tmp_dir)
-    with subprocess.Popen(["zstd", "-dc", str(archive_path)], stdout=subprocess.PIPE) as zstd:
-      assert zstd.stdout is not None
-      with tarfile.open(fileobj=zstd.stdout, mode="r|", bufsize=1024 * 1024) as tf:
-        for member in tf:
-          rel = Path(member.name)
-          if rel.is_absolute() or ".." in rel.parts or member.issym() or member.islnk():
-            raise ValueError(f"unsafe local-model archive member: {member.name}")
-          tf.extract(member, path=tmp_root, filter="data")
-      if zstd.wait() != 0:
-        raise ValueError("failed to decompress local model catalogs")
-    for name, (_, _, gen) in runtime.LOCAL_CATALOGS.items():
-      src = tmp_root / name / gen
-      runtime.checked(src / "index.json", gen)
-      dst = cache_dir / name / gen
-      dst.parent.mkdir(parents=True, exist_ok=True)
-      if not dst.exists():
-        shutil.move(str(src), str(dst))
-  return cache_dir
+
+def extract_archive(archive_path: Path, root: Path) -> None:
+  with subprocess.Popen(["zstd", "-dc", str(archive_path)], stdout=subprocess.PIPE) as zstd:
+    assert zstd.stdout is not None
+    with tarfile.open(fileobj=zstd.stdout, mode="r|", bufsize=1024 * 1024) as tf:
+      for member in tf:
+        rel = Path(member.name)
+        if rel.is_absolute() or ".." in rel.parts or member.issym() or member.islnk():
+          raise ValueError(f"unsafe model archive member: {member.name}")
+        tf.extract(member, path=root, filter="data")
+    # Drain trailing data so zstd can finish and verify its frame checksum.
+    while zstd.stdout.read(1024 * 1024):
+      pass
+    if zstd.wait() != 0:
+      raise ValueError(f"failed to decompress {archive_path.name}")
 
 
 def copy_overlay_sources(stage: Path) -> None:
@@ -656,11 +703,13 @@ def stage_overlay(
   base: str,
   local_models_base: str,
   scratch: Path,
+  scarab_base: str = SCARAB_RELEASE_BASE,
 ) -> Path:
   store = Path(os.environ["OPENPILOT_BUILD_STORE"])
   local = Path(os.environ.get("SSIKSSIK_RUNTIME_INPUTS", ROOT / "device-inputs"))
   parts = runtime.inputs(base, local, store / "runtime-inputs", PINS / "ssikssik-assets.sha256")
   models_cache = ensure_local_models(store / "ssikssik-models", local_models_base)
+  scarab_dir = ensure_scarab(store / "ssikssik-scarab", scarab_base)
 
   stage = scratch / "overlay"
   stage.mkdir()
@@ -673,6 +722,7 @@ def stage_overlay(
   bin_dir = stage / "rust/bin"
   runtime.package_x264(bin_dir)
   runtime.local_models(bin_dir, release, local, models_cache)
+  runtime.scarab(bin_dir, scarab_dir)
   for line in (PINS / "egpu-test.sha256").read_text(encoding="ascii").splitlines():
     expected, name = line.split()
     dest = bin_dir / "usbgpu-assets/models" / name
@@ -747,10 +797,11 @@ def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("release", type=Path, help="Cargo target release directory containing ARM64 binaries")
   parser.add_argument("--output", type=Path, required=True, help="Directory to write release assets")
-  parser.add_argument("--model", choices=("cd210", "cheddar", "dtr6"), default="cd210")
+  parser.add_argument("--model", choices=("cd210", "cheddar", "dtr6", "scarab"), default="scarab")
   parser.add_argument("--schema", type=int, choices=(2, 3), default=3)
   parser.add_argument("--base", required=True, help="Base URL for pinned upstream assets/cheddar")
   parser.add_argument("--local-models-base", default=LOCAL_MODELS_RELEASE_BASE)
+  parser.add_argument("--scarab-base", default=SCARAB_RELEASE_BASE)
   parser.add_argument("--reuse-companions-meta", type=Path, default=None)
   parser.add_argument("--reuse-companions-url-base", default=None,
                       help="Release download base URL to check for existing companions-meta.json")
@@ -771,7 +822,7 @@ def main() -> None:
   metadata_url_base = args.reuse_metadata_url_base or args.reuse_companions_url_base
   with tempfile.TemporaryDirectory(prefix="ssikssik-release-pack-") as tmp:
     scratch = Path(tmp)
-    stage = stage_overlay(release, args.model, args.base, args.local_models_base, scratch)
+    stage = stage_overlay(release, args.model, args.base, args.local_models_base, scratch, args.scarab_base)
     descriptor = pack_release_from_stage(
       stage,
       commit,

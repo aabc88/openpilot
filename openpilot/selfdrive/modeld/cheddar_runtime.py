@@ -22,11 +22,11 @@ class Runtime(NamedTuple):
 
 
 CHEDDAR = Runtime(REVISION, ARCHIVE_SHA256, MODEL_SHA256, CHECKPOINT)
-SPRINGBOCK = Runtime('9ae5c0bd3d41b172e156ad3298b7be17d9321afe',
+SCARAB = Runtime('9ae5c0bd3d41b172e156ad3298b7be17d9321afe',
                      '01955c01cf7f97918375c284057935f76d340276e26efcdfcfea5a6fd776bdb0',
                      '962396e7909556af6a9c7bfb7ad6db01a8d2c8da0760379eb71efda004cb3548',
                      '22843c35-4236-4971-bc3b-934fb0cddfc2/40960/b387361f-2abe-4fd3-b341-2f920dcd4aea/1')
-RUNTIMES = {'cheddar': CHEDDAR, 'springbock': SPRINGBOCK}
+RUNTIMES = {'cheddar': CHEDDAR, 'scarab': SCARAB}
 
 
 def ensure_runtime(directory, spec=CHEDDAR):

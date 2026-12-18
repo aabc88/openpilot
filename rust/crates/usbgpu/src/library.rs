@@ -14,18 +14,36 @@ use std::{
 };
 
 pub const DEFAULT: &str = "n16";
-pub const INTERNAL_DEFAULT: &str = "springbock";
+/// Used only when the runtime package names no default internal model.
+pub const INTERNAL_DEFAULT: &str = "scarab";
 pub const INTERNAL_MODELS: [(&str, &str); 4] = [
     ("cd210", "CD210"),
     ("cheddar", "Cheddar"),
-    ("springbock", "Scarab (1.0)"),
+    ("scarab", "Scarab (1.0)"),
     ("dtr6", "DTR6"),
+];
+/// Package directory and readiness marker of each internal model, as checked
+/// by the manager before it freezes the boot choice.
+const INTERNAL_PACKAGES: [(&str, &str, &str); 4] = [
+    ("cd210", "driving-models", "current.json"),
+    ("cheddar", "driving-models-cheddar", "current.json"),
+    ("scarab", "driving-models-scarab", "graph.json"),
+    ("dtr6", "driving-models-dtr6", "current.json"),
 ];
 
 fn internal_name(key: &str) -> Option<&'static str> {
     INTERNAL_MODELS
         .iter()
         .find_map(|(id, name)| (*id == key).then_some(*name))
+}
+
+/// Same mapping as `openpilot_ssikssik::internal_model_id`: Scarab was saved as
+/// "springbock" before it was told apart from the eGPU Springbok model.
+fn canonical_internal(saved: &str) -> &str {
+    match saved {
+        "springbock" => "scarab",
+        other => other,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +62,9 @@ pub struct Library {
     pub directory: PathBuf,
     pub storage: PathBuf,
     pub boot_id_path: PathBuf,
+    /// Runtime package (`rust/bin`): internal model catalogs and the default
+    /// internal model profile (`ssikssik-internal-model.json`).
+    pub binaries: PathBuf,
 }
 
 fn read_json(path: &Path) -> Map<String, Value> {
@@ -99,6 +120,7 @@ impl Library {
             directory: repository.join("openpilot/selfdrive/modeld/model_catalog"),
             storage,
             boot_id_path: PathBuf::from("/proc/sys/kernel/random/boot_id"),
+            binaries: repository.join("rust/bin"),
         }
     }
 
@@ -216,10 +238,40 @@ impl Library {
     /// of external eGPU/Jetson model selection.
     pub fn internal_selected(&self) -> String {
         let value = read_json(&self.storage.join("internal-selection.json"));
-        match value.get("selected").and_then(Value::as_str) {
+        match value
+            .get("selected")
+            .and_then(Value::as_str)
+            .map(canonical_internal)
+        {
+            Some(key) if internal_name(key).is_some() => key.to_owned(),
+            _ => self.internal_default(),
+        }
+    }
+
+    /// The model the manager uses when nothing was chosen: the runtime
+    /// package's `ssikssik-internal-model.json`.
+    pub fn internal_default(&self) -> String {
+        let value = read_json(&self.binaries.join("ssikssik-internal-model.json"));
+        match value
+            .get("selected")
+            .and_then(Value::as_str)
+            .map(canonical_internal)
+        {
             Some(key) if internal_name(key).is_some() => key.to_owned(),
             _ => INTERNAL_DEFAULT.into(),
         }
+    }
+
+    /// Whether the runtime package carries this internal model. The manager
+    /// refuses to start with a choice that is not packaged.
+    pub fn internal_packaged(&self, key: &str) -> bool {
+        let key = canonical_internal(key);
+        INTERNAL_PACKAGES
+            .iter()
+            .find(|(id, _, _)| *id == key)
+            .is_some_and(|(_, directory, marker)| {
+                self.binaries.join(directory).join(marker).is_file()
+            })
     }
 
     /// Frozen boot internal driving model (`internal-boot-selection.json`).
@@ -229,17 +281,23 @@ impl Library {
             value.get("boot").and_then(Value::as_str),
             value.get("selected").and_then(Value::as_str),
         ) {
-            (Some(boot), Some(key)) if boot == self.boot_id() && internal_name(key).is_some() => {
-                key.to_owned()
+            (Some(boot), Some(key))
+                if boot == self.boot_id() && internal_name(canonical_internal(key)).is_some() =>
+            {
+                canonical_internal(key).to_owned()
             }
-            _ => INTERNAL_DEFAULT.into(),
+            _ => self.internal_default(),
         }
     }
 
     pub fn select_internal(&self, key: &str) -> Result<(), Error> {
+        let key = canonical_internal(key);
         self.locked(|| {
             if internal_name(key).is_none() {
                 return Err(Error::Invalid("unknown internal model"));
+            }
+            if !self.internal_packaged(key) {
+                return Err(Error::Invalid("internal model is not in this package"));
             }
             atomic_json(
                 &self.storage.join("internal-selection.json"),
@@ -254,7 +312,9 @@ impl Library {
         let pending = self.internal_selected();
         let models: Vec<Value> = INTERNAL_MODELS
             .iter()
-            .map(|(id, name)| json!({"id": id, "name": name}))
+            .map(|(id, name)| {
+                json!({"id": id, "name": name, "available": self.internal_packaged(id)})
+            })
             .collect();
         json!({
             "models": models,
@@ -557,8 +617,13 @@ mod tests {
             Library::for_runtime(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")));
         lib.storage = root.join("models");
         lib.boot_id_path = root.join("boot_id");
+        lib.binaries = root.join("bin");
         fs::create_dir_all(&root).unwrap();
         fs::write(&lib.boot_id_path, "boot-a\n").unwrap();
+        for (_, directory, marker) in INTERNAL_PACKAGES {
+            fs::create_dir_all(lib.binaries.join(directory)).unwrap();
+            fs::write(lib.binaries.join(directory).join(marker), "{}").unwrap();
+        }
         lib
     }
 
@@ -600,7 +665,7 @@ mod tests {
         let lib = library();
         let available = lib.available().unwrap();
         assert!(available.contains_key("springbock"));
-        assert_eq!(available["springbock"]["name"], "Springbock");
+        assert_eq!(available["springbock"]["name"], "Springbok");
         let spec = lib.model_spec("springbock").unwrap();
         assert_eq!(
             spec["sha256"],
@@ -623,7 +688,7 @@ mod tests {
             .iter()
             .find(|m| m["id"] == "springbock")
             .expect("springbock row in status");
-        assert_eq!(row["name"], "Springbock");
+        assert_eq!(row["name"], "Springbok");
         assert_eq!(row["noo"], false);
         assert_eq!(
             row["jetson_sha256"],
@@ -636,14 +701,14 @@ mod tests {
         let lib = library();
         let status = lib.status(0.).unwrap();
         assert_eq!(status["internal"], "Scarab (1.0)");
-        assert_eq!(status["internal_selection"]["effective"], "springbock");
-        assert_eq!(status["internal_selection"]["selected"], "springbock");
+        assert_eq!(status["internal_selection"]["effective"], "scarab");
+        assert_eq!(status["internal_selection"]["selected"], "scarab");
         assert_eq!(status["internal_selection"]["reboot_required"], false);
         assert_eq!(status["reboot_required"], false);
 
         lib.select_internal("dtr6").unwrap();
         assert_eq!(lib.internal_selected(), "dtr6");
-        assert_eq!(lib.internal_effective_id(), "springbock");
+        assert_eq!(lib.internal_effective_id(), "scarab");
         let status = lib.status(0.).unwrap();
         assert_eq!(status["internal"], "Scarab (1.0)");
         assert_eq!(status["internal_selection"]["selected"], "dtr6");
@@ -665,5 +730,61 @@ mod tests {
         assert_eq!(status["internal_selection"]["effective"], "dtr6");
         assert_eq!(status["internal_selection"]["reboot_required"], false);
         assert_eq!(status["reboot_required"], false);
+    }
+
+    #[test]
+    fn internal_default_follows_the_package_and_unpackaged_models_are_refused() {
+        let lib = library();
+        // The package names CD210, as builds made before Scarab was packaged did.
+        fs::write(
+            lib.binaries.join("ssikssik-internal-model.json"),
+            r#"{"selected":"cd210"}"#,
+        )
+        .unwrap();
+        assert_eq!(lib.internal_default(), "cd210");
+        let status = lib.internal_status();
+        assert_eq!(status["effective"], "cd210");
+        assert_eq!(status["selected"], "cd210");
+        assert_eq!(status["reboot_required"], false);
+
+        fs::remove_file(lib.binaries.join("driving-models-scarab/graph.json")).unwrap();
+        assert!(!lib.internal_packaged("scarab"));
+        assert!(lib.select_internal("scarab").is_err());
+        assert!(!lib.storage.join("internal-selection.json").exists());
+        let status = lib.internal_status();
+        let row = |id: &str| {
+            status["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row("scarab")["available"], false);
+        assert_eq!(row("cheddar")["available"], true);
+    }
+
+    #[test]
+    fn legacy_springbock_internal_choice_reads_as_scarab() {
+        let lib = library();
+        fs::create_dir_all(&lib.storage).unwrap();
+        fs::write(
+            lib.storage.join("internal-selection.json"),
+            r#"{"selected":"springbock"}"#,
+        )
+        .unwrap();
+        fs::write(
+            lib.storage.join("internal-boot-selection.json"),
+            r#"{"boot":"boot-a","selected":"springbock"}"#,
+        )
+        .unwrap();
+        assert_eq!(lib.internal_selected(), "scarab");
+        assert_eq!(lib.internal_effective_id(), "scarab");
+        assert!(lib.internal_packaged("springbock"));
+        // A cached old web page may still send the old id; save the current one.
+        lib.select_internal("springbock").unwrap();
+        let saved = read_json(&lib.storage.join("internal-selection.json"));
+        assert_eq!(saved["selected"], "scarab");
     }
 }

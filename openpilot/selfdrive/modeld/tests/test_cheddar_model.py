@@ -154,43 +154,43 @@ def test_venus_frame_uses_only_image_planes_not_kernel_padding():
   np.testing.assert_array_equal(destination, source[:destination.size])
 
 
-def test_springbock_requires_matching_hardware_model_and_verified_worker(monkeypatch, tmp_path):
+def test_scarab_requires_matching_hardware_model_and_verified_worker(monkeypatch, tmp_path):
   import hashlib
   from pathlib import Path
   from openpilot.selfdrive.ssikssik.bluetooth import support
 
-  monkeypatch.setattr(client, 'SPRINGBOCK_DIR', tmp_path)
+  monkeypatch.setattr(client, 'SCARAB_DIR', tmp_path)
   monkeypatch.setenv('SSIKSSIK_RUST', 'estimators')
   monkeypatch.setattr(support, 'c4_variant', lambda: '20.8-ssikssik-bt2')
   read = Path.read_text
   monkeypatch.setattr(Path, 'read_text', lambda p: 'Adreno630v2' if p.name == 'gpu_model' else read(p))
-  model = tmp_path / 'springbock.pkl'
+  model = tmp_path / 'scarab.pkl'
   model.write_bytes(b'model')
-  monkeypatch.setattr(client, 'SPRINGBOCK_PKL', hashlib.sha256(model.read_bytes()).hexdigest())
-  worker = tmp_path / 'ssikssik-springbock'
+  monkeypatch.setattr(client, 'SCARAB_PKL', hashlib.sha256(model.read_bytes()).hexdigest())
+  worker = tmp_path / 'ssikssik-scarab'
   worker.write_bytes(b'worker')
-  args = ('springbock', 'QCOM', (1344, 760), model)
-  assert client.springbock_worker(*args) is None
+  args = ('scarab', 'QCOM', (1344, 760), model)
+  assert client.scarab_worker(*args) is None
   (tmp_path / 'enabled.sha256').write_text(f'{hashlib.sha256(worker.read_bytes()).hexdigest()}  {worker.name}\n')
-  assert client.springbock_worker(*args) == worker
-  for kind, backend, camera in [('cheddar', 'QCOM', args[2]), ('springbock', 'CPU', args[2]), ('springbock', 'QCOM', (1928, 1208))]:
-    assert client.springbock_worker(kind, backend, camera, model) is None
+  assert client.scarab_worker(*args) == worker
+  for kind, backend, camera in [('cheddar', 'QCOM', args[2]), ('scarab', 'CPU', args[2]), ('scarab', 'QCOM', (1928, 1208))]:
+    assert client.scarab_worker(kind, backend, camera, model) is None
   monkeypatch.delenv('SSIKSSIK_RUST')
-  assert client.springbock_worker(*args) is None
+  assert client.scarab_worker(*args) is None
   monkeypatch.setenv('SSIKSSIK_RUST', 'estimators')
   model.write_bytes(b'rebuilt')
-  assert client.springbock_worker(*args) is None
+  assert client.scarab_worker(*args) is None
   model.write_bytes(b'model')
   worker.write_bytes(b'changed')
-  assert client.springbock_worker(*args) is None
+  assert client.scarab_worker(*args) is None
   worker.write_bytes(b'worker')
   monkeypatch.setattr(support, 'c4_variant', lambda: '20.8')
-  assert client.springbock_worker(*args) is None
+  assert client.scarab_worker(*args) is None
 
 
 def test_native_standby_reset_is_queued_once_and_consumed_before_camera_copy():
   model = fake_model()
-  model.worker_info = {'backend': 'rust-springbock'}
+  model.worker_info = {'backend': 'rust-scarab'}
   model.prev_desire[:] = 1
   replies = iter([b'Z\n', b'1\n', b'Z\n', b'1\n'])
 
@@ -221,7 +221,7 @@ def test_native_standby_reset_is_queued_once_and_consumed_before_camera_copy():
 @pytest.mark.parametrize('reply', [b'1\n', b'', None])
 def test_standby_never_writes_a_frame_before_reset_confirmation(reply):
   model = fake_model()
-  model.worker_info = {'backend': 'rust-springbock'}
+  model.worker_info = {'backend': 'rust-scarab'}
   model.prev_desire[:] = 1
   pipe = model.process.stdin
 
@@ -251,7 +251,7 @@ def test_other_workers_still_reset_on_demand():
 
 def test_failed_standby_write_does_not_claim_an_outstanding_ack():
   model = fake_model()
-  model.worker_info = {'backend': 'rust-springbock'}
+  model.worker_info = {'backend': 'rust-scarab'}
   model.process.stdin = SimpleNamespace(write=lambda command: 0)
   with pytest.raises(OSError, match='incomplete'):
     model.prepare_standby_reset()

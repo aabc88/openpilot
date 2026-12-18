@@ -9,11 +9,12 @@ on:
       model:
         description: "Default internal model selection"
         type: choice
-        default: cd210
+        default: scarab
         options:
           - cd210
           - cheddar
           - dtr6
+          - scarab
       keep_commits:
         description: "Number of recent per-commit runtime-* releases to retain"
         type: string
@@ -57,7 +58,7 @@ jobs:
           python3 -c "from Crypto.PublicKey import RSA; print('Crypto.PublicKey OK')"
           dpkg-query -W -f='${Package}=${Version}\n' gcc-13 g++-13 libc6-dev binutils libx264-164 gcc-arm-none-eabi scons
 
-      - name: Cache Rust SDK, upstream companion assets, and Adreno local models
+      - name: Cache Rust SDK, upstream companion assets, Adreno local models and Scarab
         uses: actions/cache@v4
         with:
           path: |
@@ -65,7 +66,8 @@ jobs:
             /tmp/ssikssik-store/runtime-inputs
             /tmp/ssikssik-store/egpu-test
             /tmp/ssikssik-store/ssikssik-models
-          key: ssikssik-rust-sdk-v1-${{ hashFiles('rust/ci/runtime/ssikssik-assets.sha256', 'rust/ci/runtime/ssikssik-local-models.sha256', 'rust/ci/runtime/egpu-test.sha256', 'rust/tools/ssikssik_build.sh') }}
+            /tmp/ssikssik-store/ssikssik-scarab
+          key: ssikssik-rust-sdk-v1-${{ hashFiles('rust/ci/runtime/ssikssik-assets.sha256', 'rust/ci/runtime/ssikssik-local-models.sha256', 'rust/ci/runtime/ssikssik-scarab.sha256', 'rust/ci/runtime/egpu-test.sha256', 'rust/tools/ssikssik_build.sh') }}
 
       - name: Cache Cargo ARM64 release target and host build scripts
         uses: actions/cache@v4
@@ -103,7 +105,7 @@ jobs:
           rm -rf "$RELEASE_OUT"
           mkdir -p "$OPENPILOT_BUILD_STORE" "$CARGO_TARGET_DIR" "$RELEASE_OUT"
           export CARGO_BUILD_JOBS=$(nproc)
-          MODEL="${{ inputs.model || 'cd210' }}"
+          MODEL="${{ inputs.model || 'scarab' }}"
           DL_BASE="https://github.com/${{ github.repository }}/releases/download"
           bash rust/tools/ssikssik_build.sh release-pack \
             --schema 3 \

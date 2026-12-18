@@ -40,14 +40,17 @@ pub fn freeze(binaries: &Path, store: &Path, boot: &str) -> Result<(), Error> {
         None
     };
     let choice = current.or(pending.as_ref()).unwrap_or(&profile);
-    let (selected, directory) = match choice["selected"].as_str() {
+    let (selected, directory) = match choice["selected"]
+        .as_str()
+        .map(openpilot_ssikssik::internal_model_id)
+    {
         Some("cd210") => ("cd210", "driving-models"),
         Some("cheddar") => ("cheddar", "driving-models-cheddar"),
-        Some("springbock") => ("springbock", "driving-models-springbock"),
+        Some("scarab") => ("scarab", "driving-models-scarab"),
         Some("dtr6") => ("dtr6", "driving-models-dtr6"),
         _ => return Err(Error::Contract("invalid internal model selection")),
     };
-    let marker = if directory == "driving-models-springbock" {
+    let marker = if directory == "driving-models-scarab" {
         "graph.json"
     } else {
         "current.json"
@@ -100,7 +103,7 @@ mod tests {
             json!({"boot":"b","selected":"cheddar"})
         );
         for value in [
-            r#"{"selected":"springbock"}"#,
+            r#"{"selected":"scarab"}"#,
             r#"{"selected":"dtr6"}"#,
             r#"{"selected":"../x"}"#,
             "bad",
@@ -109,14 +112,21 @@ mod tests {
             assert!(freeze(bin, &store, "c").is_err());
             assert_eq!(fs::read(&path).unwrap(), previous);
         }
-        let graph = bin.join("driving-models-springbock");
+        let graph = bin.join("driving-models-scarab");
         fs::create_dir_all(&graph).unwrap();
-        fs::write(&pending, r#"{"selected":"springbock"}"#).unwrap();
+        fs::write(&pending, r#"{"selected":"scarab"}"#).unwrap();
         fs::write(graph.join("current.json"), "{}").unwrap();
         assert!(freeze(bin, &store, "c").is_err());
         fs::write(graph.join("graph.json"), "{}").unwrap();
         freeze(bin, &store, "c").unwrap();
-        assert_eq!(read(&path).unwrap().unwrap()["selected"], "springbock");
+        assert_eq!(read(&path).unwrap().unwrap()["selected"], "scarab");
+        // A choice saved by the previous release still names Scarab "springbock".
+        fs::write(&pending, r#"{"selected":"springbock"}"#).unwrap();
+        freeze(bin, &store, "d").unwrap();
+        assert_eq!(
+            read(&path).unwrap().unwrap(),
+            json!({"boot":"d","selected":"scarab"})
+        );
         fs::write(&path, "not json").unwrap();
         assert!(freeze(bin, &store, "b").is_err());
     }

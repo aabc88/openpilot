@@ -14,11 +14,11 @@ def store(tmp_path, monkeypatch):
 
 def test_choice_is_independent_and_frozen_until_next_real_boot(store, monkeypatch):
   C.freeze_boot()
-  assert I.freeze_boot() == 'springbock'
+  assert I.freeze_boot() == 'scarab'
   assert I.MODELS[I.effective_id()] == 'Scarab (1.0)'
   I.select('cheddar')
   C.select('flip-flop')
-  assert I.freeze_boot() == I.effective_id() == 'springbock'
+  assert I.freeze_boot() == I.effective_id() == 'scarab'
   assert C.effective_id() == 'n16'
   assert model_library.status()['internal_selection']['reboot_required']
   monkeypatch.setattr(C, 'boot_id', lambda: 'boot-two')
@@ -39,10 +39,24 @@ def test_invalid_choices_do_not_replace_preference(store, value):
 
 
 @pytest.mark.parametrize('value', ['{bad', '{"selected": []}', '{"selected": "unknown"}'])
-def test_corrupt_preference_or_boot_falls_back_to_springbock(store, value):
+def test_corrupt_preference_or_boot_falls_back_to_scarab(store, value):
   (store / 'internal-selection.json').write_text(value)
   (store / 'internal-boot-selection.json').write_text(value)
-  assert I.selected() == I.effective_id() == I.freeze_boot() == 'springbock'
+  assert I.selected() == I.effective_id() == I.freeze_boot() == 'scarab'
+
+
+def test_legacy_springbock_choice_reads_and_saves_as_scarab(store, monkeypatch):
+  C.atomic_json(store / 'internal-selection.json', {'selected': 'springbock'})
+  C.atomic_json(store / 'internal-boot-selection.json', {'boot': 'boot-one', 'selected': 'springbock'})
+  assert I.selected() == I.effective_id() == I.freeze_boot() == 'scarab'
+  I.select('cd210')
+  # A cached old page may still send the old id; the current id is saved.
+  I.select('springbock')
+  assert C.read_json(store / 'internal-selection.json') == {'selected': 'scarab'}
+  monkeypatch.setattr(C, 'boot_id', lambda: 'boot-two')
+  C.atomic_json(store / 'internal-selection.json', {'selected': 'springbock'})
+  assert I.freeze_boot() == 'scarab'
+  assert C.read_json(store / 'internal-boot-selection.json')['selected'] == 'scarab'
 
 
 def test_cd210_restores_exact_pre_cheddar_bytes():
@@ -64,13 +78,13 @@ def test_launcher_cli_freezes_internal_and_external_together(store):
 
 
 def test_dtr6_pending_and_compiled_paths_are_independent(store, monkeypatch):
-  assert I.freeze_boot() == 'springbock'
+  assert I.freeze_boot() == 'scarab'
   C.select('flip-flop')
   I.select('dtr6')
   status = model_library.status()['internal_selection']
   assert {'id': 'dtr6', 'name': 'DTR6'} in status['models']
   assert status['reboot_required'] and status['selected'] == 'dtr6'
-  assert I.effective_id() == 'springbock'
+  assert I.effective_id() == 'scarab'
   monkeypatch.setattr(C, 'boot_id', lambda: 'boot-two')
   assert I.freeze_boot() == 'dtr6' and C.freeze_boot() == 'flip-flop'
   assert I.onnx_path().name == 'driving_dtr6.onnx'

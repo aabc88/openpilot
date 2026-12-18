@@ -12,7 +12,7 @@ impl QcomBundle {
     /// The validated C4 worker graph has two policies with alternating history.
     /// Its first seven calls produce the two warped images, before any policy
     /// state is touched. Expose that prefix for Jetlink without a second model.
-    pub fn springbock(directory: &Path) -> Result<Self, Error> {
+    pub fn scarab(directory: &Path) -> Result<Self, Error> {
         let mut bundle = Self::load_verified(
             directory,
             "e8151dfd7ae49771f58720cd330b573f065f60e884d36b50cc7d4e91fa5e6481",
@@ -24,7 +24,7 @@ impl QcomBundle {
             || bundle.output_size("model") != Some(10320)
             || bundle.output_size("warped") != Some(393216)
         {
-            return Err(Error::Contract("Springbock C4 graph contract"));
+            return Err(Error::Contract("Scarab C4 graph contract"));
         }
         // Private dispatch alias, added only after authenticating the immutable
         // partition. Do not permit overlapping entries in serialized graphs.

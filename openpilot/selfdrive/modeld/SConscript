@@ -115,7 +115,7 @@ for usbgpu, pkl_path, driving_onnx_deps, driving_onnx, cmd_flags in model_builds
         f'--onnx {driving_onnx} '
         f'--output {target_pkl_path} --frame-skip {frame_skip}')
   compiler_deps = tinygrad_files + compile_modeld_script
-  if not usbgpu and (internal_kind := internal_model.effective_id()) in ('cheddar', 'springbock'):
+  if not usbgpu and (internal_kind := internal_model.effective_id()) in ('cheddar', 'scarab'):
     # The internal policy uses Cheddar's exact upstream runtime. Legacy DM and
     # locally compiled external models keep their existing interpreter/ABI.
     cmd = (f'{cmd_flags} {mac_brew_string} {taskset}python3 {modeld_dir}/cheddar_runtime.py '

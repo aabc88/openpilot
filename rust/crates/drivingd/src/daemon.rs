@@ -55,7 +55,7 @@ pub fn run(
         let selected = ssikssik::selected()?;
         (
             selected,
-            if selected.id == "springbock" {
+            if selected.id == "scarab" {
                 None
             } else {
                 Some(ssikssik::load(&options.catalog, selected)?)
@@ -101,9 +101,9 @@ pub fn run(
         }
     } else {
         if (layout.width, layout.height) != (1344, 760) {
-            return Err(Error::Contract("Springbock requires comma 4"));
+            return Err(Error::Contract("Scarab requires comma 4"));
         }
-        openpilot_driving_modeld::runtime::DrivingRuntime::springbock(&options.catalog)?
+        openpilot_driving_modeld::runtime::DrivingRuntime::scarab(&options.catalog)?
     };
     if let Some(error) = &selection_error {
         logger.emit(

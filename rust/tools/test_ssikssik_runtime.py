@@ -136,7 +136,7 @@ def test_rust_messaging_catalog_matches_python():
     assert f"frequency_range: {bounds}," in row, name
 
 
-def test_springbock_copies_only_pinned_worker_assets(tmp_path, monkeypatch):
+def test_scarab_copies_only_pinned_worker_assets(tmp_path, monkeypatch):
   source = tmp_path / "worker"
   source.mkdir()
   weights = source / "weights.bin"
@@ -147,13 +147,13 @@ def test_springbock_copies_only_pinned_worker_assets(tmp_path, monkeypatch):
   graph.write_text(json.dumps({"weights_sha256": runtime.digest(weights),
                                "kernels": [{"binary_sha256": runtime.digest(kernel)}]}))
   (source / "unrelated").write_bytes(b"not a runtime dependency")
-  monkeypatch.setattr(runtime, "SPRINGBOCK_GRAPH", runtime.digest(graph))
+  monkeypatch.setattr(runtime, "SCARAB_GRAPH", runtime.digest(graph))
 
   def package(name):
     target = tmp_path / name
     target.mkdir()
-    runtime.springbock(target, source)
-    return target / "driving-models-springbock"
+    runtime.scarab(target, source)
+    return target / "driving-models-scarab"
 
   assert sorted(p.name for p in package("good").iterdir()) == ["graph.json", "kernel-0.bin", "weights.bin"]
   for path in (graph, kernel, weights):
@@ -164,7 +164,7 @@ def test_springbock_copies_only_pinned_worker_assets(tmp_path, monkeypatch):
     path.write_bytes(original)
   kernel.unlink()
   kernel.symlink_to(weights)
-  with pytest.raises(ValueError, match="invalid Springbock"):
+  with pytest.raises(ValueError, match="invalid Scarab"):
     package("link")
 
 
@@ -247,16 +247,16 @@ def test_standalone_contract_rejects_wrong_process_modes(tmp_path):
 
 
 def test_optional_assets_keep_selected_model_and_validate_even_when_not_selected(tmp_path, monkeypatch):
-  monkeypatch.delenv("SSIKSSIK_SPRINGBOCK_DIR", raising=False)
+  monkeypatch.delenv("SSIKSSIK_SCARAB_DIR", raising=False)
   monkeypatch.delenv("SSIKSSIK_FONT_ATLAS_DIR", raising=False)
   root = tmp_path / "runtime"
   seen = []
-  monkeypatch.setattr(runtime, "springbock", lambda target, src: seen.append((target, src)))
+  monkeypatch.setattr(runtime, "scarab", lambda target, src: seen.append((target, src)))
   runtime.optional_assets(root, tmp_path, "cd210")
   assert not seen
-  (tmp_path / "springbock").mkdir()
+  (tmp_path / "scarab").mkdir()
   runtime.optional_assets(root, tmp_path, "cd210")
-  assert seen == [(root / "rust/bin", tmp_path / "springbock")]
+  assert seen == [(root / "rust/bin", tmp_path / "scarab")]
   assert not (root / "rust/bin/ssikssik-internal-model.json").exists()
   monkeypatch.setenv("SSIKSSIK_FONT_ATLAS_DIR", str(tmp_path / "absent"))
   with pytest.raises(ValueError, match="invalid font"):

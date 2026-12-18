@@ -66,7 +66,7 @@
     "jetson_release": "light-speed-2-release.json"
   },
   "springbock": {
-    "name": "Springbock",
+    "name": "Springbok",
     "manifest_url": "https://upload.shind0.synology.me/models/comma4-big-springbock-165e00a3/manifest.json",
     "egpu": {
       "model_id": "comma-springbock-83fa09bf-165e00a3",
