@@ -9,13 +9,19 @@ use openpilot_logging::{
 use openpilot_messaging::runtime::PubMaster;
 use openpilot_timed::clock::{Clock, SystemClock};
 use std::{path::Path, sync::atomic::AtomicBool};
-pub fn antenna(config: &Config, high: bool) -> Result<(), Error> {
-    let mut platform = LinuxPlatform::new(
+const PROCESS_CHILD_LAUNCHER: &str = "openpilot-process-child";
+
+fn antenna_platform(config: &Config) -> LinuxPlatform {
+    LinuxPlatform::new(
         &config.root,
         ProcessCommands {
-            launcher: "openpilot-process-launcher".into(),
+            launcher: PROCESS_CHILD_LAUNCHER.into(),
         },
-    );
+    )
+}
+
+pub fn antenna(config: &Config, high: bool) -> Result<(), Error> {
+    let mut platform = antenna_platform(config);
     if high {
         gpio_init(&mut platform, 34, true)?;
     }
@@ -113,4 +119,18 @@ pub fn fixture(path: &Path) -> Result<Config, Error> {
         ));
     }
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antenna_platform_uses_openpilot_process_child_launcher() {
+        let platform = antenna_platform(&Config::default());
+        assert_eq!(
+            platform.commands.launcher.as_path(),
+            Path::new("openpilot-process-child")
+        );
+    }
 }

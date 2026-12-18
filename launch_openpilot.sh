@@ -13,9 +13,10 @@ if [[ ${1:-} == "--check-services" || ${1:-} == "--verify-package" ]]; then
   exit 1
 fi
 
-is_comma4=0
-if [[ -f /AGNOS ]] && grep -aq 'comma mici' /sys/firmware/devicetree/base/model 2>/dev/null; then
-  is_comma4=1
+is_comma4_agnos208=0
+if [[ -f /AGNOS ]] && grep -aq 'comma mici' /sys/firmware/devicetree/base/model 2>/dev/null &&
+   [[ -r /VERSION && "$(tr -d ' \t\r\n' < /VERSION 2>/dev/null)" == "20.8" ]]; then
+  is_comma4_agnos208=1
 fi
 
 start_jetlink_usb() {
@@ -43,7 +44,7 @@ prepare_agnos_device() {
     if [[ "$(cat /data/params/d/SshEnabled 2>/dev/null)" != "1" ]]; then
       echo -n 1 > /data/params/d/SshEnabled 2>/dev/null || true
     fi
-    if [[ $is_comma4 == 1 ]]; then
+    if [[ $is_comma4_agnos208 == 1 ]]; then
       start_jetlink_usb /data/params/d
     fi
   fi
@@ -103,7 +104,7 @@ PY
 }
 
 if [[ "${SSIKSSIK_RUST_ALLOW_PYTHON:-0}" != "1" ]] &&
-   [[ $is_comma4 == 1 || ( -x "$DIR/rust/bin/openpilot-launch" && ( -f "$DIR/rust/runtime-manifest.json" || -f "$DIR/rust/.device-built" || -f "$DIR/rust/.device-build-pending" ) ) ]]; then
+   [[ $is_comma4_agnos208 == 1 || ( ! -f /AGNOS && -x "$DIR/rust/bin/openpilot-launch" && ( -f "$DIR/rust/runtime-manifest.json" || -f "$DIR/rust/.device-built" || -f "$DIR/rust/.device-build-pending" ) ) ]]; then
   if [[ -f /AGNOS ]]; then
     prepare_agnos_device
   fi
@@ -126,6 +127,17 @@ if [[ "${SSIKSSIK_RUST_ALLOW_PYTHON:-0}" != "1" ]] &&
     echo "100% Rust runtime is required on ssikssik-rust; retrying in 15s (set SSIKSSIK_RUST_ALLOW_PYTHON=1 to override)." >&2
     sleep 15
   done
+  # One locally enrolled device only. The worker verifies its hardware and
+  # stable offroad state, and owns no manager or repository lock.
+  if [ -f /data/ssikssik-private-archive/owner.sha256 ] && [ -f "$DIR/tools/ssikssik_private_archive/worker.py" ]; then
+    (
+      exec 9>&-
+      unset CARROT_BOOT_LOCK_FD CARROT_BOOT_LOCK_SOCKET
+      cd "$DIR" || exit 1
+      export PYTHONPATH="$DIR/pydeps:$DIR${PYTHONPATH:+:$PYTHONPATH}"
+      exec nice -n 15 python3 -B -m tools.ssikssik_private_archive.worker
+    ) >> /tmp/ssikssik-private-archive.log 2>&1 &
+  fi
   export USBGPU_NATIVE_WORKER="${USBGPU_NATIVE_WORKER:-1}"
   exec "$DIR/rust/bin/openpilot-launch" --root "$DIR"
 fi

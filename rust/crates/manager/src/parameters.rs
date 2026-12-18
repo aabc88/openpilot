@@ -127,17 +127,23 @@ pub fn configure_monitoring(params: &impl Parameters) -> Result<(), Error> {
     Ok(())
 }
 
+fn parse_int_param(raw: Option<&[u8]>) -> Option<i64> {
+    std::str::from_utf8(raw?)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+}
+
 /// Convert the retired ATC mode and the former add-on toggle before defaults.
 pub fn migrate_atc(params: &impl Parameters) -> Result<(), Error> {
     const KEY: &str = "AutoTurnControlRightLaneChange";
-    if params.get("AutoTurnControl")?.as_deref() == Some(b"4") {
+    if parse_int_param(params.get("AutoTurnControl")?.as_deref()) == Some(4) {
         // Write the add-on first so interruption leaves the migration retryable.
         if params.get(KEY)?.is_none() {
             params.put(KEY, b"250")?;
         }
         params.put("AutoTurnControl", b"1")?;
     }
-    if params.get(KEY)?.as_deref() == Some(b"1") {
+    if parse_int_param(params.get(KEY)?.as_deref()) == Some(1) {
         params.put(KEY, b"250")?;
     }
     Ok(())
@@ -326,6 +332,75 @@ mod tests {
         }
         fn clear(&self, _flags: u32) -> Result<(), Error> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn retired_atc_mode_and_addon_migrate_with_surrounding_whitespace() {
+        for mode in [b"4".as_slice(), b"4\n".as_slice(), b" 4 \r\n".as_slice()] {
+            let store = Store::with(&[("AutoTurnControl", mode)]);
+            migrate_atc(&store).unwrap();
+            assert_eq!(store.value("AutoTurnControl").as_deref(), Some(&b"1"[..]));
+            assert_eq!(
+                store
+                    .value("AutoTurnControlRightLaneChange")
+                    .as_deref(),
+                Some(&b"250"[..])
+            );
+        }
+
+        // Preserve an explicit existing add-on distance when migrating mode 4.
+        let disabled_addon = Store::with(&[
+            ("AutoTurnControl", b"4\n"),
+            ("AutoTurnControlRightLaneChange", b"0"),
+        ]);
+        migrate_atc(&disabled_addon).unwrap();
+        assert_eq!(
+            disabled_addon.value("AutoTurnControl").as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            disabled_addon
+                .value("AutoTurnControlRightLaneChange")
+                .as_deref(),
+            Some(&b"0"[..])
+        );
+
+        // Migrate former toggle value 1 (including surrounding whitespace) to 250 m.
+        for toggle in [b"1".as_slice(), b"1\n".as_slice(), b" 1\t\r\n".as_slice()] {
+            let store = Store::with(&[
+                ("AutoTurnControl", b"1"),
+                ("AutoTurnControlRightLaneChange", toggle),
+            ]);
+            migrate_atc(&store).unwrap();
+            assert_eq!(
+                store
+                    .value("AutoTurnControlRightLaneChange")
+                    .as_deref(),
+                Some(&b"250"[..])
+            );
+        }
+
+        // Non-matching or malformed values remain untouched.
+        for keep in [
+            b"0".as_slice(),
+            b"2".as_slice(),
+            b"500\n".as_slice(),
+            b"bad".as_slice(),
+            b"\xff".as_slice(),
+        ] {
+            let store = Store::with(&[
+                ("AutoTurnControl", keep),
+                ("AutoTurnControlRightLaneChange", keep),
+            ]);
+            migrate_atc(&store).unwrap();
+            assert_eq!(store.value("AutoTurnControl").as_deref(), Some(keep));
+            assert_eq!(
+                store
+                    .value("AutoTurnControlRightLaneChange")
+                    .as_deref(),
+                Some(keep)
+            );
         }
     }
 

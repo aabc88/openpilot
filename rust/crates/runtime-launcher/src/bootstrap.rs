@@ -150,24 +150,7 @@ fn ready(
         .stdout(Stdio::from(capture))
         .status();
     model_update(paths)?;
-    let mut manager = if paths.system.join("AGNOS").is_file() {
-        let mut command = Command::new("taskset");
-        command
-            .args(["-c", "0-5"])
-            .arg(paths.binary("openpilot-manager"));
-        command
-    } else {
-        Command::new(paths.binary("openpilot-manager"))
-    };
-    Manifest::bind_descendant(&mut manager, &paths.repository, &package_digest)?;
-    manager
-        .env_remove("CARROT_BIG_MODEL_STARTUP_FAILED")
-        .arg("--root")
-        .arg(&paths.repository)
-        .current_dir(&paths.repository);
-    if startup_failed {
-        manager.env("CARROT_BIG_MODEL_STARTUP_FAILED", "1");
-    }
+    let mut manager = manager_command(paths, &package_digest, startup_failed)?;
     let capture = capture::Capture::start(
         &mut manager,
         &paths.temporary.join("carrot_startup_failure.log"),
@@ -182,6 +165,33 @@ fn ready(
     }
     println!("native manager exited: {status}");
     Ok(())
+}
+
+fn manager_command(
+    paths: &Paths,
+    package_digest: &str,
+    startup_failed: bool,
+) -> Result<Command, Error> {
+    let mut manager = if paths.system.join("AGNOS").is_file() {
+        let mut command = Command::new("taskset");
+        command
+            .args(["-c", "0-3"])
+            .arg(paths.binary("openpilot-manager"));
+        command
+    } else {
+        Command::new(paths.binary("openpilot-manager"))
+    };
+    Manifest::bind_descendant(&mut manager, &paths.repository, package_digest)?;
+    manager
+        .env("CARROT_STARTUP_RECOVERY", "1")
+        .env_remove("CARROT_BIG_MODEL_STARTUP_FAILED")
+        .arg("--root")
+        .arg(&paths.repository)
+        .current_dir(&paths.repository);
+    if startup_failed {
+        manager.env("CARROT_BIG_MODEL_STARTUP_FAILED", "1");
+    }
+    Ok(manager)
 }
 
 fn needs_device_build(repository: &std::path::Path) -> bool {
@@ -403,5 +413,74 @@ mod tests {
         fs::write(repo.join("README.md"), "v2\n").unwrap();
         assert!(Command::new("git").arg("-C").arg(repo).args(["commit", "--quiet", "-am", "v2"]).status().unwrap().success());
         assert!(needs_device_build(repo));
+    }
+
+    #[test]
+    fn manager_command_uses_little_cores_on_agnos_and_enables_startup_recovery() {
+        use std::{collections::BTreeMap, ffi::OsStr};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let system = dir.path().join("sysroot");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&system).unwrap();
+        let paths = Paths {
+            repository: repo.clone(),
+            system: system.clone(),
+            ..Paths::default()
+        };
+        let digest = "a".repeat(64);
+        let binary = paths.binary("openpilot-manager");
+
+        // Non-AGNOS: invoke openpilot-manager directly, still enabling CARROT_STARTUP_RECOVERY=1.
+        let non_agnos = manager_command(&paths, &digest, false).unwrap();
+        assert_eq!(non_agnos.get_program(), binary.as_os_str());
+        assert_eq!(
+            non_agnos.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("--root"), repo.as_os_str()]
+        );
+        assert_eq!(non_agnos.get_current_dir(), Some(repo.as_path()));
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = non_agnos.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("CARROT_STARTUP_RECOVERY")),
+            Some(&Some(OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("CARROT_BIG_MODEL_STARTUP_FAILED")),
+            Some(&None)
+        );
+        assert_eq!(
+            envs.get(OsStr::new("CARROT_RUNTIME_MANIFEST_SHA256")),
+            Some(&Some(OsStr::new(digest.as_str())))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("CARROT_RUNTIME_ROOT")),
+            Some(&Some(repo.as_os_str()))
+        );
+
+        // AGNOS: pin manager to little CPUs 0-3 via taskset and keep CARROT_STARTUP_RECOVERY=1.
+        fs::write(system.join("AGNOS"), "").unwrap();
+        let agnos = manager_command(&paths, &digest, true).unwrap();
+        assert_eq!(agnos.get_program(), OsStr::new("taskset"));
+        assert_eq!(
+            agnos.get_args().collect::<Vec<_>>(),
+            vec![
+                OsStr::new("-c"),
+                OsStr::new("0-3"),
+                binary.as_os_str(),
+                OsStr::new("--root"),
+                repo.as_os_str(),
+            ]
+        );
+        assert_eq!(agnos.get_current_dir(), Some(repo.as_path()));
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = agnos.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("CARROT_STARTUP_RECOVERY")),
+            Some(&Some(OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("CARROT_BIG_MODEL_STARTUP_FAILED")),
+            Some(&Some(OsStr::new("1")))
+        );
     }
 }

@@ -70,6 +70,15 @@ pub fn run(config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
     })
 }
 const BENCH_IGNITION: &str = "/tmp/openpilot_bench_ignition";
+const BENCH_IGNITION_ENV: &str = "OPENPILOT_ALLOW_BENCH_IGNITION";
+
+fn bench_ignition_active(
+    panda_present: bool,
+    allow_env: Option<&std::ffi::OsStr>,
+    marker: &Path,
+) -> bool {
+    panda_present && allow_env == Some(std::ffi::OsStr::new("1")) && marker.exists()
+}
 fn panda_input(subscriber: &SubMaster, now: f64) -> Result<Input, Error> {
     let topic = subscriber.state.topic("pandaStates")?;
     let event::Which::PandaStates(pandas) = topic
@@ -90,9 +99,13 @@ fn panda_input(subscriber: &SubMaster, now: f64) -> Result<Input, Error> {
             ignition |= panda.get_ignition_line() || panda.get_ignition_can();
         }
     }
-    // Bench testing only: this file is never created by openpilot and /tmp is
-    // cleared on reboot, so ignition stays real unless someone asks for it.
-    ignition |= !pandas.is_empty() && std::path::Path::new(BENCH_IGNITION).exists();
+    // Bench testing only: require explicit opt-in via OPENPILOT_ALLOW_BENCH_IGNITION=1
+    // so an arbitrary /tmp file cannot spoof ignition in production.
+    ignition |= bench_ignition_active(
+        !pandas.is_empty(),
+        std::env::var_os(BENCH_IGNITION_ENV).as_deref(),
+        Path::new(BENCH_IGNITION),
+    );
     let in_car = !pandas.is_empty()
         && pandas
             .get(0)
@@ -600,5 +613,56 @@ mod persistence_tests {
             original.metadata().unwrap().ino(),
             fs::metadata(root.path().join("d/IsMetric")).unwrap().ino()
         );
+    }
+}
+
+#[cfg(test)]
+mod bench_ignition_tests {
+    use super::{bench_ignition_active, BENCH_IGNITION, BENCH_IGNITION_ENV};
+    use std::{
+        ffi::{OsStr, OsString},
+        fs,
+        os::unix::ffi::OsStringExt,
+    };
+
+    #[test]
+    fn bench_ignition_requires_explicit_env_opt_in_and_present_panda() {
+        assert_eq!(BENCH_IGNITION, "/tmp/openpilot_bench_ignition");
+        assert_eq!(BENCH_IGNITION_ENV, "OPENPILOT_ALLOW_BENCH_IGNITION");
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("openpilot_bench_ignition");
+
+        // Missing marker never enables ignition, even with explicit opt-in.
+        assert!(!bench_ignition_active(
+            true,
+            Some(OsStr::new("1")),
+            &marker
+        ));
+
+        fs::write(&marker, b"1").unwrap();
+
+        // Production default (env unset) and non-"1" values must ignore the marker file.
+        assert!(!bench_ignition_active(true, None, &marker));
+        for value in ["", "0", "true", " 1", "1 ", "2"] {
+            assert!(
+                !bench_ignition_active(true, Some(OsStr::new(value)), &marker),
+                "value={value:?}"
+            );
+        }
+        let non_utf8 = OsString::from_vec(vec![0xff]);
+        assert!(!bench_ignition_active(
+            true,
+            Some(non_utf8.as_os_str()),
+            &marker
+        ));
+
+        // Explicit opt-in honors the marker only when a panda is present.
+        assert!(!bench_ignition_active(
+            false,
+            Some(OsStr::new("1")),
+            &marker
+        ));
+        assert!(bench_ignition_active(true, Some(OsStr::new("1")), &marker));
     }
 }

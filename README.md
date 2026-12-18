@@ -2,7 +2,7 @@
 
 > **`ssikssik-rust` 개발 브랜치** · [Rust 빌드와 EV4 비교 결과](rust/README.md)
 >
-> 기본 실행 방식은 `main`과 같습니다. 콤마 4에서 로그와 통계 수집기 3개만 Rust로 선택할 수 있습니다. 조향·가감속·차로변경과 젯링크는 기존 경로를 사용합니다. 실차 검증 전입니다.
+> AGNOS 20.8을 사용하는 콤마 4에서는 기본으로 전체 Rust 런타임(`openpilot-launch`)으로 부팅합니다. AGNOS 20.8 미만 기기(OS 업데이트 경로), C3 계열 기기 또는 `SSIKSSIK_RUST_ALLOW_PYTHON=1` 설정 시 기존 `launch_chffrplus.sh` 경로를 사용합니다.
 
 > [!IMPORTANT]
 > **씩씩파일럿은 콤마 4(C4)를 기준으로 개발하고 테스트합니다.**
