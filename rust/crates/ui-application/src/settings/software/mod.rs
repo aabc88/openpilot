@@ -26,7 +26,6 @@ pub struct Software {
     waiting: Option<f64>,
     changes: Rc<RefCell<VecDeque<Change>>>,
     handle: Option<WeakWidgetHandle>,
-    state_text: [(String, String); 3],
 }
 impl Software {
     pub fn create(context: Context) -> Result<WidgetHandle, Error> {
@@ -42,7 +41,7 @@ impl Software {
             ..Default::default()
         };
         let mut warning = ListItem::new("")?;
-        warning.title = context.text("Updates take effect after restarting.");
+        warning.title = context.text("Updates are only downloaded while the car is off.");
         scroller.add(Box::new(warning));
         let mut version = ListItem::new("")?;
         version.title = context.text("Current Version");
@@ -53,7 +52,7 @@ impl Software {
         scroller.add(Box::new(version));
         for (title, text, change) in [
             ("Download", "CHECK", Change::Download),
-            ("Restart to Apply", "RESTART", Change::Install),
+            ("Install Update", "INSTALL", Change::Install),
             ("Target Branch", "SELECT", Change::Branch),
             ("Uninstall", "UNINSTALL", Change::Uninstall),
         ] {
@@ -65,6 +64,7 @@ impl Software {
                 item.state.visible = false.into();
             }
             if matches!(change, Change::Branch) {
+                item.state.visible = (!context.params.boolean("IsTestedBranch")?).into();
                 action.value = context.params.string("UpdaterTargetBranch")?.into();
             }
             item.action = Some(Box::new(action));
@@ -74,8 +74,6 @@ impl Software {
             }));
             scroller.add(Box::new(item));
         }
-        let state_text = ["checking...", "downloading...", "finalizing update..."]
-            .map(|state| (state.into(), context.tr(state)));
         Ok(Self {
             state: WidgetState::default(),
             context,
@@ -83,7 +81,6 @@ impl Software {
             waiting: None,
             changes,
             handle: None,
-            state_text,
         })
     }
     fn item(&mut self, index: usize) -> Result<&mut ListItem, Error> {

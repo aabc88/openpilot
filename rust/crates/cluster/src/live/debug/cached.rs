@@ -10,7 +10,7 @@ pub(super) fn read(params: &Settings) -> Option<LiveDebugInfo> {
             ))
         })
     };
-    let delay = read_delay("LiveDelayRust").or_else(|| read_delay("LiveDelay"));
+    let delay = read_delay("LiveDelay").or_else(|| read_delay("LiveDelayRust"));
     let torque = params.event("LiveTorqueParameters", "liveTorqueParameters", |data| {
         Some((
             data.field("calPerc").float(),
@@ -69,20 +69,25 @@ mod tests {
     }
 
     #[test]
-    fn prefers_live_delay_rust_and_falls_back_to_live_delay() {
+    fn prefers_live_delay_and_falls_back_to_live_delay_rust() {
         let dir = tempfile::tempdir().unwrap();
         let params = Params::open(dir.path(), "d").unwrap();
-        params.put("LiveDelay", &live_delay_bytes(12, 0.30)).unwrap();
-        let settings = Settings::new(params.clone(), None);
-        let fallback = read(&settings).expect("fallback to LiveDelay");
-        assert_eq!(fallback.live_delay_calibration_percent, Some(12.0));
-        assert!((fallback.live_delay_lateral_s.unwrap() - 0.30).abs() < 1e-5);
-
         params
             .put("LiveDelayRust", &live_delay_bytes(100, 0.21))
             .unwrap();
-        let preferred = read(&settings).expect("prefer LiveDelayRust");
-        assert_eq!(preferred.live_delay_calibration_percent, Some(100.0));
-        assert!((preferred.live_delay_lateral_s.unwrap() - 0.21).abs() < 1e-5);
+        let settings = Settings::new(params.clone(), None);
+        let fallback = read(&settings).expect("fallback to LiveDelayRust");
+        assert_eq!(fallback.live_delay_calibration_percent, Some(100.0));
+        assert!((fallback.live_delay_lateral_s.unwrap() - 0.21).abs() < 1e-5);
+
+        params.put("LiveDelay", &live_delay_bytes(12, 0.30)).unwrap();
+        let preferred = read(&settings).expect("prefer LiveDelay");
+        assert_eq!(preferred.live_delay_calibration_percent, Some(12.0));
+        assert!((preferred.live_delay_lateral_s.unwrap() - 0.30).abs() < 1e-5);
+
+        params.put("LiveDelay", b"").unwrap();
+        let empty_fallback = read(&settings).expect("fallback to LiveDelayRust on empty LiveDelay");
+        assert_eq!(empty_fallback.live_delay_calibration_percent, Some(100.0));
+        assert!((empty_fallback.live_delay_lateral_s.unwrap() - 0.21).abs() < 1e-5);
     }
 }

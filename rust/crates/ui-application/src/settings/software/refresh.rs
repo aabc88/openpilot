@@ -26,11 +26,10 @@ impl Software {
         let available = context.params.boolean("UpdateAvailable")?;
         if state != "idle" {
             self.waiting = None;
-            let text = self
-                .state_text
-                .iter()
-                .find(|(key, _)| *key == state)
-                .map_or(state.clone(), |(_, value)| value.clone());
+            let text = match state.as_str() {
+                "checking..." | "downloading..." | "finalizing update..." => context.tr(&state),
+                _ => state.clone(),
+            };
             self.button(2)?.state.enabled = false.into();
             self.button(2)?.value = text.into();
         } else {
@@ -60,6 +59,7 @@ impl Software {
             let enabled = self.waiting.is_none();
             self.button(2)?.state.enabled = enabled.into();
         }
+        self.item(4)?.state.visible = (!context.params.boolean("IsTestedBranch")?).into();
         self.button(4)?.value = context.params.string("UpdaterTargetBranch")?.into();
         self.item(3)?.state.visible = (!onroad && available).into();
         if available {
@@ -68,7 +68,7 @@ impl Software {
                 .params
                 .bytes("UpdaterNewReleaseNotes")?
                 .unwrap_or_default();
-            self.button(3)?.text = context.tr("RESTART").into();
+            self.button(3)?.text = context.tr("INSTALL").into();
             self.button(3)?.value = description.into();
             self.item(3)?.description = String::from_utf8_lossy(&notes).into_owned().into();
             self.button(3)?.state.enabled = true.into();
@@ -92,6 +92,10 @@ mod tests {
     use tempfile::tempdir;
 
     fn test_context(tmp: &tempfile::TempDir) -> Context {
+        test_context_with_lang(tmp, "en")
+    }
+
+    fn test_context_with_lang(tmp: &tempfile::TempDir, lang: &str) -> Context {
         let params = Rc::new(Store::new(
             openpilot_params::Params::open(tmp.path(), "params").unwrap(),
         ));
@@ -116,7 +120,7 @@ mod tests {
             params,
             memory,
             translations: Translations::new(
-                Multilang::new(&translations_root, Some("en")).unwrap(),
+                Multilang::new(&translations_root, Some(lang)).unwrap(),
             ),
             prime: Arc::new(PrimeStatus::default()),
             api: crate::services::Api::new(
@@ -153,5 +157,52 @@ mod tests {
         software.refresh().unwrap();
         assert!(software.item(0).unwrap().state.visible.get());
         assert!(!software.item(2).unwrap().state.visible.get());
+    }
+
+    #[test]
+    fn target_branch_button_is_hidden_when_is_tested_branch_is_set() {
+        let tmp = tempdir().unwrap();
+        let context = test_context(&tmp);
+        context.params.put_bool("IsTestedBranch", true).unwrap();
+        let mut software = Software::new(context.clone()).unwrap();
+        assert!(!software.item(4).unwrap().state.visible.get());
+
+        software.refresh().unwrap();
+        assert!(!software.item(4).unwrap().state.visible.get());
+
+        context.params.put_bool("IsTestedBranch", false).unwrap();
+        software.refresh().unwrap();
+        assert!(software.item(4).unwrap().state.visible.get());
+    }
+
+    #[test]
+    fn software_labels_match_origin_main_and_translate_into_korean() {
+        let tmp = tempdir().unwrap();
+        let context = test_context_with_lang(&tmp, "ko");
+        let mut software = Software::new(context.clone()).unwrap();
+
+        assert_eq!(
+            software.item(0).unwrap().title.get(),
+            "업데이트는 차량 전원이 꺼져 있을 때만 다운로드됩니다."
+        );
+        assert_eq!(software.item(1).unwrap().title.get(), "현재 버전");
+        assert_eq!(software.item(2).unwrap().title.get(), "다운로드");
+        assert_eq!(software.button(2).unwrap().text.get(), "확인");
+        assert_eq!(software.item(3).unwrap().title.get(), "업데이트 설치");
+        assert_eq!(software.button(3).unwrap().text.get(), "설치");
+        assert_eq!(software.item(4).unwrap().title.get(), "대상 브랜치");
+        assert_eq!(software.button(4).unwrap().text.get(), "선택");
+        assert_eq!(software.item(5).unwrap().title.get(), "제거");
+        assert_eq!(software.button(5).unwrap().text.get(), "제거");
+
+        context.params.put_bool("UpdateAvailable", true).unwrap();
+        context
+            .params
+            .put("UpdaterState", b"checking...")
+            .unwrap();
+        software.refresh().unwrap();
+        assert!(software.item(3).unwrap().state.visible.get());
+        assert_eq!(software.button(3).unwrap().text.get(), "설치");
+        assert_eq!(software.button(2).unwrap().value.get(), "확인 중...");
     }
 }

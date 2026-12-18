@@ -102,7 +102,7 @@ impl Compact {
             child.borrow_mut()?.set_rect(rect);
             scroller.add(Box::new(shared::Shared::new(child.clone())?))?;
         }
-        Self::setup_surfaces(&mut scroller, &road, &surface, &shown_surface)?;
+        Self::setup_surfaces(&mut scroller, &surface, &shown_surface)?;
         settings.borrow_mut()?.set_rect(rect);
         let timeout = Rc::new(Cell::new(false));
         let request = timeout.clone();
@@ -141,20 +141,12 @@ impl Compact {
     }
     fn setup_surfaces(
         scroller: &mut Scroller,
-        road: &WidgetHandle,
         surface: &Rc<RefCell<SurfaceFade>>,
         shown_surface: &Rc<Cell<Surface>>,
     ) -> Result<(), Error> {
-        let weak = road.downgrade();
         let fade = surface.clone();
-        scroller.scrolling_enabled = Property::Dynamic(Box::new(move || {
-            if fade.borrow().is_fading() {
-                return false;
-            }
-            weak.upgrade()
-                .and_then(|road| road.get::<Road>().ok().map(|road| !road.is_swiping_left()))
-                .unwrap_or(true)
-        }));
+        scroller.scrolling_enabled =
+            Property::Dynamic(Box::new(move || !fade.borrow().is_fading()));
         let shown = shown_surface.clone();
         scroller
             .item_mut(PAGE_ROAD)
@@ -214,22 +206,31 @@ impl Compact {
             PAGE_INFO
         }
     }
-    fn sync_offroad_scroll(&mut self, now: f64, smooth: bool) -> Result<(), Error> {
-        let target = self.offroad_target_page(now);
-        let target_offset = self.page_offset(target)?;
+    fn sync_offroad_scroll(&mut self, frame: &Frame<'_>, smooth: bool) -> Result<(), Error> {
+        let now = frame.monotonic;
         if smooth {
+            let target = self.offroad_target_page(now);
+            let target_offset = self.page_offset(target)?;
             let delta = self.scroller.panel.offset() - target_offset;
             return self.scroller.scroll_to(delta, true, false, false);
         }
+        // Reset ongoing swipe/filter state and invoke child `show()` callbacks
+        // (`OffroadAlerts::show()` -> `refresh()`, `Home::show()` -> `refresh_params()`)
+        // before selecting the offroad target page, matching `mici/layouts/main.py`.
+        self.scroller.show(frame);
         self.scroller.reset_motion();
+        let target = self.offroad_target_page(now);
+        let target_offset = self.page_offset(target)?;
         self.scroller.panel.set_offset(target_offset);
+        self.previous_active_alerts = self.active_alerts_count();
         Ok(())
     }
-    fn align_pages(&mut self, surface: Surface, now: f64) -> Result<(), Error> {
+    fn align_pages(&mut self, surface: Surface, frame: &Frame<'_>) -> Result<(), Error> {
         self.scroller.panel.reset();
         if surface == Surface::Offroad {
-            return self.sync_offroad_scroll(now, false);
+            return self.sync_offroad_scroll(frame, false);
         }
+        self.scroller.show(frame);
         self.scroller.reset_motion();
         let target = if surface == Surface::Plot {
             PAGE_PLOT
@@ -396,7 +397,7 @@ impl Compact {
                 self.surface.borrow_mut().change(Surface::Offroad, now, false);
                 // While the road view is still shown, the home is lined up at the fade midpoint instead (align_pages).
                 if self.shown_surface.get() == Surface::Offroad {
-                    self.sync_offroad_scroll(now, false)?;
+                    self.sync_offroad_scroll(frame, false)?;
                 }
             }
         }
@@ -406,7 +407,7 @@ impl Compact {
             let active_alerts = self.active_alerts_count();
             if active_alerts != self.previous_active_alerts {
                 self.previous_active_alerts = active_alerts;
-                self.sync_offroad_scroll(now, true)?;
+                self.sync_offroad_scroll(frame, true)?;
             }
         }
         if self
@@ -480,7 +481,7 @@ impl Compact {
                 callback: None,
             });
             self.reset_offroad_state();
-            self.sync_offroad_scroll(frame.monotonic, false)?;
+            self.sync_offroad_scroll(frame, false)?;
             self.surface
                 .borrow_mut()
                 .change(Surface::Offroad, frame.monotonic, true);
@@ -524,7 +525,7 @@ impl Compact {
     ) -> Result<RenderResult, Error> {
         let now = frame.monotonic;
         if !self.setup {
-            self.sync_offroad_scroll(now, false)?;
+            self.sync_offroad_scroll(frame, false)?;
             self.previous_active_alerts = self.active_alerts_count();
             let started = context.ui.borrow().started;
             self.previous_onroad = started;
@@ -537,7 +538,7 @@ impl Compact {
         let (surface, fade_alpha) = self.surface.borrow_mut().state(now);
         if surface != self.shown_surface.get() {
             self.shown_surface.set(surface);
-            self.align_pages(surface, now)?;
+            self.align_pages(surface, frame)?;
         }
         let result = if self.is_robot_face_active() {
             self.robot_face.set_rect(state.rect);
@@ -694,12 +695,19 @@ mod tests {
             self.ops.push(DrawOp::TriangleStrip);
             Ok(())
         }
+        fn image(&mut self, _: openpilot_ui_framework::draw::ImageDraw) -> Result<(), Error> {
+            Ok(())
+        }
+        fn gradient(&mut self, _: Rect, _: [u32; 4]) -> Result<(), Error> {
+            Ok(())
+        }
     }
 
     #[derive(Default)]
     struct StubWidget {
         state: WidgetState,
         paints: Rc<Cell<u32>>,
+        shows: Rc<Cell<u32>>,
         last_rect: Rc<Cell<Rect>>,
         marker: Option<u32>,
     }
@@ -712,6 +720,7 @@ mod tests {
             Self {
                 state: WidgetState::default(),
                 paints,
+                shows: Rc::new(Cell::new(0)),
                 last_rect,
                 marker,
             }
@@ -723,6 +732,9 @@ mod tests {
         }
         fn state_mut(&mut self) -> &mut WidgetState {
             &mut self.state
+        }
+        fn show(&mut self, _: &Frame<'_>) {
+            self.shows.set(self.shows.get() + 1);
         }
         fn paint(&mut self, _: &Frame<'_>, draw: &mut dyn Draw) -> Result<RenderResult, Error> {
             self.paints.set(self.paints.get() + 1);
@@ -824,8 +836,7 @@ mod tests {
                 .add(Box::new(shared::Shared::new(child.clone()).unwrap()))
                 .unwrap();
         }
-        Compact::setup_surfaces(&mut scroller, &children[PAGE_ROAD], &surface, &shown_surface)
-            .unwrap();
+        Compact::setup_surfaces(&mut scroller, &surface, &shown_surface).unwrap();
         let alert_paints = Rc::new(Cell::new(0));
         let alert_rect = Rc::new(Cell::new(Rect::default()));
         let mut robot_face = RobotFace::with_custom_alerts(
@@ -1694,5 +1705,154 @@ mod tests {
             op,
             DrawOp::Rounded { color: tint, .. } if *tint == color(0, 0, 0, 127)
         )));
+    }
+
+    #[test]
+    fn offroad_transition_refreshes_offroad_alerts_and_home_and_scrolls_to_alerts() {
+        let tmp = tempdir().unwrap();
+        let alerts_dir = tmp.path().join("openpilot/selfdrive/selfdrived");
+        std::fs::create_dir_all(&alerts_dir).unwrap();
+        std::fs::write(
+            alerts_dir.join("alerts_offroad.json"),
+            r#"{"Offroad_TemperatureTooHigh": {"text": "Device temperature too high.", "severity": 1}}"#,
+        )
+        .unwrap();
+
+        let clock = Rc::new(Cell::new(10.0));
+        let context = test_context_with_clock(&tmp, clock.clone());
+        let alerts_handle = WidgetHandle::new(OffroadAlerts::new_for_test(context.clone()).unwrap());
+        alerts_handle.borrow_mut().unwrap().set_rect(COMPACT_RECT);
+
+        let info_shows = Rc::new(Cell::new(0));
+        let mut info_stub = StubWidget::default();
+        info_stub.shows = info_shows.clone();
+        let info_handle = WidgetHandle::new(info_stub);
+        info_handle.borrow_mut().unwrap().set_rect(COMPACT_RECT);
+
+        let make_stub = |index: usize| {
+            let handle = WidgetHandle::new(StubWidget::default());
+            handle.borrow_mut().unwrap().set_rect(Rect {
+                x: (index as f32) * 536.0,
+                y: 0.0,
+                width: 536.0,
+                height: 240.0,
+            });
+            handle
+        };
+        let children = [
+            alerts_handle.clone(),
+            info_handle,
+            make_stub(PAGE_WELCOME),
+            make_stub(PAGE_ROAD),
+            make_stub(PAGE_PLOT),
+        ];
+        let trip = Rc::new(RefCell::new(TripSummary::default()));
+        let surface = Rc::new(RefCell::new(SurfaceFade::new(Surface::Onroad)));
+        let shown_surface = Rc::new(Cell::new(Surface::Onroad));
+        let mut scroller = Scroller::new(true, true, true, context.target_fps());
+        scroller.spacing = 0.0;
+        scroller.padding = 0.0;
+        scroller.edge_shadows = false;
+        scroller.reset_on_show = false;
+        scroller.set_rect(COMPACT_RECT);
+        for child in &children {
+            scroller
+                .add(Box::new(shared::Shared::new(child.clone()).unwrap()))
+                .unwrap();
+        }
+        Compact::setup_surfaces(&mut scroller, &surface, &shown_surface).unwrap();
+        scroller.panel.set_offset(-3.0 * 536.0);
+
+        let mut robot_face =
+            RobotFace::with_custom_alerts(context.clone(), Box::new(StubWidget::default()));
+        robot_face.set_rect(COMPACT_RECT);
+        let mut compact = Compact {
+            scroller,
+            settings: WidgetHandle::new(StubWidget::default()),
+            alerts: alerts_handle,
+            road: children[PAGE_ROAD].clone(),
+            robot_face,
+            children,
+            previous_onroad: true,
+            previous_standstill: false,
+            previous_active_alerts: 0,
+            onroad_delay: None,
+            setup: true,
+            trip,
+            surface,
+            shown_surface,
+            screen_fade: ScreenFade::default(),
+            screen_alpha: 0.0,
+            show_plot_mode: 0,
+            next_onroad_param_check: 0.0,
+            cached_show_plot_mode: 0,
+            cached_cluster_hud_connected: false,
+            in_plot_mode: false,
+            settings_in_stack: false,
+            onboarding_in_stack: false,
+            timeout: Rc::new(Cell::new(false)),
+            test_alerts: None,
+        };
+        compact.trip.borrow_mut().start(5.0);
+        assert_eq!(compact.active_alerts_count(), 0);
+        assert_eq!(info_shows.get(), 0);
+
+        // An offroad alert becomes active in Params while onroad (OffroadAlerts has not refreshed yet).
+        context
+            .params
+            .put(
+                "Offroad_TemperatureTooHigh",
+                br#"{"text":"Device temperature too high.","extra":""}"#,
+            )
+            .unwrap();
+        assert_eq!(compact.active_alerts_count(), 0);
+
+        let root = WidgetHandle::new(StubWidget::default());
+        let onboarding = WidgetHandle::new(StubWidget::default());
+        let stack = NavigationStack::default();
+        let state = root_state();
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+
+        // Transition Onroad -> Offroad starts surface fade to Offroad with trip visible.
+        context.ui.borrow_mut().started = false;
+        clock.set(11.0);
+        let f = frame(11.0, &keyboard, &navigation);
+        compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(compact.surface.borrow().is_fading());
+        assert_eq!(compact.surface.borrow().target, Surface::Offroad);
+
+        // At fade midpoint, align_pages invokes scroller.show(frame), refreshing OffroadAlerts
+        // and Home before choosing offroad_target_page, landing on PAGE_ALERTS (0.0) instead of Welcome.
+        clock.set(11.3);
+        let mut draw = Recorder::default();
+        let mid = frame(11.3, &keyboard, &navigation);
+        compact
+            .paint_with_b1_status(&context, &state, &mid, &mut draw, || None)
+            .unwrap();
+        assert_eq!(compact.shown_surface.get(), Surface::Offroad);
+        assert_eq!(compact.active_alerts_count(), 1);
+        assert_eq!(compact.previous_active_alerts, 1);
+        assert_eq!(info_shows.get(), 1);
+        assert_eq!(compact.scroller.panel.offset(), 0.0);
+        assert!(context.actions.pop().is_none());
+
+        // When shown_surface is already Offroad on an Onroad -> Offroad transition, sync_offroad_scroll
+        // immediately invokes child show(), refreshes new alerts, and lands on PAGE_ALERTS.
+        context.params.put_bool("UpdateAvailable", true).unwrap();
+        compact.previous_onroad = true;
+        compact.scroller.panel.set_offset(-536.0);
+        clock.set(12.0);
+        let f2 = frame(12.0, &keyboard, &navigation);
+        compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f2, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(compact.active_alerts_count(), 2);
+        assert_eq!(compact.previous_active_alerts, 2);
+        assert_eq!(info_shows.get(), 2);
+        assert_eq!(compact.scroller.panel.offset(), 0.0);
+        assert!(context.actions.pop().is_none());
     }
 }

@@ -107,6 +107,41 @@ impl AlertItem {
         item.prepare_layout(canvas);
         Ok(item)
     }
+    #[cfg(test)]
+    pub(super) fn new_for_test(data: AlertData) -> Self {
+        let mut title = UnifiedLabel::new("");
+        title.size = 32.0;
+        title.font = Font::SemiBold;
+        title.line_height = 0.95;
+        let mut body = UnifiedLabel::new("");
+        body.size = 28.0;
+        body.font = Font::Regular;
+        body.vertical = Vertical::Bottom;
+        body.line_height = 0.95;
+        let tex = |width, height| Texture {
+            id: 0,
+            width,
+            height,
+        };
+        let mut item = Self {
+            state: WidgetState::default(),
+            alert_data: data.clone(),
+            alert_size: AlertSize::Small,
+            backgrounds: [
+                [tex(520.0, 212.0), tex(520.0, 212.0)],
+                [tex(520.0, 240.0), tex(520.0, 240.0)],
+                [tex(520.0, 324.0), tex(520.0, 324.0)],
+            ],
+            icons: [tex(64.0, 64.0), tex(64.0, 64.0), tex(64.0, 64.0)],
+            title,
+            body,
+            title_text: String::new(),
+            body_text: String::new(),
+            pending_layout: true,
+        };
+        item.update_alert_data(data);
+        item
+    }
     pub fn update_alert_data(&mut self, data: AlertData) {
         self.state.visible = (data.visible && !data.text.is_empty()).into();
         if self.state.visible.get() {

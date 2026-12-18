@@ -831,9 +831,18 @@ fn models_catalog_additions_parse_and_reject_invalid_entries() {
     let base: Vec<Value> = builtin_models()
         .map(|(sha, _, size)| json!({"sha": sha, "size": size}))
         .collect();
-    let new_sha = "1234567890abcdef".repeat(4);
+    // Place a lexicographically larger SHA first to confirm feed order is preserved (not SHA-sorted).
+    let first_sha = "fedcba9876543210".repeat(4);
+    let second_sha = "1234567890abcdef".repeat(4);
+    let first_row = json!({
+        "sha": first_sha,
+        "name": "새 모델 v2",
+        "size": 760_000_000u64,
+        "jetlink": "standard-v1",
+        "export": "2e54b310-8aec-4921-940d-050e97d73506/1234"
+    });
     let valid_row = json!({
-        "sha": new_sha,
+        "sha": second_sha,
         "name": "Fresh Export",
         "size": 750_000_000u64,
         "jetlink": "standard-v1",
@@ -847,17 +856,22 @@ fn models_catalog_additions_parse_and_reject_invalid_entries() {
     });
 
     let mut feed = base.clone();
+    feed.push(first_row);
     feed.push(valid_row.clone());
     feed.push(ignored_row);
     let bytes = serde_json::to_vec(&feed).unwrap();
     let extra = parse_catalog(&bytes).unwrap();
-    assert_eq!(extra.len(), 1);
-    assert_eq!(extra[0].sha, new_sha);
-    assert_eq!(extra[0].name, "Fresh Export");
+    assert_eq!(extra.len(), 2);
+    assert_eq!(extra[0].sha, first_sha);
+    assert_eq!(extra[0].name, "새 모델 v2");
+    assert_eq!(extra[1].sha, second_sha);
+    assert_eq!(extra[1].name, "Fresh Export");
 
     let groups = model_groups_with(&extra);
     assert_eq!(groups[0].title, ADDITIONS_GROUP);
-    assert_eq!(groups[0].models.len(), 1);
+    assert_eq!(groups[0].models.len(), 2);
+    assert_eq!(groups[0].models[0].sha, first_sha);
+    assert_eq!(groups[0].models[1].sha, second_sha);
     assert_eq!(groups[1].title, "Nov - Dec");
 
     // Reads cleanly from disk; missing/corrupt files degrade to empty.
@@ -867,15 +881,23 @@ fn models_catalog_additions_parse_and_reject_invalid_entries() {
     fs::write(&cache, &bytes).unwrap();
     assert_eq!(additions_from(&cache), extra);
 
-    // Invalid entries fail validation.
+    // Invalid entries fail validation (including Python str.isprintable() non-ASCII whitespace & format chars).
     let bad_rows = [
         json!({"sha": format!("{}{}", &FAIRY[..16], "0".repeat(48)), "name": "Collide", "size": 100, "jetlink": "standard-v1"}),
         json!({"sha": format!("{}{}", &BEHAVIOR_SOURCE[..16], "0".repeat(48)), "name": "CollideSrc", "size": 100, "jetlink": "standard-v1"}),
-        json!({"sha": new_sha, "name": "N16 Custom", "size": 100, "jetlink": "standard-v1"}),
-        json!({"sha": new_sha, "name": "<script>", "size": 100, "jetlink": "standard-v1"}),
-        json!({"sha": new_sha, "name": "WithUrl", "size": 100, "jetlink": "standard-v1", "url": "https://example.com"}),
-        json!({"sha": new_sha, "name": "BadExport", "size": 100, "jetlink": "standard-v1", "export": "../bad"}),
-        json!({"sha": new_sha, "name": "ZeroSize", "size": 0, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "N16 Custom", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "<script>", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "WithUrl", "size": 100, "jetlink": "standard-v1", "url": "https://example.com"}),
+        json!({"sha": second_sha, "name": "BadExport", "size": 100, "jetlink": "standard-v1", "export": "../bad"}),
+        json!({"sha": second_sha, "name": "ZeroSize", "size": 0, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\u{00a0}Nbsp", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\u{3000}Ideographic", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\tTab", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\u{200b}Zwsp", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\u{202e}Rlo", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\u{feff}Bom", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\u{00ad}Shy", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\u{e000}Pua", "size": 100, "jetlink": "standard-v1"}),
     ];
     for bad in bad_rows {
         let mut feed = base.clone();

@@ -1,4 +1,8 @@
 //! Right-edge swipe-left bookmark gesture from `mici/onroad/augmented_road_view.py:BookmarkIcon`.
+//!
+//! Mouse-swipe interaction is intentionally disabled to match
+//! `origin/main:openpilot/selfdrive/ui/mici/onroad/augmented_road_view.py:94-95`
+//! (`BookmarkIcon._handle_mouse_event` returns immediately).
 use crate::paint::{self, color};
 use openpilot_ui_framework::{
     animation::Bounce,
@@ -10,28 +14,13 @@ use openpilot_ui_framework::{
     Error,
 };
 
-pub const PEEK_THRESHOLD: f64 = 50.0;
-pub const FULL_VISIBLE_OFFSET: f64 = 200.0;
 pub const HIDDEN_OFFSET: f64 = -50.0;
-pub const TRIGGERED_DURATION: f64 = 1.5;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BookmarkState {
-    Hidden,
-    Dragging,
-    Triggered,
-}
 
 pub struct BookmarkIcon {
     icon: Texture,
     offset: Bounce,
     interacting: bool,
-    state: BookmarkState,
-    swipe_start_x: f64,
-    swipe_current_x: f64,
-    is_swiping: bool,
     is_swiping_left: bool,
-    triggered_time: f64,
 }
 
 impl BookmarkIcon {
@@ -45,16 +34,11 @@ impl BookmarkIcon {
             icon,
             offset: Bounce::new(0.0, 0.1, fps, 2.0),
             interacting: false,
-            state: BookmarkState::Hidden,
-            swipe_start_x: 0.0,
-            swipe_current_x: 0.0,
-            is_swiping: false,
             is_swiping_left: false,
-            triggered_time: 0.0,
         }
     }
 
-    /// Check if currently swiping left (used by root scroller to disable horizontal scroll).
+    /// Always `false` while bookmark mouse-swipe interaction is disabled.
     pub fn is_swiping_left(&self) -> bool {
         self.is_swiping_left
     }
@@ -64,70 +48,16 @@ impl BookmarkIcon {
         std::mem::replace(&mut self.interacting, false)
     }
 
-    /// Process a pointer event. Returns `true` when the swipe-left gesture completes
-    /// past `PEEK_THRESHOLD` and should emit `Action::Bookmark`.
-    pub fn handle_mouse_event(&mut self, started: bool, event: MouseEvent, now: f64) -> bool {
-        if !started {
-            self.is_swiping = false;
-            self.is_swiping_left = false;
-            if self.state == BookmarkState::Dragging {
-                self.state = BookmarkState::Hidden;
-            }
-            return false;
-        }
-        if event.pressed {
-            self.swipe_start_x = f64::from(event.pos.x);
-            self.swipe_current_x = f64::from(event.pos.x);
-            self.is_swiping = true;
-            self.is_swiping_left = false;
-            self.state = BookmarkState::Dragging;
-            false
-        } else if event.down && self.is_swiping {
-            self.swipe_current_x = f64::from(event.pos.x);
-            let swipe_offset = self.swipe_start_x - self.swipe_current_x;
-            self.is_swiping_left = swipe_offset > 0.0;
-            if self.is_swiping_left {
-                self.interacting = true;
-            }
-            false
-        } else if event.released && self.is_swiping {
-            self.swipe_current_x = f64::from(event.pos.x);
-            let swipe_distance = self.swipe_start_x - self.swipe_current_x;
-            let triggered = if swipe_distance > PEEK_THRESHOLD {
-                self.state = BookmarkState::Triggered;
-                self.triggered_time = now;
-                true
-            } else {
-                self.state = BookmarkState::Hidden;
-                false
-            };
-            self.is_swiping = false;
-            self.is_swiping_left = false;
-            triggered
-        } else {
-            false
-        }
+    /// Matches `origin/main:mici/onroad/augmented_road_view.py:BookmarkIcon._handle_mouse_event`,
+    /// which returns immediately (feature disabled) so pointer gestures never race the root scroller.
+    pub fn handle_mouse_event(&mut self, _started: bool, _event: MouseEvent, _now: f64) -> bool {
+        false
     }
 
-    pub fn update(&mut self, now: f64) {
-        match self.state {
-            BookmarkState::Dragging => {
-                let swipe_offset =
-                    (self.swipe_start_x - self.swipe_current_x).min(FULL_VISIBLE_OFFSET + 50.0);
-                self.offset.update(swipe_offset);
-            }
-            BookmarkState::Triggered => {
-                self.offset.update(FULL_VISIBLE_OFFSET);
-                if now - self.triggered_time >= TRIGGERED_DURATION {
-                    self.state = BookmarkState::Hidden;
-                }
-            }
-            BookmarkState::Hidden => {
-                self.offset.update(HIDDEN_OFFSET);
-                if self.offset.position.x < 1e-3 {
-                    self.interacting = false;
-                }
-            }
+    pub fn update(&mut self, _now: f64) {
+        self.offset.update(HIDDEN_OFFSET);
+        if self.offset.position.x < 1e-3 {
+            self.interacting = false;
         }
     }
 
@@ -219,55 +149,37 @@ mod tests {
     }
 
     #[test]
-    fn offroad_ignores_swipe_left_and_right_swipe_never_sets_swiping_left() {
+    fn mouse_swipe_interaction_is_disabled_matching_origin_main() {
         let mut bookmark = BookmarkIcon::with_icon(icon(), 60.0);
+
+        // Offroad swipe left does nothing.
         assert!(!bookmark.handle_mouse_event(false, event(500.0, true, true, false, 1.0), 1.0));
         assert!(!bookmark.handle_mouse_event(false, event(400.0, false, true, false, 1.1), 1.1));
         assert!(!bookmark.is_swiping_left());
+        assert!(!bookmark.interacting());
         assert!(!bookmark.handle_mouse_event(false, event(400.0, false, false, true, 1.2), 1.2));
 
-        // Onroad swipe right (to return home): is_swiping_left stays false, no bookmark fired.
+        // Onroad swipe right (to return home): never blocks or triggers.
         assert!(!bookmark.handle_mouse_event(true, event(200.0, true, true, false, 2.0), 2.0));
         assert!(!bookmark.handle_mouse_event(true, event(320.0, false, true, false, 2.1), 2.1));
         assert!(!bookmark.is_swiping_left());
         assert!(!bookmark.interacting());
         assert!(!bookmark.handle_mouse_event(true, event(320.0, false, false, true, 2.2), 2.2));
-    }
 
-    #[test]
-    fn left_swipe_past_threshold_triggers_bookmark_renders_icon_and_hides_after_duration() {
-        let mut bookmark = BookmarkIcon::with_icon(icon(), 60.0);
-        // Short swipe <= 50px cancels back to Hidden.
-        assert!(!bookmark.handle_mouse_event(true, event(500.0, true, true, false, 1.0), 1.0));
-        assert!(!bookmark.handle_mouse_event(true, event(460.0, false, true, false, 1.1), 1.1));
-        assert!(bookmark.is_swiping_left());
-        assert!(bookmark.interacting());
-        assert!(!bookmark.handle_mouse_event(true, event(460.0, false, false, true, 1.2), 1.2));
+        // Onroad swipe left past old peek threshold stays disabled (returns immediately on origin/main).
+        assert!(!bookmark.handle_mouse_event(true, event(520.0, true, true, false, 3.0), 3.0));
+        assert!(!bookmark.handle_mouse_event(true, event(420.0, false, true, false, 3.05), 3.05));
         assert!(!bookmark.is_swiping_left());
-        assert_eq!(bookmark.state, BookmarkState::Hidden);
-
-        // Swipe left > 50px triggers bookmark on release.
-        assert!(!bookmark.handle_mouse_event(true, event(520.0, true, true, false, 2.0), 2.0));
-        assert!(!bookmark.handle_mouse_event(true, event(420.0, false, true, false, 2.05), 2.05));
-        assert!(bookmark.is_swiping_left());
-        assert!(bookmark.handle_mouse_event(true, event(420.0, false, false, true, 2.1), 2.1));
+        assert!(!bookmark.interacting());
+        assert!(!bookmark.handle_mouse_event(true, event(420.0, false, false, true, 3.1), 3.1));
         assert!(!bookmark.is_swiping_left());
-        assert!(bookmark.interacting());
-        assert_eq!(bookmark.state, BookmarkState::Triggered);
+        assert!(!bookmark.interacting());
 
-        // Animating while triggered draws bookmark icon on right edge, vertically centered.
         for step in 0..10 {
-            bookmark.update(2.1 + f64::from(step) / 60.0);
+            bookmark.update(3.1 + f64::from(step) / 60.0);
         }
         let mut draw = ImageRecorder::default();
         bookmark.draw(viewport(), &mut draw).unwrap();
-        assert_eq!(draw.drawn.len(), 1);
-        assert_eq!(draw.drawn[0].id, 7);
-        assert_eq!(draw.drawn[0].destination.y, 30.0);
-        assert!(draw.drawn[0].destination.x < 536.0);
-
-        // After 1.5s, transitions back to Hidden.
-        bookmark.update(3.6);
-        assert_eq!(bookmark.state, BookmarkState::Hidden);
+        assert!(draw.drawn.is_empty());
     }
 }

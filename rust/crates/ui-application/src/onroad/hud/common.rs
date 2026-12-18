@@ -263,6 +263,28 @@ pub fn styled(
     )
 }
 
+/// Resolve runtime badge color matching `origin/main`:
+/// - On C3 (`big`), `openpilot/selfdrive/ui/onroad/hud_renderer.py:_draw_runtime_badge`
+///   uses orange only for eGPU compile states; Jetlink retrying/error badges draw red
+///   (`COLORS.RED_210`), matching `jetlink_status.py:216` (`"<label> RETRY", "error"`)
+///   and `jetlink_adapter.py:228`.
+/// - On compact (`!big`), retrying draws orange matching
+///   `openpilot/selfdrive/ui/onroad/jetlink_badge.py:JETLINK_COLORS["retrying"]`.
+pub(crate) fn runtime_badge_tint(text: &str, style: &str, big: bool) -> u32 {
+    match style {
+        "active" | "running" => color(0, 255, 0, if big { 210 } else { 230 }),
+        "loading" | "joining" => color(255, 255, 0, if big { 210 } else { 230 }),
+        "retrying" if big => color(255, 0, 0, 210),
+        "retrying" => color(255, 165, 0, 230),
+        "error" if !big && (text.ends_with("RETRY") || text.contains("재연결")) => {
+            color(255, 165, 0, 230)
+        }
+        "error" | "unavailable" => color(255, 0, 0, if big { 210 } else { 230 }),
+        "compile_pending" | "not_compiled" => color(255, 165, 0, 230),
+        _ => color(255, 255, 255, 210),
+    }
+}
+
 /// The driving model's badge; where it was drawn, for what sits beside it.
 pub(crate) fn badge(
     context: &Context,
@@ -372,13 +394,7 @@ pub(crate) fn badge(
         }
     }
     let big = context.big;
-    let tint = match style {
-        "active" | "running" => color(0, 255, 0, if big { 210 } else { 230 }),
-        "loading" | "joining" => color(255, 255, 0, if big { 210 } else { 230 }),
-        "error" | "unavailable" => color(255, 0, 0, if big { 210 } else { 230 }),
-        "compile_pending" | "not_compiled" | "retrying" => color(255, 165, 0, 230),
-        _ => color(255, 255, 255, 210),
-    };
+    let tint = runtime_badge_tint(text.as_ref(), style, big);
     let text_ref = text.as_ref();
     let numeric_or_ascii = text_ref.is_ascii() || text_ref.ends_with("°C");
     let font = if numeric_or_ascii {
@@ -558,6 +574,58 @@ mod tests {
         assert_eq!(
             localize_big_jetlink_badge("Jetson 업데이트 확인 중", "loading"),
             "Jetson 업데이트 확인 중"
+        );
+    }
+
+    #[test]
+    fn runtime_badge_tint_matches_origin_main_c3_and_compact_colors() {
+        // C3 (`big = true`): Jetlink retrying and error both draw RED_210; orange is reserved
+        // for eGPU compile states (`hud_renderer.py:_draw_runtime_badge`).
+        assert_eq!(
+            runtime_badge_tint("jetSON 재연결 중", "error", true),
+            color(255, 0, 0, 210)
+        );
+        assert_eq!(
+            runtime_badge_tint("jetSON 재연결 중", "retrying", true),
+            color(255, 0, 0, 210)
+        );
+        assert_eq!(
+            runtime_badge_tint("jetSON 연결 오류", "error", true),
+            color(255, 0, 0, 210)
+        );
+        assert_eq!(
+            runtime_badge_tint("jetSON 사용 중", "active", true),
+            color(0, 255, 0, 210)
+        );
+        assert_eq!(
+            runtime_badge_tint("jetSON 연결 중", "loading", true),
+            color(255, 255, 0, 210)
+        );
+        assert_eq!(
+            runtime_badge_tint("jetSON 준비됨", "ready", true),
+            color(255, 255, 255, 210)
+        );
+        assert_eq!(
+            runtime_badge_tint("eGPU REBOOT", "compile_pending", true),
+            color(255, 165, 0, 230)
+        );
+        assert_eq!(
+            runtime_badge_tint("eGPU", "not_compiled", true),
+            color(255, 165, 0, 230)
+        );
+
+        // Compact (`big = false`): retrying draws orange matching `jetlink_badge.py`.
+        assert_eq!(
+            runtime_badge_tint("jetSON RETRY", "error", false),
+            color(255, 165, 0, 230)
+        );
+        assert_eq!(
+            runtime_badge_tint("jetSON", "retrying", false),
+            color(255, 165, 0, 230)
+        );
+        assert_eq!(
+            runtime_badge_tint("jetSON ERROR", "error", false),
+            color(255, 0, 0, 230)
         );
     }
 

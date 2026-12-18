@@ -69,9 +69,9 @@ fn lag_percent(params: &impl Read) -> Result<i8, Error> {
             Ok(delay?.get_cal_perc())
         })
     };
-    Ok(match read_lag("LiveDelayRust")? {
+    Ok(match read_lag("LiveDelay")? {
         Some(value) => value,
-        None => read_lag("LiveDelay")?.unwrap_or(0),
+        None => read_lag("LiveDelayRust")?.unwrap_or(0),
     })
 }
 pub(super) fn description(context: &Context) -> Result<String, Error> {
@@ -136,15 +136,17 @@ mod tests {
     }
 
     #[test]
-    fn lag_percent_prefers_live_delay_rust_and_falls_back_to_live_delay() {
+    fn lag_percent_prefers_live_delay_and_falls_back_to_live_delay_rust() {
         let dir = tempfile::tempdir().unwrap();
         let params = Params::open(dir.path(), "d").unwrap();
         assert_eq!(lag_percent(&params).unwrap(), 0);
-        params.put("LiveDelay", &live_delay_bytes(35)).unwrap();
-        assert_eq!(lag_percent(&params).unwrap(), 35);
         params.put("LiveDelayRust", &live_delay_bytes(100)).unwrap();
         assert_eq!(lag_percent(&params).unwrap(), 100);
-        params.remove("LiveDelayRust").unwrap();
+        params.put("LiveDelay", &live_delay_bytes(35)).unwrap();
         assert_eq!(lag_percent(&params).unwrap(), 35);
+        params.put("LiveDelay", b"").unwrap();
+        assert_eq!(lag_percent(&params).unwrap(), 100);
+        params.remove("LiveDelay").unwrap();
+        assert_eq!(lag_percent(&params).unwrap(), 100);
     }
 }

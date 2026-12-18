@@ -54,6 +54,37 @@ impl OffroadAlerts {
             empty,
         })
     }
+    #[cfg(test)]
+    pub(crate) fn new_for_test(context: Context) -> Result<Self, crate::Error> {
+        let mut scroller = Scroller::new(false, false, !context.pc, context.target_fps());
+        scroller.spacing = 12.0;
+        scroller.padding = 0.0;
+        let sorted_alerts = data::catalog(&context)?;
+        for data in &sorted_alerts {
+            let mut item = AlertItem::new_for_test(data.clone());
+            if data.key == "UpdateAvailable" {
+                let actions = context.actions.clone();
+                item.state.click = Some(Box::new(move || {
+                    actions.push(Action::Updater(UpdaterAction::Reboot))
+                }));
+            }
+            scroller.add(Box::new(item))?;
+        }
+        let mut empty = UnifiedLabel::new(context.tr("no alerts"));
+        empty.font = Font::Display;
+        empty.size = 65.0;
+        empty.color = WHITE;
+        empty.horizontal = Horizontal::Center;
+        empty.vertical = Vertical::Middle;
+        Ok(Self {
+            state: WidgetState::default(),
+            scroller,
+            sorted_alerts,
+            context,
+            last_refresh: 0.0,
+            empty,
+        })
+    }
     pub fn active_alerts(&self) -> usize {
         self.sorted_alerts
             .iter()
