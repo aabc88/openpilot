@@ -83,6 +83,62 @@ prepare_agnos_device() {
   fi
 }
 
+ensure_clock_floor() {
+  local head_ts now_ts target_ts
+  head_ts="$(git -C "$DIR" show -s --format=%ct HEAD 2>/dev/null || true)"
+  if [[ ! $head_ts =~ ^[0-9]+$ ]] || (( head_ts <= 0 )); then
+    return 0
+  fi
+  now_ts="$(date -u +%s 2>/dev/null || true)"
+  if [[ ! $now_ts =~ ^-?[0-9]+$ ]] || (( now_ts >= head_ts )); then
+    return 0
+  fi
+  # Recheck immediately before setting in case NTP caught up during git I/O.
+  now_ts="$(date -u +%s 2>/dev/null || true)"
+  if [[ ! $now_ts =~ ^-?[0-9]+$ ]] || (( now_ts >= head_ts )); then
+    return 0
+  fi
+  target_ts=$((head_ts + 1))
+  echo "[build-time] Advancing clock from ${now_ts} to ${target_ts} (offline commit floor)."
+  if command -v sudo >/dev/null 2>&1; then
+    sudo -n date -u -s "@${target_ts}" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+find_verified_local_runtime() {
+  local -a candidates=()
+  local candidate gen active_target fallback_root
+
+  candidates+=("$DIR")
+  if [[ -L "$DIR/rust/.runtime-active" || -d "$DIR/rust/.runtime-active" ]]; then
+    active_target="$(cd "$DIR/rust/.runtime-active" 2>/dev/null && pwd -P || true)"
+    [[ -n $active_target ]] && candidates+=("$active_target")
+  fi
+  if [[ -d "$DIR/rust/.runtime-packages" ]]; then
+    while IFS= read -r gen; do
+      [[ -n $gen ]] && candidates+=("$gen")
+    done < <(ls -1dt "$DIR/rust/.runtime-packages"/gen-* 2>/dev/null || true)
+  fi
+  fallback_root="${SSIKSSIK_OFFLINE_FALLBACK_ROOT:-/data/ssikssik-rust-100/app}"
+  if [[ -n $fallback_root && -d "$fallback_root" ]]; then
+    candidates+=("$fallback_root")
+  fi
+
+  for candidate in "${candidates[@]}"; do
+    [[ -x "$candidate/rust/bin/openpilot-launch" ]] || continue
+    if [[ ! -f "$candidate/rust/runtime-manifest.json" && ! -f "$candidate/rust/.device-built" ]]; then
+      continue
+    fi
+    if "$candidate/rust/bin/openpilot-launch" --verify-package --root "$candidate" >/dev/null 2>&1; then
+      OFFLINE_LAUNCH_BIN="$candidate/rust/bin/openpilot-launch"
+      OFFLINE_RUNTIME_ROOT="$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 bootstrap_rust_runtime() {
   local head dl_root base tmp rel_json asset_tag asset gz_sha bin_sha
   local spinner_pid="" feeder_pid="" status_file=""
@@ -140,10 +196,15 @@ bootstrap_rust_runtime() {
 
   rel_json="$tmp/runtime-release.json"
   echo "Bootstrapping verified 100% Rust runtime for ${head:0:12}..."
-  if ! curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 15 --max-time 60 \
-      "${base}/runtime-release.json" -o "$rel_json"; then
-    echo "Runtime release ${base}/runtime-release.json not available yet." >&2
-    return 1
+  local curl_rc=0
+  curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 15 --max-time 60 \
+      "${base}/runtime-release.json" -o "$rel_json" || curl_rc=$?
+  if (( curl_rc != 0 )); then
+    echo "Runtime release ${base}/runtime-release.json not available yet (curl exit ${curl_rc})." >&2
+    case "$curl_rc" in
+      6|7|22|28|52|56) return 2 ;;
+      *) return 1 ;;
+    esac
   fi
   read -r asset_tag asset gz_sha bin_sha < <(python3 - "$rel_json" "$head" <<'PY'
 import json, re, sys
@@ -164,9 +225,14 @@ if not (isinstance(tag, str) and re.fullmatch(r"runtime-[A-Za-z0-9._-]+", tag)
 print(tag, asset, gz_sha, bin_sha)
 PY
   ) || { echo "runtime-release.json missing valid openpilot-runtime-install delta entry" >&2; return 1; }
-  if ! curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 15 --max-time 300 \
-      "${dl_root}/${asset_tag}/${asset}" -o "$tmp/installer.gz"; then
-    return 1
+  curl_rc=0
+  curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 15 --max-time 300 \
+      "${dl_root}/${asset_tag}/${asset}" -o "$tmp/installer.gz" || curl_rc=$?
+  if (( curl_rc != 0 )); then
+    case "$curl_rc" in
+      6|7|22|28|52|56) return 2 ;;
+      *) return 1 ;;
+    esac
   fi
   echo "${gz_sha}  $tmp/installer.gz" | sha256sum -c - >/dev/null || return 1
   gzip -dc "$tmp/installer.gz" > "$tmp/openpilot-runtime-install" || return 1
@@ -195,14 +261,28 @@ if [[ "${SSIKSSIK_RUST_ALLOW_PYTHON:-0}" != "1" ]] &&
       bash "$DIR/rust/tools/ssikssik_device_build.sh" --boot || true
     fi
   fi
+  launch_bin="$DIR/rust/bin/openpilot-launch"
+  launch_root="$DIR"
   while [[ ! -x "$DIR/rust/bin/openpilot-launch" || ( ! -f "$DIR/rust/runtime-manifest.json" && ! -f "$DIR/rust/.device-built" ) ]]; do
-    if [[ "${SSIKSSIK_DEVICE_BUILD:-0}" != "1" ]] && bootstrap_rust_runtime; then
-      break
+    bootstrap_rc=1
+    if [[ "${SSIKSSIK_DEVICE_BUILD:-0}" != "1" ]]; then
+      ensure_clock_floor
+      bootstrap_rc=0
+      bootstrap_rust_runtime || bootstrap_rc=$?
+      if [[ $bootstrap_rc == 0 ]]; then
+        break
+      fi
     fi
     if [[ -f "$DIR/rust/tools/ssikssik_device_build.sh" && ( "${SSIKSSIK_DEVICE_BUILD:-0}" == "1" || -x /data/openpilot-build/sdk/rust/bin/cargo ) ]]; then
       if bash "$DIR/rust/tools/ssikssik_device_build.sh" --boot; then
         break
       fi
+    fi
+    if [[ $bootstrap_rc == 2 ]] && find_verified_local_runtime; then
+      launch_bin="$OFFLINE_LAUNCH_BIN"
+      launch_root="$OFFLINE_RUNTIME_ROOT"
+      echo "WARNING: Remote runtime unavailable while offline; falling back to previously verified local Rust runtime at ${launch_root}." >&2
+      break
     fi
     echo "100% Rust runtime is required on ssikssik-rust; retrying in 15s (set SSIKSSIK_RUST_ALLOW_PYTHON=1 to override)." >&2
     sleep 15
@@ -219,7 +299,7 @@ if [[ "${SSIKSSIK_RUST_ALLOW_PYTHON:-0}" != "1" ]] &&
     ) >> /tmp/ssikssik-private-archive.log 2>&1 &
   fi
   export USBGPU_NATIVE_WORKER="${USBGPU_NATIVE_WORKER:-1}"
-  exec "$DIR/rust/bin/openpilot-launch" --root "$DIR"
+  exec "$launch_bin" --root "$launch_root"
 fi
 
 exec ./launch_chffrplus.sh

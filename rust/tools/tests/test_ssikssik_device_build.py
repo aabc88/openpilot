@@ -244,6 +244,248 @@ class TestOnDeviceBuildScripts(unittest.TestCase):
       self.assertEqual(res.returncode, 0, res.stderr)
       self.assertIn("STALE=0 RC=0", res.stdout)
 
+  def test_launch_openpilot_clock_floor_runs_before_curl_and_advances_stale_clock(self) -> None:
+    import re
+    import tempfile
+
+    text = LAUNCH.read_text(encoding="utf-8")
+    m_floor = re.search(r"(ensure_clock_floor\(\) \{.*?\n\})", text, re.S)
+    self.assertIsNotNone(m_floor)
+    # In launch_openpilot.sh, ensure_clock_floor must be invoked before bootstrap_rust_runtime.
+    loop_block = text.split("while [[ ! -x \"$DIR/rust/bin/openpilot-launch\"", 1)[1].split("done", 1)[0]
+    self.assertLess(loop_block.index("ensure_clock_floor"), loop_block.index("bootstrap_rust_runtime"))
+
+    with tempfile.TemporaryDirectory() as td:
+      tmp = Path(td)
+      repo = tmp / "repo"
+      repo.mkdir()
+      for args in (
+        ["init", "--quiet"],
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "t@e"],
+        ["config", "commit.gpgsign", "false"],
+      ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+      (repo / "README").write_text("hi\n", encoding="utf-8")
+      subprocess.run(["git", "-C", str(repo), "add", "README"], check=True)
+      commit_ts = 1791158400
+      git_env = dict(
+        os.environ,
+        GIT_AUTHOR_DATE=f"{commit_ts} +0000",
+        GIT_COMMITTER_DATE=f"{commit_ts} +0000",
+      )
+      subprocess.run(["git", "-C", str(repo), "commit", "--quiet", "-m", "init"], check=True, env=git_env)
+
+      # Prepare launcher copy + pending marker so non-AGNOS launch_openpilot.sh enters bootstrap loop.
+      copy_launch = repo / "launch_openpilot.sh"
+      copy_launch.write_text(text, encoding="utf-8")
+      copy_launch.chmod(stat.S_IRWXU)
+      (repo / "rust/bin").mkdir(parents=True)
+      (repo / "rust/.device-build-pending").write_text("pending\n", encoding="utf-8")
+      stub_launch = repo / "rust/bin/openpilot-launch"
+      stub_launch.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+      stub_launch.chmod(stat.S_IRWXU)
+
+      # Verified local generation for offline fallback after curl fails.
+      gen_dir = repo / "rust/.runtime-packages" / f"gen-{'a'*40}-{'b'*64}-prev"
+      (gen_dir / "rust/bin").mkdir(parents=True)
+      (gen_dir / "rust/runtime-manifest.json").write_text("{}\n", encoding="utf-8")
+      gen_launch = gen_dir / "rust/bin/openpilot-launch"
+      gen_launch.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ ${1:-} == --verify-package ]]; then exit 0; fi\n"
+        "printf 'FALLBACK_BOOT:%s\\n' \"$*\"\n",
+        encoding="utf-8",
+      )
+      gen_launch.chmod(stat.S_IRWXU)
+
+      events = tmp / "events.log"
+      fake_bin = tmp / "bin"
+      fake_bin.mkdir()
+      (fake_bin / "date").write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ ${1:-} == -u && ${2:-} == +%s ]]; then echo \"${FAKE_NOW_TS:-1000}\"; exit 0; fi\n"
+        "exec /bin/date \"$@\"\n",
+        encoding="utf-8",
+      )
+      (fake_bin / "date").chmod(stat.S_IRWXU)
+      (fake_bin / "sudo").write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo \"SUDO:$*\" >> {shlex.quote(str(events))}\n",
+        encoding="utf-8",
+      )
+      (fake_bin / "sudo").chmod(stat.S_IRWXU)
+      (fake_bin / "curl").write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo \"CURL:$*\" >> {shlex.quote(str(events))}\n"
+        "exit 6\n",
+        encoding="utf-8",
+      )
+      (fake_bin / "curl").chmod(stat.S_IRWXU)
+
+      env = dict(
+        os.environ,
+        PATH=f"{fake_bin}:{os.environ['PATH']}",
+        FAKE_NOW_TS="1000",
+        SSIKSSIK_NO_BOOT_SPINNER="1",
+        SSIKSSIK_OFFLINE_FALLBACK_ROOT=str(tmp / "no-standalone"),
+      )
+      res = subprocess.run(["bash", str(copy_launch)], cwd=repo, env=env, capture_output=True, text=True, timeout=10)
+      self.assertEqual(res.returncode, 0, res.stderr)
+      event_lines = events.read_text(encoding="utf-8").splitlines()
+      self.assertGreaterEqual(len(event_lines), 2, event_lines)
+      self.assertEqual(event_lines[0], f"SUDO:-n date -u -s @{commit_ts + 1}")
+      self.assertTrue(event_lines[1].startswith("CURL:"), event_lines)
+      self.assertIn(f"[build-time] Advancing clock from 1000 to {commit_ts + 1}", res.stdout)
+      self.assertIn(f"FALLBACK_BOOT:--root {gen_dir.resolve()}", res.stdout)
+
+      # When clock is already ahead of commit floor, sudo must NOT be called.
+      events.unlink()
+      env_ahead = dict(env, FAKE_NOW_TS=str(commit_ts + 60))
+      res_ahead = subprocess.run(["bash", str(copy_launch)], cwd=repo, env=env_ahead, capture_output=True, text=True, timeout=10)
+      self.assertEqual(res_ahead.returncode, 0, res_ahead.stderr)
+      ahead_lines = events.read_text(encoding="utf-8").splitlines()
+      self.assertFalse(any(line.startswith("SUDO:") for line in ahead_lines), ahead_lines)
+      self.assertTrue(any(line.startswith("CURL:") for line in ahead_lines), ahead_lines)
+
+      # Direct fail-safe check: ensure_clock_floor still succeeds when sudo is absent.
+      no_sudo_script = "\n".join([
+        "set -uo pipefail",
+        f"DIR={shlex.quote(str(repo))}",
+        "command() { if [[ ${1:-} == -v && ${2:-} == sudo ]]; then return 1; fi; builtin command \"$@\"; }",
+        m_floor.group(1),
+        "ensure_clock_floor",
+      ])
+      res_no_sudo = subprocess.run(["bash", "-c", no_sudo_script], env=env, capture_output=True, text=True, timeout=10)
+      self.assertEqual(res_no_sudo.returncode, 0, res_no_sudo.stderr)
+
+  def test_launch_openpilot_offline_fallback_verifies_integrity_and_blocks_tamper(self) -> None:
+    import gzip
+    import tempfile
+
+    text = LAUNCH.read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as td:
+      tmp = Path(td)
+      repo = tmp / "repo"
+      repo.mkdir()
+      for args in (
+        ["init", "--quiet"],
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "t@e"],
+        ["config", "commit.gpgsign", "false"],
+      ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+      (repo / "README").write_text("hi\n", encoding="utf-8")
+      subprocess.run(["git", "-C", str(repo), "add", "README"], check=True)
+      subprocess.run(["git", "-C", str(repo), "commit", "--quiet", "-m", "init"], check=True)
+      head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+      copy_launch = repo / "launch_openpilot.sh"
+      copy_launch.write_text(text, encoding="utf-8")
+      copy_launch.chmod(stat.S_IRWXU)
+      (repo / "rust/bin").mkdir(parents=True)
+      (repo / "rust/.device-build-pending").write_text("pending\n", encoding="utf-8")
+      (repo / "rust/bin/openpilot-launch").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+      (repo / "rust/bin/openpilot-launch").chmod(stat.S_IRWXU)
+      py_stub = repo / "launch_chffrplus.sh"
+      py_stub.write_text("#!/usr/bin/env bash\necho PYTHON_FALLBACK >&2\nexit 99\n", encoding="utf-8")
+      py_stub.chmod(stat.S_IRWXU)
+
+      # Verified local generation
+      gen_dir = repo / "rust/.runtime-packages" / f"gen-{'c'*40}-{'d'*64}-ok"
+      (gen_dir / "rust/bin").mkdir(parents=True)
+      (gen_dir / "rust/runtime-manifest.json").write_text("{}\n", encoding="utf-8")
+      gen_launch = gen_dir / "rust/bin/openpilot-launch"
+      gen_launch.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ ${1:-} == --verify-package ]]; then exit \"${VERIFY_RC:-0}\"; fi\n"
+        "printf 'VERIFIED_OFFLINE_BOOT:%s\\n' \"$*\"\n",
+        encoding="utf-8",
+      )
+      gen_launch.chmod(stat.S_IRWXU)
+
+      fake_bin = tmp / "bin"
+      fake_bin.mkdir()
+      # Fake sleep breaks out of retry loop immediately by signaling the launcher process.
+      (fake_bin / "sleep").write_text("#!/usr/bin/env bash\necho SLEEP_RETRY >&2\nkill -TERM \"$PPID\" 2>/dev/null || true\nexit 42\n", encoding="utf-8")
+      (fake_bin / "sleep").chmod(stat.S_IRWXU)
+
+      # Case 1: Offline curl (exit 7) + verified local generation -> boots verified local runtime.
+      (fake_bin / "curl").write_text("#!/usr/bin/env bash\nexit 7\n", encoding="utf-8")
+      (fake_bin / "curl").chmod(stat.S_IRWXU)
+      base_env = dict(
+        os.environ,
+        PATH=f"{fake_bin}:{os.environ['PATH']}",
+        SSIKSSIK_NO_BOOT_SPINNER="1",
+        SSIKSSIK_OFFLINE_FALLBACK_ROOT=str(tmp / "no-standalone"),
+      )
+      res_ok = subprocess.run(["bash", str(copy_launch)], cwd=repo, env=base_env, capture_output=True, text=True, timeout=10)
+      self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+      self.assertIn("falling back to previously verified local Rust runtime", res_ok.stderr)
+      self.assertIn(f"VERIFIED_OFFLINE_BOOT:--root {gen_dir.resolve()}", res_ok.stdout)
+      self.assertNotIn("PYTHON_FALLBACK", res_ok.stderr)
+
+      # Case 2: Offline curl (exit 7) + local generation fails --verify-package -> refuses fallback.
+      res_unverified = subprocess.run(
+        ["bash", str(copy_launch)],
+        cwd=repo,
+        env=dict(base_env, VERIFY_RC="1"),
+        capture_output=True,
+        text=True,
+        timeout=10,
+      )
+      self.assertNotEqual(res_unverified.returncode, 0)
+      self.assertIn("retrying in 15s", res_unverified.stderr)
+      self.assertNotIn("VERIFIED_OFFLINE_BOOT", res_unverified.stdout)
+
+      # Case 3: Tampered remote installer.gz (SHA-256 mismatch) -> NEVER falls back even though
+      # a verified local generation exists!
+      good_payload = b"legitimate-installer"
+      tampered_gz = gzip.compress(b"tampered-installer")
+      rel_json_data = json.dumps({
+        "delta_files": {
+          "rust/bin/openpilot-runtime-install": {
+            "release_tag": f"runtime-{head}",
+            "asset": "bin-openpilot-runtime-install.gz",
+            "gz_sha256": "0" * 64,
+            "sha256": hashlib.sha256(good_payload).hexdigest(),
+          }
+        }
+      })
+      rel_fixture = tmp / "rel.json"
+      rel_fixture.write_text(rel_json_data, encoding="utf-8")
+      gz_fixture = tmp / "tampered.gz"
+      gz_fixture.write_bytes(tampered_gz)
+      (fake_bin / "curl").write_text(
+        "#!/usr/bin/env bash\n"
+        "out=''\n"
+        "url=''\n"
+        "while [[ $# -gt 0 ]]; do\n"
+        "  if [[ $1 == -o ]]; then out=$2; shift 2; continue; fi\n"
+        "  url=$1; shift\n"
+        "done\n"
+        f"if [[ $url == *runtime-release.json ]]; then cp {shlex.quote(str(rel_fixture))} \"$out\"; exit 0; fi\n"
+        f"cp {shlex.quote(str(gz_fixture))} \"$out\"; exit 0\n",
+        encoding="utf-8",
+      )
+      (fake_bin / "curl").chmod(stat.S_IRWXU)
+      # Provide sha256sum shim on macOS where only shasum may exist.
+      (fake_bin / "sha256sum").write_text("#!/usr/bin/env bash\nexec shasum -a 256 \"$@\"\n", encoding="utf-8")
+      (fake_bin / "sha256sum").chmod(stat.S_IRWXU)
+
+      res_tamper = subprocess.run(
+        ["bash", str(copy_launch)],
+        cwd=repo,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+      )
+      self.assertNotEqual(res_tamper.returncode, 0)
+      self.assertIn("retrying in 15s", res_tamper.stderr)
+      self.assertNotIn("falling back to previously verified local Rust runtime", res_tamper.stderr)
+      self.assertNotIn("VERIFIED_OFFLINE_BOOT", res_tamper.stdout)
+
 
 if __name__ == "__main__":
   unittest.main()

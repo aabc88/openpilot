@@ -634,6 +634,37 @@ fn create_spas_steer(
     Ok(vec![writer.frame("SPAS1", bus.ecan, &values, None)?])
 }
 
+const SPAS_MOVING_THRESHOLD_MS: f64 = 0.10;
+const SPAS_MAX_SPEED_MS: f64 = 7.5;
+
+fn spas_steer_tx_allowed(
+    cc: car_control::Reader<'_>,
+    cs: car_state::Reader<'_>,
+    panda_controls_allowed: Option<bool>,
+) -> Result<bool, Error> {
+    // Mirrors Panda safety_hyundai_canfd.h:
+    // spas_speed_ok = (!vehicle_moving && !gas_pressed) || (controls_allowed && !gas_pressed && (vehicle_speed.max <= 7500))
+    if cs.get_gas_pressed() {
+        return Ok(false);
+    }
+    let wheels = cs.get_wheel_speeds()?;
+    let wheel_moving = [
+        wheels.get_fl(),
+        wheels.get_fr(),
+        wheels.get_rl(),
+        wheels.get_rr(),
+    ]
+    .into_iter()
+    .any(|w| f64::from(w).abs() > SPAS_MOVING_THRESHOLD_MS);
+    let v_ego_raw = f64::from(cs.get_v_ego_raw()).abs();
+    let moving = !cs.get_standstill() || wheel_moving || v_ego_raw > SPAS_MOVING_THRESHOLD_MS;
+    if !moving {
+        return Ok(true);
+    }
+    let controls_ok = panda_controls_allowed.unwrap_or(true);
+    Ok(cc.get_enabled() && !cs.get_brake_pressed() && controls_ok && v_ego_raw <= SPAS_MAX_SPEED_MS)
+}
+
 pub struct UpdateContext<'a> {
     pub frame: u32,
     pub candidate: &'a str,
@@ -648,6 +679,7 @@ pub struct UpdateContext<'a> {
     pub cs: car_state::Reader<'a>,
     pub model: Option<model_data_v2::Reader<'a>>,
     pub kick_output_ready: bool,
+    pub panda_controls_allowed: Option<bool>,
 }
 
 impl AprkBlinkers {
@@ -733,6 +765,7 @@ impl AprkBlinkers {
         cc: car_control::Reader<'_>,
         cs: car_state::Reader<'_>,
         mdps_spas_mode: Option<u8>,
+        panda_controls_allowed: Option<bool>,
     ) -> Result<bool, Error> {
         let frame = i64::from(frame);
         let angle_control = flags & f::ANGLE_CONTROL != 0;
@@ -754,6 +787,7 @@ impl AprkBlinkers {
         let spas_eligible = angle_control
             && enter_kph > 0.0
             && cc.get_lat_active()
+            && spas_steer_tx_allowed(cc, cs, panda_controls_allowed)?
             && cs.get_gear_shifter()? == GearShifter::Drive
             && !spas_driver_override
             && !cs.get_gas_pressed()
@@ -900,7 +934,8 @@ impl AprkBlinkers {
         let spas_park = self.spas_steer_test != 0
             && cs.get_gear_shifter()? == GearShifter::Park
             && cs.get_standstill()
-            && !cs.get_steering_pressed();
+            && !cs.get_steering_pressed()
+            && !cs.get_gas_pressed();
         let spas_assist = self.spas_assist_active && !spas_park;
         let spas = spas_park || spas_assist;
         let opposite = if self.blinker_side == 3 {
@@ -968,11 +1003,12 @@ impl AprkBlinkers {
         }
 
         let mut ret = Vec::new();
+        let allow_spas_tx = spas_steer_tx_allowed(cc, cs, ctx.panda_controls_allowed)?;
         if spas && ctx.candidate == "KIA_EV4" && f64::from(cs.get_steering_angle_deg()).abs() > ctx.angle_max {
-            return self.give_back(writer, ctx.bus, want);
+            return self.give_back(writer, ctx.bus, want, allow_spas_tx);
         }
         if !want {
-            return self.give_back(writer, ctx.bus, want);
+            return self.give_back(writer, ctx.bus, want, allow_spas_tx);
         }
         if self.aprk_state != AprkState::Idle && spas2_only != self.aprk_spas2_only {
             for &bus in &self.aprk_buses {
@@ -1035,7 +1071,7 @@ impl AprkBlinkers {
                     self.aprk_frame = frame;
                 } else if frame - self.aprk_frame >= APRK_REPLY_FRAMES {
                     if spas_park || (!spas_assist && self.blinker_kick_mode == 0) {
-                        return self.give_back(writer, ctx.bus, want);
+                        return self.give_back(writer, ctx.bus, want, allow_spas_tx);
                     }
                     self.aprk_state = AprkState::Active;
                     self.aprk_frame = frame;
@@ -1063,12 +1099,12 @@ impl AprkBlinkers {
                         self.restart_pulse(frame);
                     }
                 } else if frame - self.aprk_frame >= APRK_REPLY_FRAMES {
-                    return self.give_back(writer, ctx.bus, want);
+                    return self.give_back(writer, ctx.bus, want, allow_spas_tx);
                 }
             }
             AprkState::Active => {
                 if self.aprk_acked && stock > self.aprk_nanos {
-                    return self.give_back(writer, ctx.bus, want);
+                    return self.give_back(writer, ctx.bus, want, allow_spas_tx);
                 }
                 if frame.rem_euclid(100) == 0 {
                     for &bus in &self.aprk_buses {
@@ -1164,10 +1200,15 @@ impl AprkBlinkers {
         writer: &mut CanWriter,
         bus: CanBus,
         want: bool,
+        allow_mode3: bool,
     ) -> Result<Vec<Frame>, Error> {
         let mut ret = Vec::new();
         if self.spas_assist_sending {
-            ret.extend(create_spas_steer(writer, bus, 3, 0.0)?);
+            if allow_mode3 {
+                ret.extend(create_spas_steer(writer, bus, 3, 0.0)?);
+            } else {
+                ret.push(writer.frame("SPAS1", bus.ecan, &Values::new(), None)?);
+            }
             self.spas_assist_sending = false;
         }
         for &aprk_bus in &self.aprk_buses {
@@ -1472,6 +1513,7 @@ mod tests {
                     cs: cs_msg.get_root_as_reader().unwrap(),
                     model: Some(md_msg.get_root_as_reader().unwrap()),
                     kick_output_ready: false,
+                    panda_controls_allowed: None,
                 },
             )
             .unwrap();
@@ -1499,6 +1541,7 @@ mod tests {
                         cs: cs_msg.get_root_as_reader().unwrap(),
                         model: Some(md_msg.get_root_as_reader().unwrap()),
                         kick_output_ready: false,
+                        panda_controls_allowed: None,
                     },
                 )
                 .unwrap();
@@ -1532,6 +1575,7 @@ mod tests {
                     cs: cs_msg.get_root_as_reader().unwrap(),
                     model: Some(md_off.get_root_as_reader().unwrap()),
                     kick_output_ready: false,
+                    panda_controls_allowed: None,
                 },
             )
             .unwrap();
@@ -1554,6 +1598,7 @@ mod tests {
             let mut msg = Builder::new_default();
             {
                 let mut cc = msg.init_root::<car_control::Builder<'_>>();
+                cc.set_enabled(true);
                 cc.set_lat_active(true);
                 cc.init_actuators().set_steering_angle_deg(target_deg);
             }
@@ -1584,6 +1629,7 @@ mod tests {
                 cc_hi.get_root_as_reader().unwrap(),
                 cs_near.get_root_as_reader().unwrap(),
                 Some(3),
+                Some(true),
             )
             .unwrap();
         assert!(aprk.spas_assist_active());
@@ -1599,6 +1645,7 @@ mod tests {
                     cc_hi.get_root_as_reader().unwrap(),
                     cs_near.get_root_as_reader().unwrap(),
                     Some(3),
+                    Some(true),
                 )
                 .unwrap();
             let _ = aprk
@@ -1618,6 +1665,7 @@ mod tests {
                         cs: cs_near.get_root_as_reader().unwrap(),
                         model: None,
                         kick_output_ready: false,
+                        panda_controls_allowed: Some(true),
                     },
                 )
                 .unwrap();
@@ -1630,6 +1678,7 @@ mod tests {
                 cc_hi.get_root_as_reader().unwrap(),
                 cs_near.get_root_as_reader().unwrap(),
                 Some(4),
+                Some(true),
             )
             .unwrap();
         assert!(owns);
@@ -1650,6 +1699,7 @@ mod tests {
                     cs: cs_near.get_root_as_reader().unwrap(),
                     model: None,
                     kick_output_ready: false,
+                    panda_controls_allowed: Some(true),
                 },
             )
             .unwrap();
@@ -1664,6 +1714,7 @@ mod tests {
                 cc_hi.get_root_as_reader().unwrap(),
                 cs_near.get_root_as_reader().unwrap(),
                 Some(3),
+                Some(true),
             )
             .unwrap();
         assert!(!owns_reject);
@@ -1686,6 +1737,7 @@ mod tests {
                     cs: cs_near.get_root_as_reader().unwrap(),
                     model: None,
                     kick_output_ready: false,
+                    panda_controls_allowed: Some(true),
                 },
             )
             .unwrap();
@@ -1693,6 +1745,7 @@ mod tests {
         // Emits SPAS1 mode 3 exit frame followed by 0x7b1 default session on ECAN + ACAN.
         assert_eq!(exit_frames.len(), 3);
         assert_eq!(exit_frames[0].address, 0x165);
+        assert_eq!(exit_frames[0].data[3], 0x4b);
         assert_eq!(exit_frames[1].address, 0x7b1);
         assert_eq!(exit_frames[2].address, 0x7b1);
         // Cooldown blocks re-entry until frame 156.
@@ -1703,6 +1756,7 @@ mod tests {
                 cc_hi.get_root_as_reader().unwrap(),
                 cs_near.get_root_as_reader().unwrap(),
                 Some(4),
+                Some(true),
             )
             .unwrap();
         assert!(!aprk.spas_assist_active());
@@ -1713,9 +1767,146 @@ mod tests {
                 cc_hi.get_root_as_reader().unwrap(),
                 cs_near.get_root_as_reader().unwrap(),
                 Some(4),
+                Some(true),
             )
             .unwrap();
         assert!(aprk.spas_assist_active());
+    }
+
+    #[test]
+    fn spas_steer_assist_blocks_braking_or_disengaged_and_exits_neutral() {
+        let mut writer = test_writer();
+        let bus = test_bus();
+        let mut aprk = AprkBlinkers::default();
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        params.put("SpasSteerAssist", b"10").unwrap();
+        aprk.refresh(0, "KIA_EV4", &params).unwrap();
+
+        let make_cc = |enabled: bool, lat_active: bool, target_deg: f32| {
+            let mut msg = Builder::new_default();
+            {
+                let mut cc = msg.init_root::<car_control::Builder<'_>>();
+                cc.set_enabled(enabled);
+                cc.set_lat_active(lat_active);
+                cc.init_actuators().set_steering_angle_deg(target_deg);
+            }
+            msg
+        };
+        let make_cs = |actual_deg: f32, v_kph: f32, brake: bool| {
+            let mut msg = Builder::new_default();
+            {
+                let mut cs = msg.init_root::<car_state::Builder<'_>>();
+                cs.set_gear_shifter(GearShifter::Drive);
+                cs.set_can_valid(true);
+                cs.set_steering_angle_deg(actual_deg);
+                cs.set_v_ego_raw(v_kph / 3.6);
+                cs.set_brake_pressed(brake);
+                let mut wheels = cs.init_wheel_speeds();
+                wheels.set_fl(v_kph / 3.6);
+                wheels.set_fr(v_kph / 3.6);
+                wheels.set_rl(v_kph / 3.6);
+                wheels.set_rr(v_kph / 3.6);
+            }
+            msg
+        };
+
+        let flags = f::CANFD | f::HDA2 | f::CAMERA_SCC | f::ANGLE_CONTROL;
+        let rx = AprkRxState::default();
+
+        // v=9.7 kph, brk=1, en=0, lat=1 (AlwaysLateral): must NOT activate SPAS assist.
+        let cc_always = make_cc(false, true, 175.0);
+        let cs_braking = make_cs(160.0, 9.7, true);
+        let owns = aprk
+            .update_spas_assist(
+                0,
+                flags,
+                cc_always.get_root_as_reader().unwrap(),
+                cs_braking.get_root_as_reader().unwrap(),
+                Some(3),
+                Some(false),
+            )
+            .unwrap();
+        assert!(!owns);
+        assert!(!aprk.spas_assist_active());
+
+        // Enter SPAS assist properly while engaged and not braking.
+        let cc_on = make_cc(true, true, 175.0);
+        let cs_ok = make_cs(160.0, 9.7, false);
+        for frame in 0..=41 {
+            let _ = aprk
+                .update_spas_assist(
+                    frame,
+                    flags,
+                    cc_on.get_root_as_reader().unwrap(),
+                    cs_ok.get_root_as_reader().unwrap(),
+                    Some(4),
+                    Some(true),
+                )
+                .unwrap();
+            let _ = aprk
+                .update(
+                    &mut writer,
+                    UpdateContext {
+                        frame,
+                        candidate: "KIA_EV4",
+                        flags,
+                        bus,
+                        steer_threshold: 250.0,
+                        angle_max: 175.0,
+                        rx: &rx,
+                        has_adrv_1ea: true,
+                        spas2_template: None,
+                        cc: cc_on.get_root_as_reader().unwrap(),
+                        cs: cs_ok.get_root_as_reader().unwrap(),
+                        model: None,
+                        kick_output_ready: false,
+                        panda_controls_allowed: Some(true),
+                    },
+                )
+                .unwrap();
+        }
+        assert!(aprk.spas_assist_sending());
+
+        // v=0.8 kph, brk=1, en=0, lat=0: must deactivate and emit neutral zeroed 0x165.
+        let cc_off = make_cc(false, false, 175.0);
+        let cs_slow_brk = make_cs(160.0, 0.8, true);
+        let owns = aprk
+            .update_spas_assist(
+                42,
+                flags,
+                cc_off.get_root_as_reader().unwrap(),
+                cs_slow_brk.get_root_as_reader().unwrap(),
+                Some(4),
+                Some(false),
+            )
+            .unwrap();
+        assert!(!owns);
+        assert!(!aprk.spas_assist_active());
+        let exit = aprk
+            .update(
+                &mut writer,
+                UpdateContext {
+                    frame: 42,
+                    candidate: "KIA_EV4",
+                    flags,
+                    bus,
+                    steer_threshold: 250.0,
+                    angle_max: 175.0,
+                    rx: &rx,
+                    has_adrv_1ea: true,
+                    spas2_template: None,
+                    cc: cc_off.get_root_as_reader().unwrap(),
+                    cs: cs_slow_brk.get_root_as_reader().unwrap(),
+                    model: None,
+                    kick_output_ready: false,
+                    panda_controls_allowed: Some(false),
+                },
+            )
+            .unwrap();
+        assert!(!aprk.spas_assist_sending());
+        let spas1 = exit.iter().find(|f| f.address == 0x165).unwrap();
+        assert!(spas1.data[3..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1760,6 +1951,7 @@ mod tests {
                             cs: cs_msg.get_root_as_reader().unwrap(),
                             model: None,
                             kick_output_ready: false,
+                            panda_controls_allowed: None,
                         },
                     )
                     .unwrap();

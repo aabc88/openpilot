@@ -40,9 +40,12 @@ pub struct Log {
     pub desired_accel: f64,
     pub saturated: bool,
 }
+const SAT_RELEASE_HYSTERESIS: f64 = 0.2;
+
 pub struct Lateral {
     pub saturation: f64,
     pub limit: f64,
+    pub saturated: bool,
     pub pid: Option<Pid>,
     pub torque: Option<Torque>,
     pub defaults: Option<Torque>,
@@ -80,6 +83,7 @@ impl Lateral {
         let mut out = Self {
             saturation: 0.,
             limit: config.saturation_time,
+            saturated: false,
             pid: None,
             torque: None,
             defaults: None,
@@ -105,6 +109,7 @@ impl Lateral {
     }
     pub fn reset(&mut self) {
         self.saturation = 0.;
+        self.saturated = false;
         if self.torque.is_none() {
             if let Some(pid) = &mut self.pid {
                 pid.reset();
@@ -129,7 +134,15 @@ impl Lateral {
             self.saturation -= 0.01;
         }
         self.saturation = clip(self.saturation, 0., self.limit);
-        self.saturation > self.limit - 1e-3
+        let release = (self.limit - SAT_RELEASE_HYSTERESIS.min(0.5 * self.limit)).max(0.);
+        if car.steering_pressed || car.speed <= minimum {
+            self.saturated = false;
+        } else if self.saturation > self.limit - 1e-3 {
+            self.saturated = true;
+        } else if self.saturation <= release + 1e-3 {
+            self.saturated = false;
+        }
+        self.saturated
     }
     pub fn live(&mut self, input: &Inputs) {
         if self.custom <= 0 && input.torque_checks && input.torque.use_params {
@@ -219,6 +232,9 @@ impl Lateral {
         } = request;
         let cs = &input.car;
         if config.angle {
+            if !active {
+                self.saturated = false;
+            }
             let angle = if active {
                 vm.steer(-curvature, cs.speed, live.roll)?.to_degrees() + live.offset
             } else {
@@ -343,6 +359,7 @@ mod tests {
         Lateral {
             saturation: 0.,
             limit: 1.,
+            saturated: false,
             pid: Some(Pid::new(defaults.gains.clone(), [-1., 1.])),
             torque: Some(defaults.clone()),
             defaults: Some(defaults),
@@ -500,5 +517,68 @@ mod tests {
         lateral.refresh(&mut params)?;
         assert!((lateral.neural.as_ref().unwrap().jerk_time - 0.65).abs() < 1e-12);
         Ok(())
+    }
+
+    #[test]
+    fn saturation_hysteresis_suppresses_flicker_and_recovers_cleanly() {
+        let mut lateral = controller();
+        lateral.limit = 0.4;
+        let mut cs = CarState {
+            speed: 15.,
+            steering_pressed: false,
+            ..CarState::default()
+        };
+
+        // Genuine sustained saturation activates right at steerLimitTimer (40 frames = 0.40s).
+        for i in 0..40 {
+            let sat = lateral.saturation(true, &cs, false, false, 5.);
+            assert_eq!(sat, i == 39);
+        }
+
+        // 1-4 frame dips (10-40ms) hovering at the boundary must not flicker OFF.
+        for cycle in 0..8 {
+            for _ in 0..(1 + (cycle % 4)) {
+                assert!(lateral.saturation(false, &cs, false, false, 5.));
+            }
+            for _ in 0..4 {
+                assert!(lateral.saturation(true, &cs, false, false, 5.));
+            }
+        }
+
+        // Sustained recovery clears cleanly after 0.20s (20 frames).
+        for i in 0..20 {
+            let sat = lateral.saturation(false, &cs, false, false, 5.);
+            assert_eq!(sat, i < 19);
+        }
+
+        // Brief re-saturation spike (4 frames) after release must not flicker ON.
+        for _ in 0..4 {
+            assert!(!lateral.saturation(true, &cs, false, false, 5.));
+        }
+
+        // Re-saturate and verify immediate release on driver override, low speed, or reset.
+        for _ in 0..40 {
+            lateral.saturation(true, &cs, false, false, 5.);
+        }
+        assert!(lateral.saturated);
+        cs.steering_pressed = true;
+        assert!(!lateral.saturation(true, &cs, false, false, 5.));
+
+        cs.steering_pressed = false;
+        for _ in 0..40 {
+            lateral.saturation(true, &cs, false, false, 5.);
+        }
+        assert!(lateral.saturated);
+        cs.speed = 4.5;
+        assert!(!lateral.saturation(true, &cs, false, false, 5.));
+
+        cs.speed = 15.;
+        for _ in 0..40 {
+            lateral.saturation(true, &cs, false, false, 5.);
+        }
+        assert!(lateral.saturated);
+        lateral.reset();
+        assert!(!lateral.saturated);
+        assert_eq!(lateral.saturation, 0.);
     }
 }

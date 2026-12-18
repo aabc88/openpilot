@@ -16,6 +16,7 @@ class LatControlAngle(LatControl):
     angle_log = log.ControlsState.LateralAngleState.new_message()
 
     if not active:
+      self.saturated = False
       angle_log.active = False
       angle_steers_des = float(CS.steeringAngleDeg)
     else:

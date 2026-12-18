@@ -30,10 +30,10 @@ pub fn messages(
         Option<radar_state::Reader<'_>>,
         u64,
     ),
-    context: (&Command, &Model, &BTreeMap<&str, Values>, bool),
+    context: (&Command, &Model, &BTreeMap<&str, Values>, bool, Option<bool>),
 ) -> Result<Vec<Frame>, Error> {
     let (cc, state, raw_model, raw_radar, now_ns) = input;
-    let (command, model, captures, spas_owns_steering) = context;
+    let (command, model, captures, spas_owns_steering, panda_controls_allowed) = context;
     let config = &state.config;
     let camera = config.flags & f::CAMERA_SCC != 0;
     let hda2 = config.flags & f::HDA2 != 0;
@@ -160,6 +160,7 @@ pub fn messages(
                 cs,
                 model: raw_model,
                 kick_output_ready: false,
+                panda_controls_allowed,
             },
         )?);
     }
@@ -329,6 +330,7 @@ pub fn messages(
                 a_ego: f64::from(cs.get_a_ego()),
                 brake: cs.get_brake_pressed(),
                 gas: cs.get_gas_pressed(),
+                regen_braking: cs.get_regen_braking(),
                 brake_hold: cs.get_brake_hold_active(),
                 parking_brake: cs.get_parking_brake(),
                 can_valid: cs.get_can_valid(),
@@ -361,6 +363,9 @@ pub fn messages(
                 lead: lead::scc_fields(&model.leads, (&model.x, &model.y), Some(lateral))?,
                 signal_stop_object: cc.get_hud_control()?.get_signal_stop_object(),
                 has_lead: model.leads.iter().any(|lead| lead.status),
+                ev4_alt2: c.ev4_safety.alt2,
+                ev4_keep_on_gas: c.ev4_safety.keep_on_gas,
+                panda_controls_allowed,
             };
             if camera {
                 // Restart hand-over (stock_adopt): send nothing, so panda

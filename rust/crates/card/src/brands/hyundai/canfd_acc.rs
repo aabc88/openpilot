@@ -7,6 +7,10 @@ use super::{
 use openpilot_can::Frame;
 use openpilot_control_policy::math::clip;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, serde::Deserialize)]
 pub struct AccInput {
     pub bus: u8,
@@ -27,6 +31,12 @@ pub struct AccInput {
     pub signal_stop_object: bool,
     #[serde(default)]
     pub has_lead: bool,
+    #[serde(default)]
+    pub ev4_alt2: bool,
+    #[serde(default = "default_true")]
+    pub ev4_keep_on_gas: bool,
+    #[serde(default)]
+    pub panda_controls_allowed: Option<bool>,
 }
 
 pub struct SccState<'a> {
@@ -37,6 +47,7 @@ pub struct SccState<'a> {
     pub a_ego: f64,
     pub brake: bool,
     pub gas: bool,
+    pub regen_braking: bool,
     pub brake_hold: bool,
     pub parking_brake: bool,
     pub can_valid: bool,
@@ -113,13 +124,25 @@ pub fn camera_acc(
     };
     let has_controller = controller.is_some();
     let interlock = state.brake_hold || state.parking_brake;
-    let soft_hold = state.soft_hold && state.available;
-    let control_enabled =
-        (input.enabled || soft_hold) && state.available && state.paddle == 0 && !interlock;
+    let ev4_ready = !input.ev4_alt2
+        || (state.can_valid
+            && !state.can_timeout
+            && state.drive
+            && !state.brake
+            && !state.regen_braking
+            && (input.ev4_keep_on_gas || !state.gas)
+            && input.panda_controls_allowed.unwrap_or(true));
+    let soft_hold = state.soft_hold && state.available && !state.gas;
+    let control_enabled = (input.enabled || soft_hold)
+        && state.available
+        && state.paddle == 0
+        && !interlock
+        && ev4_ready;
     let mut enabled = control_enabled;
+    let effective_gas_override = input.gas_override || (state.gas && enabled);
     let mut mode = if !enabled {
         0.
-    } else if input.gas_override {
+    } else if effective_gas_override {
         2.
     } else {
         1.
@@ -144,7 +167,7 @@ pub fn camera_acc(
     } else {
         input.jerk_u
     };
-    let (raw, value) = if !enabled || input.gas_override {
+    let (raw, value) = if !enabled || effective_gas_override {
         (0., 0.)
     } else {
         (accel, jerk_limit(accel, previous, [jerk_u, input.jerk_l]))
@@ -158,7 +181,7 @@ pub fn camera_acc(
             ("MainMode_ACC", 1.),
             (
                 "StopReq",
-                boolean(control_enabled && (input.stopping || soft_hold)),
+                boolean(control_enabled && !effective_gas_override && (input.stopping || soft_hold)),
             ),
             ("aReqValue", value),
             ("aReqRaw", raw),
@@ -240,9 +263,10 @@ pub fn acc(
     input: &AccInput,
 ) -> Result<(Frame, f64), Error> {
     let interlock = state.brake_hold || state.parking_brake;
-    let soft_hold = state.soft_hold && state.available;
+    let soft_hold = state.soft_hold && state.available && !state.gas;
     let enabled = (input.enabled || soft_hold) && state.available && !interlock;
-    let (raw, value) = if !enabled || input.gas_override {
+    let effective_gas_override = input.gas_override || (state.gas && enabled);
+    let (raw, value) = if !enabled || effective_gas_override {
         (0., 0.)
     } else {
         (
@@ -255,14 +279,17 @@ pub fn acc(
             "ACCMode",
             if !enabled {
                 0.
-            } else if input.gas_override {
+            } else if effective_gas_override {
                 2.
             } else {
                 1.
             },
         ),
         ("MainMode_ACC", 1.),
-        ("StopReq", boolean(enabled && (input.stopping || soft_hold))),
+        (
+            "StopReq",
+            boolean(enabled && !effective_gas_override && (input.stopping || soft_hold)),
+        ),
         ("aReqValue", value),
         ("aReqRaw", raw),
         ("VSetDis", input.set_speed),

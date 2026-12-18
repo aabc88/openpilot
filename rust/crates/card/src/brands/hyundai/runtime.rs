@@ -58,6 +58,7 @@ impl Hyundai {
             },
         )?;
         let mut controller = Controller::new(&state)?;
+        controller.ev4_safety = super::controller::Ev4Safety::from_params_bytes(setup.params_bytes)?;
         let spas = super::spas_signals::SpasSignals::new(
             state.config.flags & f::CANFD_SPAS_BLINKERS != 0,
             state.config.bus.ecan,

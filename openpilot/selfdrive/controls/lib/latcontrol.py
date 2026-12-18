@@ -4,6 +4,7 @@ from abc import abstractmethod, ABC
 from openpilot.common.realtime import DT_CTRL
 
 MIN_LATERAL_CONTROL_SPEED = 0.3  # m/s
+SAT_RELEASE_HYSTERESIS = 0.2  # s
 
 
 class LatControl(ABC):
@@ -12,6 +13,7 @@ class LatControl(ABC):
     self.sat_limit = CP.steerLimitTimer
     self.sat_count = 0.
     self.sat_check_min_speed = 10.
+    self.saturated = False
 
     # we define the steer torque scale as [-1.0...1.0]
     self.steer_max = 1.0
@@ -22,6 +24,7 @@ class LatControl(ABC):
 
   def reset(self):
     self.sat_count = 0.
+    self.saturated = False
 
   def _check_saturation(self, saturated, CS, steer_limited_by_controls, curvature_limited):
     # Saturated only if control output is not being limited by car torque/angle rate limits
@@ -29,5 +32,12 @@ class LatControl(ABC):
       self.sat_count += self.sat_count_rate
     else:
       self.sat_count -= self.sat_count_rate
-    self.sat_count = np.clip(self.sat_count, 0.0, self.sat_limit)
-    return self.sat_count > (self.sat_limit - 1e-3)
+    self.sat_count = float(np.clip(self.sat_count, 0.0, self.sat_limit))
+    release_limit = max(0.0, self.sat_limit - min(SAT_RELEASE_HYSTERESIS, 0.5 * self.sat_limit))
+    if CS.steeringPressed or CS.vEgo <= self.sat_check_min_speed:
+      self.saturated = False
+    elif self.sat_count > (self.sat_limit - 1e-3):
+      self.saturated = True
+    elif self.sat_count <= (release_limit + 1e-3):
+      self.saturated = False
+    return self.saturated

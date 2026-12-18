@@ -309,11 +309,47 @@ pub(crate) fn clean_pending(store: &Path) -> Result<()> {
     Ok(())
 }
 
+fn generation_from_path(store: &Path, path: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let trimmed = Path::new(std::ffi::OsStr::from_bytes(
+        bytes.strip_suffix(b" (deleted)").unwrap_or(bytes),
+    ));
+    let relative = trimmed.strip_prefix(store).ok()?;
+    match relative.components().next()? {
+        std::path::Component::Normal(name) => Some(store.join(name)),
+        _ => None,
+    }
+}
+
+fn record_cmdline_generations(
+    store: &Path,
+    cmdline: &[u8],
+    live: &mut std::collections::HashSet<PathBuf>,
+) {
+    use std::os::unix::ffi::OsStrExt;
+    for arg in cmdline.split(|&b| b == 0).filter(|arg| !arg.is_empty()) {
+        let rhs = arg.iter().position(|&b| b == b'=').map(|i| &arg[i + 1..]);
+        for candidate in [Some(arg), rhs].into_iter().flatten() {
+            if candidate.is_empty() {
+                continue;
+            }
+            let path = Path::new(std::ffi::OsStr::from_bytes(candidate));
+            if let Some(generation) = generation_from_path(store, path) {
+                live.insert(generation);
+            }
+        }
+    }
+}
+
 // Keep the entire generation: Athena and other owners resolve sibling helpers
 // from current_exe later, even when no helper process is running at activation.
-fn live_generations(
+fn live_generations_with(
     store: &Path,
     proc_root: &Path,
+    current_uid: u32,
+    read_exe: impl Fn(&Path) -> std::io::Result<PathBuf>,
+    entry_uid: impl Fn(&Path) -> std::io::Result<u32>,
 ) -> std::io::Result<Option<std::collections::HashSet<PathBuf>>> {
     let mut live = std::collections::HashSet::new();
     for entry in fs::read_dir(proc_root)? {
@@ -325,25 +361,40 @@ fn live_generations(
         {
             continue;
         }
-        match fs::read_link(entry.path().join("exe")) {
+        let pid_dir = entry.path();
+        match read_exe(&pid_dir) {
             Ok(executable) => {
-                use std::os::unix::ffi::OsStrExt;
-                let bytes = executable.as_os_str().as_bytes();
-                let executable = Path::new(std::ffi::OsStr::from_bytes(
-                    bytes.strip_suffix(b" (deleted)").unwrap_or(bytes),
-                ));
-                if let Ok(relative) = executable.strip_prefix(store) {
-                    if let Some(name) = relative.components().next() {
-                        live.insert(store.join(name));
-                    }
+                if let Some(generation) = generation_from_path(store, &executable) {
+                    live.insert(generation);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!(
-                    "runtime generation cleanup deferred: cannot inspect live executable: {error}"
-                );
-                return Ok(None);
+                match entry_uid(&pid_dir) {
+                    Ok(uid) if uid != current_uid => {
+                        // On Linux /proc/<pid>/exe is restricted for foreign-UID OS daemons
+                        // (e.g. root processes while running as user `comma`), whereas
+                        // /proc/<pid>/cmdline remains world-readable. Inspect cmdline as a
+                        // secondary safety check so root helpers launched from `store` still
+                        // retain their generation without aborting cleanup for unrelated daemons.
+                        if let Ok(cmdline) = fs::read(pid_dir.join("cmdline")) {
+                            record_cmdline_generations(store, &cmdline, &mut live);
+                        }
+                    }
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => (),
+                    Ok(_) => {
+                        eprintln!(
+                            "runtime generation cleanup deferred: cannot inspect live executable: {error}"
+                        );
+                        return Ok(None);
+                    }
+                    Err(meta_err) => {
+                        eprintln!(
+                            "runtime generation cleanup deferred: cannot inspect process ownership: {meta_err}"
+                        );
+                        return Ok(None);
+                    }
+                }
             }
             Err(error) => return Err(error),
         }
@@ -356,9 +407,28 @@ fn clean_generations(root: &Path, active: &str) -> Result<()> {
 }
 
 fn clean_generations_at(root: &Path, active: &str, proc_root: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    clean_generations_with(
+        root,
+        active,
+        proc_root,
+        rustix::process::geteuid().as_raw(),
+        |pid_dir| fs::read_link(pid_dir.join("exe")),
+        |pid_dir| fs::metadata(pid_dir).map(|metadata| metadata.uid()),
+    )
+}
+
+fn clean_generations_with(
+    root: &Path,
+    active: &str,
+    proc_root: &Path,
+    current_uid: u32,
+    read_exe: impl Fn(&Path) -> std::io::Result<PathBuf>,
+    entry_uid: impl Fn(&Path) -> std::io::Result<u32>,
+) -> Result<()> {
     let store = real_directory(root, Path::new(STORE))?;
     let store = fs::canonicalize(store)?;
-    let live = match live_generations(&store, proc_root) {
+    let live = match live_generations_with(&store, proc_root, current_uid, read_exe, entry_uid) {
         Ok(Some(live)) => live,
         Ok(None) => return Ok(()),
         Err(error) => {
@@ -461,5 +531,147 @@ mod tests {
         );
         clean_generations_at(root.path(), "new", proc_view.path()).unwrap();
         assert!(!generation.exists());
+    }
+
+    #[test]
+    fn foreign_uid_permission_denied_is_skipped_while_unused_generations_are_reaped() {
+        let root = tempfile::tempdir().unwrap();
+        let active_name = format!("gen-{}-{}-active", "1".repeat(40), "2".repeat(64));
+        let stale_name = format!("gen-{}-{}-stale", "a".repeat(40), "b".repeat(64));
+        let live_name = format!("gen-{}-{}-live", "c".repeat(40), "d".repeat(64));
+        let store = root.path().join(STORE);
+        fs::create_dir_all(store.join(&active_name)).unwrap();
+        fs::create_dir_all(store.join(&stale_name)).unwrap();
+        fs::create_dir_all(store.join(&live_name).join("rust/bin")).unwrap();
+        let canonical_store = fs::canonicalize(&store).unwrap();
+
+        let proc_root = tempfile::tempdir().unwrap();
+        // PID 1: root-owned init daemon with unreadable /proc/1/exe and unrelated cmdline.
+        let pid1 = proc_root.path().join("1");
+        fs::create_dir_all(&pid1).unwrap();
+        fs::write(pid1.join("cmdline"), b"/sbin/init\0").unwrap();
+        // PID 2: root-owned kernel thread with unreadable /proc/2/exe and empty cmdline.
+        let pid2 = proc_root.path().join("2");
+        fs::create_dir_all(&pid2).unwrap();
+        fs::write(pid2.join("cmdline"), b"").unwrap();
+        // PID 42: same-UID live process executing out of `live_name`.
+        let pid42 = proc_root.path().join("42");
+        fs::create_dir_all(&pid42).unwrap();
+        symlink(
+            canonical_store.join(&live_name).join("rust/bin/openpilot-athena"),
+            pid42.join("exe"),
+        )
+        .unwrap();
+
+        const COMMA_UID: u32 = 1000;
+        clean_generations_with(
+            root.path(),
+            &active_name,
+            proc_root.path(),
+            COMMA_UID,
+            |pid_dir| match pid_dir.file_name().and_then(|n| n.to_str()) {
+                Some("1" | "2") => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                _ => fs::read_link(pid_dir.join("exe")),
+            },
+            |pid_dir| match pid_dir.file_name().and_then(|n| n.to_str()) {
+                Some("1" | "2") => Ok(0),
+                _ => Ok(COMMA_UID),
+            },
+        )
+        .unwrap();
+
+        assert!(store.join(&active_name).is_dir(), "active generation must remain");
+        assert!(store.join(&live_name).is_dir(), "same-UID live generation must remain");
+        assert!(
+            !store.join(&stale_name).exists(),
+            "unused stale generation must be reaped despite root PermissionDenied entries"
+        );
+    }
+
+    #[test]
+    fn foreign_uid_cmdline_pointing_into_store_protects_that_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let active_name = format!("gen-{}-{}-active", "1".repeat(40), "2".repeat(64));
+        let root_argv0_name = format!("gen-{}-{}-root0", "3".repeat(40), "4".repeat(64));
+        let root_flag_name = format!("gen-{}-{}-root1", "5".repeat(40), "6".repeat(64));
+        let stale_name = format!("gen-{}-{}-stale", "7".repeat(40), "8".repeat(64));
+        let store = root.path().join(STORE);
+        for name in [&active_name, &root_argv0_name, &root_flag_name, &stale_name] {
+            fs::create_dir_all(store.join(name)).unwrap();
+        }
+        let canonical_store = fs::canonicalize(&store).unwrap();
+
+        let proc_root = tempfile::tempdir().unwrap();
+        // Root helper launched directly from `root_argv0_name`.
+        let pid10 = proc_root.path().join("10");
+        fs::create_dir_all(&pid10).unwrap();
+        let argv0 = format!(
+            "{}/rust/bin/helper\0--daemon\0",
+            canonical_store.join(&root_argv0_name).display()
+        );
+        fs::write(pid10.join("cmdline"), argv0.as_bytes()).unwrap();
+
+        // Root helper referencing `root_flag_name` in a `--bin=...` argument.
+        let pid11 = proc_root.path().join("11");
+        fs::create_dir_all(&pid11).unwrap();
+        let arg_flag = format!(
+            "/usr/bin/sudo\0--helper={}/rust/bin/jetlink-root\0",
+            canonical_store.join(&root_flag_name).display()
+        );
+        fs::write(pid11.join("cmdline"), arg_flag.as_bytes()).unwrap();
+
+        const COMMA_UID: u32 = 1000;
+        clean_generations_with(
+            root.path(),
+            &active_name,
+            proc_root.path(),
+            COMMA_UID,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            |_| Ok(0),
+        )
+        .unwrap();
+
+        assert!(store.join(&active_name).is_dir());
+        assert!(
+            store.join(&root_argv0_name).is_dir(),
+            "foreign-UID cmdline argv0 inside store must protect generation"
+        );
+        assert!(
+            store.join(&root_flag_name).is_dir(),
+            "foreign-UID cmdline flag path inside store must protect generation"
+        );
+        assert!(
+            !store.join(&stale_name).exists(),
+            "unreferenced generation should still be reaped"
+        );
+    }
+
+    #[test]
+    fn same_uid_permission_denied_still_defers_cleanup_safely() {
+        let root = tempfile::tempdir().unwrap();
+        let active_name = format!("gen-{}-{}-active", "1".repeat(40), "2".repeat(64));
+        let stale_name = format!("gen-{}-{}-stale", "a".repeat(40), "b".repeat(64));
+        let store = root.path().join(STORE);
+        fs::create_dir_all(store.join(&active_name)).unwrap();
+        fs::create_dir_all(store.join(&stale_name)).unwrap();
+
+        let proc_root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(proc_root.path().join("77")).unwrap();
+
+        const COMMA_UID: u32 = 1000;
+        clean_generations_with(
+            root.path(),
+            &active_name,
+            proc_root.path(),
+            COMMA_UID,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            |_| Ok(COMMA_UID),
+        )
+        .unwrap();
+
+        assert!(
+            store.join(&stale_name).is_dir(),
+            "unexpected same-UID PermissionDenied must defer cleanup instead of deleting"
+        );
     }
 }

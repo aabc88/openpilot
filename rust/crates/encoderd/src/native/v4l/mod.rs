@@ -101,7 +101,7 @@ impl V4l {
                     extras: VecDeque::new(),
                 }),
                 available: Condvar::new(),
-                idle: AtomicBool::new(false),
+                idle: AtomicBool::new(true),
             }),
             resources: Some(Resources {
                 publisher,
@@ -174,6 +174,7 @@ impl V4l {
         }
         queues.inputs[index] = Some(mapping);
         queues.extras.push_back(*extra);
+        self.shared.idle.store(false, Ordering::Relaxed);
         self.shared.available.notify_all();
         if let Err(error) = io::queue(
             &self.fd,
@@ -277,7 +278,16 @@ fn dequeue_worker(
             continue;
         }
         if result == 0 {
-            if !shared.idle.load(Ordering::Relaxed) {
+            let should_log = {
+                let queues = shared.lock()?;
+                crate::lifecycle::should_log_poll_timeout(
+                    shared.idle.load(Ordering::Relaxed),
+                    queues.free.len(),
+                    INPUT_COUNT,
+                    queues.extras.len(),
+                )
+            };
+            if should_log {
                 failure("encoder dequeue poll timeout".into());
             }
             continue;

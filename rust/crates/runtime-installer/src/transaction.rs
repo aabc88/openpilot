@@ -598,16 +598,51 @@ fn read_proc_ppid(status_path: &Path) -> Option<u32> {
     None
 }
 
+fn cmdline_path_under_root(root: &Path, cmdline: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    for arg in cmdline.split(|&b| b == 0).filter(|arg| !arg.is_empty()) {
+        let rhs = arg.iter().position(|&b| b == b'=').map(|i| &arg[i + 1..]);
+        for candidate in [Some(arg), rhs].into_iter().flatten() {
+            if candidate.is_empty() {
+                continue;
+            }
+            let path = Path::new(std::ffi::OsStr::from_bytes(candidate));
+            if path.starts_with(root) {
+                return Some(path.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 // Source exchange moves the old executable store to a rollback path. Its live
 // daemons would no longer be provably same-store owners to the new bootstrap.
 // Refuse that exchange; only this boot-locked launcher (and, while applying an
 // update, its own short-lived openpilot-spinner child reaped before handoff)
 // may cross it.
 fn require_fresh_start(root: &Path, exempt_spinner_pid: Option<u32>) -> Result<()> {
+    require_fresh_start_with(
+        root,
+        exempt_spinner_pid,
+        Path::new("/proc"),
+        rustix::process::geteuid().as_raw(),
+        |pid_dir| fs::read_link(pid_dir.join("exe")),
+        |pid_dir| fs::metadata(pid_dir).map(|metadata| metadata.uid()),
+    )
+}
+
+fn require_fresh_start_with(
+    root: &Path,
+    exempt_spinner_pid: Option<u32>,
+    proc_root: &Path,
+    current_uid: u32,
+    read_exe: impl Fn(&Path) -> std::io::Result<PathBuf>,
+    entry_uid: impl Fn(&Path) -> std::io::Result<u32>,
+) -> Result<()> {
     let root = root.canonicalize()?;
     let self_pid = std::process::id();
     let mut inaccessible = false;
-    for entry in fs::read_dir("/proc")? {
+    for entry in fs::read_dir(proc_root)? {
         let entry = entry?;
         let Some(pid) = entry
             .file_name()
@@ -616,12 +651,29 @@ fn require_fresh_start(root: &Path, exempt_spinner_pid: Option<u32>) -> Result<(
         else {
             continue;
         };
-        let executable = match fs::read_link(entry.path().join("exe")) {
+        let pid_dir = entry.path();
+        let executable = match read_exe(&pid_dir) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                inaccessible = true;
-                continue;
+                match entry_uid(&pid_dir) {
+                    Ok(uid) if uid != current_uid => {
+                        if let Ok(cmdline) = fs::read(pid_dir.join("cmdline")) {
+                            if let Some(path) = cmdline_path_under_root(&root, &cmdline) {
+                                return Err(invalid(format!(
+                                    "live old runtime owner {pid} at {} prevents source exchange; reboot required",
+                                    path.display()
+                                )));
+                            }
+                        }
+                        continue;
+                    }
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => continue,
+                    _ => {
+                        inaccessible = true;
+                        continue;
+                    }
+                }
             }
             Err(error) => return Err(error.into()),
         };
@@ -643,7 +695,7 @@ fn require_fresh_start(root: &Path, exempt_spinner_pid: Option<u32>) -> Result<(
             && executable
                 .file_name()
                 .is_some_and(|name| name == "openpilot-spinner")
-            && read_proc_ppid(&entry.path().join("status")) == Some(self_pid)
+            && read_proc_ppid(&pid_dir.join("status")) == Some(self_pid)
         {
             continue;
         }
@@ -3207,5 +3259,49 @@ mod tests {
         );
         let _ = manager.kill();
         let _ = manager.wait();
+    }
+
+    #[test]
+    fn require_fresh_start_skips_unrelated_foreign_uid_and_blocks_foreign_uid_in_root() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical_root = root.path().canonicalize().unwrap();
+        let proc_root = tempfile::tempdir().unwrap();
+
+        let pid1 = proc_root.path().join("1");
+        fs::create_dir_all(&pid1).unwrap();
+        fs::write(pid1.join("cmdline"), b"/sbin/init\0").unwrap();
+
+        const COMMA_UID: u32 = 1000;
+        require_fresh_start_with(
+            root.path(),
+            None,
+            proc_root.path(),
+            COMMA_UID,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            |_| Ok(0),
+        )
+        .expect("unrelated foreign-UID OS daemon should not block fresh start");
+
+        let pid99 = proc_root.path().join("99");
+        fs::create_dir_all(&pid99).unwrap();
+        let cmdline = format!(
+            "{}/rust/bin/jetlink-root\0boot\0",
+            canonical_root.display()
+        );
+        fs::write(pid99.join("cmdline"), cmdline.as_bytes()).unwrap();
+
+        let err = require_fresh_start_with(
+            root.path(),
+            None,
+            proc_root.path(),
+            COMMA_UID,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            |_| Ok(0),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("live old runtime owner 99"),
+            "foreign-UID process referencing root in cmdline must block source exchange: {err}"
+        );
     }
 }

@@ -16,8 +16,96 @@ use super::{
 use crate::core::{ApplyInput, ApplyOutput};
 use capnp::message::Builder;
 use openpilot_can::Frame;
-use openpilot_cereal::car_capnp::{car_control, car_state};
+use openpilot_cereal::car_capnp::{car_control, car_params, car_state};
 use std::collections::BTreeMap;
+
+const EV4_ANGLE_CONT_TIMEOUT_NS: u64 = 100_000_000;
+const EV4_MOVING_THRESHOLD_MS: f64 = 0.11;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ev4Safety {
+    pub alt2: bool,
+    pub always_lateral: bool,
+    pub keep_on_gas: bool,
+    pub panda_index: usize,
+}
+
+impl Ev4Safety {
+    pub fn from_params_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let message = capnp::serialize::read_message(
+            &mut std::io::Cursor::new(bytes),
+            capnp::message::ReaderOptions::new(),
+        )?;
+        let cp = message.get_root::<car_params::Reader<'_>>()?;
+        if cp.get_passive() || cp.get_flags() & f::CANFD == 0 {
+            return Ok(Self::default());
+        }
+        let configs = cp.get_safety_configs()?;
+        for (index, cfg) in configs.iter().enumerate() {
+            if matches!(
+                cfg.get_safety_model(),
+                Ok(car_params::SafetyModel::HyundaiCanfd)
+            ) && cfg.get_safety_param() & f::safety::CANFD_EV4_ALT2 != 0
+            {
+                return Ok(Self {
+                    alt2: true,
+                    always_lateral: cfg.get_safety_param() & f::safety::CANFD_EV4_ALWAYS_LATERAL
+                        != 0,
+                    keep_on_gas: cp.get_alternative_experience() & 1 != 0,
+                    panda_index: index,
+                });
+            }
+        }
+        let panda_index = configs
+            .iter()
+            .position(|cfg| {
+                matches!(
+                    cfg.get_safety_model(),
+                    Ok(car_params::SafetyModel::HyundaiCanfd)
+                )
+            })
+            .unwrap_or(0);
+        Ok(Self {
+            panda_index,
+            ..Self::default()
+        })
+    }
+}
+
+fn panda_controls_allowed(
+    subscribers: Option<&openpilot_messaging::state::State>,
+    index: usize,
+) -> Option<bool> {
+    let topic = subscribers?.topic("pandaStates").ok()?;
+    if !topic.valid || !topic.alive {
+        return None;
+    }
+    match topic.event().ok()?.which().ok()? {
+        openpilot_cereal::log_capnp::event::Which::PandaStates(Ok(list)) => {
+            let idx = u32::try_from(index).ok()?;
+            (idx < list.len()).then(|| list.get(idx).get_controls_allowed())
+        }
+        _ => None,
+    }
+}
+
+fn ev4_vehicle_moving(cs: car_state::Reader<'_>) -> Result<bool, Error> {
+    if cs.get_standstill() {
+        return Ok(false);
+    }
+    let wheels = cs.get_wheel_speeds()?;
+    let speeds = [
+        f64::from(wheels.get_fl()).abs(),
+        f64::from(wheels.get_fr()).abs(),
+        f64::from(wheels.get_rl()).abs(),
+        f64::from(wheels.get_rr()).abs(),
+    ];
+    if speeds.iter().any(|&w| w > 0.0) {
+        Ok(speeds.into_iter().fold(0.0_f64, f64::max) > EV4_MOVING_THRESHOLD_MS)
+    } else {
+        Ok(f64::from(cs.get_v_ego_raw()).abs() > EV4_MOVING_THRESHOLD_MS)
+    }
+}
 
 pub struct Controller {
     lane_reader: openpilot_ssikssik::lane_input::LaneReader,
@@ -53,6 +141,9 @@ pub struct Controller {
     pub ev4_park_dtc: super::aprk_blinkers::Ev4ParkDtcClear,
     /// Comma Pedal command source on configured cars (carrot `PedalInterceptor`).
     pub pedal: Option<super::pedal::Interceptor>,
+    pub ev4_safety: Ev4Safety,
+    pub ev4_angle_last_ns: Option<u64>,
+    pub ev4_lateral_cancelled: bool,
 }
 
 impl Controller {
@@ -98,6 +189,9 @@ impl Controller {
                 &state.config.candidate,
                 state.config.flags,
             ),
+            ev4_safety: Ev4Safety::default(),
+            ev4_angle_last_ns: None,
+            ev4_lateral_cancelled: false,
         })
     }
 
@@ -169,11 +263,67 @@ impl Controller {
         Ok(())
     }
 
+    pub(crate) fn ev4_angle_allowed(
+        &mut self,
+        cc: car_control::Reader<'_>,
+        cs: car_state::Reader<'_>,
+        panda_allowed: Option<bool>,
+        now_ns: u64,
+    ) -> Result<bool, Error> {
+        let vehicle_moving = ev4_vehicle_moving(cs)?;
+        let motion_inhibited = cs.get_gear_shifter()? != car_state::GearShifter::Drive
+            || cs.get_regen_braking()
+            || (cs.get_gas_pressed() && !self.ev4_safety.keep_on_gas);
+        let inputs_fresh = cs.get_can_valid() && !cs.get_can_timeout();
+        let ev4_ready = !motion_inhibited && inputs_fresh && !cs.get_brake_pressed();
+        use car_state::button_event::Type as Button;
+        for event in cs.get_button_events()?.iter() {
+            let Ok(kind) = event.get_type() else {
+                continue;
+            };
+            if event.get_pressed() && matches!(kind, Button::Cancel | Button::MainCruise) {
+                self.ev4_lateral_cancelled = true;
+            } else if !event.get_pressed()
+                && ev4_ready
+                && matches!(
+                    kind,
+                    Button::AccelCruise | Button::DecelCruise | Button::LfaButton
+                )
+            {
+                self.ev4_lateral_cancelled = false;
+            }
+        }
+        if panda_allowed == Some(true) {
+            self.ev4_lateral_cancelled = false;
+        }
+        let angle_fresh = self.ev4_angle_last_ns.is_some_and(|last| {
+            now_ns
+                .checked_sub(last)
+                .is_some_and(|dt| dt < EV4_ANGLE_CONT_TIMEOUT_NS)
+        });
+        if !vehicle_moving || motion_inhibited || !inputs_fresh {
+            self.ev4_angle_last_ns = None;
+        }
+        let permitted = if cs.get_brake_pressed() {
+            let brake_cont =
+                self.ev4_safety.always_lateral && !self.ev4_lateral_cancelled && angle_fresh;
+            if !brake_cont {
+                self.ev4_angle_last_ns = None;
+            }
+            brake_cont
+        } else {
+            let controls_ok = panda_allowed.unwrap_or(cc.get_enabled());
+            controls_ok || (self.ev4_safety.always_lateral && !self.ev4_lateral_cancelled)
+        };
+        Ok(permitted && vehicle_moving && !motion_inhibited && inputs_fresh)
+    }
+
     pub fn apply(
         &mut self,
         state: &mut State,
         input: ApplyInput<'_>,
     ) -> Result<ApplyOutput, Error> {
+        let panda_allowed = panda_controls_allowed(input.subscribers, self.ev4_safety.panda_index);
         let mut suppress_lat = false;
         if !self.steering_template_ready
             && state.config.flags & f::CANFD != 0
@@ -195,6 +345,14 @@ impl Controller {
             && park_assist_active(state)?
         {
             suppress_lat = true;
+        }
+        if self.ev4_safety.alt2 {
+            let cs = state.out.get_root_as_reader::<car_state::Reader<'_>>()?;
+            let ev4_angle_ok =
+                self.ev4_angle_allowed(input.control, cs, panda_allowed, input.now_ns)?;
+            if !suppress_lat && input.control.get_lat_active() && !ev4_angle_ok {
+                suppress_lat = true;
+            }
         }
         let mut guarded_control = Builder::new_default();
         let cc = if suppress_lat {
@@ -332,6 +490,7 @@ impl Controller {
                     cc,
                     cs,
                     mdps_spas_mode,
+                    panda_allowed,
                 )?
             };
             if spas_owns_steering {
@@ -341,11 +500,31 @@ impl Controller {
             if cc.get_enabled() && self.frame.is_multiple_of(2) {
                 state.stock_adopt.engaged();
             }
-            can.extend(super::controller_fd::messages(
+            let fd_messages = super::controller_fd::messages(
                 self,
                 (cc, state, input.model, input.radar, input.now_ns),
-                (&command, &model, &captures, spas_owns_steering),
-            )?);
+                (
+                    &command,
+                    &model,
+                    &captures,
+                    spas_owns_steering,
+                    panda_allowed,
+                ),
+            )?;
+            if self.ev4_safety.alt2 {
+                if fd_messages.iter().any(|frame| {
+                    frame.address == 0xCB
+                        && frame
+                            .data
+                            .get(3)
+                            .is_some_and(|&byte| ((byte >> 4) & 3) == 2)
+                }) {
+                    self.ev4_angle_last_ns = Some(input.now_ns);
+                } else {
+                    self.ev4_angle_last_ns = None;
+                }
+            }
+            can.extend(fd_messages);
             let cs = state.out.get_root_as_reader::<car_state::Reader<'_>>()?;
             can.extend(
                 self.ev4_park_dtc
@@ -411,5 +590,151 @@ mod tests {
         assert!(!lfa_park_assist_active(&active, 10.0 / 3.6));
         assert!(!lfa_park_assist_active(&inactive, 0.0));
         assert!(!lfa_park_assist_active(&Values::new(), 0.0));
+    }
+
+    #[test]
+    fn ev4_angle_gate_enforces_brake_continuation_and_synchronous_revocation() {
+        use crate::brands::hyundai::{bus::CanBus, config::CarConfig, state::CanSetup};
+        use openpilot_params::Params;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let cfg = CarConfig {
+            candidate: "KIA_EV4".into(),
+            flags: f::CANFD | f::HDA2 | f::CAMERA_SCC | f::ANGLE_CONTROL | f::ALT_BUTTONS | f::EV,
+            ext_flags: 0,
+            bsm: false,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.82,
+            steer_ratio: 14.3,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        let state = State::new(
+            cfg,
+            params,
+            CanSetup {
+                path: &path,
+                fingerprints: &[],
+                now_ns: 0,
+            },
+        )
+        .unwrap();
+        let mut ctrl = Controller::new(&state).unwrap();
+        ctrl.ev4_safety = Ev4Safety {
+            alt2: true,
+            always_lateral: true,
+            keep_on_gas: true,
+            panda_index: 0,
+        };
+
+        let make_cc = |enabled: bool| {
+            let mut msg = Builder::new_default();
+            {
+                let mut cc = msg.init_root::<car_control::Builder<'_>>();
+                cc.set_enabled(enabled);
+                cc.set_lat_active(true);
+            }
+            msg
+        };
+        let make_cs = |v_kph: f32, brake: bool, standstill: bool, gear: car_state::GearShifter| {
+            let mut msg = Builder::new_default();
+            {
+                let mut cs = msg.init_root::<car_state::Builder<'_>>();
+                cs.set_can_valid(true);
+                cs.set_gear_shifter(gear);
+                cs.set_v_ego_raw(v_kph / 3.6);
+                cs.set_brake_pressed(brake);
+                cs.set_standstill(standstill);
+                let mut wheels = cs.init_wheel_speeds();
+                wheels.set_fl(v_kph / 3.6);
+                wheels.set_fr(v_kph / 3.6);
+                wheels.set_rl(v_kph / 3.6);
+                wheels.set_rr(v_kph / 3.6);
+            }
+            msg
+        };
+
+        let cc_always = make_cc(false);
+        // Braking at v=2.8 kph with no prior active 0xCB -> NOT allowed.
+        let cs_brk = make_cs(2.8, true, false, car_state::GearShifter::Drive);
+        assert!(!ctrl
+            .ev4_angle_allowed(
+                cc_always.get_root_as_reader().unwrap(),
+                cs_brk.get_root_as_reader().unwrap(),
+                Some(false),
+                10_000_000,
+            )
+            .unwrap());
+
+        // Moving without brake under AlwaysLateral -> allowed; record active 0xCB.
+        let cs_go = make_cs(2.8, false, false, car_state::GearShifter::Drive);
+        assert!(ctrl
+            .ev4_angle_allowed(
+                cc_always.get_root_as_reader().unwrap(),
+                cs_go.get_root_as_reader().unwrap(),
+                Some(false),
+                20_000_000,
+            )
+            .unwrap());
+        ctrl.ev4_angle_last_ns = Some(20_000_000);
+
+        // Fresh brake continuation (<100ms) -> allowed.
+        assert!(ctrl
+            .ev4_angle_allowed(
+                cc_always.get_root_as_reader().unwrap(),
+                cs_brk.get_root_as_reader().unwrap(),
+                Some(false),
+                30_000_000,
+            )
+            .unwrap());
+        ctrl.ev4_angle_last_ns = Some(30_000_000);
+
+        // Gap >= 100ms while braking -> revoked and cannot resurrect while braking.
+        assert!(!ctrl
+            .ev4_angle_allowed(
+                cc_always.get_root_as_reader().unwrap(),
+                cs_brk.get_root_as_reader().unwrap(),
+                Some(false),
+                140_000_000,
+            )
+            .unwrap());
+        assert!(ctrl.ev4_angle_last_ns.is_none());
+
+        // Standstill or non-drive gear revokes immediately.
+        ctrl.ev4_angle_last_ns = Some(150_000_000);
+        let cs_stop = make_cs(0.0, true, true, car_state::GearShifter::Drive);
+        assert!(!ctrl
+            .ev4_angle_allowed(
+                cc_always.get_root_as_reader().unwrap(),
+                cs_stop.get_root_as_reader().unwrap(),
+                Some(false),
+                160_000_000,
+            )
+            .unwrap());
+        assert!(ctrl.ev4_angle_last_ns.is_none());
+
+        let cs_neutral = make_cs(5.0, false, false, car_state::GearShifter::Neutral);
+        assert!(!ctrl
+            .ev4_angle_allowed(
+                cc_always.get_root_as_reader().unwrap(),
+                cs_neutral.get_root_as_reader().unwrap(),
+                Some(false),
+                170_000_000,
+            )
+            .unwrap());
     }
 }

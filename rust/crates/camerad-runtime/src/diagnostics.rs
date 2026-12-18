@@ -19,6 +19,14 @@ pub fn initialize(device: &str) -> Result<(), openpilot_logging::Error> {
     Ok(())
 }
 
+fn camera_control_level(opcode: u32, errno: i32) -> Level {
+    if openpilot_camera_kernel::is_expected_probe_miss(opcode, errno) {
+        Level::Debug
+    } else {
+        Level::Error
+    }
+}
+
 fn kernel(value: openpilot_camera_kernel::KernelDiagnostic) {
     use openpilot_camera_kernel::KernelDiagnostic;
     match value {
@@ -27,10 +35,13 @@ fn kernel(value: openpilot_camera_kernel::KernelDiagnostic) {
             if debug { Level::Debug } else { Level::Info },
             text,
         ),
-        KernelDiagnostic::CameraControl { opcode, errno } => camera_log!(
-            Error,
-            "VIDIOC_CAM_CONTROL error: op_code {} - errno {errno}",
-            opcode as i32
+        KernelDiagnostic::CameraControl { opcode, errno } => emit(
+            openpilot_logging::log_site!(),
+            camera_control_level(opcode, errno),
+            format!(
+                "VIDIOC_CAM_CONTROL error: op_code {} - errno {errno}",
+                opcode as i32
+            ),
         ),
         KernelDiagnostic::SyncControl {
             id,
@@ -83,6 +94,29 @@ pub fn request(value: Diagnostic<'_>) {
                     camera_log!(Error, "camera {id} first frame sync data: frame_id_offset {} timestamp {} staggered {}", data.frame_id_offset, data.timestamp, u8::from(data.staggered));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::camera_control_level;
+    use openpilot_camera_kernel::{CAM_SENSOR_PROBE_CMD, LINUX_ENODEV};
+    use openpilot_logging::record::Level;
+
+    #[test]
+    fn camera_control_probe_enodev_logs_debug_while_other_failures_stay_error() {
+        assert_eq!(
+            camera_control_level(CAM_SENSOR_PROBE_CMD, LINUX_ENODEV),
+            Level::Debug
+        );
+        assert_eq!(camera_control_level(266, 19), Level::Debug);
+
+        for errno in [0, 5, 16, 22, 110] {
+            assert_eq!(camera_control_level(CAM_SENSOR_PROBE_CMD, errno), Level::Error);
+        }
+        for opcode in [0x101, 265, 267, 0x10b] {
+            assert_eq!(camera_control_level(opcode, LINUX_ENODEV), Level::Error);
         }
     }
 }

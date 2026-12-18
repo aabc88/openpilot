@@ -2,7 +2,9 @@
 use super::{platform, publisher, thumbnail::Thumbnail, video::Video, Mapping};
 use crate::{
     config::{Camera, Mode},
-    lifecycle::{Frame, Lifecycle},
+    lifecycle::{
+        handle_empty_receive, EmptyReceiveAction, Frame, Lifecycle, CAMERA_GENERATION_LOST,
+    },
     profile::{self, CameraInfo, Recording},
     sync::Synchronization,
     Error,
@@ -41,6 +43,7 @@ pub fn run(mode: Mode, recording: Recording, segment_length: i32) -> Result<(), 
     };
     let cameras = profile::cameras(mode, recording);
     let synchronization = Arc::new(Mutex::new(Synchronization::new(0)));
+    let generation_lost = Arc::new(AtomicBool::new(false));
     let mut threads = Vec::new();
     for stream in streams {
         let Some(info) = cameras
@@ -56,11 +59,13 @@ pub fn run(mode: Mode, recording: Recording, segment_length: i32) -> Result<(), 
             .max_waiting += 1;
         let synchronization = Arc::clone(&synchronization);
         let exit = Arc::clone(&exit);
+        let generation_lost = Arc::clone(&generation_lost);
         threads.push(std::thread::spawn(move || {
             if let Err(error) = camera(
                 info,
                 synchronization,
                 exit,
+                generation_lost,
                 mode == Mode::CarrotVision,
                 segment_length,
             ) {
@@ -72,6 +77,9 @@ pub fn run(mode: Mode, recording: Recording, segment_length: i32) -> Result<(), 
         thread
             .join()
             .map_err(|_| Error::Contract("encoder thread panicked"))?;
+    }
+    if generation_lost.load(Ordering::Acquire) {
+        return Err(Error::Contract(CAMERA_GENERATION_LOST));
     }
     Ok(())
 }
@@ -114,6 +122,7 @@ fn camera(
     info: CameraInfo,
     synchronization: Arc<Mutex<Synchronization>>,
     exit: Arc<AtomicBool>,
+    generation_lost: Arc<AtomicBool>,
     on_demand: bool,
     segment_length: i32,
 ) -> Result<(), Error> {
@@ -124,7 +133,7 @@ fn camera(
     let mut jpeg = None;
     let mut mappings = MappingCache::<Mapping>::default();
     let mut lifecycle = Lifecycle::new(on_demand, segment_length);
-    while !exit.load(Ordering::Relaxed) {
+    while !exit.load(Ordering::Acquire) {
         if !client.connect()? {
             std::thread::sleep(Duration::from_millis(5));
             continue;
@@ -159,9 +168,20 @@ fn camera(
             }
         }
         lifecycle.lagging = false;
-        while !exit.load(Ordering::Relaxed) {
+        while !exit.load(Ordering::Acquire) {
             let Some(frame) = client.receive_retained(Duration::from_millis(100))? else {
-                continue;
+                match handle_empty_receive(client.is_connected(), &exit, &generation_lost) {
+                    EmptyReceiveAction::Continue => continue,
+                    EmptyReceiveAction::Stop => break,
+                    EmptyReceiveAction::GenerationLost => {
+                        platform::emit(
+                            log_site!(),
+                            Level::Warning,
+                            format!("encoder {} lost camera generation; restarting", info.thread),
+                        );
+                        break;
+                    }
+                }
             };
             let extra = *frame.metadata();
             let descriptor = frame.descriptor()?;
@@ -193,7 +213,7 @@ fn camera(
             if !synced {
                 continue;
             }
-            if exit.load(Ordering::Relaxed) {
+            if exit.load(Ordering::Acquire) {
                 break;
             }
             let decision = lifecycle.matching_frame(Frame {

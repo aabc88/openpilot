@@ -180,6 +180,7 @@ mod tests {
             a_ego: 0.0,
             brake: false,
             gas: false,
+            regen_braking: false,
             brake_hold: false,
             parking_brake: false,
             can_valid: true,
@@ -216,6 +217,9 @@ mod tests {
             lead: [0.; 4],
             signal_stop_object: false,
             has_lead: false,
+            ev4_alt2: false,
+            ev4_keep_on_gas: true,
+            panda_controls_allowed: None,
         };
         apply_stopping(
             &mut data,

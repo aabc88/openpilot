@@ -25,6 +25,16 @@ fn main() {
         Ok(())
     })();
     if let Err(error) = result {
+        if matches!(
+            error,
+            openpilot_encoderd::Error::Contract(msg)
+                if msg == openpilot_encoderd::lifecycle::CAMERA_GENERATION_LOST
+        ) {
+            platform::emit(log_site!(), Level::Warning, error.to_string());
+            eprintln!("{error}");
+            platform::close();
+            std::process::exit(1);
+        }
         runtime::fatal(error);
     }
     platform::close();

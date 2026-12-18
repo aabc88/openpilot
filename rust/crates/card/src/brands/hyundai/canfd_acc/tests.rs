@@ -29,6 +29,7 @@ fn state(original: &Values) -> SccState<'_> {
         a_ego: 0.,
         brake: false,
         gas: false,
+        regen_braking: false,
         brake_hold: false,
         parking_brake: false,
         can_valid: true,
@@ -60,6 +61,9 @@ fn input(v_rel: f64) -> AccInput {
         lead: [5.1, -0.1, v_rel, if v_rel > 0.3 { 1. } else { 2. }],
         signal_stop_object: false,
         has_lead: true,
+        ev4_alt2: false,
+        ev4_keep_on_gas: true,
+        panda_controls_allowed: None,
     }
 }
 fn signal(writer: &CanWriter, frame: &Frame, name: &str) -> f64 {
@@ -151,4 +155,76 @@ fn receding_lead_stop_state_follows_final_admission() {
         assert!((signal(&writer, &frame, "ACC_ObjDist") - 5.1).abs() < 0.051);
         assert!((signal(&writer, &frame, "ACC_ObjRelSpd") - 0.6).abs() <= 0.051);
     }
+}
+
+#[test]
+fn ev4_scc_boundary_hardening_matches_panda_rules() {
+    let mut writer = writer();
+    let original = stock(&writer);
+    let mut controller = CanfdStopping::default();
+
+    // 1) gasPressed while controlsAllowed=True & keep_on_gas=True, even with gas_override=False
+    //    (1-frame lag from controlsd): must emit idle ACCMode=2.
+    let mut st = state(&original);
+    st.v_ego = 10.;
+    st.v_ego_raw = 10.;
+    st.wheels = [10.; 4];
+    st.gas = true;
+    let mut inp = input(0.0);
+    inp.stopping = false;
+    inp.accel = 0.4;
+    inp.ev4_alt2 = true;
+    inp.ev4_keep_on_gas = true;
+    inp.panda_controls_allowed = Some(true);
+    let frame = send(&mut writer, &st, Some(&mut controller), &inp);
+    assert_eq!(signal(&writer, &frame, "ACCMode"), 2.);
+    assert_eq!(signal(&writer, &frame, "StopReq"), 0.);
+    assert_eq!(signal(&writer, &frame, "aReqRaw"), 0.);
+    assert_eq!(signal(&writer, &frame, "aReqValue"), 0.);
+
+    // 2) gasPressed with DisengageOnAccelerator (ev4_keep_on_gas=False): must emit idle ACCMode=0.
+    inp.ev4_keep_on_gas = false;
+    let frame = send(&mut writer, &st, Some(&mut controller), &inp);
+    assert_eq!(signal(&writer, &frame, "ACCMode"), 0.);
+    assert_eq!(signal(&writer, &frame, "StopReq"), 0.);
+    assert_eq!(signal(&writer, &frame, "aReqRaw"), 0.);
+    assert_eq!(signal(&writer, &frame, "aReqValue"), 0.);
+
+    // 3) Engage transition while panda_controls_allowed=Some(false): must emit idle ACCMode=0.
+    st.gas = false;
+    inp.ev4_keep_on_gas = true;
+    inp.panda_controls_allowed = Some(false);
+    let frame = send(&mut writer, &st, Some(&mut controller), &inp);
+    assert_eq!(signal(&writer, &frame, "ACCMode"), 0.);
+    assert_eq!(signal(&writer, &frame, "StopReq"), 0.);
+    assert_eq!(signal(&writer, &frame, "aReqRaw"), 0.);
+    assert_eq!(signal(&writer, &frame, "aReqValue"), 0.);
+
+    // 4) Once panda_controls_allowed flips to Some(true), active ACCMode=1 resumes cleanly.
+    inp.panda_controls_allowed = Some(true);
+    let frame = send(&mut writer, &st, Some(&mut controller), &inp);
+    assert_eq!(signal(&writer, &frame, "ACCMode"), 1.);
+    assert!((signal(&writer, &frame, "aReqRaw") - 0.4).abs() <= 0.011);
+
+    // 5) EV4 soft-hold while stopped, !brake, controlsAllowed=Some(true) preserves StopReq=1,
+    //    and drops cleanly to idle mode 0 on gas or brake press.
+    let mut stop_st = state(&original);
+    stop_st.standstill = true;
+    stop_st.soft_hold = true;
+    let mut stop_inp = input(0.0);
+    stop_inp.enabled = false;
+    stop_inp.stopping = false;
+    stop_inp.accel = 0.0;
+    stop_inp.ev4_alt2 = true;
+    stop_inp.panda_controls_allowed = Some(true);
+    let frame = send(&mut writer, &stop_st, Some(&mut controller), &stop_inp);
+    assert_eq!(signal(&writer, &frame, "ACCMode"), 1.);
+    assert_eq!(signal(&writer, &frame, "StopReq"), 1.);
+    assert_eq!(signal(&writer, &frame, "aReqRaw"), 0.);
+    assert_eq!(signal(&writer, &frame, "aReqValue"), 0.);
+
+    stop_st.brake = true;
+    let frame = send(&mut writer, &stop_st, Some(&mut controller), &stop_inp);
+    assert_eq!(signal(&writer, &frame, "ACCMode"), 0.);
+    assert_eq!(signal(&writer, &frame, "StopReq"), 0.);
 }

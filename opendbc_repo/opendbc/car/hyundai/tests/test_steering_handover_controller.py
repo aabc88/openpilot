@@ -247,3 +247,39 @@ def test_short_press_blips_do_not_stretch_recovery(monkeypatch):
   assert controller.repeated_override_count == 0
   _press_then_recover(controller, cs, cc, 40)  # 0.4 s real press inside the 5 s window
   assert controller.repeated_override_count == 1
+
+
+def test_steering_handover_info_logs_skip_idle_waiting_and_keep_transitions_and_active_1hz(monkeypatch):
+  records = []
+  monkeypatch.setattr(carcontroller.carlog, "info", lambda msg, *args: records.append(msg % args))
+  controller, cs, cc, _ = setup_controller(monkeypatch)
+  # Idle waiting across 300 frames (including frames 0, 100, 200): zero Info logs.
+  cs.out.steeringPressed = False
+  cs.out.steeringTorque = 0
+  for _ in range(300):
+    step(controller, cs, cc)
+  assert controller.steer_handover.state == "waiting"
+  assert [r for r in records if r.startswith("SteeringHandover")] == []
+
+  # Active handover: logs transitions and 1 Hz periodic updates while non-waiting.
+  cs.out.steeringPressed = True
+  cs.out.steeringTorque = 300
+  for _ in range(120):
+    step(controller, cs, cc)
+  handover_logs = [r for r in records if r.startswith("SteeringHandover")]
+  assert controller.steer_handover.state != "waiting"
+  assert any("state=offering" in r for r in handover_logs)
+  # Ensure a periodic 1 Hz log fires while staying in an active non-waiting state.
+  before = len(handover_logs)
+  for _ in range(100):
+    step(controller, cs, cc)
+  assert len([r for r in records if r.startswith("SteeringHandover")]) > before
+
+  # Disengaging transitions back to waiting: that transition IS logged, then stays silent.
+  records.clear()
+  cc.latActive = False
+  for _ in range(250):
+    step(controller, cs, cc)
+  after_logs = [r for r in records if r.startswith("SteeringHandover")]
+  assert len(after_logs) == 1
+  assert "state=waiting" in after_logs[0]

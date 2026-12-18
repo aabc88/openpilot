@@ -144,7 +144,8 @@ impl Device {
     }
 
     pub fn probe_sensor(&self, packet_handle: u32) -> CallResult {
-        let mut envelope = ControlEnvelope::camera(0x10a, u64::from(packet_handle), 0);
+        let mut envelope =
+            ControlEnvelope::camera(crate::CAM_SENSOR_PROBE_CMD, u64::from(packet_handle), 0);
         // SAFETY: FFI: this envelope contains a kernel memory handle, never a userspace pointer.
         unsafe { self.envelope(&mut envelope) }
     }

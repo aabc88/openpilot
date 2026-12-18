@@ -134,7 +134,7 @@ impl Steering {
                     && !cs.get_steer_fault_permanent()
                     && valid_model,
             });
-            if frame.is_multiple_of(100) || previous != self.handover.state {
+            if should_log_handover(previous, self.handover.state, frame) {
                 self.logs.push(crate::core::VehicleLog {
                     level: crate::query::DiagnosticLevel::Info,
                     message: format!("SteeringHandover mode=3 state={} effort={:.3} error={:.3} legacy={:.1} cap={:.1}",
@@ -234,6 +234,15 @@ impl Steering {
     }
 }
 
+fn should_log_handover(
+    previous: super::steering_handover::State,
+    current: super::steering_handover::State,
+    frame: u32,
+) -> bool {
+    previous != current
+        || (current != super::steering_handover::State::Waiting && frame.is_multiple_of(100))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +328,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cmd.sys_state, 4.);
+    }
+
+    #[test]
+    fn steering_handover_skips_idle_waiting_periodic_logs_and_keeps_transitions_and_active_1hz() {
+        use super::super::steering_handover::State as H;
+        // Idle waiting must never emit periodic 1 Hz Info spam.
+        assert!(!should_log_handover(H::Waiting, H::Waiting, 0));
+        assert!(!should_log_handover(H::Waiting, H::Waiting, 100));
+        assert!(!should_log_handover(H::Waiting, H::Waiting, 200));
+        assert!(!should_log_handover(H::Waiting, H::Waiting, 42));
+        // Any transition into or out of waiting is always emitted.
+        assert!(should_log_handover(H::Waiting, H::Capture, 17));
+        assert!(should_log_handover(H::Recover, H::Waiting, 17));
+        assert!(should_log_handover(H::Returning, H::Waiting, 100));
+        assert!(should_log_handover(H::Capture, H::Offering, 33));
+        // Active non-waiting states emit at 1 Hz (frame % 100 == 0), not intermediate frames.
+        for active in [
+            H::Blocked,
+            H::Capture,
+            H::Recover,
+            H::Offering,
+            H::Withdrawing,
+            H::Returning,
+        ] {
+            assert!(should_log_handover(active, active, 0));
+            assert!(should_log_handover(active, active, 100));
+            assert!(!should_log_handover(active, active, 50));
+        }
     }
 }
