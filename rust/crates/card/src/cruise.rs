@@ -163,7 +163,6 @@ impl CruiseCarrot {
     ) -> Result<Self, Error> {
         let s = state::CruiseState::new(
             setting_int(&params, "AutoEngage")?,
-            setting_int(&params, "UseLaneLineSpeed")?,
             params.get_bool("DisengageOnAccelerator")?,
             params.get_bool("SoftHoldOnCancel")?,
         );
@@ -226,44 +225,27 @@ impl CruiseCarrot {
         let unit = if is_metric { 1. } else { 1.609344 };
         self.s.auto_cruise_control = f64::from(self.int("AutoCruiseControl")?) * unit;
         self.s.soft_hold_on_cancel = self.params.get_bool("SoftHoldOnCancel")?;
-        self.s.auto_gas_tok_speed = f64::from(self.int("AutoGasTokSpeed")?) * unit;
+        self.s.auto_gas_tok_speed = 0.;
         self.s.auto_gas_cancel_speed = f64::from(self.int("AutoGasCancelSpeed")?) * unit;
         self.s.auto_gas_sync_speed = self.int("AutoGasSyncSpeed")?;
         self.s.apply_model_speed = self.float("ApplyModelSpeed")? * 0.01;
         self.s.auto_speed_upto_road_speed_limit = self.float("AutoSpeedUptoRoadSpeedLimit")? * 0.01;
         self.s.auto_road_speed_adjust = self.float("AutoRoadSpeedAdjust")? * 0.01;
-        let lane = f64::from(self.int("UseLaneLineSpeed")?) * unit;
-        if self.s.use_lane_line_speed != lane {
-            self.s.use_lane_line_speed_apply = lane;
-        }
-        self.s.use_lane_line_speed = lane;
+        self.s.use_lane_line_speed = 0.;
+        self.s.use_lane_line_speed_apply = 0.;
         self.s.speed_from_pcm = self.int("SpeedFromPCM")?;
         self.s._cruise_speed_unit = self.int("CruiseSpeedUnit")?;
         self.s._cruise_button_long_delay = self.int("CruiseButtonLongDelay")?;
         self.s._cruise_speed_unit_basic = self.int("CruiseSpeedUnitBasic")?;
         self.s._paddle_mode = self.int("PaddleMode")?;
-        self.s._cruise_button_mode = self.int("CruiseButtonMode")?;
+        self.s._cruise_button_mode = 0;
         self.s._cancel_button_mode = self.int("CancelButtonMode")?;
         self.s._lfa_button_mode = self.int("LfaButtonMode")?;
         self.s.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")?;
         self.s.auto_road_speed_limit_offset = self.int("AutoRoadSpeedLimitOffset")?;
         self.s.auto_navi_speed_safety_factor = self.float("AutoNaviSpeedSafetyFactor")? * 0.01;
         self.s.cruise_on_dist = self.float("CruiseOnDist")? * 0.01;
-        let mut first = self.float("CruiseSpeed1")? * unit;
-        if first <= 0. {
-            first = if self.s.auto_road_speed_limit_offset < 0 {
-                self.s.n_road_limit_speed * self.s.auto_navi_speed_safety_factor
-            } else {
-                self.s.n_road_limit_speed + f64::from(self.s.auto_road_speed_limit_offset)
-            };
-        }
-        self.s._cruise_speed_table = [
-            first,
-            self.float("CruiseSpeed2")? * unit,
-            self.float("CruiseSpeed3")? * unit,
-            self.float("CruiseSpeed4")? * unit,
-            self.float("CruiseSpeed5")? * unit,
-        ];
+        self.s._cruise_speed_table = [0.; 5];
         Ok(())
     }
     pub fn update_at(
@@ -502,12 +484,7 @@ impl CruiseCarrot {
         cs.set_cruise_cancel_state(self.s._cruise_cancel_state);
         cs.set_activate_cruise(self.s._activate_cruise);
         cs.set_lat_enabled(self.s._lat_enabled);
-        cs.set_use_lane_line_speed(
-            self.s
-                .use_lane_line_speed_apply
-                .to_f32()
-                .ok_or(Error::Numeric)?,
-        );
+        cs.set_use_lane_line_speed(0.);
         cs.set_carrot_cruise(i16::from(self.s.carrot_cruise_active));
         cs.set_paddle_stop_active(self.s._paddle_decel_active || self.s._paddle_resume_kph > 0.);
         Ok(())

@@ -568,4 +568,67 @@ mod classic_cgw_tests {
             0
         );
     }
+
+    #[test]
+    fn genesis_gv80_pe_params_match_measured_topology_and_empty_fp() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = Params::open(temp.path(), "d").unwrap();
+        settings.put("CanfdHDA2", b"1").unwrap();
+        settings.put("HyundaiCameraSCC", b"1").unwrap();
+        let mut bus1: Vec<(u32, usize)> = vec![
+            (0x100, 32), (0x110, 32), (0x165, 16), (0x230, 8), (0x362, 32), (0x380, 24), (0x3a0, 16),
+        ];
+        bus1.extend((0x235..0x249).map(|a| (a, 32)));
+        let fp = vec![
+            (
+                0,
+                vec![
+                    (0x040, 32), (0x1cf, 8), (0x1fa, 32), (0x3a0, 16), (0x3c1, 8),
+                    (0x4a3, 8), (0x4b4, 8), (0x4b8, 8), (0x4b9, 8), (0x4be, 8),
+                ],
+            ),
+            (1, bus1),
+            (2, vec![(0x0cb, 24), (0x160, 16), (0x1a0, 32), (0x1ea, 32)]),
+        ];
+        let msg = parameters(ParamsInput {
+            candidate: "GENESIS_GV80_PE",
+            fingerprints: &fp,
+            firmware: &[],
+            alpha_long: false,
+            is_release: false,
+            settings: &settings,
+        })
+        .unwrap();
+        let cp = msg.get_root_as_reader::<car_params::Reader<'_>>().unwrap();
+        assert_eq!(cp.get_steer_control_type().unwrap(), SteerControlType::Angle);
+        assert_ne!(cp.get_flags() & flags::ANGLE_CONTROL, 0);
+        assert_ne!(cp.get_flags() & flags::HDA2, 0);
+        assert_ne!(cp.get_flags() & flags::ALT_STEERING, 0);
+        assert_ne!(cp.get_flags() & flags::CAMERA_SCC, 0);
+        assert_ne!(cp.get_flags() & flags::ALT_GEARS, 0);
+        assert_eq!(cp.get_flags() & flags::ALT_BUTTONS, 0);
+        assert_ne!(cp.get_ext_flags() & flags::ext::NAVI_CLUSTER, 0);
+        assert_ne!(cp.get_ext_flags() & flags::ext::CORNER_235, 0);
+
+        // Empty fingerprint retains ANGLE_CONTROL and torque catalog override.
+        settings.put("CanfdHDA2", b"0").unwrap();
+        settings.put("HyundaiCameraSCC", b"0").unwrap();
+        let empty = parameters(ParamsInput {
+            candidate: "GENESIS_GV80_PE",
+            fingerprints: &[],
+            firmware: &[],
+            alpha_long: false,
+            is_release: false,
+            settings: &settings,
+        })
+        .unwrap();
+        let cp_empty = empty
+            .get_root_as_reader::<car_params::Reader<'_>>()
+            .unwrap();
+        assert_eq!(
+            cp_empty.get_steer_control_type().unwrap(),
+            SteerControlType::Angle
+        );
+        assert_ne!(cp_empty.get_flags() & flags::ANGLE_CONTROL, 0);
+    }
 }

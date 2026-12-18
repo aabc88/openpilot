@@ -67,14 +67,38 @@ impl Guidance {
         Some(self.road_horizon[0].1)
     }
 
+    /// Decode explicit 24-byte `0x2A3` TBT before `update_events` so EV4 deferred bumps
+    /// and early-exit section checks see the current tick's explicit TBT (`carstate.py:3535`).
+    pub(in crate::brands::hyundai) fn update_tbt(
+        &mut self,
+        inputs: &Inputs,
+        nav: &Input<'_>,
+        odometer: f64,
+        out: car_state::Builder<'_>,
+    ) -> Result<bool, Error> {
+        let now = nav.last_update;
+        let hda = nav.hda.filter(|_| {
+            nav.hda_timestamp > 0
+                && now
+                    .checked_sub(nav.hda_timestamp)
+                    .is_some_and(|v| v <= 2_000_000_000)
+        });
+        let link = hda
+            .map(|v| get(v, "LinkClass"))
+            .transpose()?
+            .unwrap_or_default() as u8;
+        self.turn.update_tbt(inputs, link, odometer, out)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::brands::hyundai) fn update(
+    pub(in crate::brands::hyundai) fn update_post_events(
         &mut self,
         inputs: &Inputs,
         nav: &Input<'_>,
         odometer: f64,
         controlled_segment: bool,
         route_reset: u64,
+        tbt_pending: bool,
         mut out: car_state::Builder<'_>,
     ) -> Result<(), Error> {
         let now = nav.last_update;
@@ -148,9 +172,6 @@ impl Guidance {
                 && self.roundabout_frames > 0
                 && out.reborrow_as_reader().get_v_ego() < 60. / 3.6,
         );
-        let tbt_pending = self
-            .turn
-            .update_tbt(inputs, link, odometer, out.reborrow())?;
         self.junctions.update(
             inputs,
             nav,
@@ -165,8 +186,30 @@ impl Guidance {
             out.reborrow(),
         )?;
         self.turn
-            .update_adasis_fallback(inputs, hda_fresh, link, odometer, out);
+            .update_adasis_fallback(inputs, true, hda_fresh, link, odometer, out);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::brands::hyundai) fn update(
+        &mut self,
+        inputs: &Inputs,
+        nav: &Input<'_>,
+        odometer: f64,
+        controlled_segment: bool,
+        route_reset: u64,
+        mut out: car_state::Builder<'_>,
+    ) -> Result<(), Error> {
+        let tbt_pending = self.update_tbt(inputs, nav, odometer, out.reborrow())?;
+        self.update_post_events(
+            inputs,
+            nav,
+            odometer,
+            controlled_segment,
+            route_reset,
+            tbt_pending,
+            out,
+        )
     }
 }
 

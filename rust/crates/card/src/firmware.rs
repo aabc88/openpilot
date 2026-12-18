@@ -60,4 +60,32 @@ mod tests {
             .is_empty());
         assert!(custom::matches(&catalog, &Live::new(), "", Brand::Hyundai).is_empty());
     }
+
+    #[test]
+    fn genesis_gv80_pe_firmware_is_distinct_from_gv80_and_selectable() {
+        let catalog = Catalog::load().unwrap();
+        assert_eq!(
+            catalog.selected_platform("Genesis GV80 PE (with HDA II) 2027"),
+            Some("GENESIS_GV80_PE")
+        );
+        for name in ["GENESIS_GV80", "GENESIS_GV80_PE"] {
+            let model = catalog
+                .models
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("missing firmware model {name}"));
+            let mut live = Live::new();
+            for ecu in &model.firmware {
+                live.entry(ecu.target())
+                    .or_default()
+                    .extend(ecu.versions.iter().cloned());
+            }
+            let matched = matcher::exact(&catalog, &live, Brand::Hyundai).unwrap();
+            assert_eq!(
+                matched,
+                std::collections::BTreeSet::from([name.to_owned()]),
+                "{name}"
+            );
+        }
+    }
 }

@@ -148,12 +148,8 @@ impl CruiseCarrot {
                             Number::float(((speed.value + 0.01) / unit).ceil() * unit)
                         };
                     } else if bt == Button::DecelCruise {
-                        let raw = if [1, 2, 3].contains(&self.s._cruise_button_mode) {
-                            self.s._cruise_speed_unit
-                        } else {
-                            self.s._cruise_speed_unit_basic
-                        };
-                        let unit = f64::from(raw) * if self.s.is_metric { 1. } else { 1.609344 };
+                        let unit = f64::from(self.s._cruise_speed_unit_basic)
+                            * if self.s.is_metric { 1. } else { 1.609344 };
                         if unit == 0. {
                             return Err(Error::Numeric);
                         }
@@ -403,11 +399,7 @@ impl CruiseCarrot {
                         }
                     } else {
                         self.s._v_cruise_kph_at_brake = Number::int(0.);
-                        speed = if self.s._cruise_button_mode == 0 {
-                            button_speed
-                        } else {
-                            self.desired(speed)?
-                        };
+                        speed = button_speed;
                     }
                     self.s._cruise_speed_initialized = true;
                     self.s.carrot_cruise_active = false;
@@ -425,21 +417,10 @@ impl CruiseCarrot {
                         );
                     } else if self.s._cruise_ready {
                         self.s._paddle_decel_active = true;
-                    } else if !enabled
-                        || (self.s.v_ego_kph_set > speed.value + 2.
-                            && [2, 3].contains(&self.s._cruise_button_mode))
-                    {
+                    } else if !enabled {
                         speed = Number::int(self.s.v_ego_kph_set.max(self.s._cruise_speed_min));
-                    } else if [0, 1].contains(&self.s._cruise_button_mode) {
-                        speed = button_speed;
-                    } else if self.s.v_ego_kph_set < 1. {
-                        self.s.carrot_cruise_active = true;
-                    } else if self.s.v_ego_kph_set > self.s._cruise_speed_min
-                        && speed.value > self.s.v_ego_kph_set
-                    {
-                        speed = Number::int(self.s.v_ego_kph_set);
                     } else {
-                        self.s.carrot_cruise_active = true;
+                        speed = button_speed;
                     }
                     self.s._v_cruise_kph_at_brake = Number::int(0.);
                     self.s._cruise_speed_initialized = true;
@@ -514,14 +495,6 @@ impl CruiseCarrot {
                     let value = self.int("MyDrivingMode")?.rem_euclid(4) + 1;
                     self.put("MyDrivingMode", value.to_string());
                 }
-                Button::LfaButton => {
-                    let lane = self.s.use_lane_line_speed.max(1.);
-                    self.s.use_lane_line_speed_apply = if self.s.use_lane_line_speed_apply == 0. {
-                        lane
-                    } else {
-                        0.
-                    };
-                }
                 Button::Cancel => {
                     self.s._cruise_cancel_state = true;
                     self.s._lat_enabled = false;
@@ -536,6 +509,7 @@ impl CruiseCarrot {
                 | Button::MainCruise
                 | Button::SetCruise
                 | Button::ResumeCruise
+                | Button::LfaButton
                 | Button::PaddleLeft
                 | Button::PaddleRight => (),
             }
@@ -777,6 +751,66 @@ mod tests {
             .unwrap();
         assert_eq!(speed.value, 85.);
         assert_eq!(c.s._v_cruise_kph_at_brake.value, 0.);
+    }
+
+    #[test]
+    fn retired_cruise_params_remain_normal_mode_zero_and_never_toggle_lane_line_speed() {
+        let mut c = super::super::pedals::tests::cruise();
+        c.s.is_metric = true;
+        c.s._cruise_speed_unit_basic = 1;
+        c.s._cruise_speed_unit = 10;
+        c.s._cruise_button_long_delay = 25;
+        c.s._cruise_available = true;
+        c.s.v_ego_kph_set = 60.;
+        assert_eq!(c.s._cruise_button_mode, 0);
+        assert_eq!(c.s.auto_gas_tok_speed, 0.);
+        assert_eq!(c.s.use_lane_line_speed, 0.);
+        assert_eq!(c.s.use_lane_line_speed_apply, 0.);
+
+        // Short AccelCruise while engaged steps by basic unit (+1), never CruiseButtonMode desired() (+10).
+        let press = cs_with_button(Some((Button::AccelCruise, true)));
+        let release = cs_with_button(Some((Button::AccelCruise, false)));
+        c.update_buttons(press.get_root_as_reader().unwrap(), true, Number::int(60.), 1.0)
+            .unwrap();
+        let up = c
+            .update_buttons(release.get_root_as_reader().unwrap(), true, Number::int(60.), 1.05)
+            .unwrap();
+        assert_eq!(up.value, 61.);
+
+        // Short DecelCruise while engaged steps by basic unit (-1), never _cruise_speed_unit (-10) or carrot_cruise_active.
+        let d_press = cs_with_button(Some((Button::DecelCruise, true)));
+        let d_release = cs_with_button(Some((Button::DecelCruise, false)));
+        c.update_buttons(d_press.get_root_as_reader().unwrap(), true, Number::int(61.), 1.1)
+            .unwrap();
+        let down = c
+            .update_buttons(d_release.get_root_as_reader().unwrap(), true, Number::int(61.), 1.15)
+            .unwrap();
+        assert_eq!(down.value, 60.);
+        assert!(!c.s.carrot_cruise_active);
+
+        // Long LfaButton never toggles retired UseLaneLineSpeed.
+        let lfa_press = cs_with_button(Some((Button::LfaButton, true)));
+        let empty = cs_with_button(None);
+        c.update_buttons(lfa_press.get_root_as_reader().unwrap(), true, Number::int(60.), 1.2)
+            .unwrap();
+        for i in 1..=60 {
+            c.update_buttons(
+                empty.get_root_as_reader().unwrap(),
+                true,
+                Number::int(60.),
+                1.2 + f64::from(i) * 0.01,
+            )
+            .unwrap();
+        }
+        assert_eq!(c.s.use_lane_line_speed_apply, 0.);
+        let mut out = capnp::message::Builder::new_default();
+        c.project(out.init_root::<car_state::Builder>()).unwrap();
+        assert_eq!(
+            out.get_root_as_reader::<car_state::Reader>()
+                .unwrap()
+                .get_use_lane_line_speed(),
+            0.
+        );
     }
 }
 

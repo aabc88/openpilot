@@ -264,6 +264,9 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
     let previous_main = super::fd_buttons::main(state, now)?;
     super::fd_cruise::update(state, ret.reborrow(), now)?;
     super::fd_corner::update(state, ret.reborrow())?;
+    if let Some((parser, radar)) = &mut state.gv80_radar {
+        radar.update(parser, ret.reborrow(), latest);
+    }
     let mut camera = false;
     if let Some(data) = state.inputs.captured("hda_info_4a3")? {
         let mut limit = get(&data, "SPEED_LIMIT")?;
@@ -283,6 +286,13 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
     if state.navigation.wrapped {
         let data = super::state_navigation::data(state)?;
         camera = state.navigation.pv5_camera_warning(&data.input())?;
+    } else if let Some(status_limit) = gv80_pe_status_speed_limit_fallback(
+        &state.config.candidate,
+        state.metric,
+        ret.reborrow_as_reader().get_speed_limit(),
+        &state.inputs,
+    ) {
+        ret.set_speed_limit(status_limit);
     }
     let step = if state.capabilities.gear {
         pt(state, ("GEAR", "GEAR_STEP"), now)?
@@ -297,15 +307,9 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
     }
     if state.capabilities.alt_gear {
         let step = int16(pt(state, ("GEAR_ALT", "GEAR_STEP"), now)?)?;
-        // carrot 51058773: GV80 GEAR_ALT holds a step only while in Drive.
+        // carrot 51058773 / #627: GV80 and GV80 PE GEAR_ALT hold a step only while in Drive.
         let drive = ret.reborrow_as_reader().get_gear_shifter()? == GearShifter::Drive;
-        ret.set_gear_step(
-            if state.config.candidate == "GENESIS_GV80" && !(drive && (1..=8).contains(&step)) {
-                0
-            } else {
-                step
-            },
-        );
+        ret.set_gear_step(mask_alt_gear_step(&state.config.candidate, drive, step));
     }
     let lanes = state
         .inputs
@@ -363,6 +367,44 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         .navigation_policy
         .filter_buttons(events, state.navigation_long_press);
     state_fields::button_list(ret, &events)
+}
+
+fn mask_alt_gear_step(candidate: &str, drive: bool, step: i16) -> i16 {
+    if matches!(candidate, "GENESIS_GV80" | "GENESIS_GV80_PE") && !(drive && (1..=8).contains(&step))
+    {
+        0
+    } else {
+        step
+    }
+}
+
+fn gv80_pe_status_speed_limit_fallback(
+    candidate: &str,
+    metric: bool,
+    current_speed_limit: f32,
+    inputs: &super::parser_inputs::Inputs,
+) -> Option<f32> {
+    if candidate != "GENESIS_GV80_PE"
+        || !metric
+        || current_speed_limit != 0.
+        || !inputs.message_fresh(
+            Channel::Alt,
+            "CANFD_NAVI_STATUS_380",
+            24,
+            inputs.pt.last_update,
+            1_000_000_000,
+        )
+    {
+        return None;
+    }
+    // A-CAN 0x380/24B byte 12 carries cluster speed limit (km/h) as fallback when 0x4A3 reports 0.
+    let status_limit = inputs
+        .alt
+        .as_ref()
+        .and_then(|alt| alt.raw.get(&0x380))
+        .and_then(|raw| raw.get(12))
+        .copied()?;
+    (1..255).contains(&status_limit).then(|| f32::from(status_limit))
 }
 
 fn paddle_pause(flags: u32, held: u8, stopped: bool) -> bool {
@@ -469,5 +511,84 @@ mod tests {
         assert!(r2.get_left_blindspot());
         assert!(!r2.get_right_blindspot());
         assert!(!r2.get_tbt_right_rear_blocked());
+    }
+
+    #[test]
+    fn gv80_and_gv80_pe_mask_alt_gear_step_outside_drive() {
+        for candidate in ["GENESIS_GV80", "GENESIS_GV80_PE"] {
+            assert_eq!(mask_alt_gear_step(candidate, true, 5), 5);
+            assert_eq!(mask_alt_gear_step(candidate, false, 5), 0);
+            assert_eq!(mask_alt_gear_step(candidate, true, 0), 0);
+            assert_eq!(mask_alt_gear_step(candidate, true, 9), 0);
+        }
+        assert_eq!(mask_alt_gear_step("KIA_EV4", false, 5), 5);
+    }
+
+    #[test]
+    fn gv80_pe_status_380_speed_limit_fallback_requires_fresh_metric_and_zero_4a3() {
+        use crate::brands::hyundai::{bus::CanBus, config::CarConfig, parser_inputs::Inputs};
+        use openpilot_can::{Frame, Packet};
+        use std::path::Path;
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let cfg = CarConfig {
+            candidate: "GENESIS_GV80_PE".into(),
+            flags: f::CANFD,
+            ext_flags: 0,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.955,
+            steer_ratio: 14.5,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        let mut inputs = Inputs::new(&path, &cfg, 0).unwrap();
+        let mut raw = vec![0u8; 24];
+        raw[12] = 80;
+        inputs
+            .update(&[Packet {
+                mono_time: 1_000_000_000,
+                frames: vec![Frame {
+                    address: 0x380,
+                    bus: 1,
+                    data: raw,
+                }],
+            }])
+            .unwrap();
+        inputs.pt.last_update = 1_500_000_000;
+        assert_eq!(
+            gv80_pe_status_speed_limit_fallback("GENESIS_GV80_PE", true, 0., &inputs),
+            Some(80.)
+        );
+        // Existing non-zero 0x4A3 speedLimit or non-metric or other platform does not override.
+        assert_eq!(
+            gv80_pe_status_speed_limit_fallback("GENESIS_GV80_PE", true, 60., &inputs),
+            None
+        );
+        assert_eq!(
+            gv80_pe_status_speed_limit_fallback("GENESIS_GV80_PE", false, 0., &inputs),
+            None
+        );
+        assert_eq!(
+            gv80_pe_status_speed_limit_fallback("GENESIS_GV80", true, 0., &inputs),
+            None
+        );
+        // Stale (>1 s) 0x380 is rejected.
+        inputs.pt.last_update = 2_000_000_001;
+        assert_eq!(
+            gv80_pe_status_speed_limit_fallback("GENESIS_GV80_PE", true, 0., &inputs),
+            None
+        );
     }
 }

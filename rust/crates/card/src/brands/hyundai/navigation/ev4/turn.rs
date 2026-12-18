@@ -314,11 +314,13 @@ impl Turn {
         Ok(false)
     }
 
-    /// Selected-route ADASIS `0x099`/`0x09A`/`0x363` fallback and native
-    /// right-branch corroboration (`carstate.py:3179-3188`, `navi_turn.py`).
-    pub(super) fn update_adasis_fallback(
+    /// Selected-route ADASIS fallback (`0x099`/`0x09A`/`0x363` wrapped or
+    /// `0x4B9`/`0x4BF`/`0x4B4` legacy) and native right-branch corroboration
+    /// (`carstate.py:3223-3234`, `navi_turn.py`).
+    pub(in crate::brands::hyundai) fn update_adasis_fallback(
         &mut self,
         inputs: &Inputs,
+        wrapped: bool,
         hda_fresh: bool,
         link: u8,
         odom: f64,
@@ -334,9 +336,9 @@ impl Turn {
                 f64::from(r.get_vehicle_navi_turn_distance()),
             )
         };
-        let adasis_turn = self
-            .adasis
-            .update(&inputs.pt, odom, hda_fresh, link, turn_source == 1);
+        let adasis_turn =
+            self.adasis
+                .update(&inputs.pt, wrapped, odom, hda_fresh, link, turn_source == 1);
         out.set_vehicle_navi_right_branch_confirmed(
             turn_source == 1
                 && turn_info == 2
@@ -363,7 +365,8 @@ struct AdasisPoint {
     passed: Option<u64>,
 }
 
-/// Port of `navi_turn.py:NaviTurn` for EV4 wrapped protocol (`0x099`/`0x09A`/`0x363`).
+/// Port of `navi_turn.py:NaviTurn` for wrapped (`0x099`/`0x09A`/`0x363`) and
+/// legacy (`0x4B9`/`0x4BF`/`0x4B4`) protocols.
 #[derive(Default)]
 struct NaviTurn {
     seen_segment: u64,
@@ -416,11 +419,17 @@ impl NaviTurn {
     fn update(
         &mut self,
         pt: &Parser,
+        wrapped: bool,
         distance: f64,
         hda_fresh: bool,
         link_class: u8,
         tbt_present: bool,
     ) -> Option<(i8, f64)> {
+        let (seg_addr, stub_addr, pos_addr) = if wrapped {
+            (0x099u32, 0x09au32, 0x363u32)
+        } else {
+            (0x4b9u32, 0x4bfu32, 0x4b4u32)
+        };
         let now = pt.last_update;
         self.explicit_tbt_seen |= tbt_present;
         let tbt_present = self.explicit_tbt_seen;
@@ -441,11 +450,12 @@ impl NaviTurn {
 
         let position_time = pt
             .states
-            .get(&0x363)
+            .get(&pos_addr)
             .and_then(|s| s.timestamps.back().copied())
             .unwrap_or(0);
-        let pos_offset = parser_signal(pt, 0x363, "POS_OFFSET").unwrap_or(8191.) as i32;
-        let pos_range_avg = parser_signal(pt, 0x363, "POS_RANGE_AVG_SPEED").unwrap_or(511.) as i32;
+        let pos_offset = parser_signal(pt, pos_addr, "POS_OFFSET").unwrap_or(8191.) as i32;
+        let pos_range_avg =
+            parser_signal(pt, pos_addr, "POS_RANGE_AVG_SPEED").unwrap_or(511.) as i32;
         let live = hda_fresh
             && position_time > 0
             && now
@@ -458,9 +468,9 @@ impl NaviTurn {
         }
 
         let mut packets: Vec<(u64, bool, AdasisPacket)> = Vec::new();
-        // Segment (0x099) burst
+        // Segment (`0x099` or `0x4B9`) burst
         if let (Some(state), Some(byte1_idx)) =
-            (pt.states.get(&0x099), signal_index(pt, 0x099, "BYTE_1"))
+            (pt.states.get(&seg_addr), signal_index(pt, seg_addr, "BYTE_1"))
         {
             let count = state.all_values.get(byte1_idx).map_or(0, Vec::len);
             if count > 0 {
@@ -474,7 +484,7 @@ impl NaviTurn {
                     "BYTE_1", "BYTE_2", "BYTE_3", "BYTE_4", "BYTE_5", "BYTE_6", "BYTE_7", "BYTE_8",
                 ]
                 .into_iter()
-                .map(|name| signal_index(pt, 0x099, name))
+                .map(|name| signal_index(pt, seg_addr, name))
                 .collect::<Option<Vec<_>>>()
                 .and_then(|v| v.try_into().ok());
                 if let Some(indices) = byte_indices {
@@ -495,10 +505,11 @@ impl NaviTurn {
                 }
             }
         }
-        // Stub (0x09A) burst
-        if let (Some(state), Some(off_idx)) =
-            (pt.states.get(&0x09a), signal_index(pt, 0x09a, "STUB_OFFSET"))
-        {
+        // Stub (`0x09A` or `0x4BF`) burst
+        if let (Some(state), Some(off_idx)) = (
+            pt.states.get(&stub_addr),
+            signal_index(pt, stub_addr, "STUB_OFFSET"),
+        ) {
             let count = state.all_values.get(off_idx).map_or(0, Vec::len);
             if count > 0 {
                 if count > state.timestamps.len()
@@ -514,11 +525,11 @@ impl NaviTurn {
                     Some(attr_idx),
                     Some(ang_idx),
                 ) = (
-                    signal_index(pt, 0x09a, "STUB_PATH_INDEX"),
-                    signal_index(pt, 0x09a, "STUB_SUB_PATH_FLAGS"),
-                    signal_index(pt, 0x09a, "STUB_BRANCH_TYPE"),
-                    signal_index(pt, 0x09a, "STUB_ROAD_ATTR"),
-                    signal_index(pt, 0x09a, "STUB_TURN_ANGLE"),
+                    signal_index(pt, stub_addr, "STUB_PATH_INDEX"),
+                    signal_index(pt, stub_addr, "STUB_SUB_PATH_FLAGS"),
+                    signal_index(pt, stub_addr, "STUB_BRANCH_TYPE"),
+                    signal_index(pt, stub_addr, "STUB_ROAD_ATTR"),
+                    signal_index(pt, stub_addr, "STUB_TURN_ANGLE"),
                 ) {
                     let start = state.timestamps.len() - count;
                     for i in 0..count {
@@ -901,7 +912,7 @@ mod tests {
         let mut msg = Builder::new_default();
         let mut ret = msg.init_root::<car_state::Builder>();
         turn.update_tbt(&inputs, 5, 0., ret.reborrow()).unwrap();
-        turn.update_adasis_fallback(&inputs, true, 5, 0., ret.reborrow());
+        turn.update_adasis_fallback(&inputs, true, true, 5, 0., ret.reborrow());
         let r = ret.into_reader();
         assert_eq!(r.get_vehicle_navi_turn_source(), 2);
         assert_eq!(r.get_vehicle_navi_turn_info(), -1); // waiting 1s
@@ -915,7 +926,7 @@ mod tests {
         let mut msg = Builder::new_default();
         let mut ret = msg.init_root::<car_state::Builder>();
         turn.update_tbt(&inputs, 5, 10., ret.reborrow()).unwrap();
-        turn.update_adasis_fallback(&inputs, true, 5, 10., ret.reborrow());
+        turn.update_adasis_fallback(&inputs, true, true, 5, 10., ret.reborrow());
         let r = ret.into_reader();
         assert_eq!(r.get_vehicle_navi_turn_source(), 2);
         assert_eq!(r.get_vehicle_navi_turn_info(), 2);
@@ -936,9 +947,170 @@ mod tests {
         let mut msg = Builder::new_default();
         let mut ret = msg.init_root::<car_state::Builder>();
         turn.update_tbt(&inputs, 5, 10., ret.reborrow()).unwrap();
-        turn.update_adasis_fallback(&inputs, true, 5, 10., ret.reborrow());
+        turn.update_adasis_fallback(&inputs, true, true, 5, 10., ret.reborrow());
         let r = ret.into_reader();
         assert_eq!(r.get_vehicle_navi_turn_source(), 1);
         assert!(r.get_vehicle_navi_right_branch_confirmed());
+    }
+
+    fn candidate_inputs(candidate: &str) -> Inputs {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let cfg = CarConfig {
+            candidate: candidate.into(),
+            flags: f::CANFD,
+            ext_flags: 0,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.9,
+            steer_ratio: 15.,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        Inputs::new(&path, &cfg, 0).unwrap()
+    }
+
+    fn legacy_pos_frame(offset: u16, range_avg: u16) -> Frame {
+        let payload = u64::from(offset & 0x1fff) | (u64::from(range_avg & 0x1ff) << 21);
+        Frame {
+            address: 0x4b4,
+            bus: 0,
+            data: payload.to_le_bytes().to_vec(),
+        }
+    }
+
+    fn legacy_seg_frame(offset: u16, path: u8, calc: u8) -> Frame {
+        let payload = u64::from(offset & 0x1fff)
+            | (u64::from(path & 0x3f) << 13)
+            | (u64::from(calc & 3) << 22);
+        Frame {
+            address: 0x4b9,
+            bus: 0,
+            data: payload.to_le_bytes().to_vec(),
+        }
+    }
+
+    fn legacy_stub_a9_frame(offset: u16, path: u8, route_bit: bool, angle_deg: f64) -> Frame {
+        let raw_angle = ((angle_deg / 1.40625).round() as i8) as u8;
+        let road_attr = if route_bit { 8u64 } else { 0u64 };
+        let payload = u64::from(offset & 0x1fff)
+            | (u64::from(path & 0x3f) << 13)
+            | (0xa9u64 << 24)
+            | (road_attr << 32)
+            | (u64::from(raw_angle) << 40);
+        Frame {
+            address: 0x4bf,
+            bus: 0,
+            data: payload.to_le_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn non_ev4_legacy_4b9_4bf_4b4_selected_route_adasis_turn_enforces_gates_and_explicit_priority() {
+        let mut inputs = candidate_inputs("HYUNDAI_IONIQ_5");
+        let mut turn = Turn::default();
+
+        // Malformed 4-byte 0x4BF stub is rejected by enforce_size=true; valid 8-byte left turn (-90 deg) accepted.
+        inputs
+            .update(&[
+                Packet {
+                    mono_time: 1_000_000_000,
+                    frames: vec![legacy_pos_frame(10, 0), legacy_seg_frame(0, 8, 1)],
+                },
+                Packet {
+                    mono_time: 1_010_000_000,
+                    frames: vec![
+                        Frame {
+                            address: 0x4bf,
+                            bus: 0,
+                            data: vec![0; 4],
+                        },
+                        legacy_stub_a9_frame(120, 8, true, -90.),
+                    ],
+                },
+            ])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        ret.set_vehicle_navi_turn_info(-1);
+        turn.update_adasis_fallback(&inputs, false, true, 5, 0., ret.reborrow());
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_turn_source(), 2);
+        assert_eq!(r.get_vehicle_navi_turn_info(), -1); // waiting 1 s disambiguation
+
+        // After 1.1 s on ordinary road (link=5), emits left turn (1) at 110 m with source=2.
+        inputs
+            .update(&[Packet {
+                mono_time: 2_100_000_000,
+                frames: vec![legacy_pos_frame(20, 0)],
+            }])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        ret.set_vehicle_navi_turn_info(-1);
+        turn.update_adasis_fallback(&inputs, false, true, 5, 10., ret.reborrow());
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_turn_source(), 2);
+        assert_eq!(r.get_vehicle_navi_turn_info(), 1);
+        assert!((r.get_vehicle_navi_turn_distance() - 110.).abs() < 1e-3);
+
+        // Once explicit 24B 0x2A3 TBT has been seen, dropping explicit TBT never falls back to ADASIS.
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        ret.set_vehicle_navi_turn_source(1);
+        ret.set_vehicle_navi_turn_info(2);
+        ret.set_vehicle_navi_turn_distance(80.);
+        turn.update_adasis_fallback(&inputs, false, true, 5, 15., ret.reborrow());
+        assert_eq!(ret.into_reader().get_vehicle_navi_turn_source(), 1);
+
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        ret.set_vehicle_navi_turn_source(0);
+        ret.set_vehicle_navi_turn_info(-1);
+        turn.update_adasis_fallback(&inputs, false, true, 5, 20., ret.reborrow());
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_turn_source(), 2);
+        assert_eq!(r.get_vehicle_navi_turn_info(), -1);
+
+        // Unguided MPP (road_attr bit3 = 0) clears the route and never publishes a turn.
+        let mut turn_mpp = Turn::default();
+        let mut inputs_mpp = candidate_inputs("HYUNDAI_IONIQ_5");
+        inputs_mpp
+            .update(&[
+                Packet {
+                    mono_time: 1_000_000_000,
+                    frames: vec![legacy_pos_frame(10, 0), legacy_seg_frame(0, 8, 1)],
+                },
+                Packet {
+                    mono_time: 1_010_000_000,
+                    frames: vec![legacy_stub_a9_frame(120, 8, false, 90.)],
+                },
+            ])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        ret.set_vehicle_navi_turn_info(-1);
+        turn_mpp.update_adasis_fallback(&inputs_mpp, false, true, 5, 0., ret.reborrow());
+        inputs_mpp
+            .update(&[Packet {
+                mono_time: 2_200_000_000,
+                frames: vec![legacy_pos_frame(20, 0)],
+            }])
+            .unwrap();
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        ret.set_vehicle_navi_turn_info(-1);
+        turn_mpp.update_adasis_fallback(&inputs_mpp, false, true, 5, 10., ret.reborrow());
+        assert_eq!(ret.into_reader().get_vehicle_navi_turn_info(), -1);
     }
 }

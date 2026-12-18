@@ -132,10 +132,10 @@ impl State {
         let dbc = Arc::new(Dbc::load(&root.join("tesla_model3_party.dbc"))?);
         let defs = dbc.definitions()?;
         let gen2 = flags & super::HW4_GEN2 != 0;
-        let (vehicle, body) = if gen2 {
-            // carrot 9518ffdc: Gen2 reads lighting and seatbelt on the vehicle bus;
-            // no infotainment gesture or TPMS telemetry.
-            if flags & super::HW4_GEN2_VEHICLE_BUS != 0 {
+        let (mut vehicle, body) = if flags & (HAS_VEHICLE_BUS | super::HW4_GEN2_VEHICLE_BUS) != 0 {
+            if gen2 {
+                // carrot 9518ffdc: Gen2 reads lighting and seatbelt on the vehicle bus;
+                // no infotainment gesture or TPMS telemetry.
                 let mut p = Parser::new(
                     Arc::new(Dbc::load(&root.join("tesla_model3_vehicle.dbc"))?),
                     1,
@@ -145,23 +145,21 @@ impl State {
                 p.add("SeatBeltStatus", Some(5.), false, now)?;
                 (Some(p), None)
             } else {
-                (None, None)
+                let mut p = Parser::new(
+                    Arc::new(Dbc::load(&root.join("tesla_model3_vehicle.dbc"))?),
+                    1,
+                    now,
+                );
+                p.add("UI_status2", Some(2.), false, now)?;
+                // Low-rate display telemetry must not create a second bus-off watchdog.
+                let mut body = Parser::new(
+                    Arc::new(Dbc::load(&root.join("tesla_modely_hw4_perception.dbc"))?),
+                    1,
+                    now,
+                );
+                body.add("VCSEC_TPMSDisplay", Some(f64::NAN), false, now)?;
+                (Some(p), Some(body))
             }
-        } else if flags & HAS_VEHICLE_BUS != 0 {
-            let mut p = Parser::new(
-                Arc::new(Dbc::load(&root.join("tesla_model3_vehicle.dbc"))?),
-                1,
-                now,
-            );
-            p.add("UI_status2", Some(2.), false, now)?;
-            // Low-rate display telemetry must not create a second bus-off watchdog.
-            let mut body = Parser::new(
-                Arc::new(Dbc::load(&root.join("tesla_modely_hw4_perception.dbc"))?),
-                1,
-                now,
-            );
-            body.add("VCSEC_TPMSDisplay", Some(f64::NAN), false, now)?;
-            (Some(p), Some(body))
         } else {
             (None, None)
         };
@@ -181,6 +179,20 @@ impl State {
             autopilot.add("DAS_status_399", Some(2.), false, now)?;
             // Original status fields stay readable without a Gen2 receive watchdog.
             autopilot.add("DAS_status", Some(f64::NAN), false, now)?;
+            // Short frames sharing these IDs must not clear door/belt/blind-spot faults.
+            if let Some(state) = party.states.get_mut(&0x1e5) {
+                state.enforce_size = true;
+            }
+            if let Some(state) = autopilot.states.get_mut(&0x399) {
+                state.enforce_size = true;
+            }
+            if let Some(vehicle) = &mut vehicle {
+                for address in [0x3f5, 0x40a] {
+                    if let Some(state) = vehicle.states.get_mut(&address) {
+                        state.enforce_size = true;
+                    }
+                }
+            }
         }
         Ok(Self {
             party,
@@ -622,40 +634,31 @@ impl State {
         );
         let gen2 = self.flags & super::HW4_GEN2 != 0;
         if gen2 {
-            // carrot 9518ffdc: HW4 Gen2 body state lives in other messages. A frame
-            // of the wrong length on a shared ID must not clear a fault (carrot
-            // enforces the size); here it marks the measurements invalid.
-            let short =
-                |p: &Parser, address: u32| p.raw.get(&address).is_some_and(|d| d.len() != 8);
-            if short(&self.party, 0x1e5) || short(&self.autopilot, 0x399) {
-                invalid.push("Gen2 body frame length".to_owned());
-            }
             ret.set_door_open(
                 self.party
                     .signal_lazy("VehicleStatus", "allDoorsClosed", now)?
                     == 0.,
             );
-            if let Some(vehicle) = &mut self.vehicle {
-                if short(vehicle, 0x3f5) || short(vehicle, 0x40a) {
-                    invalid.push("Gen2 vehicle frame length".to_owned());
+            if self.flags & super::HW4_GEN2_VEHICLE_BUS != 0 {
+                if let Some(vehicle) = &mut self.vehicle {
+                    ret.set_left_blinker(
+                        vehicle.signal_lazy(
+                            "ID3F5VCFRONT_lighting",
+                            "VCFRONT_indicatorLeftRequest",
+                            now,
+                        )? != 0.,
+                    );
+                    ret.set_right_blinker(
+                        vehicle.signal_lazy(
+                            "ID3F5VCFRONT_lighting",
+                            "VCFRONT_indicatorRightRequest",
+                            now,
+                        )? != 0.,
+                    );
+                    ret.set_seatbelt_unlatched(
+                        vehicle.signal_lazy("SeatBeltStatus", "driverBuckleStatus", now)? != 1.,
+                    );
                 }
-                ret.set_left_blinker(
-                    vehicle.signal_lazy(
-                        "ID3F5VCFRONT_lighting",
-                        "VCFRONT_indicatorLeftRequest",
-                        now,
-                    )? != 0.,
-                );
-                ret.set_right_blinker(
-                    vehicle.signal_lazy(
-                        "ID3F5VCFRONT_lighting",
-                        "VCFRONT_indicatorRightRequest",
-                        now,
-                    )? != 0.,
-                );
-                ret.set_seatbelt_unlatched(
-                    vehicle.signal_lazy("SeatBeltStatus", "driverBuckleStatus", now)? != 1.,
-                );
             } else {
                 ret.set_left_blinker(false);
                 ret.set_right_blinker(false);

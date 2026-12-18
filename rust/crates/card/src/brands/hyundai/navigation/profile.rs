@@ -7,6 +7,7 @@ pub enum EventType {
     Camera,
     Bump,
     SpeedZone,
+    SchoolZone,
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +75,9 @@ impl Profile {
         }
         if self.value == 6 {
             return Some((EventType::Bump, 0., 6));
+        }
+        if self.value == 9 {
+            return Some((EventType::SchoolZone, 30., 9));
         }
         if self.value == 0
             || self.value > 511
@@ -143,14 +147,25 @@ impl Navigation {
     }
 
     pub fn add_event(&mut self, kind: EventType, speed: f64, subtype: u8, offset: u32) {
+        self.add_event_with_deferred(kind, speed, subtype, f64::from(offset), None);
+    }
+
+    pub fn add_event_with_deferred(
+        &mut self,
+        kind: EventType,
+        speed: f64,
+        subtype: u8,
+        offset: f64,
+        deferred_path: Option<u8>,
+    ) {
         let alt_arch = self.is_alt_legacy_navi_arch();
         let adj_offset = if kind == EventType::Bump
             && alt_arch
-            && offset >= super::gv80::GV80_BUMP_FAR_OFFSET_THRESHOLD
+            && offset >= f64::from(super::gv80::GV80_BUMP_FAR_OFFSET_THRESHOLD)
         {
-            f64::from(offset) * super::gv80::GV80_BUMP_FAR_OFFSET_SCALE
+            offset * super::gv80::GV80_BUMP_FAR_OFFSET_SCALE
         } else {
-            f64::from(offset)
+            offset
         };
         let target = self.total_distance + adj_offset;
         if let Some(event) = self.events.iter_mut().find(|event| {
@@ -159,6 +174,9 @@ impl Navigation {
                 && event.subtype == subtype
                 && (event.target - target).abs() < 20.
         }) {
+            if deferred_path.is_none() {
+                event.deferred_path = None;
+            }
             event.target = target;
             return;
         }
@@ -172,10 +190,97 @@ impl Navigation {
             speed,
             subtype,
             target,
+            deferred_path: if kind == EventType::Bump {
+                deferred_path
+            } else {
+                None
+            },
         });
         self.next_event += 1;
         self.events.sort_by(|a, b| a.target.total_cmp(&b.target));
         self.events.truncate(32);
+    }
+
+    pub fn update_segment_road_horizon(
+        &mut self,
+        segment: &Segment,
+        reset: bool,
+        path_changed: bool,
+    ) {
+        let road_class = segment.road;
+        if reset {
+            self.segment_road_horizon = if road_class != 7 {
+                vec![(self.total_distance, road_class)]
+            } else {
+                Vec::new()
+            };
+            self.road_class = if road_class != 7 { road_class } else { 7 };
+            return;
+        }
+        if path_changed {
+            self.segment_road_horizon.clear();
+            self.road_class = 7;
+        }
+        if road_class == 7 || i64::from(segment.offset) == super::gv80::POSITION_INVALID_OFFSET {
+            return;
+        }
+        let start_distance = self.total_distance + f64::from(segment.offset);
+        let mut cover = None;
+        for &entry in &self.segment_road_horizon {
+            if entry.0 <= self.total_distance {
+                cover = Some(entry);
+            }
+        }
+        let mut new_horizon: Vec<(f64, u8)> = self
+            .segment_road_horizon
+            .iter()
+            .copied()
+            .filter(|entry| (entry.0 - start_distance).abs() >= 15.0)
+            .collect();
+        if let Some(cover_entry) = cover {
+            if cover_entry.0 < start_distance && !new_horizon.contains(&cover_entry) {
+                new_horizon.push(cover_entry);
+            }
+        }
+        new_horizon.push((start_distance, road_class));
+        new_horizon.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let behind_count = new_horizon
+            .iter()
+            .filter(|entry| entry.0 <= self.total_distance)
+            .count();
+        if behind_count > 1 {
+            new_horizon.drain(..behind_count - 1);
+        }
+        if new_horizon.len() > 32 {
+            new_horizon.truncate(32);
+        }
+        self.segment_road_horizon = new_horizon;
+    }
+
+    pub fn sync_segment_road_class(&mut self) {
+        let behind_count = self
+            .segment_road_horizon
+            .iter()
+            .filter(|entry| entry.0 <= self.total_distance)
+            .count();
+        if behind_count == 0 {
+            return;
+        }
+        if behind_count > 1 {
+            self.segment_road_horizon.drain(..behind_count - 1);
+        }
+        self.road_class = self.segment_road_horizon[0].1;
+    }
+
+    pub fn current_segment_road_class(&self) -> u8 {
+        let mut current = None;
+        for &(start_distance, road_class) in &self.segment_road_horizon {
+            if start_distance > self.total_distance {
+                break;
+            }
+            current = Some(road_class);
+        }
+        current.unwrap_or(self.road_class)
     }
 
     pub fn update_route(&mut self, input: &Input<'_>) -> Result<(), Error> {
@@ -208,17 +313,15 @@ impl Navigation {
                 } else {
                     None
                 };
+                let path_changed = previous.1.zip(self.route_path).is_some_and(|(a, b)| a != b);
+                self.update_segment_road_horizon(&segment, segment.route == 2, path_changed);
                 if self.ev4 {
-                    let path_changed = previous.1.zip(self.route_path).is_some_and(|(a, b)| a != b);
                     self.ev4_guidance
                         .road_segment(self.total_distance, &segment, path_changed);
                 }
-                if segment.road != 7 {
-                    self.road_class = segment.road;
-                }
                 if segment.route == 2 {
                     self.route_reset_timestamp = input.segment_timestamp;
-                    self.clear_events();
+                    self.clear_events_with(true);
                     self.clear_speed_zone();
                     self.clear_school();
                 } else if self.mode >= 2

@@ -406,3 +406,104 @@ fn tpms_stale_or_invalid_data_is_not_displayed() {
         );
     }
 }
+
+#[test]
+fn gen2_enforces_frame_size_and_registers_adas_watchdogs_on_vehicle_bus() {
+    use crate::brands::tesla::{HW4_GEN2, HW4_GEN2_VEHICLE_BUS};
+
+    // Gen2 + HW4_GEN2_VEHICLE_BUS enforces 8-byte size on party 0x1E5, ap_party 0x399, adas 0x3F5/0x40A.
+    let mut vehicle = Vehicle::new(HW4_GEN2 | HW4_GEN2_VEHICLE_BUS);
+    assert!(vehicle.state.party.states[&0x1e5].enforce_size);
+    assert!(vehicle.state.autopilot.states[&0x399].enforce_size);
+    assert!(vehicle.state.autopilot.states[&0x39b].ignore_alive);
+    assert!(!vehicle.state.party.states.contains_key(&0x311));
+    let adas = vehicle.state.vehicle.as_ref().unwrap();
+    assert!(adas.states[&0x3f5].enforce_size);
+    assert!(adas.states[&0x40a].enforce_size);
+    assert!(vehicle.state.body.is_none());
+
+    // Short 3-byte frames on all 4 shared IDs must be rejected before updating raw/values/timestamps.
+    let short_frames = vec![
+        Frame {
+            address: 0x1e5,
+            data: vec![0xff; 3],
+            bus: 0,
+        },
+        Frame {
+            address: 0x399,
+            data: vec![0xff; 3],
+            bus: 2,
+        },
+        Frame {
+            address: 0x3f5,
+            data: vec![0xff; 3],
+            bus: 1,
+        },
+        Frame {
+            address: 0x40a,
+            data: vec![0xff; 3],
+            bus: 1,
+        },
+    ];
+    let update = vehicle.step(short_frames, N + 10_000_000, N + 10_000_000);
+    let r = reader(&update);
+    assert!(!vehicle.state.party.raw.contains_key(&0x1e5));
+    assert!(!vehicle.state.autopilot.raw.contains_key(&0x399));
+    let adas = vehicle.state.vehicle.as_ref().unwrap();
+    assert!(!adas.raw.contains_key(&0x3f5));
+    assert!(!adas.raw.contains_key(&0x40a));
+    // Faults remain un-cleared (door open, seatbelt unlatched) and no spurious invalid measurement string.
+    assert!(r.get_door_open());
+    assert!(r.get_seatbelt_unlatched());
+    assert!(!r.get_vehicle_sensors_invalid());
+
+    // Valid 8-byte Gen2 frames decode cleanly.
+    let vehicle_dbc = Arc::clone(&vehicle.state.vehicle.as_ref().unwrap().dbc);
+    let mut veh_packer = Packer::new(vehicle_dbc);
+    let valid_frames = vec![
+        vehicle.frame("VehicleStatus", &[], &[("allDoorsClosed", 1.)], 0),
+        vehicle.frame("DAS_settings", &[], &[("DAS_autosteerEnabled", 1.)], 0),
+        vehicle.frame("DAS_status_399", &[], &[("DAS_blindSpotRearRight", 1.)], 2),
+        Frame {
+            address: 0x3f5,
+            data: veh_packer
+                .pack("ID3F5VCFRONT_lighting", &[("VCFRONT_indicatorLeftRequest", 1.)], None)
+                .unwrap(),
+            bus: 1,
+        },
+        Frame {
+            address: 0x40a,
+            data: veh_packer
+                .pack("SeatBeltStatus", &[("driverBuckleStatus", 1.)], None)
+                .unwrap(),
+            bus: 1,
+        },
+    ];
+    let update = vehicle.step(valid_frames, N + 20_000_000, N + 20_000_000);
+    let r = reader(&update);
+    assert!(!r.get_door_open());
+    assert!(!r.get_seatbelt_unlatched());
+    assert!(r.get_left_blinker());
+    assert!(!r.get_right_blinker());
+    assert!(r.get_right_blindspot());
+    assert!(r.get_invalid_lkas_setting());
+
+    // Gen2 + HAS_VEHICLE_BUS without HW4_GEN2_VEHICLE_BUS still registers Bus.adas watchdogs
+    // (0x3F5, 0x40A with enforce_size=true) while failing seatbelt closed (unlatched=true).
+    let mut partial = Vehicle::new(HW4_GEN2 | HAS_VEHICLE_BUS);
+    let partial_adas = partial.state.vehicle.as_ref().unwrap();
+    assert!(partial_adas.states[&0x3f5].enforce_size);
+    assert!(partial_adas.states[&0x40a].enforce_size);
+    assert!(partial.state.body.is_none());
+    let belt_frame = Frame {
+        address: 0x40a,
+        data: veh_packer
+            .pack("SeatBeltStatus", &[("driverBuckleStatus", 1.)], None)
+            .unwrap(),
+        bus: 1,
+    };
+    let update = partial.step(vec![belt_frame], N + 10_000_000, N + 10_000_000);
+    let r = reader(&update);
+    assert!(r.get_seatbelt_unlatched());
+    assert!(!r.get_left_blinker() && !r.get_right_blinker());
+}

@@ -241,15 +241,40 @@ impl Policy {
         if speed_allowed > speed {
             output.speed = speed_allowed;
         }
-        output.speed_limit_distance = nav
-            .events
-            .iter()
-            .filter(|e| {
-                e.kind == EventType::Camera && e.speed == speed && e.target > nav.total_distance
-            })
-            .map(|e| e.target - nav.total_distance)
-            .reduce(f64::min)
-            .unwrap_or(0.);
+        let other_camera_active = output.speed_limit > 0.
+            && (output.speed_limit - speed).abs() >= 1.
+            && output.speed_limit_distance > 0.;
+        if !other_camera_active {
+            let mut best = nav
+                .events
+                .iter()
+                .filter(|e| {
+                    e.kind == EventType::Camera && e.speed == speed && e.target > nav.total_distance
+                })
+                .map(|e| e.target - nav.total_distance)
+                .reduce(f64::min);
+            if let Some(rem) = nav
+                .ev4_section
+                .as_ref()
+                .filter(|sec| sec.entered && sec.end > nav.total_distance)
+                .map(|sec| sec.end - nav.total_distance)
+                .filter(|&rem| rem <= 1000.)
+            {
+                best = Some(best.map_or(rem, |d| d.min(rem)));
+            }
+            if nav.ev4 {
+                if let Some(dist) = best {
+                    if output.speed_limit_distance <= 0. || dist < output.speed_limit_distance {
+                        output.speed_limit_distance = dist;
+                    }
+                    if output.speed_limit <= 0. {
+                        output.speed_limit = speed;
+                    }
+                }
+            } else {
+                output.speed_limit_distance = best.unwrap_or(0.);
+            }
+        }
     }
     pub fn filter_buttons(
         &mut self,

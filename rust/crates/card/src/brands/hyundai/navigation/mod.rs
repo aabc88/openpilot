@@ -33,6 +33,25 @@ pub struct Event {
     pub subtype: u8,
     pub target: f64,
     pub cancelled: bool,
+    pub deferred_path: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Gv80TbtTurn {
+    pub target: f64,
+    pub turn_type: i8,
+    pub angle: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Ev4Section {
+    pub start: f64,
+    pub end: f64,
+    pub speed: f64,
+    pub entered: bool,
+    pub end_snapped: bool,
+    pub start_cam_seen: bool,
+    pub hda_seen_before_start: bool,
 }
 
 #[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -82,7 +101,13 @@ pub struct Input<'a> {
     pub ramp_4b0_timestamp: u64,
     pub stub_timestamp: u64,
     pub position_4b4_raw: Option<[u8; 8]>,
+    pub segment_4b5_raw: Option<[u8; 8]>,
+    pub segment_4b5_batch: &'a [(u64, [u8; 8])],
+    pub stub_batch: &'a [(u64, Option<curve::DecodedJunction>)],
     pub profile_slot1_raw: Option<[u8; 8]>,
+    pub status_raw: Option<[u8; 24]>,
+    /// Explicit 0x2A3 TBT `(turn_info, turn_distance, turn_distance_unconfirmed)`, if active.
+    pub turn_state: Option<(i8, f64, bool)>,
     pub segment_4b5_size: usize,
     pub position_4de_size: usize,
     pub proshort_4b7_size: usize,
@@ -118,6 +143,17 @@ pub struct Navigation {
     pub gv80_steer_history: VecDeque<f64>,
     pub gv80_tollgate_target: Option<f64>,
     pub gv80_toll_cooldown_until: Option<f64>,
+    pub gv80_tbt_turns: Vec<Gv80TbtTurn>,
+    pub gv80_lane_horizon: Vec<(f64, u8)>,
+    pub segment_road_horizon: Vec<(f64, u8)>,
+    pub ev4_deferred_bumps: Vec<(u8, f64, u64)>,
+    pub ev4_navi_status: Option<(u8, u8)>,
+    pub ev4_section: Option<Ev4Section>,
+    pub ev4_next_section: Option<Ev4Section>,
+    pub ev4_section_mismatch_nanos: Option<u64>,
+    pub ev4_section_proshort_timestamp: u64,
+    pub ev4_map_cam_active: bool,
+    pub ev4_map_cam_speed: f64,
     pub total_distance: f64,
     pub speed_limit_distance: f64,
     pub distance_time: f64,
@@ -139,9 +175,28 @@ pub struct Navigation {
     pub camera_status_target: Option<f64>,
     pub speed_zone_active: bool,
     pub speed_zone_speed: f64,
+    pub speed_zone_uses_position: bool,
+    pub speed_zone_uses_navi_status: bool,
+    pub speed_zone_lost_nanos: Option<u64>,
+    pub section_merge_ignored: bool,
+    pub section_route_exit: bool,
+    pub prev_range_section_active: bool,
     pub school_active: bool,
     pub school_start_distance: f64,
     pub school_uses_status: bool,
+    pub school_uses_navi_status: bool,
+    pub school_lost_nanos: Option<u64>,
+    pub prev_link_class: Option<u8>,
+    pub merge_pending: bool,
+    pub merge_distance: f64,
+    pub merge_nanos: u64,
+    pub cam_warn_active: bool,
+    pub cam_warn_speed: f64,
+    pub cam_warn_start_dist: f64,
+    pub cam_warn_start_nanos: u64,
+    pub last_cam_pass_dist: Option<f64>,
+    pub last_cam_pass_speed: f64,
+    pub last_cam_pass_nanos: u64,
     pub pv5_section_previous: bool,
     pub pv5_completed_speed: f64,
     pub curve: curve::CurveState,
@@ -194,6 +249,17 @@ impl Navigation {
             gv80_steer_history: VecDeque::with_capacity(gv80::GV80_RESET_STEER_WINDOW_FRAMES),
             gv80_tollgate_target: None,
             gv80_toll_cooldown_until: None,
+            gv80_tbt_turns: Vec::new(),
+            gv80_lane_horizon: Vec::new(),
+            segment_road_horizon: Vec::new(),
+            ev4_deferred_bumps: Vec::new(),
+            ev4_navi_status: None,
+            ev4_section: None,
+            ev4_next_section: None,
+            ev4_section_mismatch_nanos: None,
+            ev4_section_proshort_timestamp: 0,
+            ev4_map_cam_active: false,
+            ev4_map_cam_speed: 0.,
             total_distance: 0.,
             speed_limit_distance: 0.,
             distance_time,
@@ -215,9 +281,28 @@ impl Navigation {
             camera_status_target: None,
             speed_zone_active: false,
             speed_zone_speed: 0.,
+            speed_zone_uses_position: false,
+            speed_zone_uses_navi_status: false,
+            speed_zone_lost_nanos: None,
+            section_merge_ignored: false,
+            section_route_exit: false,
+            prev_range_section_active: false,
             school_active: false,
             school_start_distance: 0.,
             school_uses_status: false,
+            school_uses_navi_status: false,
+            school_lost_nanos: None,
+            prev_link_class: None,
+            merge_pending: false,
+            merge_distance: 0.,
+            merge_nanos: 0,
+            cam_warn_active: false,
+            cam_warn_speed: 0.,
+            cam_warn_start_dist: 0.,
+            cam_warn_start_nanos: 0,
+            last_cam_pass_dist: None,
+            last_cam_pass_speed: 0.,
+            last_cam_pass_nanos: 0,
             pv5_section_previous: false,
             pv5_completed_speed: 0.,
             curve: curve::CurveState::default(),
@@ -233,23 +318,40 @@ impl Navigation {
             .and_then(|data| data.get("LinkClass"))
             .copied()
             .unwrap_or(0.);
-        [1., 2., 3.].contains(&link) || [1, 2].contains(&self.road_class)
+        [1., 2., 3.].contains(&link) || [1, 2].contains(&self.current_segment_road_class())
     }
 
     pub fn clear_events(&mut self) {
+        self.clear_events_with(false);
+    }
+    pub fn clear_events_with(&mut self, keep_entered_section: bool) {
         self.camera_policy.clear();
         self.events.clear();
+        self.ev4_deferred_bumps.clear();
         self.camera_target = None;
         self.camera_event = None;
+        if !(keep_entered_section && self.ev4_section.as_ref().is_some_and(|sec| sec.entered)) {
+            self.ev4_section = None;
+            self.ev4_section_mismatch_nanos = None;
+        }
+        self.ev4_next_section = None;
+        self.gv80_tbt_turns.clear();
+        self.gv80_tollgate_target = None;
     }
     pub fn clear_school(&mut self) {
         self.school_active = false;
         self.school_start_distance = self.total_distance;
         self.school_uses_status = false;
+        self.school_uses_navi_status = false;
+        self.school_lost_nanos = None;
     }
     pub fn clear_speed_zone(&mut self) {
         self.speed_zone_active = false;
         self.speed_zone_speed = 0.;
+        self.speed_zone_uses_position = false;
+        self.speed_zone_uses_navi_status = false;
+        self.speed_zone_lost_nanos = None;
+        self.section_merge_ignored = false;
     }
     pub fn clear_route_filtered(&mut self) {
         if self.mode < 2 {
@@ -258,7 +360,7 @@ impl Navigation {
         self.events.retain(|event| match event.kind {
             EventType::Camera => self.mode == 2,
             EventType::Bump => false,
-            EventType::SpeedZone => true,
+            EventType::SpeedZone | EventType::SchoolZone => true,
         });
         if self
             .camera_event
@@ -291,6 +393,7 @@ impl Navigation {
         let mode = setting_int(settings, "VehicleNaviCanControl")?.clamp(0, 3);
         if mode != self.mode {
             self.mode = mode;
+            self.ev4_deferred_bumps.clear();
             if mode == 0 {
                 self.clear_events();
                 self.clear_speed_zone();

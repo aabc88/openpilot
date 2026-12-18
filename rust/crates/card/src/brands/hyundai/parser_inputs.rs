@@ -45,9 +45,6 @@ impl Inputs {
             None
         };
         if fd {
-            if super::vehicle_gps::supported(&pt_dbc) {
-                pt.add(super::vehicle_gps::MESSAGE, Some(f64::NAN), false, now)?;
-            }
             // PV5 and EV4 carry the same stock-navigation set (PV5 uses 0x099 for curves only).
             let wrapped_or_ev4 = matches!(config.candidate.as_str(), "KIA_PV5" | "KIA_EV4");
             let names = if wrapped_or_ev4 {
@@ -144,6 +141,7 @@ impl Inputs {
         } else {
             pt.add("EMS21", Some(f64::NAN), false, now)?;
         }
+        super::vehicle_gps::register(&mut pt, now)?;
         let pedal = match super::pedal::configured(&config.candidate, config.flags) {
             Some(profile) => {
                 // Register the configured OEM CC input at its actual receive rate.
@@ -776,5 +774,39 @@ mod tests {
         let spas2_addr = inputs.pt.dbc.names["SPAS2"];
         assert!(inputs.pt.states.contains_key(&spas2_addr));
         assert!(inputs.pt.states[&spas2_addr].ignore_alive);
+    }
+
+    #[test]
+    fn genesis_gv80_pe_registers_overlay_gnss_ramp_and_alt_status() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let inputs = Inputs::new(&path, &canfd("GENESIS_GV80_PE"), 0).unwrap();
+        for addr in [0x2d2, 0x2d3, 0x4dc] {
+            assert!(
+                inputs.pt.states.contains_key(&addr),
+                "GENESIS_GV80_PE missing {addr:#x} on pt"
+            );
+            assert!(
+                inputs.pt.states[&addr].enforce_size,
+                "GENESIS_GV80_PE {addr:#x} must enforce_size"
+            );
+        }
+        assert!(inputs.pt.states.contains_key(&0x206));
+        assert!(inputs.pt.states.contains_key(&0x374));
+        assert!(
+            inputs
+                .alt
+                .as_ref()
+                .unwrap()
+                .states
+                .contains_key(&0x380),
+            "GENESIS_GV80_PE missing CANFD_NAVI_STATUS_380 on alt"
+        );
+        // Non-PE GV80 must NOT load the PE overlay 0x2D2/0x2D3/0x4DC.
+        let gv80 = Inputs::new(&path, &canfd("GENESIS_GV80"), 0).unwrap();
+        for addr in [0x2d2, 0x2d3, 0x4dc] {
+            assert!(!gv80.pt.states.contains_key(&addr));
+        }
+        assert!(gv80.pt.states[&0x4b5].enforce_size);
     }
 }

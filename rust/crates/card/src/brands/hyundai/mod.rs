@@ -33,6 +33,7 @@ mod fd_corner;
 mod fd_cruise;
 pub mod flags;
 mod float_number;
+pub mod gv80_radar;
 pub mod jerk;
 pub mod kick;
 pub mod lead;

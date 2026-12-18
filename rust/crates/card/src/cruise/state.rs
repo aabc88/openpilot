@@ -115,7 +115,7 @@ pub(super) struct CruiseState {
     pub _cruise_speed_table: [f64; 5],
 }
 impl CruiseState {
-    pub fn new(auto_engage: i32, lane_speed: i32, disengage: bool, soft_hold: bool) -> Self {
+    pub fn new(auto_engage: i32, disengage: bool, soft_hold: bool) -> Self {
         Self {
             frame: 0,
             toyota_pcm_speed_sync: super::toyota_pcm::ToyotaPcmSetSpeedSync::default(),
@@ -137,7 +137,7 @@ impl CruiseState {
             _cruise_speed_max: 161.,
             _cruise_speed_unit: 10,
             _cruise_speed_unit_basic: 1,
-            _cruise_button_mode: 2,
+            _cruise_button_mode: 0,
             _cancel_button_mode: 0,
             _lfa_button_mode: 0,
             disengage_on_accelerator: disengage,
@@ -190,8 +190,8 @@ impl CruiseState {
             auto_cruise_control_cancel_timer: 0,
             unused_auto_speed_upto_road_speed_limit: 0.,
             auto_gas_cancel_speed: 30.,
-            use_lane_line_speed: f64::from(lane_speed),
-            use_lane_line_speed_apply: f64::from(lane_speed),
+            use_lane_line_speed: 0.,
+            use_lane_line_speed_apply: 0.,
             auto_gas_tok_speed: 0.,
             auto_gas_sync_speed: 0,
             apply_model_speed: 0.,

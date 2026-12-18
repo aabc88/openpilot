@@ -27,12 +27,7 @@ fn has_ev4_dedicated_safety(cp: car_params::Reader<'_>) -> Result<bool, Error> {
 }
 
 fn always_lateral_enabled(settings: &Params) -> Result<bool, Error> {
-    Ok(settings.get("AlwaysLateral")?.is_some_and(|value| {
-        std::str::from_utf8(&value)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
-            .is_some_and(|flag| flag > 0)
-    }))
+    Ok(settings.get_bool("AlwaysLateral")?)
 }
 
 fn alternative_experience(
@@ -308,5 +303,14 @@ mod tests {
         assert_eq!(read("KIA_EV4", SafetyModel::HyundaiCanfd, 189 | 16384, true), 1);
         settings.put("AlwaysLateral", b"0").unwrap();
         assert_eq!(read("KIA_EV6", SafetyModel::HyundaiCanfd, 157, true), 1);
+        // Matches Python Params.get_bool("AlwaysLateral") == "1" strictly.
+        for non_bool in [b"2".as_slice(), b" 1 ", b"true", b""] {
+            settings.put("AlwaysLateral", non_bool).unwrap();
+            assert_eq!(
+                read("KIA_EV6", SafetyModel::HyundaiCanfd, 157, true),
+                1,
+                "AlwaysLateral={non_bool:?} must not set bit 64"
+            );
+        }
     }
 }

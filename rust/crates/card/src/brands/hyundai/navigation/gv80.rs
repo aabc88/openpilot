@@ -3,7 +3,7 @@
 //!
 //! Ported from `opendbc/car/hyundai/carstate.py` (including PR #102 / `bde6472759`).
 
-use super::{profile::Segment, Event, EventType, Input, Navigation};
+use super::{profile::Segment, Event, EventType, Gv80TbtTurn, Input, Navigation};
 use crate::brands::hyundai::{wire::Values, Error};
 use num_traits::ToPrimitive;
 
@@ -24,6 +24,17 @@ pub const GV80_RESET_TURN_STEER_DEG: f64 = 60.0;
 pub const GV80_RESET_STEER_WINDOW_FRAMES: usize = 300;
 pub const GV80_BUMP_PAIR_CHAIN_GAP: f64 = 60.0;
 pub const GV80_BUMP_PAIR_MAX_KEEP: f64 = 180.0;
+pub const GV80_TBT_TURN_TYPE: u8 = 0xa9;
+pub const GV80_TBT_TURN_MIN_ANGLE: f64 = 28.0;
+pub const GV80_LANE_HORIZON_MAX_AGE: f64 = 15000.0;
+pub const GV80_SCHOOL_ZONE_PRE_DISTANCE: f64 = 150.0;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Gv80MatchOutput {
+    pub mapped_lanes: u8,
+    /// `(turn_info, turn_distance, turn_source_override)`
+    pub turn: Option<(i8, f64, Option<u8>)>,
+}
 
 fn value_i64(values: &Values, key: &str, default: i64) -> i64 {
     values.get(key).map_or(default, |v| v.trunc() as i64)
@@ -161,6 +172,146 @@ impl Navigation {
             .retain(|event| event.kind != EventType::Bump || keep_ids.contains(&event.id));
     }
 
+    /// Recover earlier `0x4B5` diverge (`0x49`) / merge (`0x01`) branch frames in the
+    /// same uninterrupted route (`carstate.py:1800-1813`).
+    pub fn gv80_branch_frames(
+        &self,
+        batch: &[(u64, [u8; 8])],
+        previous_ts: u64,
+        latest_ts: u64,
+        path: u8,
+        guidance: bool,
+    ) -> Vec<[u8; 8]> {
+        let after = previous_ts.max(self.route_reset_timestamp);
+        let mut frames = Vec::new();
+        for &(ts, raw) in batch {
+            let header = u32::from_le_bytes([raw[0], raw[1], raw[2], 0]);
+            if !(ts > after && ts <= latest_ts)
+                || ((header >> 13) & 0x3f) as u8 != path
+                || ((raw[4] & SEGMENT_4B5_ACTIVE_MASK) != 0) != guidance
+                || (raw[4] & 0x07) == 7
+            {
+                frames.clear();
+            } else if matches!(
+                u32::from(raw[3]),
+                super::curve::STUB_EXIT_BRANCH_TYPE | super::curve::STUB_MERGE_BRANCH_TYPE
+            ) {
+                frames.push(raw);
+            }
+        }
+        frames
+    }
+
+    pub fn gv80_add_tbt_turn(&mut self, turn_type: i8, offset_m: f64, turn_angle: f64) {
+        let target = self.total_distance + offset_m;
+        for ev in &mut self.gv80_tbt_turns {
+            if ev.turn_type == turn_type && (ev.target - target).abs() <= 60.0 {
+                ev.target = target;
+                ev.angle = turn_angle;
+                return;
+            }
+        }
+        self.gv80_tbt_turns.push(Gv80TbtTurn {
+            target,
+            turn_type,
+            angle: turn_angle,
+        });
+        self.gv80_tbt_turns
+            .sort_by(|a, b| a.target.total_cmp(&b.target));
+        self.gv80_tbt_turns.truncate(super::curve::MAX_JUNCTIONS);
+    }
+
+    /// Consume standalone `0x4B5` `0xA9` intersection TBT turn frames (`carstate.py:1827-1849`).
+    pub fn gv80_consume_tbt_turn_frames(
+        &mut self,
+        batch: &[(u64, [u8; 8])],
+        previous_ts: u64,
+        latest_ts: u64,
+        path: u8,
+    ) {
+        if self.route_path.is_some_and(|p| p != path) {
+            self.gv80_tbt_turns.clear();
+            self.gv80_tollgate_target = None;
+        }
+        let after = previous_ts.max(self.route_reset_timestamp);
+        for &(ts, raw) in batch {
+            if !(ts > after && ts <= latest_ts) {
+                continue;
+            }
+            let header = u32::from_le_bytes([raw[0], raw[1], raw[2], 0]);
+            let offset = header & 0x1fff;
+            if ((header >> 13) & 0x3f) as u8 != path
+                || ((header >> 21) & 0x07) != 0
+                || raw[3] != GV80_TBT_TURN_TYPE
+                || (raw[4] & 0x07) == 7
+                || (raw[4] & SEGMENT_4B5_ACTIVE_MASK) == 0
+                || offset == 0
+                || f64::from(offset) > super::curve::JUNCTION_MAX_DISTANCE
+            {
+                continue;
+            }
+            let turn_angle = f64::from(raw[5] as i8) * 1.40625;
+            if turn_angle.abs() >= GV80_TBT_TURN_MIN_ANGLE {
+                self.gv80_add_tbt_turn(
+                    if turn_angle < 0.0 { 1 } else { 2 },
+                    f64::from(offset),
+                    turn_angle,
+                );
+            }
+        }
+    }
+
+    pub fn gv80_update_lane_horizon(&mut self, target_dist: f64, lanes: u8) {
+        if !(1..=6).contains(&lanes) {
+            return;
+        }
+        if let Some(entry) = self
+            .gv80_lane_horizon
+            .iter_mut()
+            .find(|(dist, _)| (*dist - target_dist).abs() <= 15.0)
+        {
+            *entry = (target_dist, lanes);
+        } else {
+            self.gv80_lane_horizon.push((target_dist, lanes));
+            self.gv80_lane_horizon
+                .sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        let cutoff = self.total_distance + 5.0;
+        let last_passed = self
+            .gv80_lane_horizon
+            .iter()
+            .copied()
+            .rfind(|&(dist, _)| dist <= cutoff);
+        let mut next = Vec::with_capacity(17);
+        if let Some(item) = last_passed {
+            next.push(item);
+        }
+        next.extend(
+            self.gv80_lane_horizon
+                .iter()
+                .copied()
+                .filter(|&(dist, _)| dist > cutoff)
+                .take(16),
+        );
+        self.gv80_lane_horizon = next;
+    }
+
+    pub fn gv80_current_road_lanes(&self) -> u8 {
+        let cutoff = self.total_distance + 5.0;
+        let Some((latest_dist, latest_lanes)) = self
+            .gv80_lane_horizon
+            .iter()
+            .copied()
+            .rfind(|&(dist, _)| dist <= cutoff)
+        else {
+            return 0;
+        };
+        if self.total_distance - latest_dist > GV80_LANE_HORIZON_MAX_AGE {
+            return 0;
+        }
+        latest_lanes
+    }
+
     /// Update GV80 `0x4A3` `TollExist` fixed 40 m target + 500 m cooldown (`carstate.py:1884-1921`).
     /// Returns the remaining distance (0..=1000 m) to emit as `vehicleNaviTurnInfo = 6` if valid.
     pub fn gv80_update_tollgate(&mut self, hda: Option<&Values>, hda_fresh: bool) -> Option<f64> {
@@ -189,6 +340,46 @@ impl Navigation {
         self.gv80_tollgate_target
             .map(|target| target - self.total_distance)
             .filter(|&dist| (0.0..=1000.0).contains(&dist))
+    }
+
+    /// Port of `carstate.py:_update_gv80_navi_match_output` (lanes, tollgate, `0x4B5` `0xA9` TBT).
+    pub fn gv80_navi_match_output(
+        &mut self,
+        hda: Option<&Values>,
+        hda_fresh: bool,
+        link_class: u8,
+        explicit_turn_present: bool,
+    ) -> Gv80MatchOutput {
+        if !self.gv80_navi {
+            return Gv80MatchOutput::default();
+        }
+        self.gv80_tbt_turns
+            .retain(|ev| ev.target >= self.total_distance);
+        let tg_dist = self.gv80_update_tollgate(hda, hda_fresh);
+        let mapped_lanes = self.gv80_current_road_lanes();
+        if explicit_turn_present {
+            return Gv80MatchOutput {
+                mapped_lanes,
+                turn: None,
+            };
+        }
+        let best_turn = if self.route_state == 1 && hda_fresh && link_class > 1 {
+            self.gv80_tbt_turns
+                .iter()
+                .copied()
+                .filter(|ev| ev.target - self.total_distance <= 2000.0)
+                .min_by(|a, b| a.target.total_cmp(&b.target))
+        } else {
+            None
+        };
+        let turn = if let Some(tg) = tg_dist.filter(|&d| {
+            best_turn.is_none_or(|bt| d < bt.target - self.total_distance)
+        }) {
+            Some((6, tg.max(0.0), None))
+        } else {
+            best_turn.map(|bt| (bt.turn_type, (bt.target - self.total_distance).max(0.0), Some(1)))
+        };
+        Gv80MatchOutput { mapped_lanes, turn }
     }
 
     /// Consume `0x4DE` position, `0x4B5` segment, and `0x4B4` road-class horizon for
@@ -240,6 +431,7 @@ impl Navigation {
                 .segment_4b5
                 .filter(|_| ts_4b5 > self.segment_4b5_timestamp)
             {
+                let previous_4b5_timestamp = self.segment_4b5_timestamp;
                 self.segment_4b5_timestamp = ts_4b5;
                 let seg = Segment::decode(seg_values)?;
                 let byte5 = seg_values
@@ -274,6 +466,65 @@ impl Navigation {
                         },
                         ts_4b5,
                     );
+                    // 0x4B5 carries STUB diverge (0x49) / merge (0x01) branch type in byte 3 and turn angle in byte 5.
+                    let branch_frames = if self.gv80_navi {
+                        self.gv80_branch_frames(
+                            input.segment_4b5_batch,
+                            previous_4b5_timestamp,
+                            ts_4b5,
+                            seg.path,
+                            guidance_active,
+                        )
+                    } else if ts_4b5 > self.route_reset_timestamp {
+                        input.segment_4b5_raw.into_iter().collect()
+                    } else {
+                        Vec::new()
+                    };
+                    for dat_4b5 in branch_frames {
+                        let raw_4b5 = u64::from_le_bytes(dat_4b5);
+                        let offset = (raw_4b5 & 0x1fff) as f64;
+                        let path_index = ((raw_4b5 >> 13) & 0x3f) as u8;
+                        let kind = match u32::from(dat_4b5[3]) {
+                            super::curve::STUB_EXIT_BRANCH_TYPE => 1,
+                            super::curve::STUB_MERGE_BRANCH_TYPE => 2,
+                            _ => continue,
+                        };
+                        if !(0.0..=super::curve::JUNCTION_MAX_DISTANCE).contains(&offset)
+                            || matches!(path_index, 0 | 63)
+                        {
+                            continue;
+                        }
+                        let turn_angle = f64::from(dat_4b5[5] as i8) * 1.40625;
+                        let side = if turn_angle > 0.0 {
+                            2
+                        } else if turn_angle < 0.0 {
+                            1
+                        } else {
+                            0
+                        };
+                        if self.curve.path_index.is_none_or(|p| p == path_index) {
+                            self.curve.add_junction(
+                                self.total_distance,
+                                super::curve::DecodedJunction {
+                                    offset,
+                                    path_index,
+                                    kind,
+                                    length: 0.0,
+                                    lane: 0,
+                                    side,
+                                    source: super::curve::JunctionSource::Stub,
+                                },
+                            );
+                        }
+                    }
+                    if self.gv80_navi && guidance_active {
+                        self.gv80_consume_tbt_turn_frames(
+                            input.segment_4b5_batch,
+                            previous_4b5_timestamp,
+                            ts_4b5,
+                            seg.path,
+                        );
+                    }
                     if guidance_active {
                         self.segment_timestamp = ts_4b5;
                         let prev = (self.route_state, self.route_path);
@@ -318,6 +569,7 @@ impl Navigation {
                     let raw = u64::from_le_bytes(pos_raw);
                     let path_index = ((raw >> 13) & 0x3f) as u8;
                     let road_class = pos_raw[3] & 0x07;
+                    let lanes_4b4 = (pos_raw[4] >> 4) & 0x0f;
                     if path_index == 0 {
                         self.gv80_road_horizon = if road_class > 0 {
                             vec![(self.total_distance, road_class)]
@@ -325,16 +577,29 @@ impl Navigation {
                             Vec::new()
                         };
                         if self.gv80_navi {
+                            self.gv80_tbt_turns.clear();
                             self.gv80_tollgate_target = None;
+                            self.gv80_lane_horizon = if (1..=6).contains(&lanes_4b4) {
+                                vec![(self.total_distance, lanes_4b4)]
+                            } else {
+                                Vec::new()
+                            };
                         }
                         self.gv80_prune_bumps_on_reset(road_class);
                         self.route_reset_timestamp = input.position_timestamp;
                         self.curve.clear();
                     } else if path_index == 8 {
+                        let offset_4b4 = (raw & 0x1fff) as i64;
                         self.gv80_update_road_horizon(
-                            self.total_distance + (raw & 0x1fff) as f64,
+                            self.total_distance + offset_4b4 as f64,
                             road_class,
                         );
+                        if self.gv80_navi && offset_4b4 < POSITION_INVALID_OFFSET {
+                            self.gv80_update_lane_horizon(
+                                self.total_distance + offset_4b4 as f64,
+                                lanes_4b4,
+                            );
+                        }
                         if !matches!(self.curve.route_state, 0 | 1) {
                             self.curve.apply_segment(
                                 &Segment {
@@ -448,5 +713,127 @@ mod tests {
         nav2.gv80_toll_cooldown_until = Some(1000.0);
         nav2.gv80_tollgate_target = Some(300.0);
         assert_eq!(nav2.gv80_update_tollgate(None, true), Some(300.0));
+    }
+
+    fn encode_4b5(
+        offset: u16,
+        path: u8,
+        btype: u8,
+        road_class: u8,
+        guidance: bool,
+        angle_deg: f64,
+    ) -> [u8; 8] {
+        let header = u32::from(offset & 0x1fff) | (u32::from(path & 0x3f) << 13);
+        let hbytes = header.to_le_bytes();
+        let byte5 = (road_class & 0x07) | if guidance { SEGMENT_4B5_ACTIVE_MASK } else { 0 };
+        let raw_angle = ((angle_deg / 1.40625).round() as i8) as u8;
+        [hbytes[0], hbytes[1], hbytes[2], btype, byte5, raw_angle, 0, 0]
+    }
+
+    fn bytes_values(raw: [u8; 8]) -> Values {
+        (1..=8)
+            .map(|i| (format!("BYTE_{i}").into(), f64::from(raw[i - 1])))
+            .collect()
+    }
+
+    #[test]
+    fn gv80_4b5_branch_batch_registers_diverge_junction_and_clears_on_route_interruption() {
+        let mut nav = make_alt_nav(1);
+        let hda = values(&[("LinkClass", 1.0), ("Frwinfo", 0.0)]);
+        // Batch: diverge 0x49 at 300 m right (+45 deg) followed by regular 0xA9 segment at 400 m.
+        let f1 = encode_4b5(300, 8, 0x49, 1, true, 45.0);
+        let f2 = encode_4b5(400, 8, 0x00, 1, true, 0.0);
+        let seg_vals = bytes_values(f2);
+        let batch = [(1_000_000_000u64, f1), (1_010_000_000u64, f2)];
+        let input = Input {
+            hda: Some(&hda),
+            hda_timestamp: 1_010_000_000,
+            segment_4b5: Some(&seg_vals),
+            segment_4b5_timestamp: 1_010_000_000,
+            segment_4b5_size: 8,
+            segment_4b5_raw: Some(f2),
+            segment_4b5_batch: &batch,
+            last_update: 1_010_000_000,
+            ..Input::default()
+        };
+        let mut output = Output::default();
+        nav.update_events(&input, &mut output, false).unwrap();
+        assert_eq!(output.curve.junction_type, 1);
+        assert_eq!(output.curve.junction_side, 2);
+        assert!((output.curve.junction_distance - 300.0).abs() < 1e-6);
+
+        // An interruption (path mismatch) mid-batch clears earlier branches.
+        let mut nav2 = make_alt_nav(1);
+        let f_bad = encode_4b5(350, 9, 0x00, 1, true, 0.0);
+        let batch_interrupted = [
+            (2_000_000_000u64, f1),
+            (2_005_000_000u64, f_bad),
+            (2_010_000_000u64, f2),
+        ];
+        let input2 = Input {
+            hda: Some(&hda),
+            hda_timestamp: 2_010_000_000,
+            segment_4b5: Some(&seg_vals),
+            segment_4b5_timestamp: 2_010_000_000,
+            segment_4b5_size: 8,
+            segment_4b5_raw: Some(f2),
+            segment_4b5_batch: &batch_interrupted,
+            last_update: 2_010_000_000,
+            ..Input::default()
+        };
+        let mut out2 = Output::default();
+        nav2.update_events(&input2, &mut out2, false).unwrap();
+        assert_eq!(out2.curve.junction_type, 0);
+    }
+
+    #[test]
+    fn gv80_4b5_a9_tbt_turn_and_4b4_lane_horizon_follow_double_lock_and_expiry() {
+        let mut nav = make_alt_nav(5);
+        // 0x4B5 0xA9 left turn (-90 deg) at 250 m with guidance=true, plus sub-threshold 15 deg ignored.
+        let f_small = encode_4b5(100, 8, GV80_TBT_TURN_TYPE, 5, true, 15.0);
+        let f_left = encode_4b5(250, 8, GV80_TBT_TURN_TYPE, 5, true, -90.0);
+        let seg_vals = bytes_values(f_left);
+        let batch = [(1_000_000_000u64, f_small), (1_010_000_000u64, f_left)];
+        // 0x4B4 path=8 offset=0 lanes=4 (upper nibble of byte 4 = 0x40), road_class=5
+        let mut pos_4b4 = [0u8; 8];
+        let h_pos = (8u32 << 13).to_le_bytes();
+        pos_4b4[0..3].copy_from_slice(&h_pos[0..3]);
+        pos_4b4[3] = 5;
+        pos_4b4[4] = 4 << 4;
+        let hda_city = values(&[("LinkClass", 5.0)]);
+        let input = Input {
+            hda: Some(&hda_city),
+            hda_timestamp: 1_010_000_000,
+            segment_4b5: Some(&seg_vals),
+            segment_4b5_timestamp: 1_010_000_000,
+            segment_4b5_size: 8,
+            segment_4b5_raw: Some(f_left),
+            segment_4b5_batch: &batch,
+            position_4b4_raw: Some(pos_4b4),
+            position_timestamp: 1_010_000_000,
+            last_update: 1_010_000_000,
+            ..Input::default()
+        };
+        let mut out = Output::default();
+        nav.update_events(&input, &mut out, false).unwrap();
+
+        // City road (link_class=5 > 1) + route_state=1 emits left turn (1) at 250 m with source=1 and 4 mapped lanes.
+        let m = nav.gv80_navi_match_output(Some(&hda_city), true, 5, false);
+        assert_eq!(m.mapped_lanes, 4);
+        assert_eq!(m.turn, Some((1, 250.0, Some(1))));
+
+        // Highway mainline (link_class=1) suppresses intersection turn while preserving mapped lanes.
+        let m_hwy = nav.gv80_navi_match_output(Some(&hda_city), true, 1, false);
+        assert_eq!(m_hwy.mapped_lanes, 4);
+        assert_eq!(m_hwy.turn, None);
+
+        // Explicit 0x2A3 TBT prevents overwriting turn while still exposing mapped lanes.
+        let m_exp = nav.gv80_navi_match_output(Some(&hda_city), true, 5, true);
+        assert_eq!(m_exp.mapped_lanes, 4);
+        assert_eq!(m_exp.turn, None);
+
+        // Lane horizon expires after 15 km.
+        nav.total_distance = GV80_LANE_HORIZON_MAX_AGE + 1.0;
+        assert_eq!(nav.gv80_current_road_lanes(), 0);
     }
 }

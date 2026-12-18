@@ -43,7 +43,12 @@ pub struct NavigationData {
     ramp_4b0_timestamp: u64,
     stub_timestamp: u64,
     position_4b4_raw: Option<[u8; 8]>,
+    segment_4b5_raw: Option<[u8; 8]>,
+    segment_4b5_batch: Vec<(u64, [u8; 8])>,
+    stub_batch: Vec<(u64, Option<DecodedJunction>)>,
     profile_slot1_raw: Option<[u8; 8]>,
+    status_raw: Option<[u8; 24]>,
+    turn_state: Option<(i8, f64, bool)>,
     segment_4b5_size: usize,
     position_4de_size: usize,
     proshort_4b7_size: usize,
@@ -90,7 +95,12 @@ impl NavigationData {
             ramp_4b0_timestamp: self.ramp_4b0_timestamp,
             stub_timestamp: self.stub_timestamp,
             position_4b4_raw: self.position_4b4_raw,
+            segment_4b5_raw: self.segment_4b5_raw,
+            segment_4b5_batch: &self.segment_4b5_batch,
+            stub_batch: &self.stub_batch,
             profile_slot1_raw: self.profile_slot1_raw,
+            status_raw: self.status_raw,
+            turn_state: self.turn_state,
             segment_4b5_size: self.segment_4b5_size,
             position_4de_size: self.position_4de_size,
             proshort_4b7_size: self.proshort_4b7_size,
@@ -153,7 +163,9 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
             None,
         ),
         // Legacy head units only (carrot a76e989f): PV5/EV4 carry the profile on 0x093.
-        profile_4b8_timestamp: if wrapped_or_ev4 {
+        profile_4b8_timestamp: if wrapped_or_ev4
+            || state.inputs.pt.raw.get(&0x4b8).map(Vec::len) != Some(8)
+        {
             0
         } else {
             timestamp(state, Channel::Pt, "NEW_MSG_4B8", None)
@@ -217,7 +229,7 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
         ramp_timestamp: if state.navigation.ev4 {
             ev4_curve_stamp("CANFD_NAVI_RAMP_098", 0x098, 16)
         } else if state.config.candidate == "GENESIS_GV80_PE" {
-            timestamp(state, Channel::Pt, "NEW_MSG_4DC", None)
+            ev4_curve_stamp("NEW_MSG_4DC", 0x4dc, 8)
         } else {
             timestamp(state, Channel::Pt, "CANFD_NAVI_RAMP_098", None)
         },
@@ -238,6 +250,26 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
             .raw
             .get(&0x4B4)
             .and_then(|d| d.as_slice().try_into().ok()),
+        segment_4b5_raw: if wrapped_or_ev4 {
+            None
+        } else {
+            state
+                .inputs
+                .pt
+                .raw
+                .get(&0x4B5)
+                .and_then(|d| d.as_slice().try_into().ok())
+        },
+        segment_4b5_batch: if wrapped_or_ev4 {
+            Vec::new()
+        } else {
+            extract_4b5_batch(&state.inputs)
+        },
+        stub_batch: if state.navigation.ev4 {
+            Vec::new()
+        } else {
+            extract_stub_batch(&state.inputs, wrapped_or_ev4)
+        },
         profile_slot1_raw: if wrapped_or_ev4 {
             state
                 .inputs
@@ -249,6 +281,13 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
         } else {
             None
         },
+        status_raw: state
+            .inputs
+            .alt
+            .as_ref()
+            .and_then(|parser| parser.raw.get(&0x380))
+            .and_then(|d| d.as_slice().try_into().ok()),
+        turn_state: None,
         segment_4b5_size: state.inputs.pt.raw.get(&0x4B5).map_or(0, Vec::len),
         position_4de_size: state.inputs.pt.raw.get(&0x4DE).map_or(0, Vec::len),
         proshort_4b7_size: state.inputs.pt.raw.get(&0x4B7).map_or(0, Vec::len),
@@ -274,77 +313,114 @@ pub fn data(state: &State) -> Result<NavigationData, Error> {
     })
 }
 
-fn consume_ev4_stub_batch(
-    inputs: &Inputs,
-    curve: &mut CurveState,
-    route_reset: u64,
-    odometer: f64,
-) {
-    if !inputs.captures.contains_key("navi_stub_09a") && !inputs.captures.contains_key("navi_stub")
-    {
-        return;
-    }
+fn extract_4b5_batch(inputs: &Inputs) -> Vec<(u64, [u8; 8])> {
     let pt = &inputs.pt;
-    let (Some(state), Some(msg)) = (pt.states.get(&0x9a), pt.dbc.messages.get(&0x9a)) else {
-        return;
+    let (Some(state), Some(msg)) = (pt.states.get(&0x4b5), pt.dbc.messages.get(&0x4b5)) else {
+        return Vec::new();
     };
     let signal_index = |name: &str| msg.signals.iter().position(|s| s.name == name);
-    let Some(off_idx) = signal_index("STUB_OFFSET") else {
-        return;
+    let Some(byte1_idx) = signal_index("BYTE_1") else {
+        return Vec::new();
     };
-    let count = state.all_values.get(off_idx).map_or(0, Vec::len);
-    if msg.size != 24
+    let count = state.all_values.get(byte1_idx).map_or(0, Vec::len);
+    if msg.size != 8
         || count == 0
         || count > state.timestamps.len()
         || state.all_values.iter().any(|v| v.len() != count)
     {
-        return;
+        return Vec::new();
+    }
+    let Some(indices): Option<[usize; 8]> = [
+        "BYTE_1", "BYTE_2", "BYTE_3", "BYTE_4", "BYTE_5", "BYTE_6", "BYTE_7", "BYTE_8",
+    ]
+    .into_iter()
+    .map(signal_index)
+    .collect::<Option<Vec<_>>>()
+    .and_then(|v| v.try_into().ok()) else {
+        return Vec::new();
+    };
+    let start = state.timestamps.len() - count;
+    let mut batch = Vec::with_capacity(count);
+    for i in 0..count {
+        let stamp = state.timestamps[start + i];
+        let age = i128::from(pt.last_update) - i128::from(stamp);
+        if stamp > 0 && (0..=HDA_TIMEOUT_NS).contains(&age) {
+            let mut raw = [0u8; 8];
+            for (dst, idx) in raw.iter_mut().zip(indices) {
+                *dst = state.all_values[idx][i].trunc() as u8;
+            }
+            batch.push((stamp, raw));
+        }
+    }
+    batch
+}
+
+fn extract_stub_batch(
+    inputs: &Inputs,
+    wrapped_or_ev4: bool,
+) -> Vec<(u64, Option<DecodedJunction>)> {
+    if !inputs.captures.contains_key("navi_stub_09a") && !inputs.captures.contains_key("navi_stub")
+    {
+        return Vec::new();
+    }
+    let (addr, expected_size) = if wrapped_or_ev4 {
+        (0x9au32, 24usize)
+    } else {
+        (0x4bfu32, 8usize)
+    };
+    let pt = &inputs.pt;
+    let (Some(state), Some(msg)) = (pt.states.get(&addr), pt.dbc.messages.get(&addr)) else {
+        return Vec::new();
+    };
+    let signal_index = |name: &str| msg.signals.iter().position(|s| s.name == name);
+    let Some(off_idx) = signal_index("STUB_OFFSET") else {
+        return Vec::new();
+    };
+    let count = state.all_values.get(off_idx).map_or(0, Vec::len);
+    if msg.size != expected_size
+        || count == 0
+        || count > state.timestamps.len()
+        || state.all_values.iter().any(|v| v.len() != count)
+    {
+        return Vec::new();
     }
     let (Some(path_idx), Some(btype_idx), Some(ang_idx)) = (
         signal_index("STUB_PATH_INDEX"),
         signal_index("STUB_BRANCH_TYPE"),
         signal_index("STUB_TURN_ANGLE"),
     ) else {
-        return;
+        return Vec::new();
     };
     let start = state.timestamps.len() - count;
-    let floor = curve.stub_timestamp.max(route_reset);
-    let mut latest = curve.stub_timestamp;
+    let mut batch = Vec::with_capacity(count);
     for i in 0..count {
         let stamp = state.timestamps[start + i];
         let age = i128::from(pt.last_update) - i128::from(stamp);
-        if stamp == 0 || !(0..=HDA_TIMEOUT_NS).contains(&age) || stamp <= floor {
+        if stamp == 0 || !(0..=HDA_TIMEOUT_NS).contains(&age) {
             continue;
         }
-        latest = latest.max(stamp);
         let btype = state.all_values[btype_idx][i].trunc() as i64;
         let kind = match u32::try_from(btype).ok() {
-            Some(STUB_EXIT_BRANCH_TYPE) => 1,
-            Some(STUB_MERGE_BRANCH_TYPE) => 2,
-            _ => continue,
+            Some(STUB_EXIT_BRANCH_TYPE) => Some(1),
+            Some(STUB_MERGE_BRANCH_TYPE) => Some(2),
+            _ => None,
         };
         let path = state.all_values[path_idx][i].trunc() as i64;
         let offset = state.all_values[off_idx][i].trunc() as i64;
-        if !(0..=(JUNCTION_MAX_DISTANCE as i64)).contains(&offset) || matches!(path, 0 | 63) {
-            continue;
-        }
-        let Ok(path_index) = u8::try_from(path) else {
-            continue;
-        };
-        if curve.path_index.is_some_and(|p| p != path_index) {
-            continue;
-        }
-        let turn_angle = state.all_values[ang_idx][i];
-        let side = if turn_angle > 0.0 {
-            2
-        } else if turn_angle < 0.0 {
-            1
-        } else {
-            0
-        };
-        curve.add_junction(
-            odometer,
-            DecodedJunction {
+        let decoded = kind.and_then(|kind| {
+            if !(0..=(JUNCTION_MAX_DISTANCE as i64)).contains(&offset) || matches!(path, 0 | 63) {
+                return None;
+            }
+            let path_index = u8::try_from(path).ok()?;
+            let turn_angle = state.all_values[ang_idx][i];
+            let side = if turn_angle > 0.0 {
+                2
+            } else if turn_angle < 0.0 {
+                1
+            } else {
+                0
+            };
+            Some(DecodedJunction {
                 offset: offset as f64,
                 path_index,
                 kind,
@@ -352,8 +428,31 @@ fn consume_ev4_stub_batch(
                 lane: 0,
                 side,
                 source: JunctionSource::Stub,
-            },
-        );
+            })
+        });
+        batch.push((stamp, decoded));
+    }
+    batch
+}
+
+fn consume_ev4_stub_batch(
+    inputs: &Inputs,
+    curve: &mut CurveState,
+    route_reset: u64,
+    odometer: f64,
+) {
+    let floor = curve.stub_timestamp.max(route_reset);
+    let mut latest = curve.stub_timestamp;
+    for (stamp, decoded) in extract_stub_batch(inputs, true) {
+        if stamp <= floor {
+            continue;
+        }
+        latest = latest.max(stamp);
+        if let Some(junction) = decoded {
+            if curve.path_index.is_none_or(|p| p == junction.path_index) {
+                curve.add_junction(odometer, junction);
+            }
+        }
     }
     curve.stub_timestamp = latest;
 }
@@ -460,6 +559,30 @@ pub fn update(
     data.blinkers = blinkers;
     data.v_ego = v_ego;
     data.steering_angle_deg = steering_angle_deg;
+    let (ev4_tbt_pending, ev4_tbt_available) = if canfd && state.navigation.ev4 {
+        let pre_odom = state.navigation.total_distance;
+        let pending = {
+            let pre_input = data.input();
+            state.navigation.ev4_guidance.update_tbt(
+                &state.inputs,
+                &pre_input,
+                pre_odom,
+                ret.reborrow(),
+            )?
+        };
+        let reader = ret.reborrow_as_reader();
+        let t_info = reader.get_vehicle_navi_turn_info();
+        if t_info >= 0 {
+            data.turn_state = Some((
+                t_info,
+                f64::from(reader.get_vehicle_navi_turn_distance()),
+                reader.get_vehicle_navi_turn_distance_unconfirmed(),
+            ));
+        }
+        (pending, reader.get_vehicle_navi_available())
+    } else {
+        (false, false)
+    };
     let input = data.input();
     let changed = state.navigation.refresh(&state.settings)?;
     if canfd && state.navigation.params_counter == 0 {
@@ -570,7 +693,7 @@ pub fn update(
         ret.set_vehicle_navi_active(output.active);
         ret.set_vehicle_navi_section_active(output.section_active);
         ret.set_vehicle_navi_speed(float32(output.speed)?);
-        ret.set_vehicle_navi_available(output.available);
+        ret.set_vehicle_navi_available(output.available || ev4_tbt_available);
         if state.navigation.ev4 {
             ret.set_vehicle_navi_curve_route_active(output.curve.route_active);
             ret.set_vehicle_navi_curve_route_state(output.curve.route_state);
@@ -578,12 +701,13 @@ pub fn update(
                 .navigation
                 .route_reset_timestamp
                 .max(state.navigation.curve.route_reset_timestamp);
-            state.navigation.ev4_guidance.update(
+            state.navigation.ev4_guidance.update_post_events(
                 &state.inputs,
                 &input,
                 odometer,
                 controlled_segment,
                 route_reset,
+                ev4_tbt_pending,
                 ret.reborrow(),
             )?;
             consume_ev4_stub_batch(
@@ -682,7 +806,7 @@ pub fn update(
                             && segment_recent
                             && state.navigation.route_state <= 1
                             && input.segment.is_some()
-                            && matches!(state.navigation.road_class, 1 | 2))),
+                            && matches!(state.navigation.current_segment_road_class(), 1 | 2))),
             );
             let motorway = input.hda.is_some()
                 && input.hda_timestamp > 0
@@ -773,16 +897,37 @@ pub fn update(
                 ret.set_vehicle_navi_stock_tbt_mono_time(0);
                 ret.set_vehicle_navi_turn_distance_unconfirmed(false);
             }
-            if let Some(tg_dist) = state.navigation.gv80_update_tollgate(hda, hda_fresh) {
+            let explicit_turn = {
                 let reader = ret.reborrow_as_reader();
-                if reader.get_vehicle_navi_turn_info() < 0
-                    && reader.get_vehicle_navi_turn_source() != 1
-                {
-                    ret.set_vehicle_navi_turn_info(6);
-                    ret.set_vehicle_navi_turn_distance(float32(tg_dist.max(0.0))?);
-                    ret.set_vehicle_navi_available(true);
-                }
+                reader.get_vehicle_navi_turn_info() >= 0
+                    || reader.get_vehicle_navi_turn_source() == 1
+            };
+            let gv80_match =
+                state
+                    .navigation
+                    .gv80_navi_match_output(hda, hda_fresh, link, explicit_turn);
+            if gv80_match.mapped_lanes > 0
+                && ret.reborrow_as_reader().get_vehicle_navi_mapped_lane_count() == 0
+            {
+                ret.set_vehicle_navi_mapped_lane_count(gv80_match.mapped_lanes);
             }
+            if let Some((turn_info, turn_dist, source_override)) = gv80_match.turn {
+                ret.set_vehicle_navi_turn_info(turn_info);
+                ret.set_vehicle_navi_turn_distance(float32(turn_dist)?);
+                if let Some(source) = source_override {
+                    ret.set_vehicle_navi_turn_source(source);
+                }
+                ret.set_vehicle_navi_available(true);
+            }
+            let wrapped = state.navigation.wrapped;
+            state.navigation.non_ev4.turn.update_adasis_fallback(
+                &state.inputs,
+                wrapped,
+                hda_fresh,
+                link,
+                odometer,
+                ret.reborrow(),
+            );
         }
     }
     Ok(())
@@ -1293,5 +1438,312 @@ mod tests {
         ret3.set_v_ego(10.0);
         update(&mut state, ret3.reborrow(), false, true, false).unwrap();
         assert_eq!(ret3.into_reader().get_vehicle_navi_turn_info(), -1);
+    }
+
+    #[test]
+    fn gv80_4b5_branch_and_a9_tbt_and_4b4_lanes_emit_junction_turn_and_mapped_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let cfg = CarConfig {
+            candidate: "GENESIS_GV80".into(),
+            flags: f::CANFD,
+            ext_flags: 0,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.955,
+            steer_ratio: 16.,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        };
+        let mut state = State::new(
+            cfg,
+            params,
+            CanSetup {
+                path: &path,
+                fingerprints: &[],
+                now_ns: 0,
+            },
+        )
+        .unwrap();
+        state
+            .inputs
+            .captures
+            .insert("hda_info_4a3", (Channel::Pt, "HDA_INFO_4A3"));
+        state
+            .inputs
+            .captures
+            .insert("navi_segment_4b5", (Channel::Pt, "NEW_MSG_4B5"));
+        state
+            .inputs
+            .captures
+            .insert("navi_position_4b4", (Channel::Pt, "NEW_MSG_4B4"));
+
+        let mut packer =
+            openpilot_can::packer::Packer::new(std::sync::Arc::clone(&state.inputs.pt.dbc));
+        let hda_ic = packer
+            .pack("HDA_INFO_4A3", &[("LinkClass", 2.0), ("Frwinfo", 1.0)], None)
+            .unwrap();
+        let make_4b5 = |offset: u16, path_idx: u8, btype: u8, road: u8, angle_deg: f64| -> Vec<u8> {
+            let header = u32::from(offset & 0x1fff) | (u32::from(path_idx & 0x3f) << 13);
+            let h = header.to_le_bytes();
+            let raw_angle = ((angle_deg / 1.40625).round() as i8) as u8;
+            vec![h[0], h[1], h[2], btype, (road & 7) | 0x08, raw_angle, 0, 0]
+        };
+        let mut pos_4b4 = vec![0u8; 8];
+        let pos_h = (8u32 << 13).to_le_bytes();
+        pos_4b4[0..3].copy_from_slice(&pos_h[0..3]);
+        pos_4b4[3] = 2; // road_class
+        pos_4b4[4] = 4 << 4; // 4 lanes
+
+        state
+            .inputs
+            .update(&[
+                Packet {
+                    mono_time: 1_000_000_000,
+                    frames: vec![
+                        Frame {
+                            address: 0x4a3,
+                            bus: 0,
+                            data: hda_ic,
+                        },
+                        Frame {
+                            address: 0x4b5,
+                            bus: 0,
+                            data: make_4b5(300, 8, 0x49, 2, 45.0),
+                        },
+                        Frame {
+                            address: 0x4b4,
+                            bus: 0,
+                            data: pos_4b4,
+                        },
+                    ],
+                },
+                Packet {
+                    mono_time: 1_010_000_000,
+                    frames: vec![Frame {
+                        address: 0x4b5,
+                        bus: 0,
+                        data: make_4b5(180, 8, 0xa9, 2, -90.0),
+                    }],
+                },
+            ])
+            .unwrap();
+
+        let mut msg = Builder::new_default();
+        let mut ret = msg.init_root::<car_state::Builder>();
+        update(&mut state, ret.reborrow(), false, true, false).unwrap();
+        let r = ret.into_reader();
+        assert_eq!(r.get_vehicle_navi_junction_type(), 1);
+        assert_eq!(r.get_vehicle_navi_junction_side(), 2);
+        assert!((f64::from(r.get_vehicle_navi_junction_distance()) - 300.0).abs() < 1e-3);
+        assert_eq!(r.get_vehicle_navi_mapped_lane_count(), 4);
+        assert_eq!(r.get_vehicle_navi_turn_info(), 1);
+        assert_eq!(r.get_vehicle_navi_turn_source(), 1);
+        assert!((f64::from(r.get_vehicle_navi_turn_distance()) - 180.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn non_ev4_legacy_and_pv5_wrapped_emit_selected_route_adasis_turn_and_full_stub_batch() {
+        for (candidate, wrapped) in [("HYUNDAI_IONIQ_5", false), ("KIA_PV5", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let params = Params::open(dir.path(), "d").unwrap();
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+            let cfg = CarConfig {
+                candidate: candidate.into(),
+                flags: f::CANFD,
+                ext_flags: 0,
+                bsm: true,
+                longitudinal: true,
+                pcm: false,
+                wheel_speed_factor: 1.,
+                wheelbase: 2.9,
+                steer_ratio: 15.,
+                bus: CanBus {
+                    ecan: 0,
+                    acan: 1,
+                    cam: 2,
+                },
+                kick: false,
+                kick_no_lever: false,
+                kick_alt_stalk: false,
+                kick_no_stock: false,
+                classic_cgw: false,
+            };
+            let mut state = State::new(
+                cfg,
+                params,
+                CanSetup {
+                    path: &path,
+                    fingerprints: &[],
+                    now_ns: 0,
+                },
+            )
+            .unwrap();
+            let (hda_name, pos_name, seg_name, stub_name) = if wrapped {
+                (
+                    "CANFD_HDA_INFO_364",
+                    "CANFD_NAVI_POSITION_363",
+                    "CANFD_NAVI_SEGMENT_099",
+                    "CANFD_NAVI_STUB_09A",
+                )
+            } else {
+                ("HDA_INFO_4A3", "NEW_MSG_4B4", "NEW_MSG_4B9", "NEW_MSG_4BF")
+            };
+            state
+                .inputs
+                .captures
+                .insert("hda_info_4a3", (Channel::Pt, hda_name));
+            state
+                .inputs
+                .captures
+                .insert("navi_position_4b4", (Channel::Pt, pos_name));
+            state.inputs.captures.insert(
+                if wrapped {
+                    "navi_curve_segment_099"
+                } else {
+                    "navi_segment_4b9"
+                },
+                (Channel::Pt, seg_name),
+            );
+            state
+                .inputs
+                .captures
+                .insert("navi_stub_09a", (Channel::Pt, stub_name));
+
+            let (hda_addr, pos_addr, seg_addr, stub_addr) = if wrapped {
+                (0x364u32, 0x363u32, 0x099u32, 0x09au32)
+            } else {
+                (0x4a3u32, 0x4b4u32, 0x4b9u32, 0x4bfu32)
+            };
+            let mut packer =
+                openpilot_can::packer::Packer::new(std::sync::Arc::clone(&state.inputs.pt.dbc));
+            let pack_hda = |packer: &mut openpilot_can::packer::Packer, link: f64| -> Frame {
+                Frame {
+                    address: hda_addr,
+                    bus: 0,
+                    data: packer
+                        .pack(hda_name, &[("LinkClass", link), ("Frwinfo", 1.0)], None)
+                        .unwrap(),
+                }
+            };
+            let pack_pos = |offset: u16| -> Frame {
+                let payload = u64::from(offset & 0x1fff).to_le_bytes();
+                let mut data = if wrapped { vec![0u8; 16] } else { vec![0u8; 8] };
+                let dst = if wrapped { &mut data[8..16] } else { &mut data[0..8] };
+                dst.copy_from_slice(&payload);
+                Frame {
+                    address: pos_addr,
+                    bus: 0,
+                    data,
+                }
+            };
+            let pack_seg = |path_idx: u8, calc: u8| -> Frame {
+                let payload = ((u64::from(path_idx & 0x3f) << 13) | (u64::from(calc & 3) << 22))
+                    .to_le_bytes();
+                let mut data = if wrapped { vec![0u8; 24] } else { vec![0u8; 8] };
+                let dst = if wrapped { &mut data[8..16] } else { &mut data[0..8] };
+                dst.copy_from_slice(&payload);
+                Frame {
+                    address: seg_addr,
+                    bus: 0,
+                    data,
+                }
+            };
+            let pack_stub = |offset: u16, path_idx: u8, btype: u8, attr: u8, angle_deg: f64| -> Frame {
+                let raw_angle = ((angle_deg / 1.40625).round() as i8) as u8;
+                let payload = (u64::from(offset & 0x1fff)
+                    | (u64::from(path_idx & 0x3f) << 13)
+                    | (u64::from(btype) << 24)
+                    | (u64::from(attr) << 32)
+                    | (u64::from(raw_angle) << 40))
+                    .to_le_bytes();
+                let mut data = if wrapped { vec![0u8; 24] } else { vec![0u8; 8] };
+                let dst = if wrapped { &mut data[8..16] } else { &mut data[0..8] };
+                dst.copy_from_slice(&payload);
+                Frame {
+                    address: stub_addr,
+                    bus: 0,
+                    data,
+                }
+            };
+            let pack_stub_padding = || -> Frame {
+                let mut data = if wrapped { vec![0u8; 24] } else { vec![0u8; 8] };
+                let dst = if wrapped { &mut data[8..16] } else { &mut data[0..8] };
+                dst.fill(0xff);
+                Frame {
+                    address: stub_addr,
+                    bus: 0,
+                    data,
+                }
+            };
+
+            // Tick 1 (motorway LinkClass=1): STUB batch has diverge 0x49 followed by 0xA9 and all-FF padding.
+            // Full batch consumption must still register the diverge junction AND record the 0xA9 turn!
+            state
+                .inputs
+                .update(&[
+                    Packet {
+                        mono_time: 1_000_000_000,
+                        frames: vec![pack_hda(&mut packer, 1.0), pack_pos(10), pack_seg(8, 1)],
+                    },
+                    Packet {
+                        mono_time: 1_010_000_000,
+                        frames: vec![pack_stub(260, 8, 0x49, 8, 45.0)],
+                    },
+                    Packet {
+                        mono_time: 1_020_000_000,
+                        frames: vec![pack_stub(140, 8, 0xa9, 8, 90.0)],
+                    },
+                    Packet {
+                        mono_time: 1_030_000_000,
+                        frames: vec![pack_stub_padding()],
+                    },
+                ])
+                .unwrap();
+            let mut msg1 = Builder::new_default();
+            let mut ret1 = msg1.init_root::<car_state::Builder>();
+            update(&mut state, ret1.reborrow(), false, true, false).unwrap();
+            let r1 = ret1.into_reader();
+            assert_eq!(r1.get_vehicle_navi_junction_type(), 1, "{candidate}");
+            assert_eq!(r1.get_vehicle_navi_junction_side(), 2, "{candidate}");
+            assert!(
+                (f64::from(r1.get_vehicle_navi_junction_distance()) - 260.0).abs() < 1e-3,
+                "{candidate}"
+            );
+            assert_eq!(r1.get_vehicle_navi_turn_source(), 2, "{candidate}");
+            assert_eq!(r1.get_vehicle_navi_turn_info(), -1, "{candidate}");
+
+            // Tick 2 (1.1 s later on ordinary road LinkClass=5): selected-route ADASIS right turn publishes!
+            state
+                .inputs
+                .update(&[Packet {
+                    mono_time: 2_150_000_000,
+                    frames: vec![pack_hda(&mut packer, 5.0), pack_pos(20)],
+                }])
+                .unwrap();
+            let mut msg2 = Builder::new_default();
+            let mut ret2 = msg2.init_root::<car_state::Builder>();
+            update(&mut state, ret2.reborrow(), false, true, false).unwrap();
+            let r2 = ret2.into_reader();
+            assert_eq!(r2.get_vehicle_navi_turn_source(), 2, "{candidate}");
+            assert_eq!(r2.get_vehicle_navi_turn_info(), 2, "{candidate}");
+            assert!(
+                (f64::from(r2.get_vehicle_navi_turn_distance()) - 140.0).abs() < 1e-3,
+                "{candidate}"
+            );
+        }
     }
 }

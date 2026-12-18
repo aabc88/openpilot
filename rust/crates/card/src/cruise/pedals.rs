@@ -219,10 +219,7 @@ impl CruiseCarrot {
                 self.s.v_cruise_kph = ego;
             }
         }
-        if !self.s.disengage_on_accelerator
-            && self.s._gas_tok
-            && ego.value >= self.s.auto_gas_tok_speed
-        {
+        if !self.s.disengage_on_accelerator && self.s._gas_tok && ego.value >= 0. {
             if !enabled {
                 let gas_request = if self.ev4_lateral_lock.is_none() {
                     1
@@ -295,7 +292,7 @@ impl CruiseCarrot {
             } else if !cs.get_left_blinker()
                 && !cs.get_right_blinker()
                 && !self.s.disengage_on_accelerator
-                && ego.value >= self.s.auto_gas_tok_speed
+                && ego.value >= 0.
                 && !enabled
             {
                 speed = ego.min(speed);
@@ -322,7 +319,7 @@ impl CruiseCarrot {
                         && !cs.get_can_timeout()
                         && v.is_finite()
                         && v > 0.3);
-                if ego.value > self.s.auto_gas_tok_speed {
+                if ego.value > 0. {
                     speed = ego;
                     if allow_resume {
                         self.control(
@@ -541,22 +538,7 @@ impl CruiseCarrot {
         speed
     }
     pub(super) fn desired(&self, mut speed: Number) -> Result<Number, Error> {
-        if self.s._cruise_button_mode == 3 {
-            if let Some(next) = self
-                .s
-                ._cruise_speed_table
-                .iter()
-                .find(|&&v| speed.value < v)
-            {
-                speed = Number::float(*next);
-            } else {
-                let unit = f64::from(self.s._cruise_speed_unit);
-                if unit == 0. {
-                    return Err(Error::Numeric);
-                }
-                speed = Number::float(((speed.value / unit).floor() + 1.) * unit);
-            }
-        } else if speed.value < 30. {
+        if speed.value < 30. {
             speed = Number::int(30.);
         } else {
             if self.s._cruise_speed_unit == 0 {
@@ -590,7 +572,7 @@ pub(super) mod tests {
         let root = std::env::temp_dir().join(format!("card-cruise-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         CruiseCarrot {
-            s: CruiseState::new(0, 0, false, false),
+            s: CruiseState::new(0, false, false),
             ev4_lateral_lock: None,
             params: openpilot_params::Params::open(&root, "d").unwrap(),
             pcm_cruise: false,

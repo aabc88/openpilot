@@ -42,6 +42,11 @@ pub struct State {
     pub monitor: Monitor,
     pub navigation: Navigation,
     pub vehicle_gps: super::vehicle_gps::VehicleGps,
+    /// Optional GV80 ACAN `0x241..0x24F` / `0x279..0x287` corner-radar blindspot supplement.
+    pub gv80_radar: Option<(
+        openpilot_can::parser::Parser,
+        super::gv80_radar::Gv80CornerRadar,
+    )>,
     pub navigation_policy: super::navigation::policy::Policy,
     pub navigation_config: super::navigation::policy::Config,
     pub navigation_long_press: bool,
@@ -153,6 +158,16 @@ impl State {
                 && config.flags & f::CAMERA_SCC != 0
                 && config.longitudinal,
         );
+        let gv80_radar = if config.candidate == "GENESIS_GV80"
+            && config.flags & f::CANFD != 0
+            && config.ext_flags & f::ext::CORNER_241 != 0
+            && matches!(setting_int(&settings, "EnableCornerRadar")?, 1 | 2)
+        {
+            super::gv80_radar::open_parser(path, config.bus.acan, now_ns)?
+                .map(|parser| (parser, super::gv80_radar::Gv80CornerRadar::default()))
+        } else {
+            None
+        };
         Ok(Self {
             config,
             settings,
@@ -161,6 +176,7 @@ impl State {
             navigation_config,
             navigation,
             vehicle_gps: super::vehicle_gps::VehicleGps::default(),
+            gv80_radar,
             navigation_policy: super::navigation::policy::Policy::default(),
             navigation_long_press: false,
             soft_hold: 0,
@@ -224,6 +240,9 @@ impl State {
         now: u64,
     ) -> Result<Builder<HeapAllocator>, Error> {
         self.inputs.update(packets)?;
+        if let Some((parser, _)) = &mut self.gv80_radar {
+            parser.update(packets)?;
+        }
         if self.config.flags & f::CANFD != 0 {
             self.aprk_rx.observe(
                 packets,
@@ -252,32 +271,11 @@ impl State {
         let [valid, timeout] = self.inputs.validity();
         ret.set_can_valid(valid);
         ret.set_can_timeout(timeout);
-        if super::vehicle_gps::supported(&self.inputs.pt.dbc) {
-            let stamp = self
-                .inputs
-                .pt
-                .states
-                .get(&0x374)
-                .and_then(|s| s.timestamps.back())
-                .copied()
-                .unwrap_or(0);
-            let raw = self
-                .inputs
-                .pt
-                .raw
-                .get(&0x374)
-                .map_or(&[][..], Vec::as_slice);
-            let speed = f64::from(ret.reborrow_as_reader().get_v_ego());
+        if super::vehicle_gps::supports_any(&self.inputs.pt.dbc) {
+            let speed = f64::from(ret.reborrow_as_reader().get_v_ego_raw());
             let reverse = ret.reborrow_as_reader().get_gear_shifter()? == GearShifter::Reverse;
             self.vehicle_gps
-                .update(
-                    self.inputs.pt.last_update,
-                    stamp,
-                    self.inputs.pt.bus_timeout(),
-                    raw,
-                    speed,
-                    reverse,
-                )
+                .update_parser(&self.inputs.pt, speed, reverse)
                 .write(ret.reborrow().init_vehicle_gps());
         }
         let mut cluster = ret.reborrow_as_reader().get_v_ego_cluster();
@@ -299,5 +297,74 @@ impl State {
         ret.set_button_enable(enabled);
         self.commit(ret.into_reader())?;
         Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brands::hyundai::bus::CanBus;
+
+    fn gv80_config(candidate: &str, ext_flags: u32) -> CarConfig {
+        CarConfig {
+            candidate: candidate.into(),
+            flags: f::CANFD,
+            ext_flags,
+            bsm: true,
+            longitudinal: true,
+            pcm: false,
+            wheel_speed_factor: 1.,
+            wheelbase: 2.955,
+            steer_ratio: 14.5,
+            bus: CanBus {
+                ecan: 0,
+                acan: 1,
+                cam: 2,
+            },
+            kick: false,
+            kick_no_lever: false,
+            kick_alt_stalk: false,
+            kick_no_stock: false,
+            classic_cgw: false,
+        }
+    }
+
+    #[test]
+    fn gv80_corner_radar_241_initializes_only_when_gv80_ext_flag_and_param_enabled() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        for (candidate, ext_flags, param, expected) in [
+            ("GENESIS_GV80", f::ext::CORNER_241, "1", true),
+            ("GENESIS_GV80", f::ext::CORNER_241, "2", true),
+            ("GENESIS_GV80", f::ext::CORNER_241, "0", false),
+            ("GENESIS_GV80", f::ext::CORNER_241, "3", false),
+            ("GENESIS_GV80", 0, "1", false),
+            ("GENESIS_GV80_PE", f::ext::CORNER_241, "1", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let params = Params::open(dir.path(), "d").unwrap();
+            params.put("EnableCornerRadar", param.as_bytes()).unwrap();
+            let state = State::new(
+                gv80_config(candidate, ext_flags),
+                params,
+                CanSetup {
+                    path: &path,
+                    fingerprints: &[],
+                    now_ns: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                state.gv80_radar.is_some(),
+                expected,
+                "candidate={candidate} ext_flags={ext_flags} param={param}"
+            );
+            if let Some((parser, _)) = &state.gv80_radar {
+                assert_eq!(parser.bus, 1);
+                assert_eq!(parser.states.len(), 30);
+                assert!(parser.states[&0x241].enforce_size);
+                assert!(parser.states[&0x279].enforce_size);
+            }
+        }
     }
 }
