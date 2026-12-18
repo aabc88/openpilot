@@ -33,11 +33,15 @@ fn transport(error: ureq::Error) -> Error {
 }
 
 pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Value {
-    request(url, headers, body, timeout, true).unwrap_or_else(failure)
+    request(url, headers, body, timeout, true, true).unwrap_or_else(failure)
+}
+
+pub fn post_upload(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Value {
+    request(url, headers, body, timeout, true, false).unwrap_or_else(failure)
 }
 
 pub fn post_no_body(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Value {
-    request(url, headers, body, timeout, false).unwrap_or_else(failure)
+    request(url, headers, body, timeout, false, true).unwrap_or_else(failure)
 }
 
 fn request(
@@ -46,6 +50,7 @@ fn request(
     body: &[u8],
     timeout: Duration,
     read_success_body: bool,
+    follow_redirects: bool,
 ) -> Result<Value, Error> {
     let roots: ureq::tls::RootCerts = rustls_native_certs::load_native_certs()
         .certs
@@ -101,8 +106,9 @@ fn request(
         }
         .map_err(transport)?;
         let status = response.status().as_u16();
-        let eligible = matches!(status, 301..=303)
-            || (method == ureq::http::Method::GET && matches!(status, 307 | 308));
+        let eligible = follow_redirects
+            && (matches!(status, 301..=303)
+                || (method == ureq::http::Method::GET && matches!(status, 307 | 308)));
         let next = response
             .headers()
             .get("location")

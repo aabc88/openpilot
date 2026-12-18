@@ -31,7 +31,8 @@ pub struct Pill {
 }
 impl Pill {
     pub fn new(text: &str, disabled_background: bool, canvas: &mut Canvas) -> Result<Self, Error> {
-        let button = BigButton::new(text, |path, size| {
+        let fps = canvas.target_fps();
+        let button = BigButton::new(text, fps, |path, size| {
             let mapped = match path {
                 "icons_mici/buttons/button_rectangle.png" => {
                     if disabled_background {
@@ -119,7 +120,7 @@ impl Widget for Pill {
     }
 }
 fn scroller(pc: bool, canvas: &mut Canvas) -> Result<Scroller, Error> {
-    let mut s = Scroller::new(true, false, !pc, 20.0);
+    let mut s = Scroller::new(true, false, !pc, canvas.target_fps());
     s.indicator = Some(paint::texture(
         canvas,
         "icons_mici/settings/horizontal_scroll_indicator.png",
@@ -133,7 +134,8 @@ fn grey(
     icon: Option<(&str, (i32, i32))>,
     canvas: &mut Canvas,
 ) -> Result<BigButton, Error> {
-    let mut button = BigButton::new(text, |p, s| paint::texture(canvas, p, s))?;
+    let fps = canvas.target_fps();
+    let mut button = BigButton::new(text, fps, |p, s| paint::texture(canvas, p, s))?;
     button.set_grey();
     button.value = value.into();
     if let Some((p, s)) = icon {
@@ -477,8 +479,9 @@ impl Views {
             &shared,
             canvas,
         )?))?;
+        let fps = canvas.target_fps();
         let root = WidgetHandle::new(root);
-        let mut progress = NavWidget::new(Box::new(Progress::new(shared.clone())), 20.0, 240.0);
+        let mut progress = NavWidget::new(Box::new(Progress::new(shared.clone())), fps, 240.0);
         progress.back_enabled = Box::new(|| false);
         let progress = WidgetHandle::new(ProgressPage { nav: progress });
         session.send(openpilot_wifi::Command::SetActive(true))?;
@@ -492,7 +495,7 @@ impl Views {
                 context.pc,
                 canvas,
             )?),
-            20.0,
+            fps,
             240.0,
         ));
         let mut failed = scroller(context.pc, canvas)?;
@@ -505,7 +508,7 @@ impl Views {
         )?))?;
         failed.add(Box::new(grey("update paused", "", None, canvas)?))?;
         let icon = paint::texture(canvas, "icons_mici/settings/device/reboot.png", (64, 70))?;
-        let mut reboot = CircleButton::new(icon, |p, s| paint::texture(canvas, p, s))?;
+        let mut reboot = CircleButton::new(icon, fps, |p, s| paint::texture(canvas, p, s))?;
         let actions = context.actions.clone();
         let model = shared.clone();
         reboot.state.click = Some(Box::new(move || {
@@ -519,7 +522,7 @@ impl Views {
             }));
         }));
         failed.add(Box::new(reboot))?;
-        let mut failed = NavWidget::new(Box::new(failed), 20.0, 240.0);
+        let mut failed = NavWidget::new(Box::new(failed), fps, 240.0);
         let model = shared.clone();
         failed.set_back_callback(Box::new(move || model.action(Action::Network)));
         let failed = WidgetHandle::new(failed);

@@ -35,6 +35,7 @@
   }
 
   var api = Object.freeze({ requestJson: requestJson, getJson: getJson, postJson: postJson });
+  window.SsikssikRecoveryApi = api;
   window.CarrotRecoveryApi = api;
 
   // Compatibility contract for the shared support_terminal.js component.

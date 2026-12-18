@@ -1,3 +1,4 @@
+mod bookmark;
 mod border;
 use crate::{
     context::Context,
@@ -111,6 +112,7 @@ pub struct Road {
     clock: Option<compact::clock_face::ClockFace>,
     robot: Option<compact::robot_face::RobotFace>,
     mochi: Option<compact::mochi::MochiScreensaver>,
+    bookmark: Option<bookmark::BookmarkIcon>,
     /// Last frame was settled on this screen while onroad (the side
     /// column label trigger).
     side_shown: bool,
@@ -140,6 +142,7 @@ impl Road {
         name: &str,
     ) -> Result<Self, Error> {
         let big = context.big;
+        let fps = context.target_fps();
         let mut camera = onroad::camera::CameraView::new(
             context.clone(),
             onroad::camera::Config {
@@ -170,16 +173,16 @@ impl Road {
                 Hud::Compact(Box::new(compact::hud::Hud::new(
                     context.clone(),
                     canvas,
-                    20.0,
+                    fps,
                 )?)),
                 Alerts::Compact(Box::new(compact::alert::Alerts::new(
                     context.clone(),
                     canvas,
-                    20.0,
+                    fps,
                 )?)),
             )
         };
-        let overlay_state = Rc::new(RefCell::new(crate::overlay_state::State::default()));
+        let overlay_state = Rc::new(RefCell::new(crate::overlay_state::State::new(big)));
         model.overlay_state(overlay_state.clone());
         hud.overlay_state(overlay_state.clone());
         let mut label = UnifiedLabel::new("");
@@ -207,7 +210,7 @@ impl Road {
                     compact::wayon_driver_preview::WayonDriverPreview::new(
                         context.clone(),
                         canvas,
-                        20.0,
+                        fps,
                     )?,
                 ))
             },
@@ -215,7 +218,7 @@ impl Road {
             clock: if big {
                 None
             } else {
-                Some(compact::clock_face::ClockFace::new(canvas, 20.0)?)
+                Some(compact::clock_face::ClockFace::new(canvas, fps)?)
             },
             robot: if big {
                 None
@@ -223,6 +226,11 @@ impl Road {
                 Some(compact::robot_face::RobotFace::new(canvas)?)
             },
             mochi: (!big).then(|| compact::mochi::MochiScreensaver::new((context.now_monotonic)())),
+            bookmark: if big {
+                None
+            } else {
+                Some(bookmark::BookmarkIcon::new(canvas, fps)?)
+            },
             side_shown: false,
             fade: if big {
                 None
@@ -250,7 +258,9 @@ impl Road {
         self.suppress_camera = connected && !show_camera;
     }
     pub fn is_swiping_left(&self) -> bool {
-        false
+        self.bookmark
+            .as_ref()
+            .is_some_and(bookmark::BookmarkIcon::is_swiping_left)
     }
     pub fn road_view_mode(&self) -> Result<i32, crate::Error> {
         let ui = self.context.ui.borrow();
@@ -334,11 +344,17 @@ impl Widget for Road {
     fn mouse_event(
         &mut self,
         event: MouseEvent,
-        _: &Frame<'_>,
+        frame: &Frame<'_>,
         _: &mut dyn Draw,
     ) -> Result<(), Error> {
         if let Some(mochi) = &mut self.mochi {
             mochi.handle_mouse_event(&self.context, event);
+        }
+        if let Some(bookmark) = &mut self.bookmark {
+            let started = self.context.ui.borrow().started;
+            if bookmark.handle_mouse_event(started, event, frame.now) {
+                self.context.actions.push(crate::context::Action::Bookmark);
+            }
         }
         Ok(())
     }
@@ -353,6 +369,13 @@ impl Widget for Road {
                 .mochi
                 .as_ref()
                 .is_some_and(|mochi| mochi.gestures_enabled(&self.context))
+            {
+                return Ok(());
+            }
+            if self
+                .bookmark
+                .as_mut()
+                .is_some_and(bookmark::BookmarkIcon::interacting)
             {
                 return Ok(());
             }
@@ -654,6 +677,10 @@ impl Widget for Road {
                 }
                 self.side_shown = shown;
                 hud.draw_obd_side(rect, badge_height, draw)?;
+                if let Some(bookmark) = &mut self.bookmark {
+                    bookmark.update(frame.now);
+                    bookmark.draw(rect, draw)?;
+                }
                 if !clock {
                     if let Some(mochi) = &mut self.mochi {
                         let alert_visible = alert.is_some();

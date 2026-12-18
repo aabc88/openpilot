@@ -27,8 +27,9 @@ pub struct Device {
 }
 impl Device {
     pub fn create(context: Context, canvas: &mut Canvas) -> Result<WidgetHandle, Error> {
+        let fps = context.target_fps();
         let content = Self::new(context.clone(), canvas)?;
-        let widget = WidgetHandle::new(NavWidget::new(Box::new(content), 20.0, 240.0));
+        let widget = WidgetHandle::new(NavWidget::new(Box::new(content), fps, 240.0));
         let weak = widget.downgrade();
         let actions = context.actions.clone();
         context.listen(

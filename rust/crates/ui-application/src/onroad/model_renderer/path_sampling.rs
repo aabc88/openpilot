@@ -1,26 +1,13 @@
-use super::{
-    carrot::Carrot,
-    math::{clip, integer},
-};
-use crate::Error;
-pub fn geometric_distances(maximum: f64) -> Vec<f64> {
-    let mut distances = Vec::new();
-    let mut distance = 2.;
-    while distance < maximum {
-        distances.push(distance);
-        distance += distance * 0.15;
-    }
-    distances.push(maximum);
-    distances
-}
+use super::carrot::Carrot;
+
 pub fn animated_distances(
     carrot: &mut Carrot,
     speed: f64,
     maximum: f64,
     frames: f64,
-) -> Result<Vec<f64>, Error> {
+) -> Vec<f64> {
     let kph = speed * 3.6;
-    let mut dt = (kph * 0.01).min(if carrot.mode >= 10 { 0.6 } else { 1. });
+    let mut dt = (kph * 0.01).min(1.);
     if kph < 1. {
         carrot.position_t = 4.;
     } else if dt < 0.2 {
@@ -31,18 +18,8 @@ pub fn animated_distances(
         carrot.position_t -= 24.;
     }
     let mut times = vec![carrot.position_t];
-    let intervals = match carrot.mode {
-        9 => vec![3., 10., 3.],
-        10 => vec![3.; 7],
-        11 => vec![3.; 5],
-        12 => vec![
-            3.;
-            usize::try_from(integer(clip(kph * 0.058 - 0.5, 0., 7.))?)
-                .map_err(|_| Error::Contract("path interval count"))?
-        ],
-        _ => Vec::new(),
-    };
-    for interval in intervals {
+    // Fixed path style 9: two pairs of moving chevrons.
+    for interval in [3., 10., 3.] {
         let t = times[times.len() - 1] + interval;
         times.push(if t > 24. { t - 24. } else { t });
     }
@@ -84,5 +61,5 @@ pub fn animated_distances(
         }
         i += 1;
     }
-    Ok(distances)
+    distances
 }

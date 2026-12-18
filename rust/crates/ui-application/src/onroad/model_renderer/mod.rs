@@ -8,7 +8,6 @@ pub mod input;
 mod lanes;
 pub mod math;
 mod path;
-mod path_animation;
 mod path_end;
 mod path_modes;
 mod path_overlay;

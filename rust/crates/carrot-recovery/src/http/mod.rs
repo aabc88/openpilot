@@ -331,3 +331,25 @@ pub fn serve(config: Config, listener: TcpListener, stop: Arc<AtomicBool>) -> Re
     }
     cleanup
 }
+
+#[cfg(test)]
+mod asset_tests {
+    #[test]
+    fn embedded_recovery_assets_match_ssikssik_branding_and_native_repair_copy() {
+        let html = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
+        let api = include_str!(concat!(env!("OUT_DIR"), "/recovery-api.js"));
+        let js = include_str!(concat!(env!("OUT_DIR"), "/recovery.js"));
+
+        assert!(html.contains("<title>ssikssik Recovery</title>"));
+        assert!(!html.contains("<title>Carrot Recovery</title>"));
+
+        assert!(api.contains("window.SsikssikRecoveryApi = api;"));
+        assert!(api.contains("window.CarrotRecoveryApi = api;"));
+
+        assert!(js.contains("SsikssikRecoveryApi.getJson"));
+        assert!(js.contains("SsikssikRecoveryApi.postJson"));
+        assert!(!js.contains("scons -c"));
+        assert!(!js.contains("rm -rf prebuilt"));
+        assert!(js.contains("native runtime repair and reboot"));
+    }
+}

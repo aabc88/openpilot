@@ -18,12 +18,14 @@ pub fn run(kind: Kind) -> Result<(), Error> {
     let mut args = std::env::args().skip(1);
     let mut root = std::env::current_dir()?;
     let mut text = None;
+    let mut build_ui = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--source-root" => {
                 root = PathBuf::from(args.next().ok_or(Error::Contract("missing source root"))?)
             }
             "--text" => text = Some(args.next().ok_or(Error::Contract("missing text"))?),
+            "--build" => build_ui = true,
             _ => {
                 if text.is_some() {
                     return Err(Error::Contract("unexpected UI argument"));
@@ -32,6 +34,7 @@ pub fn run(kind: Kind) -> Result<(), Error> {
             }
         }
     }
+    let build_ui = matches!(kind, Kind::Spinner) && build_ui;
     if root.ends_with("openpilot/system/ui") {
         for _ in 0..3 {
             root.pop();
@@ -48,11 +51,20 @@ pub fn run(kind: Kind) -> Result<(), Error> {
         .to_owned();
     let default_text="This is a sample text that will be wrapped and scrolled if necessary.\n            The text is long enough to demonstrate scrolling and word wrapping.".repeat(30);
     let startup_started = std::time::Instant::now();
-    let mut renderer = Renderer::new(
-        config,
+    let mut renderer = Renderer::new_window(
+        crate::renderer::Window {
+            config,
+            dimensions: (config.width(), config.height()),
+            title: if matches!(kind, Kind::Spinner) {
+                "Spinner".into()
+            } else {
+                "Text Viewer".into()
+            },
+            spinner: matches!(kind, Kind::Spinner),
+            build_ui,
+            language,
+        },
         &root.join("openpilot/selfdrive/assets"),
-        matches!(kind, Kind::Spinner),
-        &language,
     )?;
     let mut diagnostics = crate::diagnostics::Diagnostics::new(
         &mut renderer,
@@ -69,11 +81,15 @@ pub fn run(kind: Kind) -> Result<(), Error> {
     } else {
         Some(crate::input::BoardInput::start(config.scale)?)
     };
-    let state = crate::network::start()?;
+    let state = if build_ui {
+        None
+    } else {
+        Some(crate::network::start()?)
+    };
     let mut mouse = Mouse::default();
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
-    let mut spinner = Spinner::default();
+    let mut spinner = Spinner::new(build_ui);
     let mut viewer = match kind {
         Kind::Spinner => None,
         Kind::Text => Some(TextWindow::new(
@@ -96,10 +112,13 @@ pub fn run(kind: Kind) -> Result<(), Error> {
                     }
                 }
             }
-            let label = state
-                .lock()
-                .map_err(|_| Error::Contract("IP monitor lock poisoned"))?
-                .label(6999);
+            let label = match &state {
+                Some(state) => state
+                    .lock()
+                    .map_err(|_| Error::Contract("IP monitor lock poisoned"))?
+                    .label(6999),
+                None => String::new(),
+            };
             let dt = renderer.frame_time();
             let wheel = renderer.wheel();
             let frame_started = std::time::Instant::now();

@@ -20,7 +20,8 @@ pub fn dialog(context: Context, canvas: &mut Canvas) -> Result<NavWidget, Error>
     with_camera(context, canvas, "camerad")
 }
 pub fn with_camera(context: Context, canvas: &mut Canvas, name: &str) -> Result<NavWidget, Error> {
-    let preview = Preview::with_camera(context.clone(), canvas, name, 20.0, false)?;
+    let fps = context.target_fps();
+    let preview = Preview::with_camera(context.clone(), canvas, name, fps, false)?;
     let navigation = Navigation::default();
     let pending = navigation.clone();
     let callback = Callback::new(move |()| pending.pop());
@@ -32,7 +33,7 @@ pub fn with_camera(context: Context, canvas: &mut Canvas, name: &str) -> Result<
             navigation,
             callback,
         }),
-        20.0,
+        fps,
         240.0,
     ))
 }

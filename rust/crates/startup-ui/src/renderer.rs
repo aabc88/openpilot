@@ -36,6 +36,7 @@ pub struct Window {
     pub dimensions: (f32, f32),
     pub title: String,
     pub spinner: bool,
+    pub build_ui: bool,
     pub language: String,
 }
 pub struct Renderer {
@@ -75,6 +76,7 @@ impl Renderer {
                     "Text Viewer".into()
                 },
                 spinner,
+                build_ui: false,
                 language: language.into(),
             },
             assets,
@@ -86,6 +88,7 @@ impl Renderer {
             dimensions,
             title,
             spinner,
+            build_ui,
             language,
         } = window;
         if !dimensions.0.is_finite()
@@ -220,10 +223,21 @@ impl Renderer {
         };
         if spinner {
             let size = crate::number::integer(config.spinner().texture)?;
-            renderer.comma =
-                Some(renderer.load_texture(&assets.join("img_spinner_comma.png"), size, false)?);
-            renderer.track =
-                Some(renderer.load_texture(&assets.join("img_spinner_track.png"), size, true)?);
+            let prefix = if build_ui {
+                "images/spinner_"
+            } else {
+                "img_spinner_"
+            };
+            renderer.comma = Some(renderer.load_texture(
+                &assets.join(format!("{prefix}comma.png")),
+                size,
+                false,
+            )?);
+            renderer.track = Some(renderer.load_texture(
+                &assets.join(format!("{prefix}track.png")),
+                size,
+                true,
+            )?);
         }
         Ok(renderer)
     }

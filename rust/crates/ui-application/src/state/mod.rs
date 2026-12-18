@@ -38,6 +38,10 @@ pub struct UiState {
     pub param_update_time: f64,
     #[serde(skip)]
     pub param_update_phase: u8,
+    #[serde(skip)]
+    pub comma_temperature_badge: Option<(String, [u8; 3])>,
+    #[serde(skip)]
+    comma_temp_recv_frame: i64,
     pub engaged: bool,
     engaged_previous: bool,
     started_previous: bool,
@@ -65,6 +69,8 @@ impl UiState {
             slow,
             param_update_time: now,
             param_update_phase: 0,
+            comma_temperature_badge: None,
+            comma_temp_recv_frame: -1,
             engaged: false,
             engaged_previous: false,
             started_previous: false,
@@ -81,6 +87,22 @@ impl UiState {
         models: ModelStatus,
     ) -> Result<Vec<Transition>, Error> {
         let source = messages.topic("carControl")?;
+        if let Ok(device_topic) = messages.topic("deviceState") {
+            let age = input.now - device_topic.receive_time;
+            if device_topic.alive && device_topic.valid && (0.0..=5.0).contains(&age) {
+                if device_topic.receive_frame != self.comma_temp_recv_frame {
+                    self.comma_temp_recv_frame = device_topic.receive_frame;
+                    self.comma_temperature_badge =
+                        crate::onroad::hud::common::comma_temperature_rgb(messages, input.now);
+                }
+            } else {
+                self.comma_temp_recv_frame = -1;
+                self.comma_temperature_badge = None;
+            }
+        } else {
+            self.comma_temp_recv_frame = -1;
+            self.comma_temperature_badge = None;
+        }
         let transitions = self.update(input, params, models)?;
         self.lat_active &=
             source.alive && source.valid && source.receive_frame >= self.started_frame;

@@ -61,6 +61,7 @@ pub struct Hud {
     state: WidgetState,
     context: Context,
     traffic: Option<TrafficInfo>,
+    traffic_cache: traffic::TrafficCache,
     cruise_set: bool,
     set_speed: f64,
     changed: f64,
@@ -94,6 +95,7 @@ impl Hud {
         Ok(Self {
             state: WidgetState::default(),
             traffic: None,
+            traffic_cache: traffic::TrafficCache::default(),
             cruise_set: false,
             set_speed: SET_SPEED_NA,
             changed: 0.0,

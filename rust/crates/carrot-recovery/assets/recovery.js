@@ -47,7 +47,7 @@
   }
   async function refreshCwp() {
     try {
-      showCwp(await CarrotRecoveryApi.getJson("/api/recovery/cwp"));
+      showCwp(await SsikssikRecoveryApi.getJson("/api/recovery/cwp"));
     } catch (err) {
       showCwp((err && err.payload) || {});
     }
@@ -57,7 +57,7 @@
     var enabled = cwpPush.checked;
     cwpPush.disabled = true;
     try {
-      showCwp(await CarrotRecoveryApi.postJson("/api/recovery/cwp", { enabled: enabled }));
+      showCwp(await SsikssikRecoveryApi.postJson("/api/recovery/cwp", { enabled: enabled }));
       toast("CWP Push " + (enabled ? "on" : "off"), "success");
     } catch (err) {
       toast((err && err.message) || "CWP failed", "error");
@@ -141,7 +141,7 @@
   async function onTool(action) {
     closeMenus();
     if (action === "rebuild_all") {
-      if (await appConfirm("Clean the build cache and reboot.\n\n\u2022 scons -c\n\u2022 rm -rf prebuilt\n\u2022 sudo reboot", { title: "rebuild", confirmLabel: "Rebuild" })) {
+      if (await appConfirm("Stage a verified native runtime repair and reboot.\n\nThe repaired runtime activates on the next boot.", { title: "rebuild", confirmLabel: "Rebuild" })) {
         await dispatchGit("rebuild_all");
       }
       return;

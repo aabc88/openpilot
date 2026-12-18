@@ -121,4 +121,7 @@ impl Context {
     pub fn open(&self, page: Page) {
         self.actions.push(Action::Open(page));
     }
+    pub fn target_fps(&self) -> f64 {
+        self.device.borrow().target_fps()
+    }
 }

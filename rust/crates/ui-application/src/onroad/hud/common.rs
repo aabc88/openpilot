@@ -1,6 +1,7 @@
 use super::style::{self, Anchor, Text};
 use crate::{context::Context, onroad::model_renderer::math, paint::color, state::messages};
 use openpilot_ui_framework::{draw::Draw, geometry::Rect, text::Font, text_layout, Error};
+use std::borrow::Cow;
 
 pub const WHITE: u32 = color(255, 255, 255, 255);
 pub const GREEN: u32 = color(0, 255, 0, 230);
@@ -77,11 +78,25 @@ pub fn driving_mode(context: &Context) -> Result<(String, u32), crate::Error> {
     Ok((context.tr(text), tint))
 }
 
-/// Port of `openpilot/selfdrive/ui/device_temperature.py:comma_temperature_badge`.
-pub fn comma_temperature_badge(
+/// Shared 50/65/80/90 °C green -> yellow -> orange -> red gradient used by both
+/// comma and Jetlink temperature badges.
+pub fn temperature_rgb(temperature: f64) -> [u8; 3] {
+    let t = temperature.clamp(50.0, 90.0);
+    let red = (255.0 * ((t - 50.0) / 15.0).min(1.0)).round_ties_even() as u8;
+    let green = if t <= 80.0 {
+        (255.0 - 6.0 * (t - 65.0).max(0.0)).round_ties_even() as u8
+    } else {
+        (165.0 * (90.0 - t) / 10.0).round_ties_even() as u8
+    };
+    [red, green, 0]
+}
+
+/// Port of `openpilot/selfdrive/ui/device_temperature.py:comma_temperature_badge`
+/// returning `(label, [r, g, b])` for OverlayState caching and HUD drawing.
+pub fn comma_temperature_rgb(
     sm: &openpilot_messaging::state::State,
     now: f64,
-) -> Option<(String, u32)> {
+) -> Option<(String, [u8; 3])> {
     let topic = sm.topic("deviceState").ok()?;
     if !topic.alive || !topic.valid || !(0.0..=5.0).contains(&(now - topic.receive_time)) {
         return None;
@@ -95,14 +110,79 @@ pub fn comma_temperature_badge(
         .map(f64::from)
         .filter(|t| t.is_finite() && *t > 0.0 && *t <= 150.0)
         .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))))?;
-    let t = temperature.clamp(50.0, 90.0);
-    let red = (255.0 * ((t - 50.0) / 15.0).min(1.0)).round_ties_even() as u8;
-    let green = if t <= 80.0 {
-        (255.0 - 6.0 * (t - 65.0).max(0.0)).round_ties_even() as u8
-    } else {
-        (165.0 * (90.0 - t) / 10.0).round_ties_even() as u8
-    };
-    Some((format!("C {temperature:.1}°C"), color(red, green, 0, 230)))
+    Some((format!("C {temperature:.1}°C"), temperature_rgb(temperature)))
+}
+
+/// Port of `openpilot/selfdrive/ui/device_temperature.py:comma_temperature_badge`.
+pub fn comma_temperature_badge(
+    sm: &openpilot_messaging::state::State,
+    now: f64,
+) -> Option<(String, u32)> {
+    let (label, [r, g, b]) = comma_temperature_rgb(sm, now)?;
+    Some((label, color(r, g, b, 230)))
+}
+
+/// Port of `openpilot/common/jetlink_status.py:temperature_badge`.
+pub fn jetlink_temperature_badge(
+    health: Option<&openpilot_jetlink::status::Diagnostics>,
+) -> Option<(String, [u8; 3])> {
+    let health = health?;
+    if !health.fresh || health.label != "jetSON" {
+        return None;
+    }
+    let temperature = health.temp_c.as_ref()?.as_f64()?;
+    if !temperature.is_finite() || !(-20.0..=150.0).contains(&temperature) {
+        return None;
+    }
+    Some((format!("J {temperature:.1}°C"), temperature_rgb(temperature)))
+}
+
+/// Localize Jetlink HUD badge text for C3 (`big` UI), matching
+/// `openpilot/jetlink_adapter.py:badge()` (`jetSON 사용 중`, `jetSON 연결 오류`,
+/// `jetSON 준비됨`, `jetSON 연결 중`, `jetSON 재연결 중`).
+pub fn localize_big_jetlink_badge<'a>(text: &'a str, style: &str) -> Cow<'a, str> {
+    if !text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    if let Some(prefix) = text.strip_suffix(" ERROR") {
+        return Cow::Owned(format!("{prefix} 연결 오류"));
+    }
+    if let Some(prefix) = text.strip_suffix(" READY") {
+        return Cow::Owned(format!("{prefix} 준비됨"));
+    }
+    if let Some(prefix) = text.strip_suffix(" WAIT") {
+        return Cow::Owned(format!("{prefix} 연결 중"));
+    }
+    if let Some(prefix) = text.strip_suffix(" RETRY") {
+        return Cow::Owned(format!("{prefix} 재연결 중"));
+    }
+    if let Some(prefix) = text.strip_suffix(" HOT") {
+        return Cow::Owned(format!("{prefix} 과열"));
+    }
+    if let Some(prefix) = text.strip_suffix(" DATA?") {
+        return Cow::Owned(format!("{prefix} 연결 중"));
+    }
+    match style {
+        "active" | "running" => Cow::Owned(format!("{text} 사용 중")),
+        "error" | "unavailable" => Cow::Owned(format!("{text} 연결 오류")),
+        "ready" => Cow::Owned(format!("{text} 준비됨")),
+        "loading" | "joining" => Cow::Owned(format!("{text} 연결 중")),
+        "retrying" => Cow::Owned(format!("{text} 재연결 중")),
+        _ => Cow::Borrowed(text),
+    }
+}
+
+fn draw_big_temperature_row(
+    draw: &mut dyn Draw,
+    temperatures: &[(String, u32)],
+    mut right: f64,
+    top: f64,
+) -> Result<(), Error> {
+    for (text, tint) in temperatures {
+        let badge = draw_big_temperature_badge(draw, text, *tint, right, top)?;
+        right = f64::from(badge.x) - 8.0;
+    }
+    Ok(())
 }
 
 fn draw_big_temperature_badge(
@@ -205,12 +285,16 @@ pub(crate) fn badge(
             .as_ref()
             .map(|b| (b.text.as_str(), b.style.as_str()))
     };
-    let comma_temp = if context.big {
+    let mut big_temperatures: Vec<(String, u32)> = Vec::with_capacity(2);
+    if context.big {
+        if let Some((temp_text, [r, g, b])) = &status.jetlink_temperature_badge {
+            big_temperatures.push((temp_text.clone(), color(*r, *g, *b, 230)));
+        }
         let sm = context.messages.borrow();
-        comma_temperature_badge(&sm.state, (context.now_monotonic)())
-    } else {
-        None
-    };
+        if let Some(comma_temp) = comma_temperature_badge(&sm.state, (context.now_monotonic)()) {
+            big_temperatures.push(comma_temp);
+        }
+    }
     let big_right = f64::from(rect.x) + f64::from(rect.width) - (30.0 + 192.0) - 24.0;
     let big_top = f64::from(rect.y) + 24.0;
     if !(jetlink.is_some()
@@ -222,9 +306,7 @@ pub(crate) fn badge(
         || status.usbgpu_startup_failed
         || status.internal_model_badge.is_some())
     {
-        if let Some((temp_text, temp_tint)) = comma_temp {
-            draw_big_temperature_badge(draw, &temp_text, temp_tint, big_right, big_top)?;
-        }
+        draw_big_temperature_row(draw, &big_temperatures, big_right, big_top)?;
         return Ok(None);
     }
     let mut style = if status.usbgpu_startup_failed {
@@ -240,13 +322,14 @@ pub(crate) fn badge(
     } else {
         "ready"
     };
-    let mut text = if style == "compile_pending" {
+    let mut text: Cow<'_, str> = Cow::Borrowed(if style == "compile_pending" {
         "eGPU REBOOT"
     } else if style == "error" {
         "eGPU ERROR"
     } else {
         "eGPU"
-    };
+    });
+    let mut scale = 1.0;
     // The internal model's badge has the lowest priority: any eGPU state,
     // delivery or Jetlink badge replaces it.
     if !(status.usbgpu_present
@@ -255,57 +338,65 @@ pub(crate) fn badge(
         || status.usbgpu_startup_failed)
     {
         if let Some(badge) = &status.internal_model_badge {
-            text = &badge.text;
+            text = Cow::Borrowed(&badge.text);
             style = &badge.style;
         }
     }
     if !(status.usbgpu_active || status.usbgpu_loading || status.usbgpu_startup_failed) {
         if let Some(badge) = &status.delivery_badge {
-            text = &badge.text;
+            text = Cow::Borrowed(&badge.text);
             style = &badge.style;
         }
     }
     if !status.usbgpu_active {
         if let Some((label, tone)) = jetlink {
-            text = label;
+            text = if context.big {
+                scale = 0.85;
+                localize_big_jetlink_badge(label, tone)
+            } else {
+                Cow::Borrowed(label)
+            };
             style = tone;
         }
         if let Some(badge) = &status.recovery_badge {
-            text = &badge.text;
+            text = Cow::Borrowed(&badge.text);
             style = &badge.style;
+            scale = 1.0;
         }
     }
     if mici && !status.usbgpu_active && status.recovery_badge.is_none() {
         if let Some((value, tint)) = &jetson.timing {
             return jetson
-                .paint_connected(draw, rect, context.big, text, value, *tint)
+                .paint_connected(draw, rect, context.big, &text, value, *tint)
                 .map(Some);
         }
     }
     let big = context.big;
     let tint = match style {
-        "active" => color(0, 255, 0, if big { 210 } else { 230 }),
-        "loading" => color(255, 255, 0, if big { 210 } else { 230 }),
-        "error" => color(255, 0, 0, if big { 210 } else { 230 }),
-        "compile_pending" | "not_compiled" => color(255, 165, 0, 230),
+        "active" | "running" => color(0, 255, 0, if big { 210 } else { 230 }),
+        "loading" | "joining" => color(255, 255, 0, if big { 210 } else { 230 }),
+        "error" | "unavailable" => color(255, 0, 0, if big { 210 } else { 230 }),
+        "compile_pending" | "not_compiled" | "retrying" => color(255, 165, 0, 230),
         _ => color(255, 255, 255, 210),
     };
-    let font = if text.is_ascii() {
+    let text_ref = text.as_ref();
+    let numeric_or_ascii = text_ref.is_ascii() || text_ref.ends_with("°C");
+    let font = if numeric_or_ascii {
         Font::SemiBold
     } else {
         Font::Display
     };
     let font_size = if big {
-        if text.is_ascii() {
-            38.
-        } else {
-            30.
-        }
+        (if numeric_or_ascii { 38.0 } else { 30.0 }) * scale
     } else {
-        22.
+        22.0
     };
-    let (pad_x, pad_y) = if big { (18.0, 8.0) } else { (10.0, 5.0) };
-    let size = text_layout::measure(draw, font, text, font_size, 0.0);
+    let (pad_x, pad_y) = if big {
+        (18.0 * scale, 8.0 * scale)
+    } else {
+        (10.0, 5.0)
+    };
+    let size = text_layout::measure(draw, font, text_ref, font_size, 0.0);
     let width = f64::from(size.x) + pad_x * 2.0;
     let badge = Rect {
         x: math::float(
@@ -324,7 +415,7 @@ pub(crate) fn badge(
         openpilot_ui_framework::draw::RoundedOutline {
             roundness: 0.35,
             segments: 8,
-            thickness: if big { 3.0 } else { 2.0 },
+            thickness: if big { math::float(3.0 * scale) } else { 2.0 },
             color: tint,
         },
     )?;
@@ -335,22 +426,19 @@ pub(crate) fn badge(
             y: math::float(f64::from(badge.y) + pad_y),
         },
         crate::paint::Text {
-            value: text,
+            value: text_ref,
             font,
             size: font_size,
             spacing: 0.0,
             color: tint,
         },
     )?;
-    if let Some((temp_text, temp_tint)) = comma_temp {
-        draw_big_temperature_badge(
-            draw,
-            &temp_text,
-            temp_tint,
-            big_right,
-            f64::from(badge.y) + f64::from(badge.height) + 8.0,
-        )?;
-    }
+    draw_big_temperature_row(
+        draw,
+        &big_temperatures,
+        big_right,
+        f64::from(badge.y) + f64::from(badge.height) + 8.0,
+    )?;
     Ok(Some(badge))
 }
 
@@ -400,5 +488,136 @@ mod tests {
         // Invalid sample returns None.
         sm.update(102.0, &[make(&[60.0], &[], false)]).unwrap();
         assert_eq!(comma_temperature_badge(&sm, 102.0), None);
+    }
+
+    #[test]
+    fn jetlink_temperature_badge_formats_and_filters_fresh_jetson_telemetry() {
+        use openpilot_jetlink::status::Diagnostics;
+        use serde_json::json;
+
+        let mut diag = Diagnostics {
+            label: "jetSON".into(),
+            state: "ready".into(),
+            severity: "ok".into(),
+            reason: String::new(),
+            addresses: Vec::new(),
+            reports_ip: false,
+            temp_c: Some(json!(60.0)),
+            gpu_load_pct: None,
+            power_w: None,
+            fan_rpm: None,
+            active: true,
+            fresh: true,
+            sha256: None,
+            preparation: serde_json::Value::Null,
+        };
+        assert_eq!(
+            jetlink_temperature_badge(Some(&diag)),
+            Some(("J 60.0°C".into(), [170, 255, 0]))
+        );
+
+        diag.fresh = false;
+        assert_eq!(jetlink_temperature_badge(Some(&diag)), None);
+
+        diag.fresh = true;
+        diag.label = "MAC".into();
+        assert_eq!(jetlink_temperature_badge(Some(&diag)), None);
+
+        diag.label = "jetSON".into();
+        diag.temp_c = None;
+        assert_eq!(jetlink_temperature_badge(Some(&diag)), None);
+    }
+
+    #[test]
+    fn big_jetlink_badge_localizes_status_labels_to_korean() {
+        assert_eq!(localize_big_jetlink_badge("jetSON", "active"), "jetSON 사용 중");
+        assert_eq!(
+            localize_big_jetlink_badge("jetSON ERROR", "error"),
+            "jetSON 연결 오류"
+        );
+        assert_eq!(
+            localize_big_jetlink_badge("jetSON READY", "ready"),
+            "jetSON 준비됨"
+        );
+        assert_eq!(
+            localize_big_jetlink_badge("jetSON WAIT", "loading"),
+            "jetSON 연결 중"
+        );
+        assert_eq!(
+            localize_big_jetlink_badge("jetSON RETRY", "error"),
+            "jetSON 재연결 중"
+        );
+        assert_eq!(
+            localize_big_jetlink_badge("jetSON HOT", "loading"),
+            "jetSON 과열"
+        );
+        assert_eq!(
+            localize_big_jetlink_badge("jetSON 사용 중", "active"),
+            "jetSON 사용 중"
+        );
+        assert_eq!(
+            localize_big_jetlink_badge("Jetson 업데이트 확인 중", "loading"),
+            "Jetson 업데이트 확인 중"
+        );
+    }
+
+    #[test]
+    fn big_temperature_row_places_jetlink_on_right_and_comma_to_its_left() {
+        use openpilot_ui_framework::{
+            draw::TextDraw,
+            geometry::Point,
+            text::Measure,
+        };
+
+        #[derive(Default)]
+        struct Recorder {
+            texts: Vec<(String, f32, f32)>,
+        }
+        impl Measure for Recorder {
+            fn measure(&self, _: Font, text: &str, size: f32, _: f32) -> Point {
+                Point {
+                    x: 0.5 * size * text.chars().count() as f32,
+                    y: size,
+                }
+            }
+        }
+        impl Draw for Recorder {
+            fn text(&mut self, text: TextDraw<'_>) -> Result<(), Error> {
+                self.texts
+                    .push((text.text.into(), text.position.x, text.position.y));
+                Ok(())
+            }
+            fn rounded(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+                Ok(())
+            }
+            fn rounded_outline(
+                &mut self,
+                _: Rect,
+                _: openpilot_ui_framework::draw::RoundedOutline,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+            fn border(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+                Ok(())
+            }
+            fn texture(&mut self, _: bool, _: Rect, _: Point, _: f32) -> Result<(), Error> {
+                Ok(())
+            }
+            fn scissor(&mut self, _: Option<Rect>) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let mut draw = Recorder::default();
+        let temps = vec![
+            ("J 60.0°C".into(), color(170, 255, 0, 230)),
+            ("C 65.0°C".into(), color(255, 255, 0, 230)),
+        ];
+        draw_big_temperature_row(&mut draw, &temps, 1914.0, 80.0).unwrap();
+        assert_eq!(draw.texts.len(), 2);
+        assert_eq!(draw.texts[0].0, "J 60.0°C");
+        assert_eq!(draw.texts[1].0, "C 65.0°C");
+        assert!(draw.texts[1].1 < draw.texts[0].1);
+        assert_eq!(draw.texts[0].2, draw.texts[1].2);
     }
 }

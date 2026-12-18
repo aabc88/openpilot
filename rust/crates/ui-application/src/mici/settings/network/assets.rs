@@ -3,9 +3,11 @@ use openpilot_ui_framework::{assets::Texture, canvas::Canvas, Error};
 use std::collections::BTreeMap;
 pub(super) struct Assets {
     textures: BTreeMap<(String, (i32, i32)), Texture>,
+    pub fps: f64,
 }
 impl Assets {
     pub fn new(canvas: &mut Canvas) -> Result<Self, Error> {
+        let fps = canvas.target_fps();
         let mut textures = BTreeMap::new();
         for (path, size) in [
             ("icons_mici/buttons/button_rectangle.png", (402, 180)),
@@ -72,7 +74,7 @@ impl Assets {
         ] {
             textures.insert((path.into(), size), paint::texture(canvas, path, size)?);
         }
-        Ok(Self { textures })
+        Ok(Self { textures, fps })
     }
     pub fn get(&self, path: &str, size: (i32, i32)) -> Result<Texture, Error> {
         self.textures
@@ -81,6 +83,6 @@ impl Assets {
             .ok_or(Error::Contract("network asset was not loaded"))
     }
     pub fn button(&self, text: &str) -> Result<BigButton, Error> {
-        BigButton::new(text, |path, size| self.get(path, size))
+        BigButton::new(text, self.fps, |path, size| self.get(path, size))
     }
 }

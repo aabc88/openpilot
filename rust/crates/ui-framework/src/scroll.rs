@@ -54,6 +54,13 @@ impl ScrollPanel {
     pub fn touch_valid(&self) -> bool {
         self.state != ScrollState::Manual
     }
+    /// Forget a press, drag or fling in progress, e.g. when the content under the finger was replaced.
+    pub fn reset(&mut self) {
+        self.state = ScrollState::Steady;
+        self.velocity = 0.0;
+        self.samples.clear();
+        self.initial = None;
+    }
     fn position(&self, event: MouseEvent) -> f64 {
         f64::from(if self.horizontal {
             event.pos.x

@@ -24,7 +24,7 @@ impl CheckButton {
         canvas: &mut Canvas,
         backend: Arc<dyn Backend>,
     ) -> Result<Self, Error> {
-        let mut button = BigButton::new("check connection", |path, size| {
+        let mut button = BigButton::new("check connection", context.target_fps(), |path, size| {
             paint::texture(canvas, path, size)
         })?;
         button.icon = Some(paint::texture(

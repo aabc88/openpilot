@@ -22,7 +22,8 @@ impl Button {
         icon: Icon<'_>,
         target: WidgetHandle,
     ) -> Result<Self, Error> {
-        let mut button = BigButton::new(title, |path, size| paint::texture(canvas, path, size))?;
+        let fps = canvas.target_fps();
+        let mut button = BigButton::new(title, fps, |path, size| paint::texture(canvas, path, size))?;
         button.icon = Some(paint::texture(canvas, icon.path, icon.size)?);
         button.font_size = Some(64.0);
         Ok(Self { button, target })

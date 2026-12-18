@@ -65,6 +65,7 @@ impl Application {
                     .unwrap_or((config.graphics.width(), config.graphics.height())),
                 title: config.title.clone(),
                 spinner: false,
+                build_ui: false,
                 language: config.language,
             },
             &config.assets,

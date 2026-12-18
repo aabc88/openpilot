@@ -46,6 +46,9 @@ impl Canvas {
         self.textures.insert(key, texture);
         Ok(texture)
     }
+    pub fn target_fps(&self) -> f64 {
+        f64::from(self.renderer.config.default_fps())
+    }
 }
 impl Measure for Canvas {
     fn resolve_font(&self, font: Font, text: &str) -> Font {

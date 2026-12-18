@@ -1,16 +1,22 @@
 use super::*;
 use crate::{
     mici::{
-        layouts::{home::Home, offroad_alerts::OffroadAlerts},
+        layouts::{home::Home, offroad_alerts::OffroadAlerts, welcome::Welcome},
         onroad::debug_plot::DebugPlot,
         settings::layout::Settings,
     },
+    offroad_presentation::{ScreenFade, Surface, SurfaceFade, TripSummary},
     onroad::robot_face::{replaces_main_content, RobotFace},
 };
 use openpilot_ui_framework::{scroller::Scroller, widget::Property};
 
 const B1_BADGE_TOP: f64 = 52.0;
 const B1_BADGE_RIGHT_MARGIN: f64 = 24.0;
+pub(super) const PAGE_ALERTS: usize = 0;
+pub(super) const PAGE_INFO: usize = 1;
+pub(super) const PAGE_WELCOME: usize = 2;
+pub(super) const PAGE_ROAD: usize = 3;
+pub(super) const PAGE_PLOT: usize = 4;
 
 pub(super) struct Compact {
     pub scroller: Scroller,
@@ -18,11 +24,17 @@ pub(super) struct Compact {
     alerts: WidgetHandle,
     pub road: WidgetHandle,
     pub robot_face: RobotFace,
-    children: [WidgetHandle; 4],
+    children: [WidgetHandle; 5],
     previous_onroad: bool,
     previous_standstill: bool,
+    previous_active_alerts: usize,
     onroad_delay: Option<f64>,
     setup: bool,
+    trip: Rc<RefCell<TripSummary>>,
+    surface: Rc<RefCell<SurfaceFade>>,
+    shown_surface: Rc<Cell<Surface>>,
+    screen_fade: ScreenFade,
+    screen_alpha: f64,
     show_plot_mode: i32,
     next_onroad_param_check: f64,
     cached_show_plot_mode: i32,
@@ -31,6 +43,8 @@ pub(super) struct Compact {
     pub settings_in_stack: bool,
     onboarding_in_stack: bool,
     timeout: Rc<Cell<bool>>,
+    #[cfg(test)]
+    test_alerts: Option<Rc<Cell<usize>>>,
 }
 impl Compact {
     pub fn new(
@@ -41,6 +55,10 @@ impl Compact {
         camera: &str,
         rect: Rect,
     ) -> Result<Self, Error> {
+        let trip = Rc::new(RefCell::new(TripSummary::default()));
+        let surface = Rc::new(RefCell::new(SurfaceFade::new(Surface::Offroad)));
+        let shown_surface = Rc::new(Cell::new(Surface::Offroad));
+
         let mut home = Home::new(context.clone(), canvas)?;
         let c = context.clone();
         home.on_settings = Some(Callback::new(move |()| {
@@ -48,6 +66,13 @@ impl Compact {
         }));
         let c = context.clone();
         home.on_carrot_web = Some(Callback::new(move |()| c.open(Page::CarrotWeb)));
+
+        let mut welcome = Welcome::new(trip.clone());
+        let c = context.clone();
+        welcome.on_settings = Some(Callback::new(move |()| {
+            c.open(Page::Settings(Panel::Device))
+        }));
+
         let alerts = WidgetHandle::new(OffroadAlerts::new(context.clone(), canvas)?);
         let settings =
             WidgetHandle::new(Settings::new(context.clone(), canvas, resources)?.navigation());
@@ -63,25 +88,22 @@ impl Compact {
         let children = [
             alerts.clone(),
             WidgetHandle::new(home),
+            WidgetHandle::new(welcome),
             road.clone(),
             WidgetHandle::new(DebugPlot::new(context.clone(), rect)),
         ];
-        let mut scroller = Scroller::new(true, true, !context.pc, 20.0);
+        let mut scroller = Scroller::new(true, true, !context.pc, context.target_fps());
         scroller.spacing = 0.0;
         scroller.padding = 0.0;
         scroller.edge_shadows = false;
         scroller.reset_on_show = false;
+        scroller.set_rect(rect);
         for child in &children {
             child.borrow_mut()?.set_rect(rect);
             scroller.add(Box::new(shared::Shared::new(child.clone())?))?;
         }
+        Self::setup_surfaces(&mut scroller, &road, &surface, &shown_surface)?;
         settings.borrow_mut()?.set_rect(rect);
-        let weak = road.downgrade();
-        scroller.scrolling_enabled = Property::Dynamic(Box::new(move || {
-            weak.upgrade()
-                .and_then(|road| road.get::<Road>().ok().map(|road| !road.is_swiping_left()))
-                .unwrap_or(true)
-        }));
         let timeout = Rc::new(Cell::new(false));
         let request = timeout.clone();
         context.listen(
@@ -97,8 +119,14 @@ impl Compact {
             children,
             previous_onroad: false,
             previous_standstill: false,
+            previous_active_alerts: 0,
             onroad_delay: None,
             setup: false,
+            trip,
+            surface,
+            shown_surface,
+            screen_fade: ScreenFade::default(),
+            screen_alpha: 0.0,
             show_plot_mode: 0,
             next_onroad_param_check: 0.0,
             cached_show_plot_mode: 0,
@@ -107,7 +135,39 @@ impl Compact {
             settings_in_stack: false,
             onboarding_in_stack: false,
             timeout,
+            #[cfg(test)]
+            test_alerts: None,
         })
+    }
+    fn setup_surfaces(
+        scroller: &mut Scroller,
+        road: &WidgetHandle,
+        surface: &Rc<RefCell<SurfaceFade>>,
+        shown_surface: &Rc<Cell<Surface>>,
+    ) -> Result<(), Error> {
+        let weak = road.downgrade();
+        let fade = surface.clone();
+        scroller.scrolling_enabled = Property::Dynamic(Box::new(move || {
+            if fade.borrow().is_fading() {
+                return false;
+            }
+            weak.upgrade()
+                .and_then(|road| road.get::<Road>().ok().map(|road| !road.is_swiping_left()))
+                .unwrap_or(true)
+        }));
+        let shown = shown_surface.clone();
+        scroller
+            .item_mut(PAGE_ROAD)
+            .ok_or(Error::Contract("root road item missing"))?
+            .state_mut()
+            .visible = Property::Dynamic(Box::new(move || shown.get() != Surface::Offroad));
+        let shown = shown_surface.clone();
+        scroller
+            .item_mut(PAGE_PLOT)
+            .ok_or(Error::Contract("root plot item missing"))?
+            .state_mut()
+            .visible = Property::Dynamic(Box::new(move || shown.get() == Surface::Plot));
+        Ok(())
     }
     pub fn is_robot_face_active(&mut self) -> bool {
         replaces_main_content(
@@ -115,26 +175,135 @@ impl Compact {
             self.settings_in_stack || self.onboarding_in_stack,
         )
     }
-    fn scroll(&mut self, mut index: usize) -> Result<(), Error> {
-        if index == 2 && self.in_plot_mode {
-            // Going back to the road while the plot is on means the plot page.
-            index = 3;
+    fn active_alerts_count(&self) -> usize {
+        #[cfg(test)]
+        if let Some(count) = &self.test_alerts {
+            return count.get();
         }
-        let plot = index == 3;
-        if !plot && self.in_plot_mode {
-            return Ok(());
-        }
-        self.in_plot_mode = plot;
-        let position = f64::from(
-            self.scroller
-                .item(index)
+        self.alerts
+            .get::<OffroadAlerts>()
+            .map(|alerts| alerts.active_alerts())
+            .unwrap_or(0)
+    }
+    fn page_offset(&self, index: usize) -> Result<f64, Error> {
+        let mut visible_pos = 0usize;
+        for i in 0..self.scroller.len() {
+            let visible = self
+                .scroller
+                .item(i)
                 .ok_or(Error::Contract("root scroller item missing"))?
                 .state()
-                .rect
-                .x,
-        )
-        .trunc();
-        self.scroller.scroll_to(position, true, false, false)
+                .visible
+                .get();
+            if !visible {
+                continue;
+            }
+            if i == index {
+                return Ok(-(visible_pos as f64) * f64::from(self.scroller.state.rect.width));
+            }
+            visible_pos += 1;
+        }
+        Err(Error::Contract("root scroller target page not visible"))
+    }
+    fn offroad_target_page(&self, now: f64) -> usize {
+        if self.active_alerts_count() > 0 {
+            PAGE_ALERTS
+        } else if self.trip.borrow().visible(now) {
+            PAGE_WELCOME
+        } else {
+            PAGE_INFO
+        }
+    }
+    fn sync_offroad_scroll(&mut self, now: f64, smooth: bool) -> Result<(), Error> {
+        let target = self.offroad_target_page(now);
+        let target_offset = self.page_offset(target)?;
+        if smooth {
+            let delta = self.scroller.panel.offset() - target_offset;
+            return self.scroller.scroll_to(delta, true, false, false);
+        }
+        self.scroller.reset_motion();
+        self.scroller.panel.set_offset(target_offset);
+        Ok(())
+    }
+    fn align_pages(&mut self, surface: Surface, now: f64) -> Result<(), Error> {
+        self.scroller.panel.reset();
+        if surface == Surface::Offroad {
+            return self.sync_offroad_scroll(now, false);
+        }
+        self.scroller.reset_motion();
+        let target = if surface == Surface::Plot {
+            PAGE_PLOT
+        } else {
+            PAGE_ROAD
+        };
+        let offset = self.page_offset(target)?;
+        self.scroller.panel.set_offset(offset);
+        Ok(())
+    }
+    fn sample_trip(&mut self, context: &Context, now: f64) -> Result<(), Error> {
+        let started_frame = context.ui.borrow().started_frame;
+        let sm = context.messages.borrow();
+        let topic = sm.state.topic("carState").map_err(crate::Error::from)?;
+        let cs = messages::car_state(&sm.state)?;
+        let recv_age = now - topic.receive_time;
+        let log_age = now - (topic.log_mono_time as f64) / 1e9;
+        let fresh = topic.valid
+            && topic.alive
+            && topic.receive_frame >= started_frame
+            && (0.0..0.5).contains(&recv_age)
+            && (0.0..0.5).contains(&log_age)
+            && cs.get_can_valid()
+            && !cs.get_can_timeout();
+        let speed = if fresh {
+            let cluster = f64::from(cs.get_v_ego_cluster());
+            Some(if cluster != 0.0 {
+                cluster
+            } else {
+                f64::from(cs.get_v_ego())
+            })
+        } else {
+            None
+        };
+        self.trip.borrow_mut().sample(now, speed);
+        Ok(())
+    }
+    pub(super) fn scroll(
+        &mut self,
+        context: &Context,
+        mut index: usize,
+        now: f64,
+    ) -> Result<(), Error> {
+        if index == PAGE_ROAD && self.in_plot_mode {
+            // Going back to the road while the plot is on means the plot page.
+            index = PAGE_PLOT;
+        }
+        let target_is_plot = index == PAGE_PLOT;
+        if !target_is_plot && self.in_plot_mode {
+            return Ok(());
+        }
+        self.in_plot_mode = target_is_plot;
+        let surface = if target_is_plot {
+            Surface::Plot
+        } else if index == PAGE_ROAD {
+            Surface::Onroad
+        } else {
+            Surface::Offroad
+        };
+        let engaged = context.ui.borrow().engaged;
+        let standstill = messages::car_state(&context.messages.borrow().state)?.get_standstill();
+        let immediate =
+            matches!(surface, Surface::Onroad | Surface::Plot) && (engaged || !standstill);
+        self.surface.borrow_mut().change(surface, now, immediate);
+        if surface == Surface::Offroad {
+            let target_offset = self.page_offset(index)?;
+            let delta = self.scroller.panel.offset() - target_offset;
+            self.scroller.scroll_to(delta, true, false, false)?;
+        } else if !self.surface.borrow().is_fading() && self.shown_surface.get() == surface {
+            let target_offset = self.page_offset(index)?;
+            let delta = self.scroller.panel.offset() - target_offset;
+            self.scroller.scroll_to(delta, true, false, false)?;
+        }
+        Ok(())
     }
     fn pop_to(&self, root: &WidgetHandle, frame: &Frame<'_>, index: usize, instant: bool) {
         let weak = root.downgrade();
@@ -144,8 +313,10 @@ impl Compact {
             callback: Some(Box::new(move || {
                 if let Some(root) = weak.upgrade() {
                     if let Ok(mut main) = root.get_mut::<Main>() {
+                        let context = main.context.clone();
+                        let now = (context.now_monotonic)();
                         if let Layout::Compact(compact) = &mut main.layout {
-                            if let Err(error) = compact.scroll(index) {
+                            if let Err(error) = compact.scroll(&context, index, now) {
                                 main.context
                                     .actions
                                     .push(Action::Failure(crate::Error::Ui(error)));
@@ -191,35 +362,66 @@ impl Compact {
         frame: &Frame<'_>,
         sync_road: impl FnOnce(&WidgetHandle, bool, bool) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let now = frame.monotonic;
+        let (started, ignition, engaged) = {
+            let ui = context.ui.borrow();
+            (ui.started, ui.ignition, ui.engaged)
+        };
+        let (awake, sleep_at) = {
+            let dev = context.device.borrow();
+            (dev.awake, dev.interaction_time)
+        };
+        // The timeout callback arms the wake fade before rendering is suspended.
+        self.screen_alpha = self.screen_fade.alpha(
+            now,
+            awake,
+            !started && !ignition,
+            sleep_at,
+            !context.pc,
+        );
         self.onboarding_in_stack = stack.contains(onboarding);
         self.settings_in_stack = stack.contains(&self.settings);
-        if self.onboarding_in_stack {
+        if !self.setup || self.onboarding_in_stack {
             return Ok(());
         }
-        let started = context.ui.borrow().started;
         if started != self.previous_onroad {
             self.previous_onroad = started;
             self.next_onroad_param_check = 0.0;
             if started {
+                self.trip.borrow_mut().start(now);
                 self.onroad_delay = Some(frame.now);
             } else {
+                self.trip.borrow_mut().finish(now);
                 self.reset_offroad_state();
-                self.scroll(1)?;
+                self.surface.borrow_mut().change(Surface::Offroad, now, false);
+                // While the road view is still shown, the home is lined up at the fade midpoint instead (align_pages).
+                if self.shown_surface.get() == Surface::Offroad {
+                    self.sync_offroad_scroll(now, false)?;
+                }
+            }
+        }
+        if started {
+            self.sample_trip(context, now)?;
+        } else {
+            let active_alerts = self.active_alerts_count();
+            if active_alerts != self.previous_active_alerts {
+                self.previous_active_alerts = active_alerts;
+                self.sync_offroad_scroll(now, true)?;
             }
         }
         if self
             .onroad_delay
             .is_some_and(|time| frame.now - time >= 2.5)
         {
-            self.pop_to(root, frame, 2, false);
+            self.pop_to(root, frame, PAGE_ROAD, false);
             self.onroad_delay = None;
         }
         if started {
-            if frame.monotonic >= self.next_onroad_param_check {
+            if now >= self.next_onroad_param_check {
                 self.cached_show_plot_mode = context.params.integer("ShowPlotMode")?;
                 self.cached_cluster_hud_connected =
                     context.params.boolean("ClusterHudConnected")?;
-                self.next_onroad_param_check = frame.monotonic + 0.5;
+                self.next_onroad_param_check = now + 0.5;
             }
             let plot = self.cached_show_plot_mode;
             let connected = self.cached_cluster_hud_connected;
@@ -232,18 +434,24 @@ impl Compact {
             if effective != self.show_plot_mode {
                 self.show_plot_mode = effective;
                 if effective > 0 {
-                    self.scroll(3)?;
+                    self.scroll(context, PAGE_PLOT, now)?;
                 } else {
                     self.in_plot_mode = false;
-                    self.scroll(2)?;
+                    self.scroll(context, PAGE_ROAD, now)?;
                 }
             }
         } else {
             self.next_onroad_param_check = 0.0;
         }
         let standstill = messages::car_state(&context.messages.borrow().state)?.get_standstill();
+        if started {
+            let target = self.surface.borrow().target;
+            if matches!(target, Surface::Onroad | Surface::Plot) && (engaged || !standstill) {
+                self.surface.borrow_mut().change(target, now, true);
+            }
+        }
         if started && !standstill && self.previous_standstill {
-            self.pop_to(root, frame, 2, false);
+            self.pop_to(root, frame, PAGE_ROAD, false);
         }
         self.previous_standstill = standstill;
         self.timeout(context, root, onboarding, stack, frame)?;
@@ -262,16 +470,20 @@ impl Compact {
         }
         if context.ui.borrow().started {
             if !messages::car_state(&context.messages.borrow().state)?.get_standstill() {
-                self.pop_to(root, frame, 2, false);
+                self.pop_to(root, frame, PAGE_ROAD, false);
             }
         } else {
+            self.screen_fade.was_awake = false;
             frame.navigation.push(NavigationRequest::PopTo {
                 target: root.clone(),
                 instant: true,
                 callback: None,
             });
             self.reset_offroad_state();
-            self.scroll(1)?;
+            self.sync_offroad_scroll(frame.monotonic, false)?;
+            self.surface
+                .borrow_mut()
+                .change(Surface::Offroad, frame.monotonic, true);
         }
         Ok(())
     }
@@ -298,44 +510,42 @@ impl Compact {
         frame: &Frame<'_>,
         draw: &mut dyn Draw,
     ) -> Result<RenderResult, Error> {
-        self.paint_with_b1_status(state, frame, draw, || {
+        self.paint_with_b1_status(context, state, frame, draw, || {
             crate::indicator_display::b1_current_status((context.now_monotonic)())
         })
     }
     fn paint_with_b1_status(
         &mut self,
+        context: &Context,
         state: &WidgetState,
         frame: &Frame<'_>,
         draw: &mut dyn Draw,
         b1_status: impl FnOnce() -> Option<&'static str>,
     ) -> Result<RenderResult, Error> {
+        let now = frame.monotonic;
         if !self.setup {
-            let alerts = self.alerts.get::<OffroadAlerts>()?.active_alerts();
-            self.scroller.scroll_to(
-                if alerts > 0 {
-                    f64::from(
-                        self.scroller
-                            .item(0)
-                            .ok_or(Error::Contract("root alerts item missing"))?
-                            .state()
-                            .rect
-                            .x,
-                    )
-                } else {
-                    f64::from(state.rect.width)
-                },
-                false,
-                false,
-                false,
-            )?;
+            self.sync_offroad_scroll(now, false)?;
+            self.previous_active_alerts = self.active_alerts_count();
+            let started = context.ui.borrow().started;
+            self.previous_onroad = started;
+            if started {
+                self.trip.borrow_mut().start(now);
+                self.surface.borrow_mut().change(Surface::Onroad, now, true);
+            }
             self.setup = true;
+        }
+        let (surface, fade_alpha) = self.surface.borrow_mut().state(now);
+        if surface != self.shown_surface.get() {
+            self.shown_surface.set(surface);
+            self.align_pages(surface, now)?;
         }
         let result = if self.is_robot_face_active() {
             self.robot_face.set_rect(state.rect);
             self.robot_face.state_mut().enabled = state.enabled.get().into();
             self.robot_face.render(frame, draw)?
         } else {
-            self.scroller.state.enabled = state.enabled.get().into();
+            self.scroller.state.enabled =
+                (state.enabled.get() && !self.surface.borrow().is_fading()).into();
             self.scroller.render(frame, draw)?
         };
         crate::indicator_display::draw_b1_badge_state(
@@ -345,6 +555,11 @@ impl Compact {
             Some(B1_BADGE_TOP),
             Some(B1_BADGE_RIGHT_MARGIN),
         )?;
+        let alpha = fade_alpha.max(self.screen_alpha);
+        if alpha > 0.0 {
+            let byte = (255.0 * alpha).trunc().clamp(0.0, 255.0) as u8;
+            draw.rounded(state.rect, 0.0, crate::paint::color(0, 0, 0, byte))?;
+        }
         Ok(result)
     }
 }
@@ -543,7 +758,7 @@ mod tests {
                 big: false,
                 pc: false,
                 mici: true,
-                target_fps: 20,
+                target_fps: 60,
             }))),
             params,
             memory,
@@ -572,14 +787,15 @@ mod tests {
 
     struct TestCompact {
         compact: Compact,
-        child_paints: [Rc<Cell<u32>>; 4],
+        child_paints: [Rc<Cell<u32>>; 5],
         alert_paints: Rc<Cell<u32>>,
         alert_rect: Rc<Cell<Rect>>,
+        test_alerts: Rc<Cell<usize>>,
     }
 
     fn test_compact_harness(context: &Context) -> TestCompact {
-        let child_paints: [Rc<Cell<u32>>; 4] = std::array::from_fn(|_| Rc::new(Cell::new(0)));
-        let children: [WidgetHandle; 4] = std::array::from_fn(|index| {
+        let child_paints: [Rc<Cell<u32>>; 5] = std::array::from_fn(|_| Rc::new(Cell::new(0)));
+        let children: [WidgetHandle; 5] = std::array::from_fn(|index| {
             let widget = StubWidget::tracked(
                 child_paints[index].clone(),
                 Rc::new(Cell::new(Rect::default())),
@@ -594,7 +810,10 @@ mod tests {
             });
             handle
         });
-        let mut scroller = Scroller::new(true, true, true, 20.0);
+        let trip = Rc::new(RefCell::new(TripSummary::default()));
+        let surface = Rc::new(RefCell::new(SurfaceFade::new(Surface::Offroad)));
+        let shown_surface = Rc::new(Cell::new(Surface::Offroad));
+        let mut scroller = Scroller::new(true, true, true, context.target_fps());
         scroller.spacing = 0.0;
         scroller.padding = 0.0;
         scroller.edge_shadows = false;
@@ -605,6 +824,8 @@ mod tests {
                 .add(Box::new(shared::Shared::new(child.clone()).unwrap()))
                 .unwrap();
         }
+        Compact::setup_surfaces(&mut scroller, &children[PAGE_ROAD], &surface, &shown_surface)
+            .unwrap();
         let alert_paints = Rc::new(Cell::new(0));
         let alert_rect = Rc::new(Cell::new(Rect::default()));
         let mut robot_face = RobotFace::with_custom_alerts(
@@ -622,18 +843,25 @@ mod tests {
             Event::InteractiveTimeout,
             Callback::new(move |()| request.set(true)),
         );
+        let test_alerts = Rc::new(Cell::new(0));
         TestCompact {
             compact: Compact {
                 scroller,
                 settings: WidgetHandle::new(StubWidget::default()),
-                alerts: children[0].clone(),
-                road: children[2].clone(),
+                alerts: children[PAGE_ALERTS].clone(),
+                road: children[PAGE_ROAD].clone(),
                 robot_face,
                 children,
                 previous_onroad: false,
                 previous_standstill: false,
+                previous_active_alerts: 0,
                 onroad_delay: None,
                 setup: true,
+                trip,
+                surface,
+                shown_surface,
+                screen_fade: ScreenFade::default(),
+                screen_alpha: 0.0,
                 show_plot_mode: 0,
                 next_onroad_param_check: 0.0,
                 cached_show_plot_mode: 0,
@@ -642,10 +870,12 @@ mod tests {
                 settings_in_stack: false,
                 onboarding_in_stack: false,
                 timeout,
+                test_alerts: Some(test_alerts.clone()),
             },
             child_paints,
             alert_paints,
             alert_rect,
+            test_alerts,
         }
     }
 
@@ -680,8 +910,8 @@ mod tests {
             monotonic: now,
             keyboard,
             navigation,
-            dt: 0.05,
-            target_fps: 20.0,
+            dt: 1.0 / 60.0,
+            target_fps: 60.0,
             awake: true,
             events,
             last_event: events.last().copied().unwrap_or_default(),
@@ -721,9 +951,12 @@ mod tests {
         compact.in_plot_mode = true;
         compact.show_plot_mode = 2;
         compact.onroad_delay = Some(10.0);
+        compact.trip.borrow_mut().start(5.0);
+        compact.shown_surface.set(Surface::Plot);
+        compact.surface.borrow_mut().change(Surface::Plot, 10.0, true);
         assert!(!compact.scroller.auto_scrolling());
 
-        // Transition offroad: must reset plot/delay BEFORE scroll(1) so scroll(1) is not blocked.
+        // Transition offroad: resets plot/delay, finishes trip, starts SurfaceFade to Offroad.
         context.ui.borrow_mut().started = false;
         let f = frame(11.0, &keyboard, &navigation);
         compact
@@ -732,8 +965,20 @@ mod tests {
         assert!(!compact.in_plot_mode);
         assert_eq!(compact.show_plot_mode, 0);
         assert_eq!(compact.onroad_delay, None);
-        assert!(compact.scroller.auto_scrolling());
+        assert!(compact.surface.borrow().is_fading());
+        assert_eq!(compact.surface.borrow().target, Surface::Offroad);
+        assert!(compact.trip.borrow().visible(11.0));
         assert!(navigation.pop().is_none());
+
+        // At fade midpoint (11.0 + 0.275s), paint aligns offroad pages to Welcome (trip summary).
+        let state = root_state();
+        let mut draw = Recorder::default();
+        let mid = frame(11.3, &keyboard, &navigation);
+        compact
+            .paint_with_b1_status(&context, &state, &mid, &mut draw, || None)
+            .unwrap();
+        assert_eq!(compact.shown_surface.get(), Surface::Offroad);
+        assert_eq!(compact.scroller.panel.offset(), -2.0 * 536.0);
 
         // Later offroad tick after 2.5s must not fire a stale onroad_delay PopTo.
         let f = frame(15.0, &keyboard, &navigation);
@@ -770,7 +1015,6 @@ mod tests {
         compact.show_plot_mode = 1;
         compact.onroad_delay = Some(10.0);
         context.event(Event::InteractiveTimeout);
-        assert!(!compact.scroller.auto_scrolling());
 
         let f = frame(20.0, &keyboard, &navigation);
         compact
@@ -779,7 +1023,10 @@ mod tests {
         assert!(!compact.in_plot_mode);
         assert_eq!(compact.show_plot_mode, 0);
         assert_eq!(compact.onroad_delay, None);
-        assert!(compact.scroller.auto_scrolling());
+        assert!(!compact.screen_fade.was_awake);
+        assert_eq!(compact.surface.borrow().target, Surface::Offroad);
+        assert!(!compact.surface.borrow().is_fading());
+        assert_eq!(compact.scroller.panel.offset(), -536.0);
         assert!(matches!(
             navigation.pop(),
             Some(NavigationRequest::PopTo {
@@ -862,7 +1109,7 @@ mod tests {
         let f = frame(10.0, &keyboard, &navigation);
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert!(!harness.compact.is_robot_face_active());
         assert_eq!(harness.child_paints[0].get(), 1);
@@ -879,7 +1126,7 @@ mod tests {
         let f = frame(11.0, &keyboard, &navigation);
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert!(harness.compact.is_robot_face_active());
         assert_eq!(harness.child_paints[0].get(), 1);
@@ -934,7 +1181,7 @@ mod tests {
         let f = frame_with_events(11.55, &keyboard, &navigation, &tap);
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert_eq!(harness.child_paints[0].get(), 1);
         assert_eq!(harness.alert_paints.get(), 1);
@@ -978,7 +1225,7 @@ mod tests {
         let f = frame(12.2, &keyboard, &navigation);
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert!(harness.compact.is_robot_face_active());
         assert_eq!(harness.child_paints[0].get(), 1);
@@ -999,7 +1246,7 @@ mod tests {
         let f = frame(12.8, &keyboard, &navigation);
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert!(!harness.compact.is_robot_face_active());
         assert_eq!(harness.child_paints[0].get(), 2);
@@ -1038,7 +1285,7 @@ mod tests {
         let mut draw = Recorder::default();
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert_eq!(harness.child_paints[0].get(), 1);
 
@@ -1052,7 +1299,7 @@ mod tests {
         let mut draw = Recorder::default();
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert_eq!(harness.child_paints[0].get(), 1);
 
@@ -1066,7 +1313,7 @@ mod tests {
         let mut draw = Recorder::default();
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert_eq!(harness.child_paints[0].get(), 2);
 
@@ -1120,7 +1367,7 @@ mod tests {
         let mut draw = Recorder::default();
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert_eq!(harness.child_paints[0].get(), 0);
 
@@ -1149,7 +1396,7 @@ mod tests {
         let f = frame(10.0, &keyboard, &navigation);
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert!(!draw
             .ops
@@ -1160,7 +1407,7 @@ mod tests {
         let mut draw = Recorder::default();
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || Some("ready"))
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || Some("ready"))
             .unwrap();
         let scroller_idx = draw
             .ops
@@ -1206,7 +1453,7 @@ mod tests {
         let f = frame(11.0, &keyboard, &navigation);
         harness
             .compact
-            .paint_with_b1_status(&state, &f, &mut draw, || Some("driver_override"))
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || Some("driver_override"))
             .unwrap();
         assert!(!draw
             .ops
@@ -1258,8 +1505,10 @@ mod tests {
         let keyboard = KeyboardInput::default();
         let navigation = NavigationQueue::default();
 
-        // Scroll to road page (index 2); tapping road never auto-scrolls back to home.
-        compact.scroller.scroll_to(1072.0, false, false, false).unwrap();
+        // Scroll to road page (index 3); tapping road never auto-scrolls back to home.
+        compact.shown_surface.set(Surface::Onroad);
+        compact.surface.borrow_mut().change(Surface::Onroad, 10.0, true);
+        compact.scroller.panel.set_offset(-3.0 * 536.0);
         assert!(!compact.scroller.auto_scrolling());
         let tap = [
             MouseEvent {
@@ -1282,17 +1531,20 @@ mod tests {
         let mut draw = Recorder::default();
         let f = frame_with_events(10.05, &keyboard, &navigation, &tap);
         compact
-            .paint_with_b1_status(&state, &f, &mut draw, || None)
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
             .unwrap();
         assert!(!compact.scroller.auto_scrolling());
 
-        // While in plot mode, scrolling to road (index 2) redirects to plot (index 3)
-        // instead of returning early, while scrolling to home (index 1) stays blocked.
+        // While in plot mode, scrolling to road (PAGE_ROAD) redirects to plot (PAGE_PLOT)
+        // instead of returning early, while scrolling to home (PAGE_INFO) stays blocked.
         compact.in_plot_mode = true;
-        compact.scroll(1).unwrap();
+        compact.shown_surface.set(Surface::Plot);
+        compact.surface.borrow_mut().change(Surface::Plot, 10.0, true);
+        compact.scroller.panel.set_offset(-1.0 * 536.0);
+        compact.scroll(&context, PAGE_INFO, 10.1).unwrap();
         assert!(!compact.scroller.auto_scrolling());
         assert!(compact.in_plot_mode);
-        compact.scroll(2).unwrap();
+        compact.scroll(&context, PAGE_ROAD, 10.1).unwrap();
         assert!(compact.scroller.auto_scrolling());
         assert!(compact.in_plot_mode);
     }
@@ -1332,5 +1584,115 @@ mod tests {
             .unwrap();
         assert_eq!(compact.show_plot_mode, 2);
         assert!(compact.in_plot_mode);
+    }
+
+    #[test]
+    fn five_page_offroad_scroll_sync_and_alert_auto_scroll() {
+        let tmp = tempdir().unwrap();
+        let context = test_context(&tmp);
+        let mut harness = test_compact_harness(&context);
+        let root = WidgetHandle::new(StubWidget::default());
+        let onboarding = WidgetHandle::new(StubWidget::default());
+        let stack = NavigationStack::default();
+        let state = root_state();
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+
+        // Offroad hides road and plot pages.
+        assert!(!harness.compact.scroller.item(PAGE_ROAD).unwrap().state().visible.get());
+        assert!(!harness.compact.scroller.item(PAGE_PLOT).unwrap().state().visible.get());
+
+        // Initial offroad sync with no alerts and no trip lands on PAGE_INFO (-536).
+        harness.compact.setup = false;
+        let mut draw = Recorder::default();
+        let f = frame(10.0, &keyboard, &navigation);
+        harness
+            .compact
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
+            .unwrap();
+        assert_eq!(harness.compact.scroller.panel.offset(), -536.0);
+
+        // Active alerts appearing offroad triggers smooth auto-scroll to PAGE_ALERTS.
+        harness.test_alerts.set(1);
+        let f = frame(11.0, &keyboard, &navigation);
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(harness.compact.previous_active_alerts, 1);
+        assert!(harness.compact.scroller.auto_scrolling());
+
+        // Clearing alerts while trip is visible targets PAGE_WELCOME.
+        harness.compact.trip.borrow_mut().start(1.0);
+        harness.compact.trip.borrow_mut().finish(10.0);
+        harness.test_alerts.set(0);
+        assert_eq!(harness.compact.offroad_target_page(12.0), PAGE_WELCOME);
+        let f = frame(12.0, &keyboard, &navigation);
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(harness.compact.previous_active_alerts, 0);
+        assert!(harness.compact.scroller.auto_scrolling());
+    }
+
+    #[test]
+    fn surface_fade_locks_touches_and_screen_fade_renders_black_overlay() {
+        let tmp = tempdir().unwrap();
+        let context = test_context(&tmp);
+        let mut harness = test_compact_harness(&context);
+        let root = WidgetHandle::new(StubWidget::default());
+        let onboarding = WidgetHandle::new(StubWidget::default());
+        let stack = NavigationStack::default();
+        let state = root_state();
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+
+        // Start a non-instant fade from Offroad -> Onroad: scrolling & scroller enabled are locked.
+        harness.compact.surface.borrow_mut().change(Surface::Onroad, 10.0, false);
+        assert!(!harness.compact.scroller.scrolling_enabled.get());
+        let mut draw = Recorder::default();
+        let f = frame(10.0 + 0.55 * 0.25, &keyboard, &navigation);
+        harness
+            .compact
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
+            .unwrap();
+        assert!(!harness.compact.scroller.state.enabled.get());
+        assert!(draw.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Rounded { color: tint, .. } if *tint == color(0, 0, 0, 127)
+        )));
+
+        // After fade completes, touch lock releases and road page is visible.
+        let mut draw = Recorder::default();
+        let f = frame(10.6, &keyboard, &navigation);
+        harness
+            .compact
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
+            .unwrap();
+        assert!(harness.compact.scroller.scrolling_enabled.get());
+        assert!(harness.compact.scroller.state.enabled.get());
+        assert_eq!(harness.compact.shown_surface.get(), Surface::Onroad);
+        assert!(harness.compact.scroller.item(PAGE_ROAD).unwrap().state().visible.get());
+
+        // Offroad ScreenFade approaching sleep_at draws translucent black overlay.
+        harness.compact.shown_surface.set(Surface::Offroad);
+        harness.compact.surface.borrow_mut().change(Surface::Offroad, 29.0, true);
+        context.device.borrow_mut().interaction_time = 30.0;
+        let f = frame(29.0, &keyboard, &navigation);
+        harness
+            .compact
+            .tick_with_road_sync(&context, &root, &onboarding, &stack, &f, |_, _, _| Ok(()))
+            .unwrap();
+        assert!((harness.compact.screen_alpha - 0.5).abs() < 1e-6);
+        let mut draw = Recorder::default();
+        harness
+            .compact
+            .paint_with_b1_status(&context, &state, &f, &mut draw, || None)
+            .unwrap();
+        assert!(draw.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Rounded { color: tint, .. } if *tint == color(0, 0, 0, 127)
+        )));
     }
 }

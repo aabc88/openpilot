@@ -31,7 +31,8 @@ impl Developer {
             context.params.raw.clone(),
             context.translations.clone(),
         )));
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let fps = context.target_fps();
+        let mut scroller = Scroller::new(true, false, !context.pc, fps);
         scroller.indicator = Some(paint::texture(
             canvas,
             "icons_mici/settings/horizontal_scroll_indicator.png",
@@ -57,8 +58,9 @@ impl Developer {
                     },
                     (82, 82),
                 )?;
-                let mut button =
-                    CircleButton::new(icon, |path, size| paint::texture(canvas, path, size))?;
+                let mut button = CircleButton::new(icon, fps, |path, size| {
+                    paint::texture(canvas, path, size)
+                })?;
                 button.enable_toggle(|path, size| paint::texture(canvas, path, size))?;
                 button.offset = Point { x: 0.0, y: 12.0 };
                 button.changed = Some(callback);
@@ -76,7 +78,7 @@ impl Developer {
                     }
                 };
                 let mut button =
-                    BigButton::new(text, |path, size| paint::texture(canvas, path, size))?;
+                    BigButton::new(text, fps, |path, size| paint::texture(canvas, path, size))?;
                 button.changed = Some(callback);
                 controls::Body::Big(Box::new(button))
             };
@@ -103,7 +105,8 @@ impl Developer {
         })
     }
     pub fn navigation(self) -> NavWidget {
-        NavWidget::new(Box::new(self), 20.0, 240.0)
+        let fps = self.policy.context.target_fps();
+        NavWidget::new(Box::new(self), fps, 240.0)
     }
 }
 impl Widget for Developer {

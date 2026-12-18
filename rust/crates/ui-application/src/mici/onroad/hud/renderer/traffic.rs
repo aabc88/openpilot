@@ -8,29 +8,50 @@ use crate::{
     params::Read,
 };
 use openpilot_ui_framework::{geometry::Point, text::Font, text_layout};
-impl Hud {
-    pub(super) fn traffic_info(&self) -> Result<Option<TrafficInfo>, crate::Error> {
-        if crate::signal_status::Status::from_messages(&self.context.messages.borrow().state)?
-            .paused
-        {
-            return Ok(Some(("paused".into(), "0".into())));
+const TRAFFIC_LIGHT_READ_INTERVAL_S: f64 = 0.25;
+
+#[derive(Default)]
+pub(super) struct TrafficCache {
+    next_read: f64,
+    cached: Option<TrafficInfo>,
+    cached_ts: f64,
+}
+
+impl TrafficCache {
+    pub(super) fn read(
+        &mut self,
+        now: f64,
+        memory: &impl Read,
+    ) -> Result<Option<TrafficInfo>, crate::Error> {
+        if now >= self.next_read {
+            self.next_read = now + TRAFFIC_LIGHT_READ_INTERVAL_S;
+            let (cached, cached_ts) = Self::parse(memory)?;
+            self.cached = cached;
+            self.cached_ts = cached_ts;
         }
-        let Some(raw) = self.context.memory.bytes("TrafficLight")? else {
+        if self.cached_ts > 0.0 && now - self.cached_ts > 2.5 {
             return Ok(None);
+        }
+        Ok(self.cached.clone())
+    }
+
+    fn parse(memory: &impl Read) -> Result<(Option<TrafficInfo>, f64), crate::Error> {
+        let Some(raw) = memory.bytes("TrafficLight")? else {
+            return Ok((None, 0.0));
         };
         use openpilot_logmessaged::{JsonValue, JsonView};
         let Some(value) = std::str::from_utf8(&raw)
             .ok()
             .and_then(|raw| JsonValue::parse(raw).ok())
         else {
-            return Ok(None);
+            return Ok((None, 0.0));
         };
         let Some(lamp) = value.get("lamp").and_then(|value| value.to_utf8()) else {
-            return Ok(None);
+            return Ok((None, 0.0));
         };
         let lamp = openpilot_ui_framework::text::trim(&lamp);
         if !matches!(lamp, "red" | "green" | "left" | "right" | "uturn") {
-            return Ok(None);
+            return Ok((None, 0.0));
         }
         let remain = value
             .get("remain")
@@ -46,7 +67,7 @@ impl Hud {
                 }
             });
         let Some(remain) = remain.filter(|value| value != "0" && !value.starts_with('-')) else {
-            return Ok(None);
+            return Ok((None, 0.0));
         };
         let timestamp = value
             .get("ts")
@@ -60,12 +81,21 @@ impl Hud {
                 JsonView::Null | JsonView::Array(_) | JsonView::Object(_) => None,
             });
         let Some(timestamp) = timestamp else {
-            return Ok(None);
+            return Ok((None, 0.0));
         };
-        if timestamp > 0.0 && (self.context.now_monotonic)() - timestamp > 2.5 {
-            return Ok(None);
+        Ok((Some((lamp.into(), remain.to_string())), timestamp))
+    }
+}
+
+impl Hud {
+    pub(super) fn traffic_info(&mut self) -> Result<Option<TrafficInfo>, crate::Error> {
+        if crate::signal_status::Status::from_messages(&self.context.messages.borrow().state)?
+            .paused
+        {
+            return Ok(Some(("paused".into(), "0".into())));
         }
-        Ok(Some((lamp.into(), remain.to_string())))
+        self.traffic_cache
+            .read((self.context.now_monotonic)(), self.context.memory.as_ref())
     }
     pub(super) fn traffic(&self, draw: &mut dyn Draw, position: [f64; 2]) -> Result<bool, Error> {
         let Some((lamp, remain)) = &self.traffic else {
@@ -136,5 +166,59 @@ impl Hud {
             },
         )?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    struct CountingMemory {
+        payload: RefCell<Option<Vec<u8>>>,
+        reads: Cell<usize>,
+    }
+    impl Read for CountingMemory {
+        fn bytes(&self, key: &str) -> Result<Option<Vec<u8>>, crate::Error> {
+            assert_eq!(key, "TrafficLight");
+            self.reads.set(self.reads.get() + 1);
+            Ok(self.payload.borrow().clone())
+        }
+    }
+
+    #[test]
+    fn traffic_cache_throttles_reads_to_quarter_second_and_expires_stale_samples() {
+        let mem = CountingMemory {
+            payload: RefCell::new(Some(
+                br#"{"lamp":"green","remain":9,"ts":10.0}"#.to_vec(),
+            )),
+            reads: Cell::new(0),
+        };
+        let mut cache = TrafficCache::default();
+
+        // First read at t=10.0 hits memory.
+        assert_eq!(
+            cache.read(10.0, &mem).unwrap(),
+            Some(("green".into(), "9".into()))
+        );
+        assert_eq!(mem.reads.get(), 1);
+
+        // Updated payload within 0.25s does NOT re-read /dev/shm.
+        *mem.payload.borrow_mut() = Some(br#"{"lamp":"red","remain":5,"ts":10.2}"#.to_vec());
+        assert_eq!(
+            cache.read(10.24, &mem).unwrap(),
+            Some(("green".into(), "9".into()))
+        );
+        assert_eq!(mem.reads.get(), 1);
+
+        // At t=10.25, throttle expires and refreshes from /dev/shm.
+        assert_eq!(
+            cache.read(10.25, &mem).unwrap(),
+            Some(("red".into(), "5".into()))
+        );
+        assert_eq!(mem.reads.get(), 2);
+
+        // Stale sample (> 2.5s after ts=10.2) returns None even when cached.
+        assert_eq!(cache.read(12.8, &mem).unwrap(), None);
     }
 }

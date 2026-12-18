@@ -23,6 +23,7 @@ pub struct CircleButton {
 impl CircleButton {
     pub fn new(
         icon: Texture,
+        fps: f64,
         mut load: impl FnMut(&str, (i32, i32)) -> Result<Texture, Error>,
     ) -> Result<Self, Error> {
         let backgrounds = [
@@ -54,7 +55,7 @@ impl CircleButton {
             red: false,
             checked: None,
             changed: None,
-            scale: Bounce::new(1.0, 0.1, 20.0, 2.0),
+            scale: Bounce::new(1.0, 0.1, fps, 2.0),
             backgrounds,
             indicators: None,
         })

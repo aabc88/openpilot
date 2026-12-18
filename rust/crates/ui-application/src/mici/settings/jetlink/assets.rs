@@ -10,10 +10,12 @@ pub(crate) struct JetlinkAssets {
     pub pill_disabled: Texture,
     pub pill_enabled: Texture,
     pub scroll_indicator: Texture,
+    pub fps: f64,
 }
 
 impl JetlinkAssets {
     pub fn load(canvas: &mut Canvas) -> Result<Self, Error> {
+        let fps = canvas.target_fps();
         Ok(Self {
             button_normal: paint::texture(
                 canvas,
@@ -45,6 +47,7 @@ impl JetlinkAssets {
                 "icons_mici/settings/horizontal_scroll_indicator.png",
                 (96, 48),
             )?,
+            fps,
         })
     }
 
@@ -81,6 +84,7 @@ impl JetlinkAssets {
                 width: 96.0,
                 height: 48.0,
             },
+            fps: 60.0,
         }
     }
 
@@ -103,6 +107,6 @@ impl JetlinkAssets {
     }
 
     pub fn button(&self, text: &str) -> Result<BigButton, Error> {
-        BigButton::new(text, |path, size| self.get(path, size))
+        BigButton::new(text, self.fps, |path, size| self.get(path, size))
     }
 }

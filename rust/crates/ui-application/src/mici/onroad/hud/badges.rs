@@ -64,11 +64,14 @@ pub(crate) fn navigation_status(sm: &State) -> Result<Option<Navigation>, crate:
 /// unknown phase in the source.
 pub(crate) fn jetlink_color(text: &str, style: &str) -> Option<u32> {
     Some(match style {
-        "active" => color(0, 255, 0, 230),
+        "active" | "running" => color(0, 255, 0, 230),
         "ready" => color(255, 255, 255, 210),
-        "loading" => color(255, 255, 0, 230),
-        "error" if text.ends_with("RETRY") => color(255, 165, 0, 230),
-        "error" => color(255, 0, 0, 230),
+        "loading" | "joining" => color(255, 255, 0, 230),
+        "retrying" => color(255, 165, 0, 230),
+        "error" if text.ends_with("RETRY") || text.contains("재연결") => {
+            color(255, 165, 0, 230)
+        }
+        "error" | "unavailable" => color(255, 0, 0, 230),
         _ => return None,
     })
 }
@@ -359,6 +362,23 @@ mod tests {
         );
         assert_eq!(
             jetlink_color("jetSON ERROR", "error"),
+            Some(color(255, 0, 0, 230))
+        );
+        // Also cover hud_badge() phase names directly.
+        assert_eq!(
+            jetlink_color("jetSON", "running"),
+            Some(color(0, 255, 0, 230))
+        );
+        assert_eq!(
+            jetlink_color("jetSON", "joining"),
+            Some(color(255, 255, 0, 230))
+        );
+        assert_eq!(
+            jetlink_color("jetSON", "retrying"),
+            Some(color(255, 165, 0, 230))
+        );
+        assert_eq!(
+            jetlink_color("jetSON", "unavailable"),
             Some(color(255, 0, 0, 230))
         );
         assert_eq!(jetlink_color("jetSON", "unknown"), None);

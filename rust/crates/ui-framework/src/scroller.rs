@@ -132,6 +132,16 @@ impl Scroller {
     pub fn auto_scrolling(&self) -> bool {
         self.scrolling_to.is_some()
     }
+    pub fn reset_motion(&mut self) {
+        self.overlay.x = 0.0;
+        self.moves.clear();
+        self.lifts.clear();
+        self.pending_lift.clear();
+        self.pending_move.clear();
+        self.scrolling_to = None;
+        self.scroll_filter.x = 0.0;
+        self.snap_filter.x = 0.0;
+    }
     pub fn moving_items(&self) -> bool {
         !self.moves.is_empty() || !self.lifts.is_empty()
     }

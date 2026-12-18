@@ -85,6 +85,9 @@ pub struct TouchSlots {
     saw_mt: bool,
 }
 impl TouchSlots {
+    pub fn any_active(&self) -> bool {
+        self.active.iter().any(|&active| active)
+    }
     pub fn event(&mut self, kind: u16, code: u16, value: i32) -> Option<[bool; 2]> {
         match (kind, code) {
             (3, 0x2f) => self.current = value,
@@ -101,6 +104,42 @@ impl TouchSlots {
             _ => {}
         }
         None
+    }
+}
+pub(crate) fn wait_readable(
+    fd: impl std::os::fd::AsFd,
+    timeout: std::time::Duration,
+) -> std::io::Result<bool> {
+    let mut poll = [rustix::event::PollFd::new(
+        &fd,
+        rustix::event::PollFlags::IN,
+    )];
+    let timespec = rustix::event::Timespec {
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(0),
+        tv_nsec: i64::from(timeout.subsec_nanos()),
+    };
+    match rustix::event::poll(&mut poll, Some(&timespec)) {
+        Ok(ready) => Ok(ready > 0),
+        Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(error) => Err(std::io::Error::from(error)),
+    }
+}
+#[cfg(feature = "native")]
+fn drain_touch_events(
+    fd: impl std::os::fd::AsFd,
+    slots: &mut TouchSlots,
+    append: &mut impl FnMut(Option<[bool; 2]>),
+) {
+    let mut bytes = [0u8; 24 * 64];
+    if let Ok(count) = rustix::io::read(fd, &mut bytes) {
+        for event in bytes[..count].chunks_exact(24) {
+            let kind = u16::from_ne_bytes([event[16], event[17]]);
+            let code = u16::from_ne_bytes([event[18], event[19]]);
+            let value = i32::from_ne_bytes([event[20], event[21], event[22], event[23]]);
+            if let Some(active) = slots.event(kind, code, value) {
+                append(Some(active));
+            }
+        }
     }
 }
 #[cfg(feature = "native")]
@@ -142,9 +181,10 @@ impl BoardInput {
                 let mut mouse = Mouse::default();
                 let start = Instant::now();
                 let period = Duration::from_secs_f64(1.0 / 140.0);
+                let idle_timeout = Duration::from_millis(50);
                 let mut next = start;
+                let mut was_idle = false;
                 while !worker_stop.load(Ordering::Relaxed) {
-                    crate::bridge::ffi::poll_input();
                     let mut append = |active: Option<[bool; 2]>| {
                         for slot in 0..2u8 {
                             let sample = crate::bridge::ffi::sample_input(i32::from(slot));
@@ -169,20 +209,32 @@ impl BoardInput {
                         }
                     };
                     if let Some(fd) = &fd {
-                        let mut bytes = [0u8; 24 * 64];
-                        if let Ok(count) = rustix::io::read(fd, &mut bytes) {
-                            for event in bytes[..count].chunks_exact(24) {
-                                let kind = u16::from_ne_bytes([event[16], event[17]]);
-                                let code = u16::from_ne_bytes([event[18], event[19]]);
-                                let value = i32::from_ne_bytes([
-                                    event[20], event[21], event[22], event[23],
-                                ]);
-                                if let Some(active) = slots.event(kind, code, value) {
-                                    append(Some(active));
+                        if !slots.any_active() {
+                            let readable = match wait_readable(fd, idle_timeout) {
+                                Ok(ready) => ready,
+                                Err(_) => {
+                                    std::thread::sleep(idle_timeout);
+                                    false
                                 }
+                            };
+                            was_idle = true;
+                            if worker_stop.load(Ordering::Relaxed) {
+                                break;
                             }
+                            crate::bridge::ffi::poll_input();
+                            if readable {
+                                drain_touch_events(fd, &mut slots, &mut append);
+                            }
+                            continue;
                         }
+                        if was_idle {
+                            next = Instant::now();
+                            was_idle = false;
+                        }
+                        crate::bridge::ffi::poll_input();
+                        drain_touch_events(fd, &mut slots, &mut append);
                     } else {
+                        crate::bridge::ffi::poll_input();
                         append(None);
                     }
                     next += period;
@@ -218,5 +270,35 @@ impl Drop for BoardInput {
                 eprintln!("startup touch worker panicked");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn touch_slots_tracks_active_state_for_idle_poll_gating() {
+        let mut slots = TouchSlots::default();
+        assert!(!slots.any_active());
+        assert_eq!(slots.event(3, 0x2f, 0), None);
+        assert_eq!(slots.event(3, 0x39, 10), None);
+        assert!(slots.any_active());
+        assert_eq!(slots.event(0, 0, 0), Some([true, false]));
+        assert_eq!(slots.event(3, 0x39, -1), None);
+        assert!(!slots.any_active());
+        assert_eq!(slots.event(0, 0, 0), Some([false, false]));
+    }
+
+    #[test]
+    fn wait_readable_blocks_until_timeout_or_immediate_input() {
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        let started = Instant::now();
+        assert!(!wait_readable(&reader, Duration::from_millis(20)).unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(10));
+
+        rustix::io::write(&writer, b"x").unwrap();
+        assert!(wait_readable(&reader, Duration::from_millis(50)).unwrap());
     }
 }

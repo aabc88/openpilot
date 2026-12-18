@@ -28,8 +28,9 @@ impl Ssh {
             }),
             enabled: Cell::new(true),
         });
-        let mut button =
-            BigButton::new("SSH keys", |path, size| paint::texture(canvas, path, size))?;
+        let mut button = BigButton::new("SSH keys", policy.context.target_fps(), |path, size| {
+            paint::texture(canvas, path, size)
+        })?;
         button.icon = Some(paint::texture(
             canvas,
             "icons_mici/settings/developer/ssh.png",

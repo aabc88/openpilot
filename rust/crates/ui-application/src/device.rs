@@ -125,6 +125,8 @@ pub struct Device {
     default_brightness: i32,
     alpha: f64,
     #[serde(skip)]
+    target_fps: i32,
+    #[serde(skip)]
     door_wake: DoorWake,
 }
 impl Device {
@@ -156,8 +158,12 @@ impl Device {
             mici,
             default_brightness: brightness,
             alpha: dt / (2.0 + dt),
+            target_fps,
             door_wake: DoorWake::new(door_path),
         }
+    }
+    pub fn target_fps(&self) -> f64 {
+        f64::from(self.target_fps)
     }
     pub fn timeout(&self, ignition: bool) -> i32 {
         self.override_interactive_timeout.unwrap_or(if ignition {

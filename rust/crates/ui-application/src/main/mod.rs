@@ -102,21 +102,7 @@ impl Main {
             }
             (Layout::Compact(compact), Page::Home) => {
                 compact.in_plot_mode = false;
-                compact.scroller.scroll_to(
-                    f64::from(
-                        compact
-                            .scroller
-                            .item(1)
-                            .ok_or(Error::Contract("root home missing"))?
-                            .state()
-                            .rect
-                            .x,
-                    )
-                    .trunc(),
-                    true,
-                    false,
-                    false,
-                )?;
+                compact.scroll(&self.context, compact::PAGE_INFO, frame.monotonic)?;
                 Ok(true)
             }
             _ => Ok(false),

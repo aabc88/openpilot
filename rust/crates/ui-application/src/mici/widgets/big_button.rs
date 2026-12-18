@@ -43,6 +43,7 @@ pub struct BigButton {
 impl BigButton {
     pub fn new(
         text: &str,
+        fps: f64,
         mut load: impl FnMut(&str, (i32, i32)) -> Result<Texture, Error>,
     ) -> Result<Self, Error> {
         let backgrounds = [
@@ -88,7 +89,7 @@ impl BigButton {
             kind: Kind::Button,
             changed: None,
             selected: None,
-            scale: Bounce::new(1.0, 0.1, 20.0, 2.0),
+            scale: Bounce::new(1.0, 0.1, fps, 2.0),
             shake_start: None,
             grow_until: None,
             rotate_since: None,

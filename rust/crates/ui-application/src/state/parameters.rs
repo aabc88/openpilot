@@ -56,6 +56,8 @@ pub struct ModelStatus {
     pub recovery_badge: Option<Badge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jetlink_badge: Option<Badge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jetlink_temperature_badge: Option<(String, [u8; 3])>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct SlowParams {
@@ -83,6 +85,8 @@ pub struct SlowParams {
     pub recovery_badge: Option<Badge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jetlink_badge: Option<Badge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jetlink_temperature_badge: Option<(String, [u8; 3])>,
     /// A non-default internal model running (white) or chosen but not loaded
     /// (red); none for CD210.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +116,7 @@ impl Default for SlowParams {
             delivery_badge: None,
             recovery_badge: None,
             jetlink_badge: None,
+            jetlink_temperature_badge: None,
             internal_model_badge: None,
         }
     }
@@ -189,8 +194,14 @@ impl SlowParams {
             self.recovery_badge = models.recovery_badge;
             // Like the source, no Jetlink badge while its USB link is off: a
             // stale status file must not keep an old badge.
-            self.jetlink_badge = if params.boolean("SsikssikJetlinkUSB").unwrap_or(false) {
+            let jetlink_usb = params.boolean("SsikssikJetlinkUSB").unwrap_or(false);
+            self.jetlink_badge = if jetlink_usb {
                 models.jetlink_badge
+            } else {
+                None
+            };
+            self.jetlink_temperature_badge = if jetlink_usb {
+                models.jetlink_temperature_badge
             } else {
                 None
             };

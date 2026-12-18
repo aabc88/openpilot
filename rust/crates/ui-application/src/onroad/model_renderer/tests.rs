@@ -1,4 +1,7 @@
-use super::{points::SamplePoint, projection::Projection, settings::Settings};
+use super::{
+    carrot::Carrot, path::fixed_path_color, path_sampling::animated_distances, points::SamplePoint,
+    projection::Projection, settings::Settings,
+};
 use crate::{
     params::Read,
     render_diagnostics::{Clock, Timings},
@@ -16,24 +19,35 @@ impl Read for Parameters {
 fn parameter_refresh_preserves_order_and_one_second_boundary() {
     let parameters = Parameters(RefCell::new(Vec::new()));
     let mut settings = Settings::default();
+    assert_eq!(settings.lane_info, 1);
     settings.refresh(&parameters, 100.).unwrap();
-    let expected = [
-        "ShowLaneInfo",
-        "ShowRadarInfo",
-        "ShowPathMode",
-        "ShowPathColor",
-        "ShowPathModeLane",
-        "ShowPathColorLane",
-        "ShowPathColorCruiseOff",
-        "CarrotTireTrajectory",
-    ];
+    let expected = ["ShowRadarInfo", "CarrotTireTrajectory"];
     assert_eq!(*parameters.0.borrow(), expected);
+    assert_eq!(settings.lane_info, 1);
     parameters.0.borrow_mut().clear();
     settings.refresh(&parameters, 100.999999).unwrap();
     assert!(parameters.0.borrow().is_empty());
     settings.refresh(&parameters, 101.).unwrap();
     assert_eq!(*parameters.0.borrow(), expected);
     assert_eq!(settings.next_refresh, 102.);
+}
+#[test]
+fn fixed_path_uses_style_nine_chevrons_and_cruise_color_defaults() {
+    assert_eq!(fixed_path_color(true), 12);
+    assert_eq!(fixed_path_color(false), 1);
+
+    let mut carrot = Carrot::default();
+    let distances = animated_distances(&mut carrot, 0.0, 98.0, 1.0);
+    // Style 9 starts the two pairs of arrows at animation times 4, 7, 17 and 20.
+    let peaks: Vec<f64> = distances.iter().copied().skip(2).step_by(3).take(3).collect();
+    let expected = [
+        3.0 * 1.2_f64.powf(4.0),
+        3.0 * 1.2_f64.powf(7.0),
+        3.0 * 1.2_f64.powf(17.0),
+    ];
+    for (got, want) in peaks.iter().zip(expected.iter()) {
+        assert!((got - want).abs() <= want * 1e-5, "got {got}, want {want}");
+    }
 }
 #[test]
 fn single_point_projection_rejects_nonfinite_and_near_zero_depth() {

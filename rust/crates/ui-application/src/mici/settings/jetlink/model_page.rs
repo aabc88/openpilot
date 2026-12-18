@@ -23,6 +23,7 @@ pub struct JetlinkModelPage {
     pub scroller: Scroller,
     pending_nav: Rc<RefCell<VecDeque<NavigationRequest>>>,
     dismiss: Rc<Cell<bool>>,
+    fps: f64,
 }
 
 impl JetlinkModelPage {
@@ -52,7 +53,8 @@ impl JetlinkModelPage {
         refresh_at: Rc<Cell<f64>>,
         group: Option<String>,
     ) -> Result<Self, Error> {
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let fps = context.target_fps();
+        let mut scroller = Scroller::new(true, false, !context.pc, fps);
         scroller.indicator = Some(assets.scroll_indicator);
         let pending_nav: Rc<RefCell<VecDeque<NavigationRequest>>> =
             Rc::new(RefCell::new(VecDeque::new()));
@@ -154,12 +156,14 @@ impl JetlinkModelPage {
             scroller,
             pending_nav,
             dismiss,
+            fps,
         })
     }
 
     pub fn navigation(self) -> NavWidget {
         let dismiss = self.dismiss.clone();
-        let mut nav = NavWidget::new(Box::new(self), 20.0, 240.0);
+        let fps = self.fps;
+        let mut nav = NavWidget::new(Box::new(self), fps, 240.0);
         nav.after_content = Some(Box::new(move |nav, _| {
             if dismiss.replace(false) {
                 nav.dismiss(None);

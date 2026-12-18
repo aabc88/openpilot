@@ -51,7 +51,7 @@ impl Pill {
                 paint::texture(canvas, "icons_mici/setup/continue_disabled.png", (402, 180))?,
             ],
             label,
-            bounce: Bounce::new(1.0, 0.1, 20.0, 2.0),
+            bounce: Bounce::new(1.0, 0.1, canvas.target_fps(), 2.0),
         })
     }
 }
@@ -98,7 +98,7 @@ pub struct Cards {
 }
 impl Cards {
     fn new(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let mut scroller = Scroller::new(true, false, !context.pc, context.target_fps());
         scroller.indicator = Some(paint::texture(
             canvas,
             "icons_mici/settings/horizontal_scroll_indicator.png",
@@ -113,7 +113,8 @@ impl Cards {
         })
     }
     pub fn navigation(self) -> NavWidget {
-        NavWidget::new(Box::new(self), 20.0, 240.0)
+        let fps = self.context.target_fps();
+        NavWidget::new(Box::new(self), fps, 240.0)
     }
 }
 impl Widget for Cards {
@@ -153,7 +154,8 @@ fn grey(
     description: &str,
     icon: Option<(&str, (i32, i32))>,
 ) -> Result<BigButton, Error> {
-    let mut card = BigButton::new(title, |path, size| paint::texture(canvas, path, size))?;
+    let fps = canvas.target_fps();
+    let mut card = BigButton::new(title, fps, |path, size| paint::texture(canvas, path, size))?;
     card.set_grey();
     card.value = description.into();
     if let Some((path, size)) = icon {
@@ -171,7 +173,9 @@ fn confirmation(
     red: bool,
 ) -> Result<CircleButton, Error> {
     let icon = paint::texture(canvas, path, (64, 64))?;
-    let mut button = CircleButton::new(icon, |path, size| paint::texture(canvas, path, size))?;
+    let mut button = CircleButton::new(icon, context.target_fps(), |path, size| {
+        paint::texture(canvas, path, size)
+    })?;
     button.red = red;
     let context = context.clone();
     let title = title.to_owned();

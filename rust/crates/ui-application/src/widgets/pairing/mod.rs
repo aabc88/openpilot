@@ -26,7 +26,10 @@ pub struct Pairing {
 impl Pairing {
     pub fn new(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
         let source = context.clone();
-        let close = IconButton::new(paint::texture(canvas, "icons/close.png", (80, 80))?, 20.0);
+        let close = IconButton::new(
+            paint::texture(canvas, "icons/close.png", (80, 80))?,
+            context.target_fps(),
+        );
         Ok(Self {
             state: WidgetState::default(),
             last_generation: f64::NEG_INFINITY,

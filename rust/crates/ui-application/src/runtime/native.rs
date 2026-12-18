@@ -42,6 +42,7 @@ impl Runtime {
             let link = badges::read_fresh(Path::new(badges::LINK_STATUS), now);
             let model = badges::read_fresh(Path::new(badges::MODEL_STATUS), now);
             let saved = badges::read_json(Path::new(badges::LINK_STATUS));
+            let health = badges::diagnostics(&saved, &link, &model, now);
             openpilot_usbgpu::model::status(&models)
                 .map(|status| ModelStatus {
                     compiled: status.compiled,
@@ -54,6 +55,8 @@ impl Runtime {
                     ))
                     .map(Into::into),
                     jetlink_badge: badges::badge(&saved, &link, &model, now).map(Into::into),
+                    jetlink_temperature_badge:
+                        crate::onroad::hud::common::jetlink_temperature_badge(health.as_ref()),
                 })
                 .map_err(|error| crate::Error::Io(std::io::Error::other(error)))
         });

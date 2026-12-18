@@ -11,8 +11,23 @@ pub struct Spinner {
     pub progress: Option<u8>,
     pub status: String,
     pub lines: Vec<String>,
+    #[serde(skip)]
+    pub build_ui: bool,
 }
 impl Spinner {
+    pub fn new(build_ui: bool) -> Self {
+        Self {
+            build_ui,
+            ..Self::default()
+        }
+    }
+    pub fn icon_prefix(&self) -> &'static str {
+        if self.build_ui {
+            "images/spinner_"
+        } else {
+            "img_spinner_"
+        }
+    }
     pub fn set_text(
         &mut self,
         text: &str,
@@ -32,7 +47,11 @@ impl Spinner {
             self.progress = Some(u8::try_from(value.min(100)).map_err(|_| Error::Integer)?);
             self.lines.clear();
         } else {
-            self.status = text.into();
+            if self.build_ui {
+                self.progress = None;
+            } else {
+                self.status = text.into();
+            }
             if self.progress.is_none() {
                 let tokens = config.spinner();
                 self.lines = text::wrap(
@@ -56,18 +75,20 @@ impl Spinner {
         let width = config.width();
         let height = config.height();
 
-        let ip_size = draw.measure(Font::Pretendard, ip, config.scaled_font(t.ip_font), 0.0);
-        draw.text(TextDraw {
-            font: Font::Pretendard,
-            text: ip,
-            position: Point {
-                x: (width / 2.0 - ip_size.x / 2.0).round_ties_even(),
-                y: t.ip_top,
-            },
-            size: config.scaled_font(t.ip_font),
-            spacing: 0.0,
-            color: draw::IP,
-        })?;
+        if !self.build_ui {
+            let ip_size = draw.measure(Font::Pretendard, ip, config.scaled_font(t.ip_font), 0.0);
+            draw.text(TextDraw {
+                font: Font::Pretendard,
+                text: ip,
+                position: Point {
+                    x: (width / 2.0 - ip_size.x / 2.0).round_ties_even(),
+                    y: t.ip_top,
+                },
+                size: config.scaled_font(t.ip_font),
+                spacing: 0.0,
+                color: draw::IP,
+            })?;
+        }
         let (spacing, center_y) = if self.lines.is_empty() {
             (t.center_gap, height / 2.0)
         } else {
@@ -158,5 +179,89 @@ impl Spinner {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct MockDraw {
+        texts: Vec<String>,
+    }
+    impl Measure for MockDraw {
+        fn measure(&self, _: Font, text: &str, size: f32, _: f32) -> Point {
+            Point {
+                x: 0.5 * size * text.chars().count() as f32,
+                y: size,
+            }
+        }
+    }
+    impl Draw for MockDraw {
+        fn text(&mut self, text: TextDraw<'_>) -> Result<(), Error> {
+            self.texts.push(text.text.to_owned());
+            Ok(())
+        }
+        fn rounded(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn border(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn texture(&mut self, _: bool, _: Rect, _: Point, _: f32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn scissor(&mut self, _: Option<Rect>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn config() -> Config {
+        Config {
+            big: false,
+            large_viewport: false,
+            pc: false,
+            mici: true,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn build_mode_uses_build_prefix_resets_progress_on_text_and_hides_recovery_ip() {
+        let cfg = config();
+        let mut draw = MockDraw::default();
+        let mut build = Spinner::new(true);
+        assert_eq!(build.icon_prefix(), "images/spinner_");
+
+        build.set_text("42", cfg, &draw).unwrap();
+        assert_eq!(build.progress, Some(42));
+        build.set_text("compiling...", cfg, &draw).unwrap();
+        assert_eq!(build.progress, None);
+        assert!(build.status.is_empty());
+        assert_eq!(build.lines, vec!["compiling..."]);
+
+        build.render(cfg, "192.168.0.1:6999", 0.016, &mut draw).unwrap();
+        assert!(!draw.texts.iter().any(|t| t.contains("192.168.0.1")));
+        assert!(draw.texts.iter().any(|t| t == "compiling..."));
+    }
+
+    #[test]
+    fn normal_mode_keeps_progress_updates_status_and_draws_recovery_ip() {
+        let cfg = config();
+        let mut draw = MockDraw::default();
+        let mut normal = Spinner::default();
+        assert_eq!(normal.icon_prefix(), "img_spinner_");
+
+        normal.set_text("42", cfg, &draw).unwrap();
+        assert_eq!(normal.progress, Some(42));
+        normal.set_text("downloading...", cfg, &draw).unwrap();
+        assert_eq!(normal.progress, Some(42));
+        assert_eq!(normal.status, "downloading...");
+        assert!(normal.lines.is_empty());
+
+        normal.render(cfg, "192.168.0.1:6999", 0.016, &mut draw).unwrap();
+        assert!(draw.texts.iter().any(|t| t == "192.168.0.1:6999"));
+        assert!(draw.texts.iter().any(|t| t == "downloading..."));
     }
 }

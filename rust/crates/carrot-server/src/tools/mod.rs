@@ -12,6 +12,7 @@ mod context;
 mod context_git;
 pub use context::Reply;
 mod dispatch;
+mod egpu_diagnostics;
 mod files;
 mod git_branch;
 mod git_checkout;

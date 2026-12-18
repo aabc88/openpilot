@@ -396,3 +396,51 @@ fn status_looks_up_display_name_from_catalog_by_displayed_sha() {
     let status = real.status(&f.params).unwrap();
     assert!(status.get("display_name").text_eq("N16 Nav"));
 }
+
+#[test]
+fn jetlink_diagnostics_are_gated_on_ssikssik_jetlink_usb() {
+    let f = Fixture::new();
+    fs::write(
+        f.files.telemetry.root.join("carrot-jetlink.json"),
+        json!({
+            "updated": 41.5,
+            "state": "ready",
+            "transport": "usb",
+            "peer": {"protocol": 3, "backend": "trt", "device": "NVIDIA Orin"},
+            "telemetry_updated": 41.5,
+            "telemetry": {
+                "carrot_health": {
+                    "age_s": 0.0,
+                    "severity": "ok",
+                    "temp_c": 52.0
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        f.files.telemetry.root.join("carrot-jetlink-model.json"),
+        json!({"updated": 41.5, "active": true}).to_string(),
+    )
+    .unwrap();
+
+    // Off by default -> returns null even when fresh telemetry exists.
+    assert_eq!(f.files.jetlink_status(&f.params).unwrap(), Value::Null);
+
+    // Missing native params -> returns null.
+    let absent = Backend::memory(f.folder.clone());
+    assert_eq!(f.files.jetlink_status(&absent).unwrap(), Value::Null);
+
+    // Enabled -> returns parsed Jetlink diagnostics.
+    let params = f.params.native_params().unwrap();
+    params.put_bool(openpilot_ssikssik::USB, true).unwrap();
+    let diag = f.files.jetlink_status(&f.params).unwrap();
+    assert!(diag.get("label").text_eq("jetSON"));
+    assert!(diag.get("active").truth());
+    assert!(diag.get("severity").text_eq("ok"));
+
+    // Turning it back off returns null again.
+    params.put_bool(openpilot_ssikssik::USB, false).unwrap();
+    assert_eq!(f.files.jetlink_status(&f.params).unwrap(), Value::Null);
+}

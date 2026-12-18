@@ -24,6 +24,7 @@ pub struct Regulatory {
     logo: Option<Texture>,
     offset: Rc<Cell<f64>>,
     clicked: Rc<Cell<bool>>,
+    fps: f64,
 }
 impl Regulatory {
     pub fn new(context: &Context, canvas: &mut Canvas) -> Result<Self, Error> {
@@ -42,7 +43,7 @@ impl Regulatory {
             state: WidgetState::default(),
             content,
             button,
-            legacy: Scroll::default(),
+            legacy: Scroll::with_fps(context.target_fps())?,
             modern: ScrollPanel::new(false, true, !context.pc),
             logo: if context.big {
                 None
@@ -55,11 +56,13 @@ impl Regulatory {
             },
             offset: Rc::default(),
             clicked,
+            fps: context.target_fps(),
         })
     }
     pub fn navigation(self) -> NavWidget {
         let offset = self.offset.clone();
-        let mut nav = NavWidget::new(Box::new(self), 20.0, 240.0);
+        let fps = self.fps;
+        let mut nav = NavWidget::new(Box::new(self), fps, 240.0);
         nav.motion.back_area = 1.0;
         nav.back_enabled = Box::new(move || offset.get() >= -20.0);
         nav

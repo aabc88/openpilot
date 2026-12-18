@@ -146,7 +146,7 @@ impl Tutorial {
                 cards,
                 active: bad_active.clone(),
             }),
-            20.0,
+            context.target_fps(),
             240.0,
         );
         bad_nav.after_content = Some(Box::new(move |nav, _| {
@@ -198,7 +198,8 @@ impl Tutorial {
         })
     }
     pub fn navigation(self) -> NavWidget {
-        NavWidget::new(Box::new(self), 20.0, 240.0)
+        let fps = self.context.target_fps();
+        NavWidget::new(Box::new(self), fps, 240.0)
     }
     fn update_progress(&mut self, frame: &Frame<'_>) -> Result<(), crate::Error> {
         if self.context.device.borrow().awake

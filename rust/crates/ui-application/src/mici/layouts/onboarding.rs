@@ -105,8 +105,8 @@ fn forward(target: WidgetHandle) -> (Pushes, Rc<dyn Fn()>) {
         }),
     )
 }
-fn navigation(content: impl Widget) -> WidgetHandle {
-    WidgetHandle::new(NavWidget::new(Box::new(content), 20.0, 240.0))
+fn navigation(content: impl Widget, fps: f64) -> WidgetHandle {
+    WidgetHandle::new(NavWidget::new(Box::new(content), fps, 240.0))
 }
 struct ReviewTraining {
     context: Context,
@@ -148,30 +148,34 @@ pub fn review_training(
     completed: Rc<dyn Fn()>,
     camera: &str,
 ) -> Result<NavWidget, Error> {
-    let record_front = navigation(cards::record_front(context.clone(), canvas, completed)?);
+    let fps = context.target_fps();
+    let record_front = navigation(cards::record_front(context.clone(), canvas, completed)?, fps);
     let (pushes, next) = forward(record_front);
     let preview = crate::mici::onroad::driver_camera::Preview::with_camera(
         context.clone(),
         canvas,
         camera,
-        20.0,
+        fps,
         true,
     )?;
-    let tutorial = navigation(QueuedTutorial {
-        state: WidgetState::default(),
-        tutorial: Tutorial::with_preview(context.clone(), canvas, preview, next)?,
-        pushes,
-    });
+    let tutorial = navigation(
+        QueuedTutorial {
+            state: WidgetState::default(),
+            tutorial: Tutorial::with_preview(context.clone(), canvas, preview, next)?,
+            pushes,
+        },
+        fps,
+    );
     let (pushes, next) = forward(tutorial);
-    let pre_dm = navigation(QueuedCards::new(
-        cards::pre_dm(context.clone(), canvas, next)?,
-        pushes,
-    ));
+    let pre_dm = navigation(
+        QueuedCards::new(cards::pre_dm(context.clone(), canvas, next)?, pushes),
+        fps,
+    );
     let (pushes, next) = forward(pre_dm);
     let content = QueuedCards::new(cards::attention(context.clone(), canvas, next)?, pushes);
     Ok(NavWidget::new(
         Box::new(ReviewTraining { context, content }),
-        20.0,
+        fps,
         240.0,
     ))
 }
@@ -230,26 +234,30 @@ impl Onboarding {
                 Err(e) => actions.push(Action::Failure(e)),
             }
         });
-        let record_front = navigation(cards::record_front(context.clone(), canvas, finish)?);
+        let fps = context.target_fps();
+        let record_front = navigation(cards::record_front(context.clone(), canvas, finish)?, fps);
         let (pushes, next) = forward(record_front.clone());
-        let tutorial = navigation(QueuedTutorial {
-            state: WidgetState::default(),
-            tutorial: match preview {
-                Some(preview) => Tutorial::with_preview(context.clone(), canvas, preview, next)?,
-                None => Tutorial::new(context.clone(), canvas, next)?,
+        let tutorial = navigation(
+            QueuedTutorial {
+                state: WidgetState::default(),
+                tutorial: match preview {
+                    Some(preview) => Tutorial::with_preview(context.clone(), canvas, preview, next)?,
+                    None => Tutorial::new(context.clone(), canvas, next)?,
+                },
+                pushes,
             },
-            pushes,
-        });
+            fps,
+        );
         let (pushes, next) = forward(tutorial.clone());
-        let pre_dm = navigation(QueuedCards::new(
-            cards::pre_dm(context.clone(), canvas, next)?,
-            pushes,
-        ));
+        let pre_dm = navigation(
+            QueuedCards::new(cards::pre_dm(context.clone(), canvas, next)?, pushes),
+            fps,
+        );
         let (pushes, next) = forward(pre_dm.clone());
-        let training = navigation(QueuedCards::new(
-            cards::attention(context.clone(), canvas, next)?,
-            pushes,
-        ));
+        let training = navigation(
+            QueuedCards::new(cards::attention(context.clone(), canvas, next)?, pushes),
+            fps,
+        );
         let (pushes, next) = forward(training.clone());
         let params = context.params.clone();
         let actions = context.actions.clone();

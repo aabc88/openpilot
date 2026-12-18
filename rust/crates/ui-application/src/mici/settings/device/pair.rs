@@ -23,6 +23,7 @@ impl Pair {
             } else {
                 "pair"
             },
+            context.target_fps(),
             |path, size| paint::texture(canvas, path, size),
         )?;
         button.value = "connect.comma.ai".into();

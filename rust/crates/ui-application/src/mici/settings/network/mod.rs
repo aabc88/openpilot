@@ -38,6 +38,7 @@ pub struct Network {
     ticks: TickRegistry,
     wifi_tick: Tick,
     menu_tick: Tick,
+    fps: f64,
 }
 impl Network {
     pub fn new(
@@ -54,7 +55,8 @@ impl Network {
         let model = MenuModel::new(context.clone(), session.clone());
         let callback_model = model.clone();
         let menu_tick = Tick::new(move || callback_model.process_callbacks());
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let fps = context.target_fps();
+        let mut scroller = Scroller::new(true, false, !context.pc, fps);
         scroller.indicator = Some(assets.get(
             "icons_mici/settings/horizontal_scroll_indicator.png",
             (96, 48),
@@ -140,10 +142,12 @@ impl Network {
             ticks,
             wifi_tick,
             menu_tick,
+            fps,
         })
     }
     pub fn navigation(self) -> NavWidget {
-        NavWidget::new(Box::new(self), 20.0, 240.0)
+        let fps = self.fps;
+        NavWidget::new(Box::new(self), fps, 240.0)
     }
 }
 impl Drop for Network {

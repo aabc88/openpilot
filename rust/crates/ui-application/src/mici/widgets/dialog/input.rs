@@ -37,11 +37,12 @@ impl InputDialog {
         self.keyboard.candidate()
     }
     pub fn create(canvas: &mut Canvas, options: InputOptions) -> Result<NavWidget, Error> {
+        let fps = canvas.target_fps();
         let mut hint = UnifiedLabel::new(options.hint);
         hint.size = 35.0;
         hint.font = Font::Medium;
         hint.color = paint::color(255, 255, 255, 89);
-        let mut keyboard = MiciKeyboard::new(20.0, |path, size| {
+        let mut keyboard = MiciKeyboard::new(fps, |path, size| {
             canvas.texture(
                 path,
                 openpilot_startup_ui::renderer::TextureOptions {
@@ -72,14 +73,14 @@ impl InputDialog {
                 "icons_mici/settings/keyboard/enter_disabled.png",
                 (76, 62),
             )?,
-            backspace_alpha: Filter::new(0.0, 0.05, 20.0),
-            enter_alpha: Filter::new(0.0, 0.05, 20.0),
+            backspace_alpha: Filter::new(0.0, 0.05, fps),
+            enter_alpha: Filter::new(0.0, 0.05, fps),
             left: Rect::default(),
             right: Rect::default(),
             dismissing: false,
             confirmed: None,
         };
-        let mut nav = navigation(Box::new(input));
+        let mut nav = navigation(Box::new(input), fps);
         nav.motion.back_area = 0.2;
         nav.on_update = Some(Box::new(|nav, frame| {
             if let Some(input) =

@@ -25,7 +25,7 @@ pub struct OffroadAlerts {
 }
 impl OffroadAlerts {
     pub fn new(context: Context, canvas: &mut Canvas) -> Result<Self, crate::Error> {
-        let mut scroller = Scroller::new(false, false, !context.pc, 20.0);
+        let mut scroller = Scroller::new(false, false, !context.pc, context.target_fps());
         scroller.spacing = 12.0;
         scroller.padding = 0.0;
         let sorted_alerts = data::catalog(&context)?;

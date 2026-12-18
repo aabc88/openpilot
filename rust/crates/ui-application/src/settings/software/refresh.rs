@@ -15,7 +15,7 @@ impl Software {
             .ok_or(Error::Contract("software version"))?
             .text = description.into();
         self.item(1)?.description = String::from_utf8_lossy(&notes).into_owned().into();
-        self.item(2)?.state.visible = true.into();
+        self.item(2)?.state.visible = (!onroad).into();
         let mut state = context.params.string("UpdaterState")?;
         if state.is_empty() {
             state = "idle".into();
@@ -74,5 +74,84 @@ impl Software {
             self.button(3)?.state.enabled = true.into();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        context::{Actions, PrimeStatus, Translations},
+        device::{Config as DeviceConfig, Device},
+        params::store::Store,
+        state::{messages, ModelStatus, UiState},
+    };
+    use openpilot_messaging::runtime::SubMaster;
+    use openpilot_ui_framework::multilang::Multilang;
+    use std::{path::PathBuf, sync::Arc};
+    use tempfile::tempdir;
+
+    fn test_context(tmp: &tempfile::TempDir) -> Context {
+        let params = Rc::new(Store::new(
+            openpilot_params::Params::open(tmp.path(), "params").unwrap(),
+        ));
+        let memory = Rc::new(Store::new(
+            openpilot_params::Params::open(tmp.path(), "memory").unwrap(),
+        ));
+        let translations_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../openpilot/selfdrive/ui/translations");
+        Context {
+            ui: Rc::new(RefCell::new(
+                UiState::new(params.as_ref(), 0.0, ModelStatus::default()).unwrap(),
+            )),
+            messages: Rc::new(RefCell::new(
+                SubMaster::detached(&messages::services(true), Default::default()).unwrap(),
+            )),
+            device: Rc::new(RefCell::new(Device::new(DeviceConfig {
+                big: true,
+                pc: false,
+                mici: false,
+                target_fps: 20,
+            }))),
+            params,
+            memory,
+            translations: Translations::new(
+                Multilang::new(&translations_root, Some("en")).unwrap(),
+            ),
+            prime: Arc::new(PrimeStatus::default()),
+            api: crate::services::Api::new(
+                "http://127.0.0.1:1".into(),
+                tmp.path().into(),
+                tmp.path().into(),
+            ),
+            poll_gate: Arc::default(),
+            actions: Actions::default(),
+            big: true,
+            pc: false,
+            device_type: "tizi".into(),
+            now_monotonic: Rc::new(|| 100.0),
+            model_status: Rc::new(|| Ok(ModelStatus::default())),
+            now_wall: Rc::new(chrono::Local::now),
+            source_root: tmp.path().into(),
+            persist_root: tmp.path().into(),
+            callbacks: Rc::default(),
+        }
+    }
+
+    #[test]
+    fn download_check_button_is_hidden_while_onroad_and_visible_offroad() {
+        let tmp = tempdir().unwrap();
+        let context = test_context(&tmp);
+        let mut software = Software::new(context.clone()).unwrap();
+
+        context.ui.borrow_mut().started = false;
+        software.refresh().unwrap();
+        assert!(!software.item(0).unwrap().state.visible.get());
+        assert!(software.item(2).unwrap().state.visible.get());
+
+        context.ui.borrow_mut().started = true;
+        software.refresh().unwrap();
+        assert!(software.item(0).unwrap().state.visible.get());
+        assert!(!software.item(2).unwrap().state.visible.get());
     }
 }

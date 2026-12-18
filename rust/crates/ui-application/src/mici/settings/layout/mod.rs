@@ -26,6 +26,7 @@ use openpilot_ui_framework::{
 pub struct Settings {
     state: WidgetState,
     pub scroller: Scroller,
+    fps: f64,
 }
 impl Settings {
     pub fn new(context: Context, canvas: &mut Canvas, resources: Resources) -> Result<Self, Error> {
@@ -46,7 +47,8 @@ impl Settings {
         let firehose = WidgetHandle::new(Firehose::new(context.clone())?.navigation(canvas));
         let egpu =
             WidgetHandle::new(Egpu::new(context.clone(), canvas, resources.egpu)?.navigation());
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let fps = context.target_fps();
+        let mut scroller = Scroller::new(true, false, !context.pc, fps);
         scroller.indicator = Some(paint::texture(
             canvas,
             "icons_mici/settings/horizontal_scroll_indicator.png",
@@ -127,10 +129,12 @@ impl Settings {
         Ok(Self {
             state: WidgetState::default(),
             scroller,
+            fps,
         })
     }
     pub fn navigation(self) -> NavWidget {
-        NavWidget::new(Box::new(self), 20.0, 240.0)
+        let fps = self.fps;
+        NavWidget::new(Box::new(self), fps, 240.0)
     }
 }
 impl Widget for Settings {

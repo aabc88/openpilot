@@ -40,8 +40,8 @@ pub struct Carrot {
 impl Default for Carrot {
     fn default() -> Self {
         Self {
-            mode: 13,
-            color: 14,
+            mode: 9,
+            color: 12,
             width: 1.,
             active_lane: false,
             long_active: false,

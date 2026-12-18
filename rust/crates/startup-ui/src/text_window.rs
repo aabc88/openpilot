@@ -20,7 +20,7 @@ impl TextWindow {
         let body = Self::body(config);
         let lines = text::wrap(text, config.scaled_font(t.font), body.width - 20.0, measure);
         let offset = -((crate::number::float(lines.len()) * t.line_height - body.height).max(0.0));
-        let mut scroll = Scroll::default();
+        let mut scroll = Scroll::with_fps(f64::from(config.default_fps())).unwrap_or_default();
         scroll.offset = f64::from(offset);
         Self {
             lines,

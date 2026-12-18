@@ -18,17 +18,22 @@ async fn shutdown() {
     tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
 }
 
+fn parse_cores(input: &str) -> Result<Vec<usize>, ()> {
+    let mut cores = Vec::new();
+    for part in input.split(',').filter(|part| !part.trim().is_empty()) {
+        cores.push(part.trim().parse::<usize>().map_err(|_| ())?);
+    }
+    if cores.is_empty() {
+        cores = vec![0, 1, 2];
+    }
+    Ok(cores)
+}
+
 fn affinity() {
     if cfg!(target_os = "linux") && std::path::Path::new("/TICI").is_file() {
         let result = (|| {
             let input = env::var("CARROT_WEB_CORES").unwrap_or_default();
-            let mut cores = Vec::new();
-            for part in input.split(',').filter(|part| !part.trim().is_empty()) {
-                cores.push(part.trim().parse::<usize>().map_err(|_| ())?);
-            }
-            if cores.is_empty() {
-                cores = vec![0, 1, 2, 3];
-            }
+            let cores = parse_cores(&input)?;
             let mut mask = nix::sched::CpuSet::new();
             for core in cores {
                 mask.set(core).map_err(|_| ())?;
@@ -125,5 +130,18 @@ fn main() {
     ) {
         eprintln!("{error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cores;
+
+    #[test]
+    fn default_affinity_uses_background_cores_0_1_2() {
+        assert_eq!(parse_cores(""), Ok(vec![0, 1, 2]));
+        assert_eq!(parse_cores(" ,  "), Ok(vec![0, 1, 2]));
+        assert_eq!(parse_cores("2, 3"), Ok(vec![2, 3]));
+        assert_eq!(parse_cores("not-a-core"), Err(()));
     }
 }

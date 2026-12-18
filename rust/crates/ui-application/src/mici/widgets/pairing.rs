@@ -36,7 +36,7 @@ impl Pairing {
     pub fn navigation(self, context: Context, canvas: &Canvas) -> NavWidget {
         let mut nav = NavWidget::new(
             Box::new(self),
-            20.0,
+            context.target_fps(),
             f64::from(canvas.renderer.config.height()),
         );
         nav.on_update = Some(Box::new(move |nav, _| {

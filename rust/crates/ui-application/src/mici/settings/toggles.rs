@@ -57,10 +57,11 @@ const DEFINITIONS: &[(&str, &str, &str, bool)] = &[
 ];
 impl Toggles {
     pub fn create(context: Context, canvas: &mut Canvas) -> Result<WidgetHandle, Error> {
+        let fps = context.target_fps();
         let content = Self::new(context.clone(), canvas)?;
         let widget = WidgetHandle::new(NavWidget::new(
             Box::new(content),
-            20.0,
+            fps,
             f64::from(canvas.renderer.config.height()),
         ));
         let weak = widget.downgrade();
@@ -87,7 +88,8 @@ impl Toggles {
         Ok(widget)
     }
     fn new(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let fps = context.target_fps();
+        let mut scroller = Scroller::new(true, false, !context.pc, fps);
         scroller.indicator = Some(paint::texture(
             canvas,
             "icons_mici/settings/horizontal_scroll_indicator.png",
@@ -100,6 +102,7 @@ impl Toggles {
             } else {
                 "driving personality"
             },
+            fps,
             |path, size| paint::texture(canvas, path, size),
         )?;
         personality.set_multiple(
@@ -121,10 +124,11 @@ impl Toggles {
         scroller.add(Box::new(personality))?;
         let mut indices = BTreeMap::from([("LongitudinalPersonality", 0)]);
         for (key, text, translated, restart) in DEFINITIONS {
-            let mut button =
-                BigButton::new(if korean { translated } else { text }, |path, size| {
-                    paint::texture(canvas, path, size)
-                })?;
+            let mut button = BigButton::new(
+                if korean { translated } else { text },
+                fps,
+                |path, size| paint::texture(canvas, path, size),
+            )?;
             button.kind = Kind::Toggle(context.params.boolean(key)?);
             button.binding = Some(Binding {
                 params: context.params.clone(),

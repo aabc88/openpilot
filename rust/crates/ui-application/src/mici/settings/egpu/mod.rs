@@ -19,6 +19,7 @@ use std::{rc::Rc, sync::Arc};
 pub struct Egpu {
     state: WidgetState,
     pub scroller: Scroller,
+    fps: f64,
 }
 impl Egpu {
     pub fn new(
@@ -26,7 +27,8 @@ impl Egpu {
         canvas: &mut Canvas,
         backend: Arc<dyn Backend>,
     ) -> Result<Self, Error> {
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let fps = context.target_fps();
+        let mut scroller = Scroller::new(true, false, !context.pc, fps);
         scroller.indicator = Some(paint::texture(
             canvas,
             "icons_mici/settings/horizontal_scroll_indicator.png",
@@ -39,7 +41,7 @@ impl Egpu {
             backend.clone(),
         )?))?;
         let icon = paint::texture(canvas, "icons_mici/settings/device/reboot.png", (64, 70))?;
-        let mut compile = BigButton::new("compile model", |path, size| {
+        let mut compile = BigButton::new("compile model", fps, |path, size| {
             paint::texture(canvas, path, size)
         })?;
         compile.icon = Some(icon);
@@ -72,10 +74,12 @@ impl Egpu {
         Ok(Self {
             state: WidgetState::default(),
             scroller,
+            fps,
         })
     }
     pub fn navigation(self) -> NavWidget {
-        NavWidget::new(Box::new(self), 20.0, 240.0)
+        let fps = self.fps;
+        NavWidget::new(Box::new(self), fps, 240.0)
     }
 }
 impl Widget for Egpu {

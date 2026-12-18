@@ -29,10 +29,8 @@ impl Recording {
             self.context
                 .params
                 .put_bool_nonblocking("ScreenRecord", recording)?;
-            if self.context.big {
-                self.cache
-                    .store_pending(recording, (self.context.now_monotonic)());
-            }
+            self.cache
+                .store_pending(recording, (self.context.now_monotonic)());
         }
         Ok(recording)
     }
@@ -44,18 +42,18 @@ impl Recording {
         if !std::mem::take(&mut self.rendered) {
             return Ok(());
         }
-        let requested = if self.context.big {
+        let requested = {
             let context = self.context.clone();
             *self.cache.refresh((context.now_monotonic)(), || {
                 context.params.boolean("ScreenRecord")
             })
-        } else {
-            self.context.params.boolean("ScreenRecord")?
         };
         let started = self.context.ui.borrow().started;
         if requested && (!self.context.big || started) {
-            diagnostics.start_recording(renderer)?;
-        } else {
+            if !diagnostics.is_recording() {
+                diagnostics.start_recording(renderer)?;
+            }
+        } else if diagnostics.is_recording() {
             diagnostics.stop_recording()?;
         }
         self.sync(requested, diagnostics)?;
@@ -92,7 +90,9 @@ impl Recording {
         );
         if !started {
             if !self.context.big {
-                diagnostics.stop_recording()?;
+                if diagnostics.is_recording() {
+                    diagnostics.stop_recording()?;
+                }
                 self.sync(requested, diagnostics)?;
             }
             return Ok(());
@@ -101,8 +101,16 @@ impl Recording {
             return Ok(());
         }
         match command.2.to_uppercase().as_str() {
-            "START" => diagnostics.start_recording(renderer)?,
-            "STOP" => diagnostics.stop_recording()?,
+            "START" => {
+                if !diagnostics.is_recording() {
+                    diagnostics.start_recording(renderer)?;
+                }
+            }
+            "STOP" => {
+                if diagnostics.is_recording() {
+                    diagnostics.stop_recording()?;
+                }
+            }
             "TOGGLE" => diagnostics.toggle_recording(renderer)?,
             _ => {}
         }

@@ -81,7 +81,7 @@ async fn probe(
             .await
             .map_err(source)??;
         let fields = metadata::fields(&metadata).map_err(source)?;
-        let session = openpilot_web_upload::session_payload(&fields, "test")
+        let session = openpilot_web_upload::session_payload_for(&fields, "test", nas::BASE)
             .map_err(source)?
             .to_json()
             .map_err(source)?;
@@ -125,11 +125,13 @@ mod tests {
             (200, json!({"ok":true,"token":"fixture-secret"})),
         ])
         .await;
-        let (status, result) = probe(&nas, || Ok(json!({"serial":"fixture"})))
-            .await
-            .unwrap();
+        let (status, result) =
+            probe(&nas, || Ok(json!({"serial":"fixture","archiveTag":"forged"})))
+                .await
+                .unwrap();
         assert_eq!(status, 200);
         assert!(result.get("target").text_eq("web") && result.get("url").text_eq(nas::BASE));
+        assert_eq!(nas::BASE, openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL);
         assert!(result.get("session").text_eq("automatic"));
         assert!(!result.encode().unwrap().contains("fixture-secret"));
         let requests = server.await.unwrap();
@@ -141,6 +143,7 @@ mod tests {
         let body: Json = serde_json::from_slice(requests[1].body()).unwrap();
         assert_eq!(body["purpose"], "test");
         assert_eq!(body["deviceId"], "fixture");
+        assert_ne!(body.get("archiveTag"), Some(&json!("forged")));
     }
 
     #[tokio::test]

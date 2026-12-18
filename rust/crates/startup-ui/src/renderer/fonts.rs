@@ -266,7 +266,7 @@ pub(super) fn resolve_font(root: &Path, name: &str) -> PathBuf {
 pub(super) fn font_points(name: &str) -> Vec<i32> {
     let mut points: Vec<_> = (32..127).collect();
     points.extend(
-        "–‑✓×°§•X⚙✕◀▶✔⌫⇧␣○●↳çêüñ–‑✓×°§•€£¥"
+        "–‑✓×°§•·X⚙✕◀▶✔⌫⇧␣○●↳çêüñ–‑✓×°§•€£¥"
             .chars()
             .map(|c| c as i32),
     );
@@ -379,9 +379,11 @@ mod tests {
         assert!(kr.contains(&0xAC00));
         assert!(kr.contains(&0xD7A3));
         assert!(kr.contains(&0x2011));
+        assert!(kr.contains(&0x00B7));
         assert!(!kr.contains(&0x4E00));
         assert!(kr.len() < 12_000, "unexpected codepoint count: {}", kr.len());
         let uni = font_points("unifont");
         assert!(uni.contains(&0x4E00));
+        assert!(font_points("WantedSans-SemiBold").contains(&0x00B7));
     }
 }

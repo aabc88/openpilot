@@ -112,6 +112,9 @@ impl Widget for TorqueBar {
             self.demo || status != Status::Disengaged || self.lateral_active,
         ));
         let alpha = self.opacity.x;
+        if alpha <= 1e-3 {
+            return Ok(RenderResult::None);
+        }
         let torque = self.torque.x;
         let absolute = torque.abs();
         let offset = math::interp(absolute, &[0.5, 1.0], &[22.0, 26.0])?;
@@ -141,54 +144,59 @@ impl Widget for TorqueBar {
             &background_points,
             (rect, polygon::Fill::Color(background)),
         )?;
-        let points = ARCS.with(|cache| {
-            cache.borrow_mut().points(Arc {
-                start: -90.0,
-                end: -90.0 + span / 2.0 * torque,
-                ..arc
-            })
-        })?;
-        let edge = background_points
-            .iter()
-            .map(|point| point.x)
-            .reduce(|a, b| {
-                if (torque < 0.0 && b < a) || (torque >= 0.0 && b > a) {
-                    b
-                } else {
-                    a
-                }
-            })
-            .ok_or(Error::Contract("empty torque arc"))?;
-        let end_normalized = (float(cx * (1.0 - 0.65)) + edge * 0.65) / rect.width;
-        let end_x = rect.x + end_normalized * rect.width;
-        let start_x = float(f64::from(rect.x) + cx / f64::from(rect.width) * f64::from(rect.width));
-        let fade = (absolute - 0.75).max(0.0) * 4.0;
-        let white = color(255, 255, 255, math::byte(255.0 * 0.9 * alpha)?);
-        let yellow = color(255, 200, 0, math::byte(255.0 * alpha)?);
-        let orange = color(255, 115, 0, math::byte(255.0 * alpha)?);
-        let colors = if engaged {
-            [
-                hsv::blend(white, yellow, fade)?,
-                hsv::blend(white, orange, fade)?,
-            ]
-        } else {
-            [color(255, 255, 255, math::byte(255.0 * 0.35 * alpha)?); 2]
-        };
-        draw.shaded_strip(
-            &polygon::triangulate(&points),
-            PolygonPaint::Gradient {
-                start: Point {
-                    x: start_x,
-                    y: rect.y,
+        let a0s = -90.0;
+        let a1s = a0s + span / 2.0 * torque;
+        if (a1s - a0s).abs() >= 1e-3 {
+            let points = ARCS.with(|cache| {
+                cache.borrow_mut().points(Arc {
+                    start: a0s,
+                    end: a1s,
+                    ..arc
+                })
+            })?;
+            let edge = background_points
+                .iter()
+                .map(|point| point.x)
+                .reduce(|a, b| {
+                    if (torque < 0.0 && b < a) || (torque >= 0.0 && b > a) {
+                        b
+                    } else {
+                        a
+                    }
+                })
+                .ok_or(Error::Contract("empty torque arc"))?;
+            let end_normalized = (float(cx * (1.0 - 0.65)) + edge * 0.65) / rect.width;
+            let end_x = rect.x + end_normalized * rect.width;
+            let start_x =
+                float(f64::from(rect.x) + cx / f64::from(rect.width) * f64::from(rect.width));
+            let fade = (absolute - 0.75).max(0.0) * 4.0;
+            let white = color(255, 255, 255, math::byte(255.0 * 0.9 * alpha)?);
+            let yellow = color(255, 200, 0, math::byte(255.0 * alpha)?);
+            let orange = color(255, 115, 0, math::byte(255.0 * alpha)?);
+            let colors = if engaged {
+                [
+                    hsv::blend(white, yellow, fade)?,
+                    hsv::blend(white, orange, fade)?,
+                ]
+            } else {
+                [color(255, 255, 255, math::byte(255.0 * 0.35 * alpha)?); 2]
+            };
+            draw.shaded_strip(
+                &polygon::triangulate(&points),
+                PolygonPaint::Gradient {
+                    start: Point {
+                        x: start_x,
+                        y: rect.y,
+                    },
+                    end: Point {
+                        x: end_x,
+                        y: rect.y,
+                    },
+                    colors: &colors,
+                    stops: &[0.0, 1.0],
                 },
-                end: Point {
-                    x: end_x,
-                    y: rect.y,
-                },
-                colors: &colors,
-                stops: &[0.0, 1.0],
-            },
-        )?;
+            )?;
+        }
         if absolute < 0.5 {
             draw.circle(
                 Point {
@@ -203,5 +211,156 @@ impl Widget for TorqueBar {
             )?;
         }
         Ok(RenderResult::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        context::{Actions, PrimeStatus, Translations},
+        device::{Config as DeviceConfig, Device},
+        params::store::Store,
+        state::{ModelStatus, UiState},
+    };
+    use openpilot_messaging::runtime::SubMaster;
+    use openpilot_ui_framework::{
+        draw::TextDraw,
+        geometry::{MouseEvent, Rect},
+        keys::KeyboardInput,
+        multilang::Multilang,
+        text::{Font, Measure},
+        widget::NavigationQueue,
+    };
+    use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
+    use tempfile::tempdir;
+
+    #[derive(Default)]
+    struct CountingDraw {
+        draws: usize,
+    }
+    impl Measure for CountingDraw {
+        fn measure(&self, _: Font, _: &str, size: f32, _: f32) -> Point {
+            Point { x: size, y: size }
+        }
+    }
+    impl Draw for CountingDraw {
+        fn text(&mut self, _: TextDraw<'_>) -> Result<(), Error> {
+            self.draws += 1;
+            Ok(())
+        }
+        fn rounded(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+            self.draws += 1;
+            Ok(())
+        }
+        fn border(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
+            self.draws += 1;
+            Ok(())
+        }
+        fn texture(&mut self, _: bool, _: Rect, _: Point, _: f32) -> Result<(), Error> {
+            self.draws += 1;
+            Ok(())
+        }
+        fn scissor(&mut self, _: Option<Rect>) -> Result<(), Error> {
+            Ok(())
+        }
+        fn triangle_strip(&mut self, _: &[Point], _: u32) -> Result<(), Error> {
+            self.draws += 1;
+            Ok(())
+        }
+        fn shaded_strip(&mut self, _: &[Point], _: PolygonPaint<'_>) -> Result<(), Error> {
+            self.draws += 1;
+            Ok(())
+        }
+        fn circle(&mut self, _: Point, _: f32, _: u32) -> Result<(), Error> {
+            self.draws += 1;
+            Ok(())
+        }
+    }
+
+    fn test_context(tmp: &tempfile::TempDir) -> Context {
+        let params = Rc::new(Store::new(
+            openpilot_params::Params::open(tmp.path(), "params").unwrap(),
+        ));
+        let memory = Rc::new(Store::new(
+            openpilot_params::Params::open(tmp.path(), "memory").unwrap(),
+        ));
+        let translations_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../openpilot/selfdrive/ui/translations");
+        Context {
+            ui: Rc::new(RefCell::new(
+                UiState::new(params.as_ref(), 0.0, ModelStatus::default()).unwrap(),
+            )),
+            messages: Rc::new(RefCell::new(
+                SubMaster::detached(&messages::services(false), Default::default()).unwrap(),
+            )),
+            device: Rc::new(RefCell::new(Device::new(DeviceConfig {
+                big: false,
+                pc: false,
+                mici: true,
+                target_fps: 60,
+            }))),
+            params,
+            memory,
+            translations: Translations::new(
+                Multilang::new(&translations_root, Some("en")).unwrap(),
+            ),
+            prime: Arc::new(PrimeStatus::default()),
+            api: crate::services::Api::new(
+                "http://127.0.0.1:1".into(),
+                tmp.path().into(),
+                tmp.path().into(),
+            ),
+            poll_gate: Arc::default(),
+            actions: Actions::default(),
+            big: false,
+            pc: false,
+            device_type: "mici".into(),
+            now_monotonic: Rc::new(|| 10.0),
+            model_status: Rc::new(|| Ok(ModelStatus::default())),
+            now_wall: Rc::new(chrono::Local::now),
+            source_root: tmp.path().into(),
+            persist_root: tmp.path().into(),
+            callbacks: Rc::default(),
+        }
+    }
+
+    #[test]
+    fn early_returns_without_drawing_when_alpha_is_at_or_below_threshold() {
+        let tmp = tempdir().unwrap();
+        let context = test_context(&tmp);
+        let mut bar = TorqueBar::new(context.clone(), 60.0, false);
+        bar.set_rect(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 536.0,
+            height: 240.0,
+        });
+        let keyboard = KeyboardInput::default();
+        let navigation = NavigationQueue::default();
+        let frame = Frame {
+            index: 1,
+            now: 10.0,
+            monotonic: 10.0,
+            keyboard: &keyboard,
+            navigation: &navigation,
+            dt: 1.0 / 60.0,
+            target_fps: 60.0,
+            awake: true,
+            events: &[],
+            last_event: MouseEvent::default(),
+            cursor: Point::default(),
+            wheel: 0.0,
+            show_touches: false,
+        };
+        let mut draw = CountingDraw::default();
+        // Disengaged, opacity starts at 0 -> early return with zero draw calls.
+        bar.paint(&frame, &mut draw).unwrap();
+        assert_eq!(draw.draws, 0);
+
+        // Engaged -> opacity rises above 1e-3 and draws background + dot.
+        context.ui.borrow_mut().status = Status::Engaged;
+        bar.paint(&frame, &mut draw).unwrap();
+        assert!(draw.draws > 0);
     }
 }

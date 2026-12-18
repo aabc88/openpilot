@@ -5,12 +5,13 @@ impl Device {
         context: Context,
         load: impl FnMut(&str, (i32, i32)) -> Result<Texture, Error>,
     ) -> Result<BigButton, Error> {
-        let mut button = BigButton::new("Jetlink", load)?;
+        let mut button = BigButton::new("Jetlink", context.target_fps(), load)?;
         button.state.click = Some(Box::new(move || context.open(Page::Jetlink)));
         Ok(button)
     }
     pub(super) fn new(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let fps = context.target_fps();
+        let mut scroller = Scroller::new(true, false, !context.pc, fps);
         scroller.indicator = Some(paint::texture(
             canvas,
             "icons_mici/settings/horizontal_scroll_indicator.png",
@@ -34,7 +35,8 @@ impl Device {
             ("terms &\nconditions", Page::Terms, "info", false),
             ("regulatory info", Page::Regulatory, "info", false),
         ] {
-            let mut button = BigButton::new(text, |path, size| paint::texture(canvas, path, size))?;
+            let mut button =
+                BigButton::new(text, fps, |path, size| paint::texture(canvas, path, size))?;
             button.icon = Some(paint::texture(
                 canvas,
                 &format!("icons_mici/settings/device/{icon}.png"),
@@ -62,7 +64,8 @@ impl Device {
                 &format!("icons_mici/settings/device/{icon}.png"),
                 size,
             )?;
-            let mut button = BigButton::new(text, |path, size| paint::texture(canvas, path, size))?;
+            let mut button =
+                BigButton::new(text, fps, |path, size| paint::texture(canvas, path, size))?;
             button.icon = Some(icon);
             let ctx = context.clone();
             button.state.click = Some(Box::new(move || engaged(ctx.clone(), operation, icon)));
@@ -78,7 +81,7 @@ impl Device {
                 size,
             )?;
             let mut button =
-                CircleButton::new(icon, |path, size| paint::texture(canvas, path, size))?;
+                CircleButton::new(icon, fps, |path, size| paint::texture(canvas, path, size))?;
             button.red = matches!(operation, Operation::Shutdown);
             if button.red {
                 let ui = context.ui.clone();

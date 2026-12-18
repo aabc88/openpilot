@@ -289,6 +289,17 @@ impl ModelFiles {
         })
     }
 
+    pub fn jetlink_status(&self, params: &Backend) -> Result<Value, Error> {
+        let enabled = params
+            .native_params()
+            .is_some_and(|p| p.get_bool(openpilot_ssikssik::USB).unwrap_or(false));
+        if enabled {
+            self.telemetry.jetlink()
+        } else {
+            Ok(Value::Null)
+        }
+    }
+
     fn status_with(&self, boolean: impl Fn(&str) -> Result<bool, Error>) -> Result<Value, Error> {
         if !boolean("UsbGpuHardwareSeen")? {
             return Ok(Value::object([
@@ -711,7 +722,7 @@ pub async fn handle(
             if let Value::Object(fields) = &mut value {
                 fields.push((
                     "jetlink".chars().map(u32::from).collect(),
-                    files.telemetry.jetlink()?,
+                    files.jetlink_status(&params)?,
                 ));
                 let library = crate::egpu_library::status(&app.config.repository);
                 fields.push((

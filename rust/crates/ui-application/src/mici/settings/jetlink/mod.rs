@@ -158,9 +158,10 @@ impl JetlinkSettingsLayout {
         assets: JetlinkAssets,
         env: JetlinkEnv,
     ) -> Result<WidgetHandle, Error> {
+        let fps = context.target_fps();
         let self_handle: Rc<RefCell<Option<WeakWidgetHandle>>> = Rc::new(RefCell::new(None));
         let content = Self::new_with(context, assets, env, self_handle.clone())?;
-        let widget = WidgetHandle::new(NavWidget::new(Box::new(content), 20.0, 240.0));
+        let widget = WidgetHandle::new(NavWidget::new(Box::new(content), fps, 240.0));
         *self_handle.borrow_mut() = Some(widget.downgrade());
         Ok(widget)
     }
@@ -171,7 +172,7 @@ impl JetlinkSettingsLayout {
         env: JetlinkEnv,
         self_handle: Rc<RefCell<Option<WeakWidgetHandle>>>,
     ) -> Result<Self, Error> {
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let mut scroller = Scroller::new(true, false, !context.pc, context.target_fps());
         scroller.indicator = Some(assets.scroll_indicator);
         let refresh_at = Rc::new(Cell::new(0.0));
         let pending_nav: Rc<RefCell<VecDeque<NavigationRequest>>> =

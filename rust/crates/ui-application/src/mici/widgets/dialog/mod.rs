@@ -20,13 +20,17 @@ pub fn information(
     title: &str,
     description: &str,
 ) -> Result<NavWidget, Error> {
-    let mut card = BigButton::new(title, |path, size| paint::texture(canvas, path, size))?;
+    let fps = canvas.target_fps();
+    let mut card = BigButton::new(title, fps, |path, size| paint::texture(canvas, path, size))?;
     card.set_grey();
     card.value = description.into();
-    Ok(navigation(Box::new(Information {
-        state: WidgetState::default(),
-        card,
-    })))
+    Ok(navigation(
+        Box::new(Information {
+            state: WidgetState::default(),
+            card,
+        }),
+        fps,
+    ))
 }
 pub struct Confirmation {
     pub title: String,
@@ -36,12 +40,13 @@ pub struct Confirmation {
     pub red: bool,
 }
 pub fn confirmation(canvas: &mut Canvas, options: Confirmation) -> Result<NavWidget, Error> {
+    let fps = canvas.target_fps();
     let assets = SliderAssets::big(canvas, options.icon, options.red)?;
-    let mut slider = Slider::new(options.title, assets, 20.0, true);
+    let mut slider = Slider::new(options.title, assets, fps, true);
     let confirmed = Rc::new(Cell::new(false));
     let flag = confirmed.clone();
     slider.on_confirm = Some(Box::new(move || flag.set(true)));
-    let mut nav = navigation(Box::new(slider));
+    let mut nav = navigation(Box::new(slider), fps);
     nav.on_update = Some(Box::new(|nav, frame| {
         if nav.motion.is_dismissing() {
             if let Some(slider) =
@@ -65,8 +70,8 @@ pub fn confirmation(canvas: &mut Canvas, options: Confirmation) -> Result<NavWid
     }));
     Ok(nav)
 }
-fn navigation(content: Box<dyn Widget>) -> NavWidget {
-    let mut nav = NavWidget::new(content, 20.0, 240.0);
+fn navigation(content: Box<dyn Widget>, fps: f64) -> NavWidget {
+    let mut nav = NavWidget::new(content, fps, 240.0);
     nav.state.rect = Rect {
         x: 0.0,
         y: 0.0,

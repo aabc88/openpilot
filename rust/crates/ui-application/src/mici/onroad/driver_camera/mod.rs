@@ -31,7 +31,8 @@ pub struct Preview {
 }
 impl Preview {
     pub fn new(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
-        Self::with_camera(context, canvas, "camerad", 20.0, true)
+        let fps = context.target_fps();
+        Self::with_camera(context, canvas, "camerad", fps, true)
     }
     pub fn with_camera(
         context: Context,

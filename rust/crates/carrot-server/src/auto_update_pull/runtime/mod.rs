@@ -53,7 +53,12 @@ impl Runtime {
             launcher: repository.launcher.clone(),
         });
         Arc::new(Self {
-            settings: WebSettings::new(&config.state.join("web_settings.json"), &config.settings),
+            settings: WebSettings::new(
+                &config.state.join("web_settings.json"),
+                &config
+                    .web
+                    .join("src/features/drive/core/content_catalog.json"),
+            ),
             params,
             pull: Pull::with_service(
                 status,
@@ -234,4 +239,89 @@ async fn sleep(duration: Duration, stopped: &mut watch::Receiver<bool>) -> bool 
         return false;
     }
     tokio::select! { () = tokio::time::sleep(duration) => true, () = stopping(stopped) => false }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_settings::Catalog;
+    use std::path::Path;
+
+    fn test_status(root: &Path) -> Arc<git_status::Service> {
+        git_status::Service::with_clock(
+            git_status::Repository {
+                directory: root.to_path_buf(),
+                lock: root.join("repo.lock"),
+                launcher: root.join("launcher"),
+            },
+            || 0.0,
+        )
+    }
+
+    #[test]
+    fn runtime_loads_drive_content_catalog_instead_of_ssikssik_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
+        let data = dir.path().join("data");
+        let settings_path = repo.join("openpilot/selfdrive/ssikssik_settings.json");
+        let config = Config::at(repo, &data, &settings_path);
+        std::fs::create_dir_all(&config.state).unwrap();
+        std::fs::write(
+            config.state.join("web_settings.json"),
+            r#"{"auto_update_git_pull": true, "auto_update_reboot": "park", "carrot_navi_horizontal_area_1": "drive_insights", "carrot_navi_horizontal_area_2": "traverse_live"}"#,
+        )
+        .unwrap();
+
+        let runtime = Runtime::new(&config, None, test_status(dir.path()));
+        let catalog_path = config
+            .web
+            .join("src/features/drive/core/content_catalog.json");
+        let expected =
+            Catalog::validate(&Value::parse(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap())
+                .unwrap();
+        let loaded = runtime.settings.catalog().value();
+        assert_eq!(loaded, expected.value());
+
+        let Value::Array(items) = loaded.get("contents") else {
+            panic!("expected catalog contents array");
+        };
+        let ids: Vec<String> = items
+            .iter()
+            .map(|item| item.get("id").string().unwrap())
+            .collect();
+        assert!(ids.contains(&"drive_insights".to_owned()), "{ids:?}");
+        assert!(ids.contains(&"traverse_live".to_owned()), "{ids:?}");
+        assert!(runtime.enabled());
+        assert_eq!(runtime.mode(), "park");
+
+        // Regression guard: a non-catalog config.settings file must never trigger fallback when
+        // content_catalog.json is valid.
+        let fake_repo = dir.path().join("fake_repo");
+        let fake_catalog = fake_repo
+            .join("openpilot/selfdrive/ssikssik/web/src/features/drive/core/content_catalog.json");
+        std::fs::create_dir_all(fake_catalog.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fake_catalog,
+            r#"{
+                "schemaVersion": 1,
+                "defaults": {"primary": "vision", "secondary": "custom_tile"},
+                "contents": [
+                    {"id": "vision", "labelKey": "k1", "supportedSlots": ["primary"], "supportedSources": ["live"], "singleton": true},
+                    {"id": "custom_tile", "labelKey": "k2", "supportedSlots": ["secondary"], "supportedSources": ["live"], "singleton": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let fake_settings = dir.path().join("ssikssik_settings.json");
+        std::fs::write(&fake_settings, r#"{"groups": []}"#).unwrap();
+        let fake_config = Config::at(&fake_repo, &dir.path().join("fake_data"), &fake_settings);
+        let fake_runtime = Runtime::new(&fake_config, None, test_status(dir.path()));
+        let fake_loaded = fake_runtime.settings.catalog().value();
+        let Value::Array(fake_items) = fake_loaded.get("contents") else {
+            panic!("expected catalog contents array");
+        };
+        assert!(fake_items
+            .iter()
+            .any(|item| item.get("id").text_eq("custom_tile")));
+    }
 }

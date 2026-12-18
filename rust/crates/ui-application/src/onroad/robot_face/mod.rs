@@ -692,10 +692,11 @@ impl RobotFace {
     }
 
     pub fn new_compact(context: Context, canvas: &mut Canvas) -> Result<Self, Error> {
+        let fps = context.target_fps();
         let alerts = FaceAlerts::Compact(Box::new(crate::mici::onroad::alert::Alerts::new(
             context.clone(),
             canvas,
-            20.0,
+            fps,
         )?));
         Ok(Self::with_face_alerts(context, alerts))
     }

@@ -37,7 +37,7 @@ impl Updater {
                 (64, 64),
             )?,
         ];
-        let mut button = BigButton::new("update openpilot", |path, size| {
+        let mut button = BigButton::new("update openpilot", context.target_fps(), |path, size| {
             paint::texture(canvas, path, size)
         })?;
         button.icon = Some(icons[0]);

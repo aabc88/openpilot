@@ -1,5 +1,6 @@
 //! Model library API and offroad maintenance from carrot's
 //! `server/features/egpu_model.py` (`api_library`, `library_maintenance`).
+mod jetlink_catalog;
 mod server_version;
 use crate::http::{Body, RequestBody};
 use http_body_util::BodyExt;
@@ -181,13 +182,95 @@ fn add_server_version(value: &mut serde_json::Value, path: Option<&Path>) {
     }
 }
 
+fn read_slot_sha(
+    params: &openpilot_params::Params,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let Some(bytes) = params.get(key).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(None);
+    };
+    Ok(value["sha256"].as_str().map(str::to_owned))
+}
+
+fn read_boot_id(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "desktop".into())
+}
+
+fn selected_sha_with_additions(
+    params: &openpilot_params::Params,
+    additions: &[jetlink_catalog::Addition],
+) -> Result<Option<String>, String> {
+    if let Some(builtin) = openpilot_ssikssik::selected(params).map_err(|e| e.to_string())? {
+        return Ok(Some(builtin.0.to_owned()));
+    }
+    if let Some(sha) = read_slot_sha(params, openpilot_ssikssik::ACTIVE)? {
+        if additions.iter().any(|row| row.sha == sha) {
+            return Ok(Some(sha));
+        }
+    }
+    Ok(None)
+}
+
+fn requested_sha_with_additions(
+    params: &openpilot_params::Params,
+    additions: &[jetlink_catalog::Addition],
+) -> Result<Option<String>, String> {
+    let Some(sha) = read_slot_sha(params, openpilot_ssikssik::NEXT)? else {
+        return Ok(None);
+    };
+    if openpilot_ssikssik::model(&sha).is_some_and(|m| m.0 == sha)
+        || additions.iter().any(|row| row.sha == sha)
+    {
+        return Ok(Some(sha));
+    }
+    Ok(None)
+}
+
+fn merge_orin_additions(
+    value: &mut serde_json::Value,
+    params: &openpilot_params::Params,
+    catalog_path: &Path,
+) {
+    let additions = jetlink_catalog::additions_from(catalog_path);
+    if additions.is_empty() {
+        return;
+    }
+    if let Some(models) = value["orin_models"].as_array_mut() {
+        let mut present: std::collections::HashSet<String> = models
+            .iter()
+            .filter_map(|row| row.as_array()?.first()?.as_str().map(str::to_owned))
+            .collect();
+        for row in &additions {
+            if present.insert(row.sha.clone()) {
+                models.push(serde_json::json!([row.sha, row.name, row.sha]));
+            }
+        }
+    }
+    if let Ok(active) = selected_sha_with_additions(params, &additions) {
+        value["orin_model"] = serde_json::json!(active);
+        if let Ok(next) = requested_sha_with_additions(params, &additions) {
+            let pending = next.filter(|sha| active.as_deref() != Some(sha.as_str()));
+            value["orin_next_model"] = serde_json::json!(pending);
+        }
+    }
+}
+
 fn orin_status_with(
     value: &mut serde_json::Value,
     params: Option<&openpilot_params::Params>,
     parked: bool,
+    catalog_path: &Path,
 ) {
     if let Some(p) = params {
         if openpilot_ssikssik::library(p, value, parked).is_ok() {
+            merge_orin_additions(value, p, catalog_path);
             add_server_version(value, server_version_path().as_deref());
             return;
         }
@@ -207,7 +290,8 @@ fn status_with_parked(
         .status(monotonic())
         .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
     value["internal_model"] = internal_status(repository, params);
-    orin_status_with(&mut value, params, parked);
+    let catalog_path = library.storage.join(jetlink_catalog::FILE_NAME);
+    orin_status_with(&mut value, params, parked, &catalog_path);
     let cache = jetlink_cache();
     if let Some(pick) = openpilot_jetlink::app_pick::read(&cache) {
         let failed = openpilot_jetlink::app_pick::current(&cache).is_none();
@@ -286,16 +370,37 @@ fn handle_action_with(
                 request_park_service(parked, park_request_path);
             }
         } else {
-            let current = openpilot_ssikssik::selected(p).map_err(|e| e.to_string())?;
-            let target = openpilot_ssikssik::model(key);
-            if !openpilot_ssikssik::schedule(p, key).map_err(|e| e.to_string())? {
-                return Err("enable Jetlink USB and select a listed model".into());
-            }
-            if let (Some(current), Some(target)) = (current, target) {
-                if current.0 == target.0 {
-                    // Re-selecting the active model must wake the parked worker even without a slot change.
-                    request_park_service(parked, park_request_path);
+            let catalog_path = library.storage.join(jetlink_catalog::FILE_NAME);
+            let additions = jetlink_catalog::additions_from(&catalog_path);
+            let current = selected_sha_with_additions(p, &additions)?;
+            let target_sha = if let Some(target) = openpilot_ssikssik::model(key) {
+                if !openpilot_ssikssik::schedule(p, key).map_err(|e| e.to_string())? {
+                    return Err("enable Jetlink USB and select a listed model".into());
                 }
+                target.0.to_owned()
+            } else if let Some(extra) = additions.iter().find(|row| row.sha == key) {
+                let enabled = p
+                    .get_bool(openpilot_ssikssik::USB)
+                    .map_err(|e| e.to_string())?;
+                let can_schedule = p.get_bool("IsOffroad").map_err(|e| e.to_string())?
+                    || p.get_bool("IsOnroad").map_err(|e| e.to_string())?;
+                if !enabled || !can_schedule {
+                    return Err("enable Jetlink USB and select a listed model".into());
+                }
+                let payload = serde_json::to_vec(&serde_json::json!({
+                    "sha256": extra.sha,
+                    "boot": read_boot_id(&library.boot_id_path),
+                }))
+                .map_err(|e| e.to_string())?;
+                p.put(openpilot_ssikssik::NEXT, &payload)
+                    .map_err(|e| e.to_string())?;
+                extra.sha.clone()
+            } else {
+                return Err("enable Jetlink USB and select a listed model".into());
+            };
+            if current.as_deref() == Some(target_sha.as_str()) {
+                // Re-selecting the active model must wake the parked worker even without a slot change.
+                request_park_service(parked, park_request_path);
             }
         }
         return Ok(serde_json::json!({
@@ -303,11 +408,12 @@ fn handle_action_with(
             "library": status_with_parked(library, repository, Some(p), parked),
         }));
     }
+    let catalog_path = library.storage.join(jetlink_catalog::FILE_NAME);
     if body["action"] == "select_internal" {
         library.select_internal(key).map_err(|e| e.to_string())?;
         let mut status = library.status(monotonic()).map_err(|e| e.to_string())?;
         status["internal_model"] = internal_status(repository, params_opt);
-        orin_status_with(&mut status, params_opt, parked);
+        orin_status_with(&mut status, params_opt, parked, &catalog_path);
         return Ok(serde_json::json!({"ok": true, "library": status}));
     }
     if body["action"] == "internal" {
@@ -318,7 +424,7 @@ fn handle_action_with(
         select_internal(p, key)?;
         let mut status = library.status(monotonic()).map_err(|e| e.to_string())?;
         status["internal_model"] = internal_status(repository, Some(p));
-        orin_status_with(&mut status, Some(p), parked);
+        orin_status_with(&mut status, Some(p), parked, &catalog_path);
         return Ok(serde_json::json!({"ok": true, "library": status}));
     }
     let available = library.available().map_err(|e| e.to_string())?;
@@ -332,7 +438,7 @@ fn handle_action_with(
     }
     let mut status = library.status(monotonic()).map_err(|e| e.to_string())?;
     status["internal_model"] = internal_status(repository, params_opt);
-    orin_status_with(&mut status, params_opt, parked);
+    orin_status_with(&mut status, params_opt, parked, &catalog_path);
     if app_pick.is_ok() {
         status["app_pick"] = serde_json::json!({"model": key});
     }
@@ -378,7 +484,7 @@ pub async fn handle(request: Request<RequestBody>, repository: &Path) -> Respons
     }
 }
 
-/// `library_maintenance`: apply catalog retirements every 30 s offroad.
+/// `library_maintenance`: apply catalog retirements and refresh Jetlink model additions every 30 s offroad.
 pub fn start_maintenance(repository: &Path, params: Option<openpilot_params::Params>) {
     let Some(params) = params else {
         return;
@@ -386,13 +492,22 @@ pub fn start_maintenance(repository: &Path, params: Option<openpilot_params::Par
     let library = Library::for_runtime(repository);
     let _ = std::thread::Builder::new()
         .name("model-library".into())
-        .spawn(move || loop {
-            let offroad = || {
-                params.get_bool("IsOffroad").unwrap_or(false)
-                    && !params.get_bool("IsOnroad").unwrap_or(false)
-            };
-            library.reconcile_retired(&offroad);
-            std::thread::sleep(std::time::Duration::from_secs(30));
+        .spawn(move || {
+            let mut catalog =
+                jetlink_catalog::Refresher::new(library.storage.join(jetlink_catalog::FILE_NAME));
+            loop {
+                let offroad = || {
+                    params.get_bool("IsOffroad").unwrap_or(false)
+                        && !params.get_bool("IsOnroad").unwrap_or(false)
+                };
+                library.reconcile_retired(&offroad);
+                let parked = || {
+                    (offroad() || openpilot_jetlink::park::in_park())
+                        && params.get_bool(openpilot_ssikssik::USB).unwrap_or(false)
+                };
+                catalog.refresh(&parked);
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
         });
 }
 
@@ -696,5 +811,100 @@ mod tests {
         )
         .is_err());
         assert!(!request_path.exists());
+    }
+
+    #[test]
+    fn cached_jetlink_catalog_additions_merge_into_status_and_orin_selection() {
+        let (dir, library, repo) = test_library();
+        let params = openpilot_params::Params::open(&dir.path().join("params"), "d").unwrap();
+        let request_path = dir.path().join("ssikssik-jetlink-request");
+        params.put_bool("IsOffroad", true).unwrap();
+        params.put_bool(openpilot_ssikssik::USB, true).unwrap();
+
+        let extra_sha = "33".repeat(32);
+        let mut rows = jetlink_catalog::tests::builtin_rows();
+        rows.push(jetlink_catalog::tests::valid_addition_row(
+            &extra_sha,
+            "Autumn Drive",
+            Some("3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768"),
+        ));
+        std::fs::create_dir_all(&library.storage).unwrap();
+        std::fs::write(
+            library.storage.join(jetlink_catalog::FILE_NAME),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+
+        // /api/egpu/model library status merges validated additions into orin_models.
+        let status = status_with_parked(&library, &repo, Some(&params), false);
+        let orin_models = status["orin_models"].as_array().unwrap();
+        assert_eq!(orin_models.len(), openpilot_ssikssik::MODELS.len() + 1);
+        assert_eq!(
+            orin_models.last().unwrap(),
+            &serde_json::json!([extra_sha, "Autumn Drive", extra_sha])
+        );
+
+        // POST /api/egpu/model/library (action="orin") accepts the cached addition SHA.
+        let pick_extra = serde_json::json!({"action": "orin", "model": extra_sha}).to_string();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_extra.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["library"]["orin_next_model"], extra_sha);
+        let next_slot: serde_json::Value =
+            serde_json::from_slice(&params.get(openpilot_ssikssik::NEXT).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(next_slot["sha256"], extra_sha);
+        assert_eq!(next_slot["boot"], "boot-test");
+        assert!(!request_path.exists());
+
+        // Once active in SsikssikJetlinkModel, status reports it as orin_model and re-selection wakes park.
+        params
+            .put(
+                openpilot_ssikssik::ACTIVE,
+                serde_json::json!({"sha256": extra_sha, "displayName": "Autumn Drive"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_extra.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["library"]["orin_model"], extra_sha);
+        assert_eq!(reply["library"]["orin_next_model"], serde_json::Value::Null);
+        assert!(request_path.exists());
+
+        // Corrupted cache file is ignored gracefully and unlisted SHAs are rejected.
+        std::fs::write(library.storage.join(jetlink_catalog::FILE_NAME), b"{broken").unwrap();
+        let fallback_status = status_with_parked(&library, &repo, Some(&params), false);
+        assert_eq!(
+            fallback_status["orin_models"].as_array().unwrap().len(),
+            openpilot_ssikssik::MODELS.len()
+        );
+        let unlisted = "44".repeat(32);
+        for sha in [&extra_sha, &unlisted] {
+            let pick = serde_json::json!({"action": "orin", "model": sha}).to_string();
+            assert!(handle_action_with(
+                &library,
+                &repo,
+                Ok(&params),
+                pick.as_bytes(),
+                true,
+                &request_path,
+            )
+            .is_err());
+        }
     }
 }

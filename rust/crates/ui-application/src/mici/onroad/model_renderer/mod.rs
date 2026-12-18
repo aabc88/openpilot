@@ -55,7 +55,7 @@ impl Default for Filters {
 }
 
 pub struct ModelRenderer {
-    overlay: openpilot_ui_framework::overlay::PaintLayer<Option<crate::overlay_state::Key>>,
+    overlay: openpilot_ui_framework::overlay::PaintLayer<Option<crate::overlay_state::ModelKey>>,
     overlay_state: Option<crate::overlay_state::Shared>,
     clock: crate::display_clock::DisplayClock,
     widget: WidgetState,
@@ -228,7 +228,7 @@ impl Widget for ModelRenderer {
         let result = overlay.paint(
             draw,
             self.widget.rect,
-            state.key.clone(),
+            state.model_key.clone(),
             state.control(frame.index),
             || clock(),
             |draw| Ok(self.render_model(draw)?),

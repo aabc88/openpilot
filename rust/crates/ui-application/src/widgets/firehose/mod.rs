@@ -40,7 +40,7 @@ impl Firehose {
         Ok(Self {
             state: WidgetState::default(),
             count,
-            legacy: Scroll::default(),
+            legacy: Scroll::with_fps(context.target_fps())?,
             modern: ScrollPanel::new(false, true, !context.pc),
             content_height: 0.0,
             offset: Rc::default(),
@@ -52,7 +52,7 @@ impl Firehose {
         let offset = self.offset.clone();
         let mut nav = NavWidget::new(
             Box::new(self),
-            20.0,
+            canvas.target_fps(),
             f64::from(canvas.renderer.config.height()),
         );
         nav.motion.back_area = 1.0;

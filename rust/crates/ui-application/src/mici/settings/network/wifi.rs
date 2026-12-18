@@ -75,7 +75,7 @@ impl Wifi {
     ) -> Result<Self, Error> {
         let context = context.into();
         let model = Model::new(context.clone(), session.clone());
-        let mut scroller = Scroller::new(true, false, !context.pc, 20.0);
+        let mut scroller = Scroller::new(true, false, !context.pc, assets.fps);
         scroller.indicator = Some(assets.get(
             "icons_mici/settings/horizontal_scroll_indicator.png",
             (96, 48),
@@ -103,7 +103,8 @@ impl Wifi {
         })
     }
     pub fn navigation(self) -> NavWidget {
-        NavWidget::new(Box::new(self), 20.0, 240.0)
+        let fps = self.assets.fps;
+        NavWidget::new(Box::new(self), fps, 240.0)
     }
     pub fn any_network_forgetting(&self) -> bool {
         self.model

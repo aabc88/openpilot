@@ -2369,7 +2369,7 @@
       "default": 8,
       "unit": 1,
       "risk": "high",
-      "displayUnit": "timeSec"
+      "display_unit": "timeSec"
     },
     {
       "group": "ATC · vNAVI",
