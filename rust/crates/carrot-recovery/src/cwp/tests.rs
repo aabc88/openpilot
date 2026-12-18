@@ -155,7 +155,7 @@ fn status_clears_enable_alias_when_registration_is_lost() {
     );
     assert!(request
         .headers
-        .contains("user-agent: carrotrecovery/2.0\r\n"));
+        .contains("user-agent: ssikssikrecovery/2.0\r\n"));
     assert!(request
         .headers
         .contains("authorization: bearer owned-fixture-token\r\n"));

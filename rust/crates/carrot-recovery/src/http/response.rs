@@ -42,7 +42,7 @@ impl Response {
             431 => "Request Header Fields Too Large",
             _ => "Error",
         };
-        write!(socket, "HTTP/1.1 {} {}\r\nServer: CarrotRecovery/2.0 Rust\r\nDate: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n", self.status, reason, httpdate::fmt_http_date(SystemTime::now()), self.content_type, self.body.len())?;
+        write!(socket, "HTTP/1.1 {} {}\r\nServer: SsikssikRecovery/2.0 Rust\r\nDate: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n", self.status, reason, httpdate::fmt_http_date(SystemTime::now()), self.content_type, self.body.len())?;
         if let Some(cache) = self.cache {
             write!(
                 socket,

@@ -320,7 +320,8 @@ fn webhook_posts_source_contract_to_owned_recipient() {
     )
     .unwrap();
     assert_eq!(first, "POST /owned-webhook HTTP/1.1\r\n");
-    assert!(headers.contains("user-agent: carrotrecovery/2.0\r\n"));
+    assert!(headers.contains("user-agent: ssikssikrecovery/2.0\r\n"));
+    assert_eq!(body.get("username"), &Value::text("ssikssik Support"));
     assert_eq!(
         body.get("allowed_mentions"),
         &Value::object([("parse", Value::Array(vec![]))])

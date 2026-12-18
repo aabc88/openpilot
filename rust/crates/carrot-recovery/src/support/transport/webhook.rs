@@ -119,7 +119,7 @@ pub(super) fn send(_config: &Config, payload: &Value) -> Result<Value, Error> {
         ]));
     }
     let body = Value::object([
-        ("username", Value::text("Carrot Support")),
+        ("username", Value::text("ssikssik Support")),
         ("content", Value::text(&message(payload)?)),
         (
             "allowed_mentions",

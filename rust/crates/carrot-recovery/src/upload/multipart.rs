@@ -8,7 +8,7 @@ pub fn encode(
 ) -> Result<(Vec<u8>, String), Error> {
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).map_err(|error| Error::Source(error.to_string()))?;
-    let mut boundary = "----CarrotRecovery".to_owned();
+    let mut boundary = "----SsikssikRecovery".to_owned();
     for byte in random {
         write!(boundary, "{byte:02x}").map_err(|error| Error::Source(error.to_string()))?;
     }

@@ -67,7 +67,7 @@ fn request(
         .timeout_connect(Some(timeout))
         .accept("application/json")
         .accept_encoding("identity")
-        .user_agent("CarrotRecovery/2.0")
+        .user_agent("SsikssikRecovery/2.0")
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
         .build();
     let agent = openpilot_http_transport::socket_timeout_agent(config, timeout);

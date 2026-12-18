@@ -239,20 +239,16 @@ fn merge_orin_additions(
     catalog_path: &Path,
 ) {
     let additions = jetlink_catalog::additions_from(catalog_path);
-    if additions.is_empty() {
-        return;
+    // Match `openpilot/jetlink_models.py:available_models()` (`{**MODELS, **additions()}`)
+    // in exact built-in + feed order so cached additions are never SHA-sorted by `BTreeMap`.
+    let mut models: Vec<serde_json::Value> = openpilot_ssikssik::MODELS
+        .iter()
+        .map(|&(sha, name, _)| serde_json::json!([sha, name, sha]))
+        .collect();
+    for row in &additions {
+        models.push(serde_json::json!([row.sha, row.name, row.sha]));
     }
-    if let Some(models) = value["orin_models"].as_array_mut() {
-        let mut present: std::collections::HashSet<String> = models
-            .iter()
-            .filter_map(|row| row.as_array()?.first()?.as_str().map(str::to_owned))
-            .collect();
-        for row in &additions {
-            if present.insert(row.sha.clone()) {
-                models.push(serde_json::json!([row.sha, row.name, row.sha]));
-            }
-        }
-    }
+    value["orin_models"] = serde_json::Value::Array(models);
     if let Ok(active) = selected_sha_with_additions(params, &additions) {
         value["orin_model"] = serde_json::json!(active);
         if let Ok(next) = requested_sha_with_additions(params, &additions) {
@@ -821,8 +817,14 @@ mod tests {
         params.put_bool("IsOffroad", true).unwrap();
         params.put_bool(openpilot_ssikssik::USB, true).unwrap();
 
+        let first_sha = "ee".repeat(32);
         let extra_sha = "33".repeat(32);
         let mut rows = jetlink_catalog::tests::builtin_rows();
+        rows.push(jetlink_catalog::tests::valid_addition_row(
+            &first_sha,
+            "Winter Drive",
+            None,
+        ));
         rows.push(jetlink_catalog::tests::valid_addition_row(
             &extra_sha,
             "Autumn Drive",
@@ -835,13 +837,17 @@ mod tests {
         )
         .unwrap();
 
-        // /api/egpu/model library status merges validated additions into orin_models.
+        // /api/egpu/model library status merges validated additions in feed order after built-ins.
         let status = status_with_parked(&library, &repo, Some(&params), false);
         let orin_models = status["orin_models"].as_array().unwrap();
-        assert_eq!(orin_models.len(), openpilot_ssikssik::MODELS.len() + 1);
+        assert_eq!(orin_models.len(), openpilot_ssikssik::MODELS.len() + 2);
         assert_eq!(
-            orin_models.last().unwrap(),
-            &serde_json::json!([extra_sha, "Autumn Drive", extra_sha])
+            &orin_models[openpilot_ssikssik::MODELS.len()..],
+            [
+                serde_json::json!([first_sha, "Winter Drive", first_sha]),
+                serde_json::json!([extra_sha, "Autumn Drive", extra_sha]),
+            ]
+            .as_slice()
         );
 
         // POST /api/egpu/model/library (action="orin") accepts the cached addition SHA.

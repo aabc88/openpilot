@@ -68,8 +68,15 @@ fn is_valid_export(export: &str) -> bool {
         && right.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_printable(c: char) -> bool {
-    !c.is_control() && (c == ' ' || !c.is_whitespace())
+/// Matches Python's `str.isprintable()`: allows ASCII space (`' '`) and rejects
+/// all Unicode General Category `C` (control, format, surrogate, private use, unassigned)
+/// and `Z` (space/line/paragraph separator) code points.
+fn is_printable(name: &str) -> bool {
+    static NON_PRINTABLE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = NON_PRINTABLE.get_or_init(|| {
+        regex::Regex::new(r"[\p{C}\p{Z}]").expect("valid unicode general-category regex")
+    });
+    name.split(' ').all(|part| !re.is_match(part))
 }
 
 /// Strict validation matching `openpilot/jetlink_catalog.py:22-60`.
@@ -132,7 +139,7 @@ pub(super) fn parse(data: &[u8]) -> Result<Vec<Addition>, &'static str> {
         let name_len = name.chars().count();
         let name_lower = name.to_lowercase();
         if !(1..=64).contains(&name_len)
-            || !name.chars().all(is_printable)
+            || !is_printable(name)
             || name.trim() != name
             || names.contains(&name_lower)
             || name.to_uppercase().starts_with("N16")
@@ -346,10 +353,13 @@ pub(super) mod tests {
     #[test]
     fn parse_validates_strict_jetlink_catalog_rules() {
         let extra_sha = "11".repeat(32);
+        let first_sha = "ff".repeat(32);
         let ignored_sha = "22".repeat(32);
         let export = "3f1a78e6-9a79-4d85-b796-1cd573bd5a3a/32768";
 
         let mut rows = builtin_rows();
+        // Higher SHA precedes lower SHA to verify feed order is preserved (not SHA-sorted).
+        rows.push(valid_addition_row(&first_sha, "봄바람 모델 1.0", None));
         rows.push(valid_addition_row(&extra_sha, "Spring Breeze", Some(export)));
         // Unknown jetlink schema version is skipped rather than rejected.
         rows.push(json!({
@@ -361,12 +371,20 @@ pub(super) mod tests {
         let parsed = parse(&serde_json::to_vec(&rows).unwrap()).unwrap();
         assert_eq!(
             parsed,
-            vec![Addition {
-                sha: extra_sha.clone(),
-                name: "Spring Breeze".into(),
-                size: 766_137_036,
-                export: Some(export.into()),
-            }]
+            vec![
+                Addition {
+                    sha: first_sha,
+                    name: "봄바람 모델 1.0".into(),
+                    size: 766_137_036,
+                    export: None,
+                },
+                Addition {
+                    sha: extra_sha.clone(),
+                    name: "Spring Breeze".into(),
+                    size: 766_137_036,
+                    export: Some(export.into()),
+                },
+            ]
         );
 
         // Oversized payload rejected.
@@ -408,6 +426,34 @@ pub(super) mod tests {
             ),
             (
                 valid_addition_row(&extra_sha, " Leading", None),
+                "invalid Jetlink entry",
+            ),
+            (
+                valid_addition_row(&extra_sha, "Zero\u{200b}Width", None),
+                "invalid Jetlink entry",
+            ),
+            (
+                valid_addition_row(&extra_sha, "Soft\u{00ad}Hyphen", None),
+                "invalid Jetlink entry",
+            ),
+            (
+                valid_addition_row(&extra_sha, "Bidi\u{202e}Override", None),
+                "invalid Jetlink entry",
+            ),
+            (
+                valid_addition_row(&extra_sha, "Bom\u{feff}Char", None),
+                "invalid Jetlink entry",
+            ),
+            (
+                valid_addition_row(&extra_sha, "Nbsp\u{00a0}Space", None),
+                "invalid Jetlink entry",
+            ),
+            (
+                valid_addition_row(&extra_sha, "Private\u{e000}Use", None),
+                "invalid Jetlink entry",
+            ),
+            (
+                valid_addition_row(&extra_sha, "Tab\tName", None),
                 "invalid Jetlink entry",
             ),
             (

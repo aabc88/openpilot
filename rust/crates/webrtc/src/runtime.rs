@@ -122,9 +122,19 @@ pub async fn serve(host: &str, port: u16, profile: Profile, network: Network) ->
     Ok(())
 }
 
-fn affinity() -> Result<(), Error> {
-    let configured =
-        std::env::var("CARROT_VISION_WEBRTC_CORES").unwrap_or_else(|_| "0,1,2".to_owned());
+/// Resolves the explicit CPU affinity override for WebRTC.
+///
+/// Matches `origin/main` (`openpilot/system/webrtc/webrtcd.py` and
+/// `openpilot/system/manager/process_config.py`):
+/// - `NotCar` `webrtcd` (`carrot == false`) does not set an explicit core mask;
+///   on AGNOS it inherits `openpilot-manager`'s `taskset -c 0-3` pool.
+/// - `ssikssik_webrtcd` (`carrot == true`) pins to `CARROT_VISION_WEBRTC_CORES`
+///   (default `0,1,2`) on `/TICI`.
+fn affinity_cores(carrot: bool, configured: Option<&str>) -> Result<Option<Vec<usize>>, Error> {
+    if !carrot {
+        return Ok(None);
+    }
+    let configured = configured.unwrap_or("0,1,2");
     let mut cores = Vec::new();
     for core in configured.split(',').filter(|core| {
         !core
@@ -141,20 +151,27 @@ fn affinity() -> Result<(), Error> {
         {
             return Err(Error::Contract("invalid ssikssik Vision CPU affinity"));
         }
+        let parsed = openpilot_runtime_core::python_float::parse(text)
+            .ok_or(Error::Contract("invalid ssikssik Vision CPU affinity"))?;
         cores.push(
-            openpilot_runtime_core::python_float::parse(text)
-                .ok_or(Error::Contract("invalid ssikssik Vision CPU affinity"))?,
+            num_traits::ToPrimitive::to_usize(&parsed)
+                .ok_or(Error::Contract("ssikssik Vision CPU affinity out of range"))?,
         );
     }
-    if cores.is_empty() || !std::path::Path::new("/TICI").is_file() {
+    Ok((!cores.is_empty()).then_some(cores))
+}
+
+fn affinity(carrot: bool) -> Result<(), Error> {
+    let configured = std::env::var("CARROT_VISION_WEBRTC_CORES").ok();
+    let Some(cores) = affinity_cores(carrot, configured.as_deref())? else {
+        return Ok(());
+    };
+    if !std::path::Path::new("/TICI").is_file() {
         return Ok(());
     }
     let mut set = nix::sched::CpuSet::new();
     for core in cores {
-        set.set(
-            num_traits::ToPrimitive::to_usize(&core)
-                .ok_or(Error::Contract("ssikssik Vision CPU affinity out of range"))?,
-        )?;
+        set.set(core)?;
     }
     nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &set)?;
     Ok(())
@@ -202,10 +219,8 @@ pub fn entrypoint(carrot: bool) -> Result<(), Error> {
             _ => return Err(Error::Contract("unknown argument")),
         }
     }
-    if carrot {
-        if let Err(error) = affinity() {
-            eprintln!("WebRTC ssikssik Vision affinity failed: {error}");
-        }
+    if let Err(error) = affinity(carrot) {
+        eprintln!("WebRTC ssikssik Vision affinity failed: {error}");
     }
     if loopback {
         host = "127.0.0.1".to_owned();
@@ -222,7 +237,7 @@ pub fn entrypoint(carrot: bool) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::runtime_network;
+    use super::{affinity_cores, runtime_network};
 
     #[test]
     fn only_carrot_or_loopback_disables_external_stun() {
@@ -233,5 +248,20 @@ mod tests {
         );
         assert_eq!(runtime_network(true, true).stun_server(), None);
         assert_eq!(runtime_network(false, true).stun_server(), None);
+    }
+
+    #[test]
+    fn notcar_webrtcd_inherits_manager_affinity_while_vision_pins_little_cores() {
+        assert_eq!(affinity_cores(false, None).ok(), Some(None));
+        assert_eq!(affinity_cores(false, Some("0,1")).ok(), Some(None));
+        assert_eq!(affinity_cores(false, Some("invalid")).ok(), Some(None));
+        assert_eq!(affinity_cores(true, None).ok(), Some(Some(vec![0, 1, 2])));
+        assert_eq!(
+            affinity_cores(true, Some(" 1, 3 ")).ok(),
+            Some(Some(vec![1, 3]))
+        );
+        assert_eq!(affinity_cores(true, Some(" , ")).ok(), Some(None));
+        assert!(affinity_cores(true, Some("bad")).is_err());
+        assert!(affinity_cores(true, Some("-1")).is_err());
     }
 }

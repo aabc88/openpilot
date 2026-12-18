@@ -32,9 +32,15 @@ start_jetlink_usb() {
 }
 
 prepare_agnos_device() {
+  ln -sfn "$DIR" /data/pythonpath 2>/dev/null || true
+  sudo -n rm -f /data/etc/NetworkManager/system-connections/*.nmmeta >/dev/null 2>&1 || true
   sudo -n abctl --set_success >/dev/null 2>&1 || true
   sudo -n chgrp gpu /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0 >/dev/null 2>&1 || true
   sudo -n chmod 660 /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0 >/dev/null 2>&1 || true
+  export AGNOS_UPDATE_CONFIRMATION_FILE="${AGNOS_UPDATE_CONFIRMATION_FILE:-/data/agnos-update-confirmed}"
+  if [[ $is_comma4_agnos208 == 1 ]]; then
+    rm -f "$AGNOS_UPDATE_CONFIRMATION_FILE" >/dev/null 2>&1 || true
+  fi
 
   if [[ -d /data/params/d ]]; then
     if [[ ! -f /data/params/d/GithubSshKeys && -r /usr/comma/setup_keys ]]; then

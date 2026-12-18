@@ -9,17 +9,11 @@ use std::{
 use tokio::sync::watch;
 
 const SERVICES: [&str; 3] = ["selfdriveState", "navInstructionCarrot", "navRoute"];
-const PARAMS: [&str; 15] = [
+const PARAMS: [&str; 9] = [
     "IsMetric",
     "LongitudinalPersonality",
     "ShowDateTime",
     "ShowPathEnd",
-    "ShowLaneInfo",
-    "ShowPathMode",
-    "ShowPathColor",
-    "ShowPathModeLane",
-    "ShowPathColorLane",
-    "ShowPathColorCruiseOff",
     "ShowPathWidth",
     "ShowPlotMode",
     "ShowRadarInfo",
@@ -226,5 +220,38 @@ impl Broker {
                 })
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PARAMS;
+
+    #[test]
+    fn live_broker_params_match_origin_main_without_retired_path_keys() {
+        assert_eq!(
+            PARAMS,
+            [
+                "IsMetric",
+                "LongitudinalPersonality",
+                "ShowDateTime",
+                "ShowPathEnd",
+                "ShowPathWidth",
+                "ShowPlotMode",
+                "ShowRadarInfo",
+                "RadarLatFactor",
+                "CustomSR",
+            ]
+        );
+        for retired in [
+            "ShowLaneInfo",
+            "ShowPathMode",
+            "ShowPathColor",
+            "ShowPathModeLane",
+            "ShowPathColorLane",
+            "ShowPathColorCruiseOff",
+        ] {
+            assert!(!PARAMS.contains(&retired), "retired param present: {retired}");
+        }
     }
 }

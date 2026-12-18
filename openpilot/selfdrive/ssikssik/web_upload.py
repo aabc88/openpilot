@@ -9,7 +9,20 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from typing import Any
 
-from aiohttp import ClientSession, ClientTimeout
+ClientSession: Any = None
+ClientTimeout: Any = None
+
+
+def _aiohttp_client() -> tuple[Any, Any]:
+  session_cls = ClientSession
+  timeout_cls = ClientTimeout
+  if session_cls is None or timeout_cls is None:
+    from aiohttp import ClientSession as _ClientSession, ClientTimeout as _ClientTimeout
+    if session_cls is None:
+      session_cls = _ClientSession
+    if timeout_cls is None:
+      timeout_cls = _ClientTimeout
+  return session_cls, timeout_cls
 
 
 DEFAULT_WEB_UPLOAD_URL = "https://logs.ssikssik.synology.me"
@@ -73,8 +86,9 @@ async def create_web_upload_session(
   metadata: Mapping[str, Any],
   purpose: str = "dashcam",
 ) -> str:
-  timeout = ClientTimeout(total=12)
-  async with ClientSession(timeout=timeout) as session:
+  session_cls, timeout_cls = _aiohttp_client()
+  timeout = timeout_cls(total=12)
+  async with session_cls(timeout=timeout) as session:
     async with session.post(api_url(base_url, "session"), json=_session_payload(metadata, purpose, base_url), allow_redirects=False) as resp:
       text = await resp.text()
       try:
@@ -144,8 +158,9 @@ async def check_web_upload_health(base_url: str, token: str) -> dict[str, Any]:
     return int((time.monotonic() - started) * 1000)
 
   try:
-    timeout = ClientTimeout(total=12)
-    async with ClientSession(timeout=timeout) as session:
+    session_cls, timeout_cls = _aiohttp_client()
+    timeout = timeout_cls(total=12)
+    async with session_cls(timeout=timeout) as session:
       headers = {"Authorization": f"Bearer {token}"} if token else {}
       async with session.get(
         api_url(base_url, "health"),
@@ -198,8 +213,9 @@ async def upload_folder_to_web(
     raise RuntimeError("upload session is not configured")
 
   headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream"}
-  timeout = ClientTimeout(total=None, connect=20, sock_read=180)
-  async with ClientSession(timeout=timeout, headers=headers) as session:
+  session_cls, timeout_cls = _aiohttp_client()
+  timeout = timeout_cls(total=None, connect=20, sock_read=180)
+  async with session_cls(timeout=timeout, headers=headers) as session:
     for filename in entries:
       local_path = os.path.join(local_folder, filename)
       url = api_url(base_url, "upload", directory, remote_path, filename)
@@ -259,8 +275,9 @@ async def send_web_upload_complete(base_url: str, token: str, payload: dict[str,
   if not token:
     return {"ok": False, "error": "upload session is not configured"}
   try:
-    timeout = ClientTimeout(total=12)
-    async with ClientSession(timeout=timeout) as session:
+    session_cls, timeout_cls = _aiohttp_client()
+    timeout = timeout_cls(total=12)
+    async with session_cls(timeout=timeout) as session:
       async with session.post(
         api_url(base_url, "complete"),
         json=payload,
