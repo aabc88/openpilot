@@ -85,6 +85,7 @@ prepare_agnos_device() {
 
 bootstrap_rust_runtime() {
   local head dl_root base tmp rel_json asset_tag asset gz_sha bin_sha
+  local spinner_pid="" feeder_pid="" status_file=""
   head="$(git -C "$DIR" rev-parse --verify HEAD 2>/dev/null || true)"
   if [[ ! $head =~ ^[0-9a-f]{40}$ ]]; then
     echo "Cannot bootstrap 100% Rust runtime: invalid Git HEAD at $DIR" >&2
@@ -93,7 +94,50 @@ bootstrap_rust_runtime() {
   dl_root="https://github.com/ssikssik/ssikssik-pilot/releases/download"
   base="${dl_root}/runtime-${head}"
   tmp="$(mktemp -d /tmp/ssikssik-rust-bootstrap.XXXXXXXX)" || return 1
-  trap 'rm -rf -- "$tmp"' RETURN
+
+  stop_bootstrap_spinner() {
+    trap - RETURN
+    if [[ -n ${feeder_pid:-} ]]; then
+      kill "$feeder_pid" 2>/dev/null || true
+      wait "$feeder_pid" 2>/dev/null || true
+      feeder_pid=""
+    fi
+    if [[ -n ${spinner_pid:-} ]]; then
+      kill -TERM "$spinner_pid" 2>/dev/null || true
+      local i
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$spinner_pid" 2>/dev/null || break
+        sleep 0.15
+      done
+      if kill -0 "$spinner_pid" 2>/dev/null; then
+        kill -KILL "$spinner_pid" 2>/dev/null || true
+      fi
+      wait "$spinner_pid" 2>/dev/null || true
+      spinner_pid=""
+    fi
+    rm -rf -- "$tmp"
+  }
+  trap stop_bootstrap_spinner RETURN
+
+  if [[ "${SSIKSSIK_NO_BOOT_SPINNER:-0}" != "1" ]] && [[ -f /AGNOS || "${SSIKSSIK_BOOTSTRAP_SPINNER:-0}" == "1" ]]; then
+    local spinner_root="" candidate
+    for candidate in "$DIR" /data/ssikssik-rust-100/app; do
+      if [[ -x "$candidate/rust/bin/openpilot-spinner" && -d "$candidate/rust/bin/lib" ]]; then
+        spinner_root="$candidate"
+        break
+      fi
+    done
+    if [[ -n $spinner_root ]] && mkfifo "$tmp/spinner.fifo" 2>/dev/null; then
+      status_file="$tmp/spinner.status"
+      printf 'Downloading runtime...\n' > "$status_file"
+      LD_LIBRARY_PATH="$spinner_root/rust/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$spinner_root/rust/bin/openpilot-spinner" --source-root "$DIR" < "$tmp/spinner.fifo" >/dev/null 2>&1 &
+      spinner_pid=$!
+      tail -n +1 -F "$status_file" 2>/dev/null > "$tmp/spinner.fifo" &
+      feeder_pid=$!
+    fi
+  fi
+
   rel_json="$tmp/runtime-release.json"
   echo "Bootstrapping verified 100% Rust runtime for ${head:0:12}..."
   if ! curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 15 --max-time 60 \
@@ -129,6 +173,9 @@ PY
   echo "${bin_sha}  $tmp/openpilot-runtime-install" | sha256sum -c - >/dev/null || return 1
   chmod 755 "$tmp/openpilot-runtime-install"
 
+  if [[ -n $status_file ]]; then
+    printf 'Installing runtime...\n' >> "$status_file"
+  fi
   local -a reuse_args=()
   if [[ -d /data/ssikssik-rust-100/app/rust/bin ]]; then
     reuse_args+=(--reuse-from /data/ssikssik-rust-100/app)

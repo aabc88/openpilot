@@ -76,6 +76,8 @@ pub fn run(kind: Kind) -> Result<(), Error> {
     }
     let interrupt = Arc::new(AtomicBool::new(false));
     let registration = signal_hook::flag::register(signal_hook::consts::SIGINT, interrupt.clone())?;
+    let term_registration =
+        signal_hook::flag::register(signal_hook::consts::SIGTERM, interrupt.clone())?;
     let board_input = if pc {
         None
     } else {
@@ -155,6 +157,7 @@ pub fn run(kind: Kind) -> Result<(), Error> {
         Ok(())
     })();
     drop(board_input);
+    signal_hook::low_level::unregister(term_registration);
     signal_hook::low_level::unregister(registration);
     result
 }

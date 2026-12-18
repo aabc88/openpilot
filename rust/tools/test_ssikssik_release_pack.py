@@ -352,6 +352,48 @@ class ReleasePackTests(unittest.TestCase):
         res = subprocess.run(["python3", "-c", py_snippet, str(rel_json), head], capture_output=True, text=True)
         self.assertNotEqual(res.returncode, 0, f"should reject {bad_tag}")
 
+  def test_launch_openpilot_bootstrap_spinner_starts_and_cleans_up_on_return(self):
+    launcher_text = (pack.ROOT / "launch_openpilot.sh").read_text(encoding="utf-8")
+    m = re.search(r"(bootstrap_rust_runtime\(\) \{.*?\n\})", launcher_text, re.S)
+    self.assertIsNotNone(m)
+    fn_src = m.group(1)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp) / "repo"
+      (root / "rust/bin/lib").mkdir(parents=True)
+      subprocess.run(["git", "-C", str(root), "init"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+      subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+      subprocess.run(["git", "-C", str(root), "config", "user.email", "t@e"], check=True)
+      subprocess.run(["git", "-C", str(root), "config", "commit.gpgsign", "false"], check=True)
+      (root / "README").write_text("hi\n", encoding="utf-8")
+      subprocess.run(["git", "-C", str(root), "add", "README"], check=True)
+      subprocess.run(["git", "-C", str(root), "commit", "-m", "init"], check=True, stdout=subprocess.DEVNULL)
+
+      log = Path(tmp) / "spinner.log"
+      sigterm_flag = Path(tmp) / "sigterm"
+      fake_spinner = root / "rust/bin/openpilot-spinner"
+      fake_spinner.write_text(
+        "#!/usr/bin/env bash\n"
+        f"trap 'touch {sigterm_flag}; exit 0' TERM\n"
+        f"while IFS= read -r line; do printf '%s\\n' \"$line\" >> {log}; done\n"
+        "while true; do sleep 0.05; done\n",
+        encoding="utf-8",
+      )
+      fake_spinner.chmod(0o755)
+
+      fake_bin = Path(tmp) / "bin"
+      fake_bin.mkdir()
+      fake_curl = fake_bin / "curl"
+      fake_curl.write_text("#!/usr/bin/env bash\nsleep 0.25\nexit 22\n", encoding="utf-8")
+      fake_curl.chmod(0o755)
+
+      script = f"set -uo pipefail\nDIR={str(root)!r}\n{fn_src}\nbootstrap_rust_runtime || true\n"
+      env = dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}", SSIKSSIK_BOOTSTRAP_SPINNER="1")
+      res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=10)
+      self.assertEqual(res.returncode, 0, res.stderr)
+      self.assertTrue(sigterm_flag.is_file(), "bootstrap spinner should exit cleanly on SIGTERM")
+      self.assertIn("Downloading runtime...", log.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
   unittest.main()

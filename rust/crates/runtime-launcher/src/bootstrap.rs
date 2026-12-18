@@ -4,10 +4,12 @@ mod failure;
 mod model;
 mod paths;
 mod services;
+mod spinner;
 mod system;
 use paths::acquire;
 pub use paths::Paths;
 use services::{background, model_update, recovery};
+use spinner::BootSpinner;
 
 use crate::{handoff, overlay, package::Manifest, watchdog::Server, Error};
 use std::{
@@ -121,7 +123,9 @@ fn ready(
             "carrot_server.log",
         )?;
     }
-    let startup_failed = model::prepare(paths, stopped)?;
+    let mut model_spinner = BootSpinner::new(paths);
+    let startup_failed = model::prepare(paths, stopped, &mut model_spinner)?;
+    model_spinner.close();
     if stopped.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -314,9 +318,12 @@ pub fn main() -> Result<(), Error> {
         return Ok(());
     };
     system::check_platform(&paths)?;
-    if overlay::activate(&paths.repository, &paths.data.join("safe_staging"))?
-        == overlay::Outcome::Activated
-    {
+    let staging = paths.data.join("safe_staging");
+    let update_spinner = overlay::has_pending_update(&paths.repository, &staging)
+        .then(|| BootSpinner::start(&paths, "Applying update..."));
+    let activation = overlay::activate(&paths.repository, &staging);
+    drop(update_spinner);
+    if activation? == overlay::Outcome::Activated {
         if needs_device_build(&paths.repository) && !stopped.load(Ordering::Relaxed) {
             if let Err(error) = run_device_build(&paths, &stopped) {
                 recovery(&paths);
