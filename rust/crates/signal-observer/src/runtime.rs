@@ -274,7 +274,7 @@ pub fn should_log_shadow(
     last_log_time: f64,
     now: f64,
 ) -> (bool, ShadowLogSignature) {
-    const SHADOW_LOG_INTERVAL_S: f64 = 1.0;
+    const SHADOW_LOG_INTERVAL_S: f64 = 5.0;
     let prediction = record
         .get("prediction")
         .and_then(Value::as_str)
@@ -402,7 +402,8 @@ mod tests {
         assert!(emit1);
         let (emit2, sig2) = should_log_shadow(&idle, Some(&sig1), 10.0, 10.1);
         assert!(!emit2);
-        let (emit3, _) = should_log_shadow(&idle, Some(&sig2), 10.0, 11.0);
+        assert!(!should_log_shadow(&idle, Some(&sig2), 10.0, 11.0).0);
+        let (emit3, _) = should_log_shadow(&idle, Some(&sig2), 10.0, 15.0);
         assert!(emit3);
 
         let with_active_track = json!({
@@ -477,8 +478,9 @@ mod tests {
             should_log_shadow(&rejected_tracks, Some(&sig0), 10.0, 10.1);
         assert!(!emit_rejected);
         assert_eq!(sig_rejected, sig0);
+        assert!(!should_log_shadow(&rejected_tracks, Some(&sig_rejected), 10.0, 11.0).0);
         let (emit_rejected_hb, _) =
-            should_log_shadow(&rejected_tracks, Some(&sig_rejected), 10.0, 11.0);
+            should_log_shadow(&rejected_tracks, Some(&sig_rejected), 10.0, 15.0);
         assert!(emit_rejected_hb);
 
         let with_active_track = json!({

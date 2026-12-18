@@ -237,7 +237,10 @@ pub fn run(
     // Set while frames are answered by the peer model only.
     let mut internal_stale = false;
     let mut camera_gap = openpilot_driving_modeld::camera_gap::CameraGapTrace::default();
-    let mut diagnostics = RuntimeDiagnostics::new("modeld", 1.0);
+    let mut diagnostics = RuntimeDiagnostics::new(
+        "modeld",
+        openpilot_logging::runtime::DEFAULT_DAEMON_INTERVAL_S,
+    );
     // Reuse an empty instruction after carrotMan stops publishing.
     let mut empty = capnp::message::Builder::new_default();
     empty.init_root::<carrot_man::Builder>();

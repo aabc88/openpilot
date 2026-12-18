@@ -305,6 +305,20 @@ class SignalStartGuard:
     return StartDecision(self.hold, warn, released, evidence, green)
 
 
+def should_log_start_guard(decision, enabled, last_decision, last_log, now, interval_s=1.0):
+  key = (
+    decision.hold,
+    decision.warn,
+    decision.released,
+    decision.reason,
+    decision.green_confirmed,
+    bool(enabled),
+  )
+  active = bool(decision.hold or decision.warn or decision.released or decision.green_confirmed)
+  emit = key != last_decision or (active and (now - last_log) >= interval_s)
+  return emit, key
+
+
 class SignalStartRuntime(SignalAssistRuntime):
   def __init__(self, enable_path=ENABLE_PATH, observation_path=OBSERVATION_PATH):
     super().__init__(enable_path, observation_path)
@@ -314,8 +328,8 @@ class SignalStartRuntime(SignalAssistRuntime):
     if not self.enabled and self.last_decision is None:
       return
     now = time.monotonic()
-    key = (decision.hold, decision.warn, decision.released, decision.reason, decision.green_confirmed)
-    if key != self.last_decision or now-self.last_log >= 1:
+    emit, key = should_log_start_guard(decision, self.enabled, self.last_decision, self.last_log, now)
+    if emit:
       from openpilot.common.swaglog import cloudlog
       cloudlog.event('signalStartGuard', **asdict(decision), speed=float(speed),
                      model_stop_distance=float(distance), enabled=self.enabled)

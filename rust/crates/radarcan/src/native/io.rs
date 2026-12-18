@@ -185,7 +185,10 @@ impl Io for NativeIo {
     }
     fn track_flip(&mut self) -> Result<bool, Error> {
         let flip = self.settings.raw("RadarTrackFlip")? == b"1";
-        self.diagnostics = Some(RuntimeDiagnostics::new("radarcan", 1.));
+        self.diagnostics = Some(RuntimeDiagnostics::new(
+            "radarcan",
+            openpilot_logging::runtime::DEFAULT_DAEMON_INTERVAL_S,
+        ));
         Ok(flip)
     }
     fn update(

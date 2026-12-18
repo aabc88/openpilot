@@ -147,7 +147,7 @@ def main():
       control.write(json.dumps(info).encode() + b'\n')
       control.flush()
       progress.mark('idle')
-      diagnostics = RuntimeDiagnostics('precompiled_worker', cloudlog.event)
+      diagnostics = RuntimeDiagnostics('precompiled_worker', cloudlog.event, interval=5.)
       while command := sys.stdin.buffer.read(1):
         if command == b'q':
           break

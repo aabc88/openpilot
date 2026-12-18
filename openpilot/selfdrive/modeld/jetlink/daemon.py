@@ -270,7 +270,7 @@ def _serve_local(listener, client, peer, publisher, phase, wifi=None, blinker=No
   from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
   from openpilot.common.swaglog import cloudlog
   params = Params()
-  diagnostics = RuntimeDiagnostics('jetlinkd', cloudlog.event, peak_metric='usb_exchange_ms')
+  diagnostics = RuntimeDiagnostics('jetlinkd', cloudlog.event, interval=5., peak_metric='usb_exchange_ms')
   from openpilot.selfdrive.modeld.jetlink.performance_log import PerformanceLog
   performance_log = PerformanceLog(cloudlog.event, peer, getattr(client.spec, 'sha256', None))
   from tools.jetlink.model_library import Client as ModelLibrary  # noqa: TID251 -- shared standalone host protocol

@@ -190,8 +190,10 @@ fn run_loop(options: Options, logger: &mut Logger, stop: &Arc<AtomicBool>) -> Re
         .get_device_type()
         .is_ok_and(|device| device == "mici"))
     .then(openpilot_jetlink::phase::Gate::device);
-    let mut diagnostics =
-        openpilot_logging::runtime::RuntimeDiagnostics::new("dmonitoringmodeld", 1.0);
+    let mut diagnostics = openpilot_logging::runtime::RuntimeDiagnostics::new(
+        "dmonitoringmodeld",
+        openpilot_logging::runtime::DEFAULT_DAEMON_INTERVAL_S,
+    );
     while !stop.load(Ordering::Relaxed) {
         let loop_started = Instant::now();
         let cpu_started = thread_cpu();

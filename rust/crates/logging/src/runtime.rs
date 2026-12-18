@@ -11,6 +11,9 @@ pub fn monotonic() -> f64 {
     now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
 }
 
+/// Default aggregation interval (seconds) for onroad daemon `runtimeTiming` summaries.
+pub const DEFAULT_DAEMON_INTERVAL_S: f64 = 5.0;
+
 pub struct RuntimeDiagnostics {
     diagnostics: Diagnostics,
     scheduler_path: PathBuf,

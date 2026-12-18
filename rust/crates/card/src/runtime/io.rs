@@ -127,7 +127,10 @@ impl NativeIo {
             ])?,
             logger: Factory::for_runtime()?.logger(),
             carlog_level,
-            diagnostics: RuntimeDiagnostics::new("card", 1.),
+            diagnostics: RuntimeDiagnostics::new(
+                "card",
+                openpilot_logging::runtime::DEFAULT_DAEMON_INTERVAL_S,
+            ),
         })
     }
     pub fn wait_for_startup(&mut self) -> Result<usize, Error> {

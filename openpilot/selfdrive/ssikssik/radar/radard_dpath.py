@@ -204,7 +204,7 @@ def main() -> None:
   )
   pm = messaging.PubMaster(["radarState"])
   radar = DPathRadarD(CP)
-  diagnostics = RuntimeDiagnostics('radard', cloudlog.event)
+  diagnostics = RuntimeDiagnostics('radard', cloudlog.event, interval=5.)
 
   while True:
     sm.update()

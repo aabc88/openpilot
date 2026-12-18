@@ -49,7 +49,7 @@ def main():
   # Latch once per onroad start; never change a track's side during a drive.
   radar_track_flip = Params().get_bool('RadarTrackFlip')
   batches = RadarCanBatches()
-  diagnostics = RuntimeDiagnostics('radarcan', cloudlog.event)
+  diagnostics = RuntimeDiagnostics('radarcan', cloudlog.event, interval=5.)
   last_input_ns = time.monotonic_ns()
   last_can_input_ns = last_input_ns
   last_error_publish_ns = 0

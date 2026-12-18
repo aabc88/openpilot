@@ -67,7 +67,10 @@ pub fn run(frames: Option<u64>, artifact: &Path) -> Result<(), Error> {
     let mut output = NativeOutput {
         publisher,
         logger,
-        diagnostics: RuntimeDiagnostics::new("plannerd", 1.),
+        diagnostics: RuntimeDiagnostics::new(
+            "plannerd",
+            openpilot_logging::runtime::DEFAULT_DAEMON_INTERVAL_S,
+        ),
     };
     let clock = SystemClock;
     let mut count = 0;

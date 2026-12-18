@@ -425,15 +425,14 @@ impl<C: Clock, O: Output> SignalSource for Source<'_, '_, C, O> {
             "signalStartRecordInput",
             serde_json::json!({"now":now,"speed":speed,"model_stop_distance":distance}),
         )?;
-        let key = serde_json::json!([
-            decision.hold,
-            decision.warn,
-            decision.released,
-            decision.reason,
-            decision.green_confirmed
-        ]);
-        if self.runtime.last_start.as_ref() != Some(&key) || now - self.runtime.last_start_log >= 1.
-        {
+        let (emit, key) = should_log_start_guard(
+            decision,
+            self.runtime.start.enabled(),
+            self.runtime.last_start.as_ref(),
+            self.runtime.last_start_log,
+            now,
+        );
+        if emit {
             let mut fields = serde_json::to_value(decision)?;
             fields["speed"] = serde_json::json!(speed);
             fields["model_stop_distance"] = serde_json::json!(distance);
@@ -555,6 +554,26 @@ fn validation_services(state: &State) -> serde_json::Value {
         .collect::<Vec<_>>())
 }
 
+fn should_log_start_guard(
+    decision: &crate::signal::start::Decision,
+    enabled: bool,
+    last_start: Option<&serde_json::Value>,
+    last_log: f64,
+    now: f64,
+) -> (bool, serde_json::Value) {
+    let key = serde_json::json!([
+        decision.hold,
+        decision.warn,
+        decision.released,
+        decision.reason,
+        decision.green_confirmed,
+        enabled,
+    ]);
+    let active = decision.hold || decision.warn || decision.released || decision.green_confirmed;
+    let emit = last_start != Some(&key) || (active && now - last_log >= 1.0);
+    (emit, key)
+}
+
 #[cfg(test)]
 mod constructor_tests {
     use super::*;
@@ -657,5 +676,44 @@ mod constructor_tests {
         state.update(22.20, &[make_car(true, true)])?;
         assert!(suspended(&Views(&state), 22.30)?);
         Ok(())
+    }
+
+    #[test]
+    fn start_guard_log_suppresses_idle_heartbeat_and_keeps_transitions_and_active_1hz() {
+        use crate::signal::start::Decision;
+
+        let make = |hold, warn, released, reason: &str, green_confirmed| Decision {
+            hold,
+            warn,
+            released,
+            reason: reason.to_owned(),
+            green_confirmed,
+        };
+        let disabled = make(false, false, false, "disabled", false);
+        let departed = make(false, false, false, "departed_stop", false);
+        let holding = make(true, false, false, "red_group", false);
+        let released = make(false, false, true, "green_transition", true);
+
+        let (emit, key) = should_log_start_guard(&disabled, false, None, 0.0, 10.0);
+        assert!(emit);
+        assert!(!should_log_start_guard(&disabled, false, Some(&key), 10.0, 11.5).0);
+        assert!(!should_log_start_guard(&disabled, false, Some(&key), 10.0, 60.0).0);
+
+        let (emit, key) = should_log_start_guard(&departed, true, Some(&key), 10.0, 12.0);
+        assert!(emit);
+        assert!(!should_log_start_guard(&departed, true, Some(&key), 12.0, 20.0).0);
+
+        let (emit, key) = should_log_start_guard(&holding, true, Some(&key), 12.0, 21.0);
+        assert!(emit);
+        assert!(!should_log_start_guard(&holding, true, Some(&key), 21.0, 21.5).0);
+        assert!(should_log_start_guard(&holding, true, Some(&key), 21.0, 22.0).0);
+
+        let (emit, key) = should_log_start_guard(&released, true, Some(&key), 22.0, 22.2);
+        assert!(emit);
+        assert!(should_log_start_guard(&released, true, Some(&key), 22.2, 23.2).0);
+
+        let (emit, key) = should_log_start_guard(&departed, true, Some(&key), 23.2, 24.0);
+        assert!(emit);
+        assert!(!should_log_start_guard(&departed, true, Some(&key), 24.0, 30.0).0);
     }
 }

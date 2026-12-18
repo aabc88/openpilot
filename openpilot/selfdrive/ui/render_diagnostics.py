@@ -11,7 +11,7 @@ def _emit(*args, **kwargs):
 
 class RenderDiagnostics:
   def __init__(self, component, emit=_emit):
-    self.runtime = RuntimeDiagnostics(component, emit)
+    self.runtime = RuntimeDiagnostics(component, emit, interval=5.)
     self.values = {}
     self.started = self.cpu_started = 0
 

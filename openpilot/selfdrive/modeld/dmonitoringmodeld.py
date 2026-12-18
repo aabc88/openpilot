@@ -133,7 +133,7 @@ def main():
   calib = np.zeros(model.numpy_inputs['calib'].size, dtype=np.float32)
   model_transform = None
 
-  diagnostics = RuntimeDiagnostics('dmonitoringmodeld', cloudlog.event)
+  diagnostics = RuntimeDiagnostics('dmonitoringmodeld', cloudlog.event, interval=5.)
 
   while True:
     loop_started, cpu_started = time.monotonic(), time.thread_time()

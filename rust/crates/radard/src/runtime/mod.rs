@@ -86,7 +86,10 @@ pub fn run(frames: Option<u64>) -> Result<(), Error> {
         integer(&params, "EnableCornerRadar")?,
     )?;
     let mut radar = Radar::new(config);
-    let mut diagnostics = RuntimeDiagnostics::new("radard", 1.);
+    let mut diagnostics = RuntimeDiagnostics::new(
+        "radard",
+        openpilot_logging::runtime::DEFAULT_DAEMON_INTERVAL_S,
+    );
     let mut count = 0u64;
     while !stop.load(Ordering::SeqCst) {
         subscriber.update(Duration::from_millis(100))?;

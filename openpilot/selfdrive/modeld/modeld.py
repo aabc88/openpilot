@@ -456,7 +456,7 @@ def main(demo=False):
   vEgoStopping = get_stopping_speed(params)
   camera_yaw_trim_deg = params.get_float("CameraYawTrimDeg") * 0.01
   lat_delay_dynamic = lat_smooth_seconds
-  diagnostics = RuntimeDiagnostics('modeld', cloudlog.event)
+  diagnostics = RuntimeDiagnostics('modeld', cloudlog.event, interval=5.)
   camera_gap = CameraGapTrace(cloudlog.event)
   while True:
     loop_start, cpu_start = time.monotonic(), time.thread_time()

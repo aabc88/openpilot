@@ -68,7 +68,7 @@ def main():
   signal_shadow = SignalModelShadow(cloudlog.event)
   model_frame = 0
   last_longitudinal_trigger_mono_ns = 0
-  diagnostics = RuntimeDiagnostics('plannerd', cloudlog.event)
+  diagnostics = RuntimeDiagnostics('plannerd', cloudlog.event, interval=5.)
 
   while True:
     wait_start = time.monotonic()

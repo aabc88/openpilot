@@ -95,7 +95,10 @@ impl RenderDiagnostics {
     pub fn new(component: &str) -> Result<Self, Error> {
         Ok(Self {
             timings: Timings::new(SystemClock),
-            runtime: RuntimeDiagnostics::new(component, 1.),
+            runtime: RuntimeDiagnostics::new(
+                component,
+                openpilot_logging::runtime::DEFAULT_DAEMON_INTERVAL_S,
+            ),
             logger: Factory::for_runtime()?.logger(),
         })
     }

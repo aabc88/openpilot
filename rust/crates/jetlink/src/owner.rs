@@ -346,8 +346,11 @@ fn serve(
     };
     let mut scheduling = crate::platform::OnroadScheduling::default();
     let mut logger = Factory::for_runtime().ok().map(|factory| factory.logger());
-    let mut diagnostics =
-        RuntimeDiagnostics::new("jetlinkd", 1.0).with_peak_metric("usb_exchange_ms");
+    let mut diagnostics = RuntimeDiagnostics::new(
+        "jetlinkd",
+        openpilot_logging::runtime::DEFAULT_DAEMON_INTERVAL_S,
+    )
+    .with_peak_metric("usb_exchange_ms");
     while !stop.load(Ordering::Acquire) {
         scheduling.update(onroad);
         let (mut stream, _) = match listener.accept() {

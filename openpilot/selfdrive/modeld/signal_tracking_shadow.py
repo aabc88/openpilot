@@ -10,7 +10,7 @@ from openpilot.selfdrive.modeld.signal_color_shadow import DIRECTORY, configure_
 REFERENCE_SIZE = (1344, 760)
 MAX_INPUT_AGE_MS = 150
 MAX_RESULT_AGE_MS = 200
-SHADOW_LOG_INTERVAL_S = 1.0
+SHADOW_LOG_INTERVAL_S = 5.0
 
 
 def _shadow_text(value):

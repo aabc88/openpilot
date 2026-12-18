@@ -248,3 +248,38 @@ def test_production_output_veto_after_mpc_and_coasting(hold, accel):
   assert p.output_should_stop == hold
   assert p.output_v_target_now == (0. if hold else 2.)
   assert p.output_a_target == (min(accel, 0.) if hold else accel)
+
+
+def test_start_guard_log_suppresses_idle_heartbeat_and_keeps_transitions_and_active_1hz():
+  from openpilot.selfdrive.ssikssik.signal_start_guard import StartDecision, should_log_start_guard
+
+  disabled = StartDecision(False, False, False, 'disabled', False)
+  departed = StartDecision(False, False, False, 'departed_stop', False)
+  holding = StartDecision(True, False, False, 'red_group', False)
+  released = StartDecision(False, False, True, 'green_transition', True)
+
+  # First observation always logs, then unchanged idle states never spam at 1 Hz.
+  emit, key = should_log_start_guard(disabled, False, None, 0.0, 10.0)
+  assert emit is True
+  assert should_log_start_guard(disabled, False, key, 10.0, 11.5)[0] is False
+  assert should_log_start_guard(disabled, False, key, 10.0, 60.0)[0] is False
+
+  # Enabling or changing reason logs immediately, then stays quiet while idle.
+  emit, key = should_log_start_guard(departed, True, key, 10.0, 12.0)
+  assert emit is True
+  assert should_log_start_guard(departed, True, key, 12.0, 20.0)[0] is False
+
+  # Active hold/release states log immediately and keep their 1 Hz heartbeat.
+  emit, key = should_log_start_guard(holding, True, key, 12.0, 21.0)
+  assert emit is True
+  assert should_log_start_guard(holding, True, key, 21.0, 21.5)[0] is False
+  assert should_log_start_guard(holding, True, key, 21.0, 22.0)[0] is True
+
+  emit, key = should_log_start_guard(released, True, key, 22.0, 22.2)
+  assert emit is True
+  assert should_log_start_guard(released, True, key, 22.2, 23.2)[0] is True
+
+  # Returning to idle logs the transition once, then suppresses periodic repeats.
+  emit, key = should_log_start_guard(departed, True, key, 23.2, 24.0)
+  assert emit is True
+  assert should_log_start_guard(departed, True, key, 24.0, 30.0)[0] is False
