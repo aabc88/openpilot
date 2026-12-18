@@ -338,10 +338,26 @@ pub fn main() -> Result<(), Error> {
     let update_clocks = pending_update.then(|| BootClocksGuard::start(&paths));
     let update_spinner =
         pending_update.then(|| BootSpinner::start(&paths, "Applying update..."));
-    let activation = overlay::activate(&paths.repository, &staging);
+    let spinner_pid = update_spinner.as_ref().and_then(BootSpinner::pid);
+    let activation = overlay::activate_with_spinner(&paths.repository, &staging, spinner_pid);
     drop(update_spinner);
     drop(update_clocks);
-    if activation? == overlay::Outcome::Activated {
+    let activated = match activation {
+        Ok(outcome) => outcome == overlay::Outcome::Activated,
+        Err(error) => {
+            eprintln!("runtime launcher: update activation failed: {error}");
+            recovery(&paths);
+            lock.unlock()?;
+            error_screen(
+                &paths,
+                &format!("Update activation failed.\n\n{error}\n\nRecovery: port 6999"),
+                &stopped,
+            );
+            wait(&stopped);
+            return Ok(());
+        }
+    };
+    if activated {
         if needs_device_build(&paths.repository) && !stopped.load(Ordering::Relaxed) {
             if let Err(error) = run_device_build(&paths, &stopped) {
                 recovery(&paths);

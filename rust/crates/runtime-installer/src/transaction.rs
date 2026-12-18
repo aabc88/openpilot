@@ -588,11 +588,24 @@ fn clone_local_checkout(source: &Path, common: &Path, candidate: &Path, target: 
     Ok(())
 }
 
+fn read_proc_ppid(status_path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(status_path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
 // Source exchange moves the old executable store to a rollback path. Its live
 // daemons would no longer be provably same-store owners to the new bootstrap.
-// Refuse that exchange; only this boot-locked launcher may cross it and hand off.
-fn require_fresh_start(root: &Path) -> Result<()> {
+// Refuse that exchange; only this boot-locked launcher (and, while applying an
+// update, its own short-lived openpilot-spinner child reaped before handoff)
+// may cross it.
+fn require_fresh_start(root: &Path, exempt_spinner_pid: Option<u32>) -> Result<()> {
     let root = root.canonicalize()?;
+    let self_pid = std::process::id();
     let mut inaccessible = false;
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
@@ -619,10 +632,18 @@ fn require_fresh_start(root: &Path) -> Result<()> {
         if !executable.starts_with(&root) {
             continue;
         }
-        if pid == std::process::id()
+        if pid == self_pid
             && executable
                 .file_name()
                 .is_some_and(|name| name == "openpilot-launch")
+        {
+            continue;
+        }
+        if exempt_spinner_pid == Some(pid)
+            && executable
+                .file_name()
+                .is_some_and(|name| name == "openpilot-spinner")
+            && read_proc_ppid(&entry.path().join("status")) == Some(self_pid)
         {
             continue;
         }
@@ -1168,7 +1189,19 @@ pub fn adopt(options: StageOptions, download: &impl super::Download) -> Result<S
 /// Called by the native launcher before starting children, under its boot lock.
 /// Atomic exchange keeps a complete checkout at the normal startup path at every
 /// crash point. No nonatomic rename fallback is permitted on other filesystems.
-pub fn activate(root: &Path, staging: &Path, _params: &Path) -> Result<bool> {
+pub fn activate(root: &Path, staging: &Path, params: &Path) -> Result<bool> {
+    activate_with_spinner(root, staging, params, None)
+}
+
+/// Same as [`activate`], while permitting the launcher's own direct
+/// `openpilot-spinner` child (which is terminated and reaped before launcher
+/// handoff) to remain visible while verification and atomic exchange run.
+pub fn activate_with_spinner(
+    root: &Path,
+    staging: &Path,
+    _params: &Path,
+    exempt_spinner_pid: Option<u32>,
+) -> Result<bool> {
     if !staging.try_exists()? {
         return Ok(false);
     }
@@ -1259,7 +1292,7 @@ pub fn activate(root: &Path, staging: &Path, _params: &Path) -> Result<bool> {
             eprintln!("native update rejected: staged checkout failed verification: {error}");
             return Ok(false);
         }
-        require_fresh_start(root)?;
+        require_fresh_start(root, exempt_spinner_pid)?;
         if !recovering {
             write_json(&journal, &ready)?;
         }
@@ -3132,5 +3165,47 @@ mod tests {
             "{err}"
         );
         assert!(!root.join("rust/runtime-manifest.json").exists());
+    }
+
+    #[test]
+    fn require_fresh_start_exempts_only_owned_openpilot_spinner_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("rust/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .expect("system sleep binary");
+
+        // 1. Direct child named `openpilot-spinner` under `root`:
+        //    rejected without exemption, accepted when explicitly exempted.
+        let spinner_exe = bin_dir.join("openpilot-spinner");
+        fs::copy(sleep_bin, &spinner_exe).unwrap();
+        let mut spinner = Command::new(&spinner_exe).arg("30").spawn().unwrap();
+        let spinner_pid = spinner.id();
+        let err = require_fresh_start(dir.path(), None).unwrap_err();
+        assert!(
+            err.to_string().contains("live old runtime owner"),
+            "unexempted spinner must fail: {err}"
+        );
+        require_fresh_start(dir.path(), Some(spinner_pid))
+            .expect("direct child openpilot-spinner must be exempted when passed");
+        let _ = spinner.kill();
+        let _ = spinner.wait();
+
+        // 2. Direct child named `openpilot-manager` under `root`:
+        //    STILL rejected even if its PID is passed as exempt_spinner_pid.
+        let manager_exe = bin_dir.join("openpilot-manager");
+        fs::copy(sleep_bin, &manager_exe).unwrap();
+        let mut manager = Command::new(&manager_exe).arg("30").spawn().unwrap();
+        let manager_pid = manager.id();
+        let err = require_fresh_start(dir.path(), Some(manager_pid)).unwrap_err();
+        assert!(
+            err.to_string().contains("live old runtime owner"),
+            "non-spinner executable must never be exempted: {err}"
+        );
+        let _ = manager.kill();
+        let _ = manager.wait();
     }
 }

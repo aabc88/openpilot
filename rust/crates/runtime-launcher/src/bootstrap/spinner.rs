@@ -118,6 +118,10 @@ impl BootSpinner {
         }
     }
 
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|child| child.0.id())
+    }
+
     pub(super) fn close(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
@@ -202,10 +206,12 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(ready.is_file(), "fake spinner did not start");
+        assert!(spinner.pid().is_some(), "running spinner must expose pid");
         spinner.update("Verifying runtime...");
         spinner.update("Starting openpilot...");
         thread::sleep(Duration::from_millis(80));
         spinner.close();
+        assert!(spinner.pid().is_none());
         assert!(!spinner.is_running());
         assert!(exited.is_file(), "spinner should exit cleanly on SIGTERM");
 

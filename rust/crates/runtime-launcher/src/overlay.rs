@@ -36,6 +36,14 @@ pub fn has_pending_update(repository: &Path, staging: &Path) -> bool {
 }
 
 pub fn activate(repository: &Path, staging: &Path) -> Result<Outcome, Error> {
+    activate_with_spinner(repository, staging, None)
+}
+
+pub fn activate_with_spinner(
+    repository: &Path,
+    staging: &Path,
+    spinner_pid: Option<u32>,
+) -> Result<Outcome, Error> {
     let params = std::env::var_os("PARAMS_ROOT").map_or_else(
         || {
             repository
@@ -45,8 +53,13 @@ pub fn activate(repository: &Path, staging: &Path) -> Result<Outcome, Error> {
         },
         std::path::PathBuf::from,
     );
-    if openpilot_runtime_installer::transaction::activate(repository, staging, &params)
-        .map_err(|error| Error::Configuration(error.to_string()))?
+    if openpilot_runtime_installer::transaction::activate_with_spinner(
+        repository,
+        staging,
+        &params,
+        spinner_pid,
+    )
+    .map_err(|error| Error::Configuration(error.to_string()))?
     {
         return Ok(Outcome::Activated);
     }
