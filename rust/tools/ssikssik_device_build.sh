@@ -50,10 +50,43 @@ done
 
 [[ $(uname -sm) == "Linux aarch64" ]] || { echo "AArch64 Linux required" >&2; exit 1; }
 
-if [[ $allow_onroad == 0 && -r /data/params/d/IsOnroad && $(cat /data/params/d/IsOnroad 2>/dev/null || echo 0) == "1" ]]; then
-  echo "Refusing on-device build while IsOnroad=1 (park the vehicle first)." >&2
-  exit 1
-fi
+manager_running() {
+  if [[ -n ${SSIKSSIK_MANAGER_RUNNING_OVERRIDE:-} ]]; then
+    [[ $SSIKSSIK_MANAGER_RUNNING_OVERRIDE == "1" ]]
+    return
+  fi
+  if command -v pidof >/dev/null 2>&1 && pidof openpilot-manager >/dev/null 2>&1; then
+    return 0
+  fi
+  local cmdline arg0
+  for cmdline in /proc/[0-9]*/cmdline; do
+    [[ -r $cmdline ]] || continue
+    IFS= read -r -d '' arg0 < "$cmdline" 2>/dev/null || continue
+    case "${arg0##*/}" in
+      openpilot-manager) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+stale_onroad_ignored=0
+check_onroad_guard() {
+  local param_path=${SSIKSSIK_ONROAD_PARAM:-/data/params/d/IsOnroad}
+  stale_onroad_ignored=0
+  if [[ $allow_onroad == 0 && -r $param_path && $(cat "$param_path" 2>/dev/null || echo 0) == "1" ]]; then
+    # IsOnroad is persistent across reboots until openpilot-manager starts and clears it.
+    # During --boot pre-manager builds, ignore a stale IsOnroad=1 only when manager is not running.
+    if [[ $boot_mode == 1 ]] && ! manager_running; then
+      stale_onroad_ignored=1
+      return 0
+    fi
+    echo "Refusing on-device build while IsOnroad=1 (park the vehicle first)." >&2
+    return 1
+  fi
+  return 0
+}
+
+check_onroad_guard || exit 1
 
 head=$(git rev-parse --verify HEAD 2>/dev/null) || { echo "Invalid Git checkout at $root" >&2; exit 1; }
 stamp="$root/rust/.device-built"
@@ -285,6 +318,10 @@ ensure_panda_firmware() {
 }
 
 start_ui
+
+if [[ $stale_onroad_ignored == 1 ]]; then
+  status "Ignoring stale IsOnroad=1 during boot build (openpilot-manager not running)"
+fi
 
 if [[ $setup_only == 0 ]]; then
   ensure_panda_firmware

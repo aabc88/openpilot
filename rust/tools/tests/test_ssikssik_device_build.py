@@ -186,6 +186,64 @@ class TestOnDeviceBuildScripts(unittest.TestCase):
       self.assertEqual((store / "build.lock").read_text(encoding="utf-8").strip(), "lock-held")
       self.assertFalse((store / "boot-clocks.fifo").exists())
 
+  def test_device_build_ignores_stale_is_onroad_only_during_pre_manager_boot(self) -> None:
+    import re
+    import tempfile
+
+    text = DEVICE_BUILD.read_text(encoding="utf-8")
+    m_mgr = re.search(r"(manager_running\(\) \{.*?\n\})", text, re.S)
+    m_guard = re.search(r"(check_onroad_guard\(\) \{.*?\n\})", text, re.S)
+    self.assertIsNotNone(m_mgr)
+    self.assertIsNotNone(m_guard)
+    # Never rely on `pgrep -x openpilot-manager` (Linux truncates /proc/<pid>/comm to 15 chars).
+    self.assertNotIn("pgrep -x openpilot-manager", m_mgr.group(1))
+
+    with tempfile.TemporaryDirectory() as td:
+      onroad_file = Path(td) / "IsOnroad"
+
+      def run_case(onroad_val: str, boot_mode: int, allow_onroad: int, manager_running: int):
+        onroad_file.write_text(onroad_val, encoding="utf-8")
+        script = "\n".join([
+          "set -uo pipefail",
+          f"boot_mode={boot_mode}",
+          f"allow_onroad={allow_onroad}",
+          f"SSIKSSIK_ONROAD_PARAM={shlex.quote(str(onroad_file))}",
+          f"SSIKSSIK_MANAGER_RUNNING_OVERRIDE={manager_running}",
+          "stale_onroad_ignored=0",
+          m_mgr.group(1),
+          m_guard.group(1),
+          "check_onroad_guard",
+          "rc=$?",
+          'echo "STALE=$stale_onroad_ignored RC=$rc"',
+          'exit "$rc"',
+        ])
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+
+      # Boot build before openpilot-manager starts: stale IsOnroad=1 from previous session must not block.
+      res = run_case("1", boot_mode=1, allow_onroad=0, manager_running=0)
+      self.assertEqual(res.returncode, 0, res.stderr)
+      self.assertIn("STALE=1 RC=0", res.stdout)
+
+      # Boot build invoked while openpilot-manager is live and IsOnroad=1: must still refuse.
+      res = run_case("1", boot_mode=1, allow_onroad=0, manager_running=1)
+      self.assertEqual(res.returncode, 1)
+      self.assertIn("Refusing on-device build while IsOnroad=1", res.stderr)
+
+      # Manual build (non-boot) with IsOnroad=1: still refuses unless --allow-onroad is set.
+      res = run_case("1", boot_mode=0, allow_onroad=0, manager_running=0)
+      self.assertEqual(res.returncode, 1)
+      self.assertIn("Refusing on-device build while IsOnroad=1", res.stderr)
+
+      # Manual build with explicit --allow-onroad: allowed.
+      res = run_case("1", boot_mode=0, allow_onroad=1, manager_running=1)
+      self.assertEqual(res.returncode, 0, res.stderr)
+      self.assertIn("STALE=0 RC=0", res.stdout)
+
+      # Offroad (IsOnroad=0): allowed without stale flag.
+      res = run_case("0", boot_mode=1, allow_onroad=0, manager_running=1)
+      self.assertEqual(res.returncode, 0, res.stderr)
+      self.assertIn("STALE=0 RC=0", res.stdout)
+
 
 if __name__ == "__main__":
   unittest.main()
