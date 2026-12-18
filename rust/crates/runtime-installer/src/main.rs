@@ -3,8 +3,58 @@ fn main() {
     let mode = args
         .peek()
         .and_then(|arg| arg.to_str())
-        .filter(|arg| *arg == "--stage-update" || *arg == "--adopt-update")
+        .filter(|arg| {
+            matches!(
+                *arg,
+                "--stage-update" | "--adopt-update" | "--resolve-prebuilt" | "--check-prebuilt"
+            )
+        })
         .map(str::to_owned);
+    if mode.as_deref() == Some("--resolve-prebuilt") {
+        args.next();
+        match openpilot_runtime_installer::prebuilt::ResolveOptions::parse(args).and_then(
+            |options| {
+                openpilot_runtime_installer::prebuilt::resolve(
+                    &options,
+                    &openpilot_runtime_installer::prebuilt::CurlProbe,
+                )
+            },
+        ) {
+            Ok(Some(sha)) => println!("{sha}"),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("runtime installer: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if mode.as_deref() == Some("--check-prebuilt") {
+        args.next();
+        let sha = args
+            .next()
+            .and_then(|arg| arg.into_string().ok())
+            .filter(|_| args.next().is_none());
+        let result = match sha {
+            Some(sha) => openpilot_runtime_installer::prebuilt::check_commit(
+                &sha,
+                &openpilot_runtime_installer::prebuilt::CurlProbe,
+            )
+            .map(|ready| ready.then_some(sha)),
+            None => Err(openpilot_runtime_installer::Error::Invalid(
+                "usage: openpilot-runtime-install --check-prebuilt SHA".into(),
+            )),
+        };
+        match result {
+            Ok(Some(sha)) => println!("{sha}"),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("runtime installer: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let result = if let Some(mode) = mode {
         args.next();
         let mut arguments: Vec<_> = args.collect();

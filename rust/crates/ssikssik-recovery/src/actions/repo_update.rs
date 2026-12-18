@@ -251,7 +251,49 @@ fn pull(config: &Config, lock: &File) -> Result<i32, Error> {
     if code != 0 {
         return Ok(code);
     }
-    stage(config, &target, None, true, lock)
+    let mut effective_target = target.trim().to_owned();
+    let helper = config.repository.join("rust/bin/openpilot-runtime-install");
+    if config.repository.join("rust/runtime-manifest.json").is_file() && helper.is_file() {
+        let head = checked_git(config, &["rev-parse", "HEAD"], lock)?;
+        if head != effective_target {
+            let helper_str = helper.to_string_lossy().into_owned();
+            let repo_str = config.repository.to_string_lossy().into_owned();
+            let resolved = native_capture(
+                config,
+                &[
+                    &helper_str,
+                    "--resolve-prebuilt",
+                    "--root",
+                    &repo_str,
+                    "--base",
+                    &head,
+                    "--target",
+                    &effective_target,
+                ],
+                30,
+                lock,
+            )?;
+            if resolved.code != 0 {
+                print!("{}", resolved.combined());
+                return Ok(resolved.code);
+            }
+            let ready_sha = resolved.stdout.trim();
+            if ready_sha.is_empty() {
+                println!("Prebuilt runtime release is not ready yet; wait for CI build and retry.");
+                return Ok(1);
+            }
+            if ready_sha.len() != 40
+                || !ready_sha
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                println!("Unexpected prebuilt resolver output: {ready_sha}");
+                return Ok(1);
+            }
+            effective_target = ready_sha.to_owned();
+        }
+    }
+    stage(config, &effective_target, None, true, lock)
 }
 fn native_action(
     config: &Config,

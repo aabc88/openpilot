@@ -84,6 +84,23 @@ impl Update {
             )?;
             return Ok(unchanged());
         }
+        let mut target = target.trim().to_owned();
+        if !target.is_empty()
+            && head.trim() != target
+            && git_status::is_prebuilt_runtime_repo(&repository.directory)
+        {
+            match commands
+                .resolve_prebuilt(head.trim(), &target, git_status::PREBUILT_TIMEOUT)
+                .await?
+            {
+                Ok(Some(ready_sha)) => target = ready_sha,
+                Ok(None) => return Ok(unchanged()),
+                Err(error) => {
+                    eprintln!("[auto_update] prebuilt check failed: {error}");
+                    return Ok(unchanged());
+                }
+            }
+        }
         if !(self.policy.ready)() {
             return Ok(unchanged());
         }

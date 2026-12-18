@@ -15,10 +15,41 @@ use std::{
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
 pub const CACHE_TTL: f64 = 600.0;
+pub const PREBUILT_PENDING_CACHE_TTL: f64 = 60.0;
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
 pub const INITIAL_DELAY: Duration = Duration::from_secs(8);
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(8);
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(25);
+pub const PREBUILT_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn is_prebuilt_runtime_repo(directory: &std::path::Path) -> bool {
+    directory.join("rust/runtime-manifest.json").is_file()
+        && directory.join("rust/bin/openpilot-runtime-install").is_file()
+}
+
+pub(crate) fn parse_prebuilt_resolution(code: i32, output: &str) -> Result<Option<String>, String> {
+    if code != 0 {
+        let message = output.trim();
+        return Err(if message.is_empty() {
+            format!("prebuilt runtime check failed (exit {code})")
+        } else {
+            message.to_owned()
+        });
+    }
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() == 40
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(Some(trimmed.to_owned()))
+    } else {
+        Err(format!("unexpected prebuilt resolver output: {trimmed}"))
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Failure {
@@ -65,6 +96,19 @@ impl LockedCommands<'_> {
                 Ok((1, "embedded null byte".into()))
             }
             result => result,
+        }
+    }
+
+    pub(crate) async fn resolve_prebuilt(
+        &self,
+        base: &str,
+        target: &str,
+        timeout: Duration,
+    ) -> Result<Result<Option<String>, String>, Failure> {
+        match commands::resolve_prebuilt(&self.0, base, target, timeout).await {
+            Ok((code, output)) => Ok(parse_prebuilt_resolution(code, &output)),
+            Err(Failure::Cancelled) => Err(Failure::Cancelled),
+            Err(error) => Ok(Err(error.to_string())),
         }
     }
 
@@ -169,9 +213,14 @@ impl Service {
             .map_err(|_| Failure::Cache)?
             .as_ref()
             .filter(|status| {
+                let ttl = if status.prebuilt_pending {
+                    PREBUILT_PENDING_CACHE_TTL
+                } else {
+                    CACHE_TTL
+                };
                 (self.now)()
                     - num_traits::ToPrimitive::to_f64(&status.checked_at).unwrap_or(f64::INFINITY)
-                    < CACHE_TTL
+                    < ttl
             })
             .cloned())
     }

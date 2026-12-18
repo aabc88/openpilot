@@ -1071,8 +1071,10 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
     }
     let force_device_build = options.device_build
         || std::env::var("SSIKSSIK_DEVICE_BUILD").as_deref() == Ok("1");
+    // Prebuilt-only by default: never silently fall back to on-device Rust compilation
+    // when CI has not published a runtime release yet.
     let allow_fallback = offline.is_none()
-        && std::env::var("SSIKSSIK_DISABLE_DEVICE_BUILD_FALLBACK").as_deref() != Ok("1");
+        && std::env::var("SSIKSSIK_ALLOW_DEVICE_BUILD_FALLBACK").as_deref() == Ok("1");
     let device_build = if force_device_build && offline.is_none() {
         stage_device_build_fallback(&root, &candidate, &previous, &target)?;
         println!(
@@ -1101,6 +1103,11 @@ pub fn prepare(options: StageOptions, download: &impl super::Download) -> Result
                     "CI runtime release not yet published for {target}; staged source for on-device Rust build on next reboot."
                 );
                 true
+            }
+            Err(crate::Error::NotFound(_)) => {
+                return Err(crate::Error::NotFound(format!(
+                    "prebuilt runtime release not yet published for {target}"
+                )));
             }
             Err(err) => return Err(err),
         }
@@ -2634,7 +2641,33 @@ mod tests {
         git(&source, &["config", "commit.gpgsign", "false"]).unwrap();
         let v2 = commit_file(&source, "README.md", "v2\n", "v2");
 
-        // HTTP 404 (CI release not yet published) stages an on-device build checkout cleanly
+        // HTTP 404 (CI release not yet published) must refuse staging by default instead
+        // of silently falling back to an on-device Rust build.
+        let err = prepare(
+            StageOptions {
+                root: root.clone(),
+                source: Some(source.clone()),
+                target: v2.clone(),
+                staging: Some(staging.clone()),
+                _params: None,
+                branch: Some("main".into()),
+                detach: false,
+                ff_only: true,
+                offline: None,
+                reuse_roots: Vec::new(),
+                reserve: 0,
+                device_build: false,
+            },
+            &NotFoundDownload,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::NotFound(_)),
+            "expected NotFound error when prebuilt release is missing, got: {err:?}"
+        );
+        assert!(!staging.join("finalized").exists());
+
+        // Explicit --device-build still stages an on-device build checkout cleanly
         // AND preserves all 6 Panda firmware artifacts required by pandad.
         let staged = prepare(
             StageOptions {
@@ -2649,7 +2682,7 @@ mod tests {
                 offline: None,
                 reuse_roots: Vec::new(),
                 reserve: 0,
-                device_build: false,
+                device_build: true,
             },
             &NotFoundDownload,
         )
@@ -2678,7 +2711,7 @@ mod tests {
         assert!(!activate(&root, &staging, &params).unwrap());
         assert_eq!(checkout_sha(&root).unwrap(), v1);
 
-        // Re-stage v2 cleanly and verify boot activation swaps it into root with Panda firmware intact.
+        // Re-stage v2 cleanly with explicit --device-build and verify boot activation swaps it into root.
         let staged = prepare(
             StageOptions {
                 root: root.clone(),
@@ -2692,7 +2725,7 @@ mod tests {
                 offline: None,
                 reuse_roots: Vec::new(),
                 reserve: 0,
-                device_build: false,
+                device_build: true,
             },
             &NotFoundDownload,
         )
@@ -2713,7 +2746,7 @@ mod tests {
             );
         }
 
-        // Active runtime missing Panda firmware must refuse on-device fallback even for README-only updates.
+        // Active runtime missing Panda firmware must refuse on-device build even for README-only updates.
         let saved_fw = fs::read(root.join("panda/board/obj/panda.bin.signed")).unwrap();
         fs::remove_file(root.join("panda/board/obj/panda.bin.signed")).unwrap();
         let v3 = commit_file(&source, "README.md", "v3\n", "v3");
@@ -2730,7 +2763,7 @@ mod tests {
                 offline: None,
                 reuse_roots: Vec::new(),
                 reserve: 0,
-                device_build: false,
+                device_build: true,
             },
             &NotFoundDownload,
         )
@@ -2741,7 +2774,7 @@ mod tests {
         );
         fs::write(root.join("panda/board/obj/panda.bin.signed"), &saved_fw).unwrap();
 
-        // A target modifying Panda firmware / safety sources must refuse on-device fallback.
+        // A target modifying Panda firmware / safety sources must refuse on-device build.
         fs::create_dir_all(source.join("panda/board")).unwrap();
         let v4 = commit_file(&source, "panda/board/main.c", "// changed\n", "panda change");
         let err = prepare(
@@ -2757,7 +2790,7 @@ mod tests {
                 offline: None,
                 reuse_roots: Vec::new(),
                 reserve: 0,
-                device_build: false,
+                device_build: true,
             },
             &NotFoundDownload,
         )

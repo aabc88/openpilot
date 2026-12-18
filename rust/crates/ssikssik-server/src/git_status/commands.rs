@@ -123,6 +123,27 @@ pub(super) async fn stage_update(
     run_program(context, argv, timeout).await
 }
 
+pub(super) async fn resolve_prebuilt(
+    context: &Context<'_>,
+    base: &str,
+    target: &str,
+    timeout: Duration,
+) -> Result<(i32, String), Failure> {
+    let root = &context.service.repository.directory;
+    let argv = vec![
+        root.join("rust/bin/openpilot-runtime-install")
+            .into_os_string(),
+        "--resolve-prebuilt".into(),
+        "--root".into(),
+        root.clone().into_os_string(),
+        "--base".into(),
+        base.into(),
+        "--target".into(),
+        target.into(),
+    ];
+    run_program(context, argv, timeout).await
+}
+
 async fn run_program(
     context: &Context<'_>,
     argv: Vec<std::ffi::OsString>,

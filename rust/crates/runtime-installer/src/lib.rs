@@ -1,6 +1,7 @@
 mod activation;
 mod archive;
 mod identity;
+pub mod prebuilt;
 pub mod transaction;
 mod transport;
 

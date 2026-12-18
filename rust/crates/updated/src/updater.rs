@@ -168,6 +168,20 @@ impl<'a> Updater<'a> {
         }
         Ok(())
     }
+    fn is_prebuilt_runtime(&self) -> bool {
+        let base = &self.context.paths.base;
+        base.join("rust/runtime-manifest.json").is_file()
+            && base.join("rust/bin/openpilot-runtime-install").is_file()
+    }
+    fn installer_path(&self) -> Result<String, Error> {
+        self.context
+            .paths
+            .base
+            .join("rust/bin/openpilot-runtime-install")
+            .to_str()
+            .map(str::to_owned)
+            .ok_or(Error::Contract("non UTF8 installer path"))
+    }
     pub fn check_for_update(&mut self) -> Result<(), Error> {
         report::info(self.context.logger, "checking for updates")?;
         let merged = self.context.paths.merged();
@@ -194,7 +208,38 @@ impl<'a> Updater<'a> {
         let current_branch = self.get_branch(&merged)?;
         let current_hash = self.get_commit_hash(&merged)?;
         let target = self.target_branch()?;
-        let hash = self.branch_hash(&target);
+        let mut hash = self.branch_hash(&target);
+        if self.is_prebuilt_runtime() && current_branch == target {
+            if let Some(remote_sha) = hash.as_deref().filter(|sha| *sha != current_hash) {
+                let installer = self.installer_path()?;
+                let base = self.context.paths.base.clone();
+                let ready = match self.context.commands.run(
+                    &args(&[&installer, "--check-prebuilt", remote_sha]),
+                    Some(&base),
+                ) {
+                    Ok(out) => is_hex_sha(out.trim()),
+                    Err(error) => {
+                        report::info(
+                            self.context.logger,
+                            &format!("prebuilt check unavailable for {}: {error}", short(remote_sha)),
+                        )?;
+                        false
+                    }
+                };
+                if !ready {
+                    report::info(
+                        self.context.logger,
+                        &format!(
+                            "prebuilt runtime release not yet ready for {}",
+                            short(remote_sha)
+                        ),
+                    )?;
+                    self.branches
+                        .insert(target.clone(), Some(current_hash.clone()));
+                    hash = Some(current_hash.clone());
+                }
+            }
+        }
         if current_branch != target || Some(&current_hash) != hash.as_ref() {
             report::info(
                 self.context.logger,
@@ -244,6 +289,66 @@ impl<'a> Updater<'a> {
             .commands
             .run(&args(&["git", "fetch", "origin", &branch]), Some(&merged))?;
         report::info(self.context.logger, &format!("git fetch success: {output}"))?;
+        let checkout_target = if self.is_prebuilt_runtime() {
+            let base = self.context.paths.base.clone();
+            let base_branch = self.get_branch(&base)?;
+            let base_head = self.get_commit_hash(&base)?;
+            let fetched_tip = self
+                .context
+                .commands
+                .run(
+                    &args(&["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"]),
+                    Some(&merged),
+                )?
+                .trim()
+                .to_owned();
+            if base_branch == branch && base_head == fetched_tip {
+                fetched_tip
+            } else {
+                let installer = self.installer_path()?;
+                let merged_str = merged
+                    .to_str()
+                    .ok_or(Error::Contract("non UTF8 merged overlay path"))?;
+                let mut resolve_args = vec![
+                    installer,
+                    "--resolve-prebuilt".into(),
+                    "--root".into(),
+                    merged_str.to_owned(),
+                    "--target".into(),
+                    fetched_tip.clone(),
+                ];
+                if base_branch == branch {
+                    resolve_args.push("--base".into());
+                    resolve_args.push(base_head.clone());
+                }
+                let resolved = self
+                    .context
+                    .commands
+                    .run(&resolve_args, Some(&base))?
+                    .trim()
+                    .to_owned();
+                if resolved.is_empty() {
+                    report::info(
+                        self.context.logger,
+                        &format!(
+                            "waiting for prebuilt runtime release for {}; skipping finalize",
+                            short(&fetched_tip)
+                        ),
+                    )?;
+                    if base_branch == branch {
+                        self.branches.insert(branch, Some(base_head));
+                    }
+                    return Ok(());
+                }
+                if !is_hex_sha(&resolved) {
+                    return Err(Error::Contract("unexpected prebuilt resolver output"));
+                }
+                self.branches.insert(branch.clone(), Some(resolved.clone()));
+                resolved
+            }
+        } else {
+            "FETCH_HEAD".into()
+        };
         report::info(self.context.logger, "git reset in progress")?;
         let commands = [
             args(&[
@@ -253,7 +358,7 @@ impl<'a> Updater<'a> {
                 "--no-recurse-submodules",
                 "-B",
                 &branch,
-                "FETCH_HEAD",
+                &checkout_target,
             ]),
             args(&[
                 "git",
@@ -294,6 +399,12 @@ impl<'a> Updater<'a> {
 }
 fn short(value: &str) -> String {
     value.chars().take(7).collect()
+}
+fn is_hex_sha(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 pub fn remote_head(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\x1c'..='\x1f'));
@@ -461,5 +572,147 @@ mod tests {
             write_ready_marker(dir, &old, &new, "abc123");
             fs::remove_file(dir.join(".overlay_consistent")).unwrap();
         }));
+    }
+
+    #[test]
+    fn fetch_update_waits_for_prebuilt_or_checks_out_latest_prebuilt_ancestor() {
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let c3 = "3".repeat(40);
+
+        for (resolved, expect_finalize, expected_checkout) in [
+            (String::new(), false, None),
+            (c2.clone(), true, Some(c2.clone())),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (paths, params, mut logger) = test_env(temp.path());
+            fs::create_dir_all(paths.base.join("rust/bin")).unwrap();
+            fs::write(paths.base.join("rust/runtime-manifest.json"), b"{}\n").unwrap();
+            fs::write(paths.base.join("rust/bin/openpilot-runtime-install"), b"").unwrap();
+            fs::create_dir_all(paths.merged()).unwrap();
+
+            let c1_clone = c1.clone();
+            let c3_clone = c3.clone();
+            let resolved_clone = resolved.clone();
+            let merged_path = paths.merged();
+            let mut commands = FakeCommands::new(move |argv, cwd| {
+                if argv.iter().any(|a| a == "--resolve-prebuilt") {
+                    return Ok(if resolved_clone.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{resolved_clone}\n")
+                    });
+                }
+                if argv == ["git", "rev-parse", "--abbrev-ref", "HEAD"] {
+                    return Ok("ssikssik-rust\n".into());
+                }
+                if argv == ["git", "rev-parse", "HEAD"] {
+                    return Ok(format!("{c1_clone}\n"));
+                }
+                if argv == ["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"] {
+                    return Ok(format!("{c3_clone}\n"));
+                }
+                if argv == ["git", "rev-parse", "--verify", "HEAD^{commit}"]
+                    && cwd == Some(merged_path.as_path())
+                {
+                    return Ok(format!("{resolved_clone}\n"));
+                }
+                Ok(String::new())
+            });
+            let hardware = FakeHardware::new("mici", Some("20.8"));
+            let clock = FakeClock::default();
+            let mut agnos = FakeAgnos::default();
+            let mut updater = Updater::new(
+                params,
+                Context {
+                    paths: &paths,
+                    commands: &mut commands,
+                    hardware: &hardware,
+                    agnos: &mut agnos,
+                    clock: &clock,
+                    logger: &mut logger,
+                    is_agnos: false,
+                },
+            );
+            updater.fetch_update().unwrap();
+            let branch_val = updater.branches.get("ssikssik-rust").cloned().flatten();
+            drop(updater);
+
+            let stage_call = commands
+                .calls
+                .iter()
+                .find(|(argv, _)| argv.iter().any(|arg| arg == "--stage-update"));
+            assert_eq!(stage_call.is_some(), expect_finalize);
+            if let Some(expected) = expected_checkout {
+                assert_eq!(branch_val.as_deref(), Some(expected.as_str()));
+                let checkout_call = commands
+                    .calls
+                    .iter()
+                    .find(|(argv, _)| {
+                        argv.first().map(String::as_str) == Some("git")
+                            && argv.get(1).map(String::as_str) == Some("checkout")
+                    })
+                    .expect("expected git checkout");
+                assert_eq!(checkout_call.0.last().map(String::as_str), Some(expected.as_str()));
+            } else {
+                assert_eq!(branch_val.as_deref(), Some(c1.as_str()));
+                assert!(
+                    !commands.calls.iter().any(|(argv, _)| {
+                        argv.first().map(String::as_str) == Some("git")
+                            && argv.get(1).map(String::as_str) == Some("checkout")
+                    }),
+                    "must not checkout unbuilt commit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_for_update_hides_unbuilt_remote_tip_on_prebuilt_runtime() {
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        for (check_output, expect_available) in [(String::new(), false), (format!("{c2}\n"), true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let (paths, params, mut logger) = test_env(temp.path());
+            fs::create_dir_all(paths.base.join("rust/bin")).unwrap();
+            fs::write(paths.base.join("rust/runtime-manifest.json"), b"{}\n").unwrap();
+            fs::write(paths.base.join("rust/bin/openpilot-runtime-install"), b"").unwrap();
+            fs::create_dir_all(paths.merged()).unwrap();
+
+            let c1_clone = c1.clone();
+            let c2_clone = c2.clone();
+            let mut commands = FakeCommands::new(move |argv, _| {
+                if argv.iter().any(|a| a == "--check-prebuilt") {
+                    return Ok(check_output.clone());
+                }
+                if argv == ["git", "ls-remote", "--heads"] {
+                    return Ok(format!("{c2_clone}\trefs/heads/ssikssik-rust\n"));
+                }
+                if argv == ["git", "rev-parse", "--abbrev-ref", "HEAD"] {
+                    return Ok("ssikssik-rust\n".into());
+                }
+                if argv == ["git", "rev-parse", "HEAD"] {
+                    return Ok(format!("{c1_clone}\n"));
+                }
+                Ok(String::new())
+            });
+            let hardware = FakeHardware::new("mici", Some("20.8"));
+            let clock = FakeClock::default();
+            let mut agnos = FakeAgnos::default();
+            let mut updater = Updater::new(
+                params,
+                Context {
+                    paths: &paths,
+                    commands: &mut commands,
+                    hardware: &hardware,
+                    agnos: &mut agnos,
+                    clock: &clock,
+                    logger: &mut logger,
+                    is_agnos: false,
+                },
+            );
+            updater.check_for_update().unwrap();
+            assert_eq!(updater.update_available().unwrap(), expect_available);
+        }
     }
 }

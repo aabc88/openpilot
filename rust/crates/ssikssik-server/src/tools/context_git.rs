@@ -85,6 +85,30 @@ impl Context {
     pub async fn native_fetch(&self) -> Result<Completed, Failure> {
         self.git(&["fetch", "origin", "--prune"], 300, true).await
     }
+    pub async fn resolve_prebuilt(
+        &self,
+        base: &str,
+        target: &str,
+    ) -> Result<Result<Option<String>, String>, Failure> {
+        let root = &self.config.paths.repository;
+        let args = vec![
+            root.join("rust/bin/openpilot-runtime-install")
+                .to_string_lossy()
+                .into_owned(),
+            "--resolve-prebuilt".into(),
+            "--root".into(),
+            root.to_string_lossy().into_owned(),
+            "--base".into(),
+            base.into(),
+            "--target".into(),
+            target.into(),
+        ];
+        let output = self.bounded(&args, 30).await?;
+        Ok(crate::git_status::parse_prebuilt_resolution(
+            output.code,
+            &output.output,
+        ))
+    }
     pub async fn stage_update(
         &self,
         target: &str,
