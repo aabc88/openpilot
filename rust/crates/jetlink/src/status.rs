@@ -398,7 +398,7 @@ pub fn badge(saved: &Value, link: &Value, model: &Value, now: f64) -> Option<Bad
             return Some(Badge::new(format!("{label} RETRY"), "error"));
         }
         if health.state == "waiting" && health.severity == "unknown" {
-            return Some(Badge::new(format!("{label} READY"), "ready"));
+            return None;
         }
         if health.severity == "error" {
             return Some(Badge::new(format!("{label} ERROR"), "error"));
@@ -417,7 +417,7 @@ pub fn badge(saved: &Value, link: &Value, model: &Value, now: f64) -> Option<Bad
         return Some(Badge::new(label, "active"));
     }
     Some(match link["state"].as_str()? {
-        "ready" | "waiting" => Badge::new(format!("{label} READY"), "ready"),
+        "ready" => Badge::new(format!("{label} READY"), "ready"),
         "connecting" | "loading" => Badge::new(format!("{label} WAIT"), "loading"),
         "retrying" => Badge::new(format!("{label} RETRY"), "error"),
         _ => return None,
@@ -545,7 +545,7 @@ mod freshness_tests {
     }
 
     #[test]
-    fn badge_reports_retry_before_generic_error_and_waiting_as_ready() {
+    fn badge_reports_retry_before_generic_error_and_hides_waiting_absence() {
         use super::{badge, Badge};
         let saved_orin = json!({
             "state": "ready",
@@ -553,8 +553,9 @@ mod freshness_tests {
             "peer": {"protocol": 3, "backend": "trt", "device": "NVIDIA Orin"},
         });
 
-        // Retrying returns "<label> RETRY" with style "error" (orange in C4 HUD)
-        // BEFORE the generic health.severity == "error" check.
+        // Retrying returns "<label> RETRY" with style "error" (matching
+        // origin/main jetlink_status.py and C3 HUD; C4 HUD maps RETRY + error
+        // to orange) BEFORE the generic health.severity == "error" check.
         let retrying = json!({
             "state": "retrying",
             "transport": "usb",
@@ -565,14 +566,15 @@ mod freshness_tests {
             Some(Badge::new("jetSON RETRY", "error"))
         );
 
-        // Waiting with no active error returns white "<label> READY" (style "ready").
+        // Waiting with no active error confirms the optional host is absent
+        // (e.g. unplugged or link_disabled()) and returns None, NOT READY.
         let waiting = json!({
             "state": "waiting",
             "transport": "usb",
         });
         assert_eq!(
             badge(&saved_orin, &waiting, &json!({"active": false}), 100.0),
-            Some(Badge::new("jetSON READY", "ready"))
+            None
         );
 
         // Waiting with an active model error still shows "<label> ERROR".
@@ -586,9 +588,33 @@ mod freshness_tests {
             Some(Badge::new("jetSON ERROR", "error"))
         );
 
-        // Waiting without saved peer still shows ready badge while daemon is fresh.
+        // Waiting without saved peer (e.g. link_disabled()) returns None.
+        assert_eq!(badge(&json!({}), &waiting, &json!({}), 100.0), None);
+
+        // Ready returns "<label> READY" (with fresh ok telemetry for jetSON,
+        // or directly for a generic peer).
+        let ready_orin = json!({
+            "state": "ready",
+            "transport": "usb",
+            "peer": {"protocol": 3, "backend": "trt", "device": "NVIDIA Orin"},
+            "telemetry_updated": 100.0,
+            "telemetry": {
+                "carrot_health": {
+                    "age_s": 0.0,
+                    "severity": "ok",
+                }
+            }
+        });
         assert_eq!(
-            badge(&json!({}), &waiting, &json!({}), 100.0),
+            badge(&saved_orin, &ready_orin, &json!({"active": false}), 100.5),
+            Some(Badge::new("jetSON READY", "ready"))
+        );
+        let ready_generic = json!({
+            "state": "ready",
+            "transport": "usb",
+        });
+        assert_eq!(
+            badge(&json!({}), &ready_generic, &json!({}), 100.0),
             Some(Badge::new("Jetlink READY", "ready"))
         );
 

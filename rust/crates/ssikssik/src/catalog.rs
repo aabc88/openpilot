@@ -4,7 +4,7 @@ use crate::{internal_model_store, model as builtin_model, ACTIVE, MODELS};
 use openpilot_params::{Error, Params};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, HashSet},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -128,26 +128,52 @@ fn valid_export(value: &str) -> bool {
         && right.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Exact character printability matching Python's `str.isprintable()`:
+/// allows ASCII printable characters (`0x20..=0x7e`) and printable Unicode
+/// characters while rejecting control (`Cc`), separator/whitespace (`Zl`/`Zp`/`Zs`
+/// except `' '`), format (`Cf`), private-use (`Co`), and noncharacter (`Cn`)
+/// code points.
+fn is_printable(c: char) -> bool {
+    if c.is_ascii() {
+        return (0x20..=0x7e).contains(&u32::from(c));
+    }
+    if c.is_control() || c.is_whitespace() {
+        return false;
+    }
+    if (u32::from(c) & 0xfffe) == 0xfffe {
+        return false;
+    }
+    !matches!(
+        c,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{e000}'..='\u{f8ff}'
+            | '\u{fdd0}'..='\u{fdef}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+            | '\u{f0000}'..='\u{ffffd}'
+            | '\u{100000}'..='\u{10fffd}'
+    )
+}
+
 fn is_printable_name(name: &str) -> bool {
-    name.chars().all(|c| {
-        if c.is_control() {
-            return false;
-        }
-        // Python's str.isprintable() allows ASCII space (' ') but rejects all other
-        // separators/whitespace (tabs, newlines, NBSP, line/paragraph separators) and
-        // zero-width/format characters.
-        if c.is_whitespace() && c != ' ' {
-            return false;
-        }
-        !matches!(
-            c,
-            '\u{00ad}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-        )
-    })
+    name.chars().all(is_printable)
 }
 
 fn exact_u64(value: &Value) -> Option<u64> {
@@ -156,7 +182,8 @@ fn exact_u64(value: &Value) -> Option<u64> {
 }
 
 /// Validate a dynamic Jetlink catalog snapshot matching `openpilot/jetlink_catalog.py:parse`.
-pub fn parse(data: &[u8]) -> Result<BTreeMap<String, ModelEntry>, &'static str> {
+/// Preserves the feed's insertion order rather than sorting by SHA.
+pub fn parse(data: &[u8]) -> Result<Vec<ModelEntry>, &'static str> {
     if data.len() > LIMIT {
         return Err("oversized Jetlink catalog");
     }
@@ -168,7 +195,7 @@ pub fn parse(data: &[u8]) -> Result<BTreeMap<String, ModelEntry>, &'static str> 
         return Err("invalid Jetlink catalog");
     }
 
-    let builtins: BTreeMap<&str, (&str, u64)> = MODELS
+    let builtins: HashMap<&str, (&str, u64)> = MODELS
         .iter()
         .map(|&(sha, name, size)| (sha, (name, size)))
         .collect();
@@ -182,7 +209,7 @@ pub fn parse(data: &[u8]) -> Result<BTreeMap<String, ModelEntry>, &'static str> 
         .map(|&(_, name, _)| name.to_lowercase())
         .collect();
     let mut seen: HashSet<String> = HashSet::with_capacity(rows.len());
-    let mut extra = BTreeMap::new();
+    let mut extra = Vec::new();
 
     for row in rows {
         let Some(obj) = row.as_object() else {
@@ -234,15 +261,12 @@ pub fn parse(data: &[u8]) -> Result<BTreeMap<String, ModelEntry>, &'static str> 
         };
         prefixes.insert(sha[..16].to_owned());
         names.insert(name_fold);
-        extra.insert(
-            sha.to_owned(),
-            ModelEntry {
-                sha: sha.to_owned(),
-                name: name.to_owned(),
-                size,
-                export,
-            },
-        );
+        extra.push(ModelEntry {
+            sha: sha.to_owned(),
+            name: name.to_owned(),
+            size,
+            export,
+        });
     }
 
     if !builtins.keys().all(|sha| seen.contains(*sha)) {
@@ -253,14 +277,14 @@ pub fn parse(data: &[u8]) -> Result<BTreeMap<String, ModelEntry>, &'static str> 
 
 /// Read and validate `ssikssik-jetlink-v1.json` from `storage`. Returns empty on absence or error.
 #[must_use]
-pub fn read_additions(storage: &Path) -> BTreeMap<String, ModelEntry> {
+pub fn read_additions(storage: &Path) -> Vec<ModelEntry> {
     let path = cache_path(storage);
     let Ok(file) = File::open(path) else {
-        return BTreeMap::new();
+        return Vec::new();
     };
     let mut bytes = Vec::new();
     if file.take((LIMIT + 1) as u64).read_to_end(&mut bytes).is_err() {
-        return BTreeMap::new();
+        return Vec::new();
     }
     parse(&bytes).unwrap_or_default()
 }
@@ -282,16 +306,18 @@ pub fn model_with_additions(storage: Option<&Path>, key: &str) -> Option<ModelEn
         });
     }
     let dir = resolve_storage(storage)?;
-    read_additions(&dir).remove(key)
+    read_additions(&dir)
+        .into_iter()
+        .find(|entry| entry.sha == key)
 }
 
-/// All available models: validated dynamic `standard-v1` additions first (matching
-/// `jetlink_models.model_groups`), followed by all built-in models in catalog order.
+/// All available models: validated dynamic `standard-v1` additions first in feed order
+/// (matching `jetlink_models.model_groups`), followed by all built-in models in catalog order.
 #[must_use]
 pub fn all_models(storage: Option<&Path>) -> Vec<ModelEntry> {
     let mut entries = Vec::new();
     if let Some(dir) = resolve_storage(storage) {
-        entries.extend(read_additions(&dir).into_values());
+        entries.extend(read_additions(&dir));
     }
     entries.extend(MODELS.iter().map(|&(sha, name, size)| ModelEntry {
         sha: sha.to_owned(),
@@ -334,10 +360,12 @@ mod tests {
     }
 
     #[test]
-    fn valid_standard_v1_additions_parse_and_non_standard_rows_are_ignored() {
+    fn valid_standard_v1_additions_preserve_feed_order_and_ignore_non_standard_rows() {
         let mut rows = base_rows();
-        let sha_with_export = "1".repeat(64);
-        let sha_lfs = "2".repeat(64);
+        // Place a lexicographically larger SHA first to prove feed order is preserved
+        // rather than sorted alphabetically by SHA.
+        let sha_with_export = "f".repeat(64);
+        let sha_lfs = "1".repeat(64);
         let sha_other_layout = "3".repeat(64);
         rows.push(json!({
             "sha": sha_with_export,
@@ -348,7 +376,7 @@ mod tests {
         }));
         rows.push(json!({
             "sha": sha_lfs,
-            "name": "Future LFS Model",
+            "name": "신규 모델 v1",
             "size": 766_000_000,
             "jetlink": "standard-v1",
             "export": null,
@@ -361,32 +389,30 @@ mod tests {
         }));
         let data = serde_json::to_vec(&rows).unwrap();
         let extra = parse(&data).unwrap();
-        assert_eq!(extra.len(), 2);
         assert_eq!(
-            extra[&sha_with_export],
-            ModelEntry {
-                sha: sha_with_export.clone(),
-                name: "Future Model 1".into(),
-                size: 766_137_036,
-                export: Some("01234567-89ab-cdef-0123-456789abcdef/32768".into()),
-            }
+            extra,
+            vec![
+                ModelEntry {
+                    sha: sha_with_export.clone(),
+                    name: "Future Model 1".into(),
+                    size: 766_137_036,
+                    export: Some("01234567-89ab-cdef-0123-456789abcdef/32768".into()),
+                },
+                ModelEntry {
+                    sha: sha_lfs.clone(),
+                    name: "신규 모델 v1".into(),
+                    size: 766_000_000,
+                    export: None,
+                },
+            ]
         );
-        assert_eq!(
-            extra[&sha_lfs],
-            ModelEntry {
-                sha: sha_lfs.clone(),
-                name: "Future LFS Model".into(),
-                size: 766_000_000,
-                export: None,
-            }
-        );
-        assert!(!extra.contains_key(&sha_other_layout));
+        assert!(!extra.iter().any(|entry| entry.sha == sha_other_layout));
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(cache_path(dir.path()), &data).unwrap();
         assert_eq!(
             model_with_additions(Some(dir.path()), &sha_with_export),
-            Some(extra[&sha_with_export].clone())
+            Some(extra[0].clone())
         );
         assert_eq!(
             model_with_additions(Some(dir.path()), "n16")
@@ -396,6 +422,9 @@ mod tests {
         );
         let all = all_models(Some(dir.path()));
         assert_eq!(all.len(), MODELS.len() + 2);
+        assert_eq!(all[0].sha, sha_with_export);
+        assert_eq!(all[1].sha, sha_lfs);
+        assert_eq!(all[2].sha, MODELS[0].0);
     }
 
     #[test]
@@ -442,6 +471,13 @@ mod tests {
             json!({"sha": "1".repeat(64), "name": "Bad/Slash", "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": " Leading", "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": "Tab\tName", "size": 100, "jetlink": "standard-v1"}),
+            json!({"sha": "1".repeat(64), "name": "Del\x7fChar", "size": 100, "jetlink": "standard-v1"}),
+            json!({"sha": "1".repeat(64), "name": "NBSP\u{00a0}Name", "size": 100, "jetlink": "standard-v1"}),
+            json!({"sha": "1".repeat(64), "name": "Zero\u{200b}Width", "size": 100, "jetlink": "standard-v1"}),
+            json!({"sha": "1".repeat(64), "name": "Arabic\u{061c}Mark", "size": 100, "jetlink": "standard-v1"}),
+            json!({"sha": "1".repeat(64), "name": "Private\u{e000}Use", "size": 100, "jetlink": "standard-v1"}),
+            json!({"sha": "1".repeat(64), "name": "Tag\u{e0041}Char", "size": 100, "jetlink": "standard-v1"}),
+            json!({"sha": "1".repeat(64), "name": "Nonchar\u{ffff}", "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": "springbok", "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": "x".repeat(65), "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": "", "size": 100, "jetlink": "standard-v1"}),

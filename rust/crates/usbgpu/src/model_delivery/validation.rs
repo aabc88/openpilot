@@ -64,13 +64,20 @@ pub fn key(
     {
         return Ok(None);
     }
-    let catalog = if crate::local_artifact::is_local(model) {
-        crate::local_artifact::validation::identity(model)?
+    let (catalog, worker_path, kind) = if crate::local_artifact::is_local(model) {
+        (
+            crate::local_artifact::validation::identity(model)?,
+            provider.worker.to_path_buf(),
+            "native-usbgpu",
+        )
     } else {
-        super::packaged::identity(model)?
+        let force_python = provider.manifest_sha256.starts_with("python-precompiled:");
+        let (worker_path, kind) =
+            crate::client::resolved_worker_path(provider.worker, model, force_python)?;
+        (super::packaged::identity(model)?, worker_path, kind)
     };
     let identity = serde_json::json!({"schema":2,"catalog":catalog,"device":device,"camera_sizes":cameras(&device.device),
-        "provider":{"kind":"native-usbgpu","worker_sha256":sha256(provider.worker)?,"runner_sha256":sha256(provider.runner)?,
+        "provider":{"kind":kind,"worker_sha256":sha256(&worker_path)?,"runner_sha256":sha256(provider.runner)?,
             "assets_manifest_sha256":provider.manifest_sha256}});
     Ok(Some(format!(
         "{:x}",
@@ -118,4 +125,97 @@ pub fn save(model: &Path, key: Option<&str>) -> Result<(), Error> {
         .persist(root.join("boot_validation.json"))
         .map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_device() -> Device {
+        Device {
+            device: "mici".into(),
+            machine_id: "0123456789abcdef".into(),
+            os: "12.0".into(),
+            kernel: "6.1.0".into(),
+            machine: "aarch64".into(),
+        }
+    }
+
+    #[test]
+    fn python_fallback_receipt_hashes_precompiled_worker_script_not_rust_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("openpilot");
+        let worker = repo.join("rust/bin/openpilot-usbgpu-worker");
+        let runner = repo.join("rust/bin/openpilot-usbgpu-model");
+        let script = repo.join("openpilot/selfdrive/modeld/precompiled_worker.py");
+        fs::create_dir_all(worker.parent().unwrap()).unwrap();
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&worker, b"rust-worker-v1").unwrap();
+        fs::write(&runner, b"rust-runner-v1").unwrap();
+        fs::write(&script, b"# precompiled_worker v1\n").unwrap();
+
+        let installed = root.path().join("models/precompiled/springbock");
+        fs::create_dir_all(installed.join("runtime-0123456789abcdef")).unwrap();
+        fs::write(
+            installed.join("installed.json"),
+            r#"{"format":"comma-generic-onnx","serialization":"persistent-buffer-v1","runtime_directory":"runtime-0123456789abcdef"}"#,
+        )
+        .unwrap();
+        let model = installed.join("model.pkl");
+        fs::write(&model, b"pkl").unwrap();
+
+        let device = test_device();
+        let provider = Provider {
+            worker: &worker,
+            runner: &runner,
+            manifest_sha256: "python-precompiled:abc",
+        };
+        let key_v1 = key(&model, &device, &provider).unwrap().unwrap();
+
+        // Editing the Rust worker binary does not invalidate a Python fallback receipt.
+        fs::write(&worker, b"rust-worker-v2").unwrap();
+        let key_after_rust_edit = key(&model, &device, &provider).unwrap().unwrap();
+        assert_eq!(key_v1, key_after_rust_edit);
+
+        // Editing precompiled_worker.py MUST invalidate the receipt.
+        fs::write(&script, b"# precompiled_worker v2\n").unwrap();
+        let key_after_py_edit = key(&model, &device, &provider).unwrap().unwrap();
+        assert_ne!(key_v1, key_after_py_edit);
+
+        // Missing precompiled_worker.py fails closed instead of hashing the Rust binary.
+        fs::remove_file(&script).unwrap();
+        assert!(key(&model, &device, &provider).is_err());
+    }
+
+    #[test]
+    fn native_receipt_hashes_rust_worker_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("openpilot");
+        let worker = repo.join("rust/bin/openpilot-usbgpu-worker");
+        let runner = repo.join("rust/bin/openpilot-usbgpu-model");
+        fs::create_dir_all(worker.parent().unwrap()).unwrap();
+        fs::write(&worker, b"rust-worker-v1").unwrap();
+        fs::write(&runner, b"rust-runner-v1").unwrap();
+
+        let installed = root.path().join("models/precompiled/native");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(
+            installed.join("installed.json"),
+            r#"{"format":"comma-generic-onnx"}"#,
+        )
+        .unwrap();
+        let model = installed.join("model.pkl");
+        fs::write(&model, b"pkl").unwrap();
+
+        let device = test_device();
+        let provider = Provider {
+            worker: &worker,
+            runner: &runner,
+            manifest_sha256: "native-manifest-hash",
+        };
+        let key_v1 = key(&model, &device, &provider).unwrap().unwrap();
+        fs::write(&worker, b"rust-worker-v2").unwrap();
+        let key_v2 = key(&model, &device, &provider).unwrap().unwrap();
+        assert_ne!(key_v1, key_v2);
+    }
 }

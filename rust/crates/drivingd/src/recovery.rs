@@ -250,6 +250,7 @@ pub fn retryable_preparation(detail: &str, runtime: &str) -> bool {
         || detail == "eGPU ready wait expired"
         || failure::gpu_worker_busy(detail)
         || failure::gpu_bootloader_timeout(detail, "load")
+        || failure::gpu_mapping_timeout(detail, "load")
         || pcie
 }
 /// JetlinkJoinDriving: the peer may also join while driving straight and
@@ -297,7 +298,7 @@ pub fn may_join(
 
 #[cfg(test)]
 mod warm_join_tests {
-    use super::may_join_warm;
+    use super::{may_join_warm, retryable, retryable_preparation};
 
     #[test]
     fn joins_warm_only_driving_straight_with_the_setting() {
@@ -314,5 +315,21 @@ mod warm_join_tests {
             !may_join_warm(true, 10., [true; 3], [9.5; 3], 25., 1.5, false, 0),
             "stale controls"
         );
+    }
+
+    #[test]
+    fn retryable_preparation_accepts_gpu_mapping_timeout() {
+        let detail = "Traceback (most recent call last):\n  File \"amdgpu.py\", line 1\nTimeoutError: flush_tlb timeout. Timed out after 10000 ms, condition not met: 0 != 1\n";
+        assert!(retryable_preparation(detail, ""));
+        assert!(!retryable(detail, ""));
+        assert!(retryable_preparation(
+            "TimeoutError: flush_tlb timeout. Timed out after 5000 ms, condition not met: 1 != 0",
+            ""
+        ));
+        assert!(!retryable_preparation(
+            "TimeoutError: flush_tlb timeout. Timed out after 10000 ms, condition not met: 0 != 1\nValueError: corrupt weights",
+            ""
+        ));
+        assert!(!retryable_preparation("ValueError: corrupt weights", ""));
     }
 }

@@ -106,6 +106,24 @@ pub fn python_worker_available(worker: &Path, model: &Path) -> bool {
     python_worker_script(worker, model).is_some()
 }
 
+pub(crate) fn resolved_worker_path(
+    worker: &Path,
+    model: &Path,
+    force_python: bool,
+) -> Result<(PathBuf, &'static str), Error> {
+    if force_python || installed_requires_python(model) {
+        let (script, _) = python_worker_script(worker, model)
+            .ok_or(Error::Contract("precompiled Python eGPU worker unavailable"))?;
+        return Ok((script, "python-precompiled"));
+    }
+    if !native_worker_forced() {
+        if let Some((script, _)) = python_worker_script(worker, model) {
+            return Ok((script, "python-precompiled"));
+        }
+    }
+    Ok((worker.to_path_buf(), "native-usbgpu"))
+}
+
 #[cfg(test)]
 fn python_worker(worker: &Path, model: &Path) -> Option<(PathBuf, PathBuf)> {
     if native_worker_forced() && !installed_requires_python(model) {

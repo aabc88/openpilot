@@ -599,6 +599,7 @@ fn run() -> Result<(), EntryError> {
                 }
                 let remaining = until.saturating_duration_since(Instant::now());
                 thread::sleep(Duration::from_millis(500).min(remaining));
+                let _ = publish_link(&socket, None, transport_mode, "blocked", &detail);
             }
         }
         Some(started)
@@ -779,11 +780,7 @@ fn run() -> Result<(), EntryError> {
                 );
                 recovery.step(now, cable, |action| {
                     let stamp = openpilot_jetlink::now_ns();
-                    let allow_unparked = matches!(
-                        action,
-                        Action::PowerSource | Action::PowerSink | Action::Off
-                    );
-                    if !allow_unparked && !parked(&params) {
+                    if matches!(action, Action::Retry | Action::Restart) && !parked(&params) {
                         return false;
                     }
                     usb_helper(&["--recover-cable", action.name(), &stamp.to_string()])

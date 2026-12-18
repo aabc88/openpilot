@@ -176,14 +176,14 @@ impl Recovery {
             return;
         }
         match c.role {
-            Role::Empty if self.held && elapsed >= 5. && c.parked => {
+            Role::Empty if self.held && elapsed >= 5. => {
                 if apply(Action::Release) {
                     self.held = false;
                     self.since = now;
                 }
             }
             Role::Empty if !self.held && elapsed >= 1.5 => {
-                if !self.unplugged && c.peripheral_on && c.parked && !c.egpu {
+                if !self.unplugged && c.peripheral_on && !c.egpu {
                     apply(Action::Stop);
                 }
                 *self = Self {
@@ -203,7 +203,7 @@ impl Recovery {
                 if !self.settled {
                     if c.egpu {
                         self.settled = true;
-                    } else if c.parked {
+                    } else {
                         self.settled = true;
                         self.held = apply(Action::Hold);
                     }
@@ -221,7 +221,7 @@ impl Recovery {
             Role::SinkDfp if !self.held && !self.settled && elapsed >= 3. && now >= self.next_ask => {
                 if self.asks == 0 && c.egpu {
                     self.settled = true;
-                } else if c.parked && !c.egpu {
+                } else if !c.egpu {
                     self.asks += 1;
                     self.next_ask = now + RETRY_AFTER;
                     if self.asks <= SWAP_TRIES {
@@ -239,7 +239,6 @@ impl Recovery {
                     self.unattached = None;
                 }
                 if c.peripheral_off
-                    && c.parked
                     && !c.egpu
                     && elapsed >= 3.
                     && now >= self.next_start
@@ -551,49 +550,64 @@ mod tests {
     }
 
     #[test]
-    fn no_write_without_positive_park_and_no_reset_of_a_live_link() {
+    fn busy_blocks_port_writes_and_restart_requires_positive_park() {
         let mut recovery = Recovery::default();
         let source = Cable {
             role: Role::Source,
             ..Default::default()
         };
         let mut actions = Vec::new();
-        let mut log = |action| {
-            actions.push(action);
+        // Busy link blocks Hold even after 3 s.
+        recovery.step(0., Cable { busy: true, ..source }, |a| {
+            actions.push(a);
             true
-        };
-        recovery.step(0., source, &mut log);
-        recovery.step(3., source, &mut log);
-        recovery.step(
-            4.,
-            Cable {
-                parked: true,
-                busy: true,
-                ..source
-            },
-            &mut log,
-        );
-        recovery.step(
-            6.,
-            Cable {
-                parked: true,
-                ..source
-            },
-            &mut log,
-        );
-        let sink = Cable {
+        });
+        recovery.step(3., Cable { busy: true, ..source }, |a| {
+            actions.push(a);
+            true
+        });
+        assert!(actions.is_empty());
+        // Once idle, Hold runs without requiring parked (`port.py:update`).
+        recovery.step(6., source, |a| {
+            actions.push(a);
+            true
+        });
+        assert_eq!(actions, [Action::Hold]);
+        // Stalled sink while unparked never triggers Restart (`port.py:recover_jetson`).
+        let sink_unparked = Cable {
             role: Role::Sink,
-            parked: true,
+            parked: false,
             stalled: true,
             ..Default::default()
         };
-        recovery.step(8., sink, &mut log);
-        recovery.step(20., Cable { busy: true, ..sink }, &mut log);
-        recovery.step(22., sink, &mut log);
-        recovery.step(32., sink, &mut log);
+        for t in [8., 10., 22., 30.] {
+            recovery.step(t, sink_unparked, |a| {
+                actions.push(a);
+                true
+            });
+        }
+        assert_eq!(actions, [Action::Hold]);
+        // Live/busy traffic resets the unattached timer; once parked and continuously
+        // stalled for 12 s, Restart fires at most once.
+        let sink = Cable {
+            parked: true,
+            ..sink_unparked
+        };
+        recovery.step(32., Cable { busy: true, ..sink }, |a| {
+            actions.push(a);
+            true
+        });
+        recovery.step(34., sink, |a| {
+            actions.push(a);
+            true
+        });
+        recovery.step(44., sink, |a| {
+            actions.push(a);
+            true
+        });
         assert_eq!(actions, [Action::Hold]);
         let mut attempts = 0;
-        for t in [34., 36., 65.] {
+        for t in [46., 48., 75.] {
             recovery.step(t, sink, |a| {
                 assert_eq!(a, Action::Restart);
                 attempts += 1;
@@ -770,9 +784,10 @@ mod tests {
     }
 
     #[test]
-    fn sink_dfp_ignores_egpu_and_unparked_states() {
+    fn sink_dfp_ignores_egpu_and_swaps_while_unparked() {
         let mut recovery = Recovery::default();
-        for t in [0., 3., 5., 10.] {
+        let mut actions = Vec::new();
+        for t in [0., 3., 5., 7., 9., 11.] {
             recovery.step(
                 t,
                 Cable {
@@ -780,9 +795,21 @@ mod tests {
                     parked: false,
                     ..Default::default()
                 },
-                |_| panic!("must not swap while unparked"),
+                |a| {
+                    actions.push((t, a));
+                    false
+                },
             );
         }
+        assert_eq!(
+            actions,
+            [
+                (3., Action::Device),
+                (5., Action::Device),
+                (7., Action::Device),
+                (9., Action::Reset),
+            ]
+        );
         let mut recovery_egpu = Recovery::default();
         for t in [0., 3., 5., 10.] {
             recovery_egpu.step(
@@ -796,6 +823,111 @@ mod tests {
                 |_| panic!("must not swap with eGPU present"),
             );
         }
+    }
+
+    #[test]
+    fn port_maintenance_runs_unparked_while_jetson_retry_and_restart_require_parked() {
+        // 1. Stop on unplug while unparked.
+        let mut stop_recovery = Recovery::default();
+        let mut stop_actions = Vec::new();
+        let empty_on_unparked = Cable {
+            role: Role::Empty,
+            parked: false,
+            peripheral_on: true,
+            ..Default::default()
+        };
+        stop_recovery.step(0., empty_on_unparked, |a| {
+            stop_actions.push(a);
+            true
+        });
+        stop_recovery.step(1.5, empty_on_unparked, |a| {
+            stop_actions.push(a);
+            true
+        });
+        assert_eq!(stop_actions, [Action::Stop]);
+
+        // 2. Start peripheral on sink while unparked.
+        let mut start_recovery = Recovery::default();
+        let mut start_actions = Vec::new();
+        let sink_off_unparked = Cable {
+            role: Role::Sink,
+            parked: false,
+            peripheral_off: true,
+            ..Default::default()
+        };
+        start_recovery.step(0., sink_off_unparked, |a| {
+            start_actions.push(a);
+            true
+        });
+        start_recovery.step(3., sink_off_unparked, |a| {
+            start_actions.push(a);
+            true
+        });
+        assert_eq!(start_actions, [Action::Start]);
+
+        // 3. Hold and Release run while unparked.
+        let mut hold_recovery = Recovery::default();
+        let mut hold_actions = Vec::new();
+        let source_unparked = Cable {
+            role: Role::Source,
+            parked: false,
+            ..Default::default()
+        };
+        hold_recovery.step(0., source_unparked, |a| {
+            hold_actions.push(a);
+            true
+        });
+        hold_recovery.step(3., source_unparked, |a| {
+            hold_actions.push(a);
+            true
+        });
+        assert!(hold_recovery.held());
+        let empty_unparked = Cable {
+            role: Role::Empty,
+            parked: false,
+            ..Default::default()
+        };
+        hold_recovery.step(4., empty_unparked, |a| {
+            hold_actions.push(a);
+            true
+        });
+        hold_recovery.step(9., empty_unparked, |a| {
+            hold_actions.push(a);
+            true
+        });
+        assert!(!hold_recovery.held());
+        assert_eq!(hold_actions, [Action::Hold, Action::Release]);
+
+        // 4. Retry remains gated on parked even after Hold ran unparked and failed.
+        let mut retry_recovery = Recovery::default();
+        let mut retry_actions = Vec::new();
+        let jetson_unparked = Cable {
+            role: Role::Source,
+            parked: false,
+            jetson: true,
+            ..Default::default()
+        };
+        for t in [0., 3., 5., 7., 9., 12.] {
+            retry_recovery.step(t, jetson_unparked, |a| {
+                retry_actions.push((t, a));
+                a == Action::Retry
+            });
+        }
+        assert_eq!(retry_actions, [(3., Action::Hold)]);
+        assert!(!retry_recovery.held());
+        retry_recovery.step(
+            14.,
+            Cable {
+                parked: true,
+                ..jetson_unparked
+            },
+            |a| {
+                retry_actions.push((14., a));
+                a == Action::Retry
+            },
+        );
+        assert_eq!(retry_actions, [(3., Action::Hold), (14., Action::Retry)]);
+        assert!(retry_recovery.held());
     }
 
     #[test]

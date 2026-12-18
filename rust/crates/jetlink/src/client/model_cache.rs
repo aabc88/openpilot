@@ -220,6 +220,11 @@ fn lfs_agent() -> ureq::Agent {
 fn resolve_redirect(current: &str, location: &str, require_https: bool) -> Result<String, Error> {
     let next = if location.starts_with("https://") || location.starts_with("http://") {
         location.to_owned()
+    } else if location.starts_with("//") {
+        let scheme_end = current
+            .find("://")
+            .ok_or(Error::Contract("invalid redirect base URL"))?;
+        format!("{}:{location}", &current[..scheme_end])
     } else if location.starts_with('/') {
         let scheme_end = current
             .find("://")
@@ -271,6 +276,58 @@ fn get_following_redirects(
     Err(Error::Contract("too many Jetlink model redirects"))
 }
 
+fn post_following_redirects(
+    agent: &ureq::Agent,
+    url: &str,
+    media_type: &str,
+    body: &[u8],
+    require_https: bool,
+) -> Result<ureq::http::Response<ureq::Body>, Error> {
+    if require_https && !url.starts_with("https://") {
+        return Err(Error::Contract("Jetlink model download URL must use HTTPS"));
+    }
+    let content_len = body.len().to_string();
+    let mut current = url.to_owned();
+    let mut post = true;
+    for _ in 0..=10 {
+        let response = if post {
+            let mut cursor = Cursor::new(body);
+            let request = ureq::http::Request::builder()
+                .method(ureq::http::Method::POST)
+                .uri(current.as_str())
+                .header("Accept", media_type)
+                .header("Content-Type", media_type)
+                .header("Content-Length", content_len.as_str())
+                .body(ureq::SendBody::from_reader(&mut cursor))
+                .map_err(|error| Error::Native(error.to_string()))?;
+            agent
+                .run(request)
+                .map_err(|error| Error::Native(error.to_string()))?
+        } else {
+            agent
+                .get(&current)
+                .header("Accept", media_type)
+                .call()
+                .map_err(|error| Error::Native(error.to_string()))?
+        };
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .ok_or(Error::Contract("redirect missing Location header"))?;
+            current = resolve_redirect(&current, location, require_https)?;
+            if matches!(status, 301 | 302 | 303) {
+                post = false;
+            }
+            continue;
+        }
+        return Ok(response);
+    }
+    Err(Error::Contract("too many Jetlink model redirects"))
+}
+
 fn lfs_resolve(
     agent: &ureq::Agent,
     endpoint: &str,
@@ -296,17 +353,9 @@ fn lfs_resolve(
         "objects": [{"oid": oid, "size": size}],
     }))
     .ok()?;
-    let content_len = body.len().to_string();
-    let mut cursor = Cursor::new(body);
-    let request = ureq::http::Request::builder()
-        .method(ureq::http::Method::POST)
-        .uri(format!("{endpoint}/objects/batch"))
-        .header("Accept", LFS_MEDIA_TYPE)
-        .header("Content-Type", LFS_MEDIA_TYPE)
-        .header("Content-Length", &content_len)
-        .body(ureq::SendBody::from_reader(&mut cursor))
-        .ok()?;
-    let response = agent.run(request).ok()?;
+    let url = format!("{endpoint}/objects/batch");
+    let response =
+        post_following_redirects(agent, &url, LFS_MEDIA_TYPE, &body, require_https).ok()?;
     if response.status().as_u16() != 200 {
         return None;
     }
@@ -921,5 +970,107 @@ mod http_tests {
         assert_eq!(out, dest);
         assert_eq!(fs::read(&dest).unwrap(), payload);
         assert!(!dir.path().join("model.onnx.part").exists());
+    }
+
+    #[test]
+    fn lfs_resolve_follows_post_redirects_and_rejects_https_downgrade() {
+        use std::{net::TcpListener, thread};
+        // Non-HTTPS downgrade must always be rejected when require_https is enabled.
+        assert!(resolve_redirect(
+            "https://gitlab.com/commaai/openpilot-lfs.git/info/lfs/objects/batch",
+            "http://gitlab.com/moved/objects/batch",
+            true
+        )
+        .is_err());
+        assert_eq!(
+            resolve_redirect(
+                "https://gitlab.com/commaai/openpilot-lfs.git/info/lfs/objects/batch",
+                "//cdn.example.com/objects/batch",
+                true
+            )
+            .unwrap(),
+            "https://cdn.example.com/objects/batch"
+        );
+
+        let oid = "a".repeat(64);
+        let size = 1234u64;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let endpoint = format!("http://{addr}/old/lfs");
+        let oid_clone = oid.clone();
+
+        let worker = thread::spawn(move || {
+            let read_req = |stream: &mut std::net::TcpStream| -> (String, Vec<u8>) {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut b).unwrap();
+                    head.push(b[0]);
+                }
+                let head_str = String::from_utf8_lossy(&head).into_owned();
+                let cl: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; cl];
+                if cl > 0 {
+                    stream.read_exact(&mut body).unwrap();
+                }
+                (head_str, body)
+            };
+
+            // 1. POST /old/lfs/objects/batch -> 307 to /new/lfs/objects/batch (preserves POST + body)
+            let (mut s1, _) = server.accept().unwrap();
+            let (h1, b1) = read_req(&mut s1);
+            assert!(h1.starts_with("POST /old/lfs/objects/batch"));
+            assert!(!b1.is_empty());
+            s1.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /new/lfs/objects/batch\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+
+            // 2. POST /new/lfs/objects/batch -> 302 to /final/batch (switches to GET per RFC 9110 / urllib)
+            let (mut s2, _) = server.accept().unwrap();
+            let (h2, b2) = read_req(&mut s2);
+            assert!(h2.starts_with("POST /new/lfs/objects/batch"));
+            assert_eq!(b2, b1);
+            s2.write_all(b"HTTP/1.1 302 Found\r\nLocation: /final/batch\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+
+            // 3. GET /final/batch -> 200 JSON with download href
+            let (mut s3, _) = server.accept().unwrap();
+            let (h3, b3) = read_req(&mut s3);
+            assert!(h3.starts_with("GET /final/batch"));
+            assert!(b3.is_empty());
+            let resp = serde_json::to_vec(&json!({
+                "objects": [{
+                    "oid": oid_clone,
+                    "size": size,
+                    "actions": {"download": {"href": format!("http://{addr}/blob.onnx")}}
+                }]
+            }))
+            .unwrap();
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s3.write_all(&resp).unwrap();
+        });
+
+        let http = lfs_agent();
+        assert_eq!(
+            lfs_resolve(&http, &endpoint, &oid, size, false),
+            Some(format!("http://{addr}/blob.onnx"))
+        );
+        // With require_https = true, an HTTP endpoint is rejected before connecting.
+        assert_eq!(lfs_resolve(&http, &endpoint, &oid, size, true), None);
+        worker.join().unwrap();
     }
 }
