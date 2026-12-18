@@ -12,6 +12,56 @@ pub trait Platform {
     fn token(&mut self) -> Result<Option<String>, Error>;
     fn assist(&mut self, token: &str) -> Result<Vec<Vec<u8>>, Error>;
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlmanacSave {
+    Saved,
+    Nack,
+    Timeout,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AlmanacBackupGuard {
+    consecutive_nacks: u8,
+    disabled: bool,
+}
+
+impl AlmanacBackupGuard {
+    pub const MAX_CONSECUTIVE_NACKS: u8 = 2;
+
+    pub fn should_attempt(&self) -> bool {
+        !self.disabled
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_nacks = 0;
+        self.disabled = false;
+    }
+
+    /// Observe one periodic `UBX-UPD-SOS` save outcome.
+    /// Returns `true` once when repeated explicit NACKs disable further periodic saves.
+    pub fn observe(&mut self, outcome: AlmanacSave) -> bool {
+        match outcome {
+            AlmanacSave::Saved => {
+                self.consecutive_nacks = 0;
+                false
+            }
+            AlmanacSave::Timeout => false,
+            AlmanacSave::Nack => {
+                if self.disabled {
+                    return false;
+                }
+                self.consecutive_nacks = self.consecutive_nacks.saturating_add(1);
+                if self.consecutive_nacks >= Self::MAX_CONSECUTIVE_NACKS {
+                    self.disabled = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
 pub struct Pigeon<P> {
     pub platform: P,
 }
@@ -106,14 +156,23 @@ impl<P: Platform> Pigeon<P> {
         }
         Ok(false)
     }
-    pub fn save_almanac(&mut self) -> Result<(), Error> {
+    pub fn save_almanac_outcome(&mut self) -> Result<AlmanacSave, Error> {
         self.platform.send(SAVE)?;
         match self.wait_ack(UBLOX_SOS_ACK, UBLOX_SOS_NACK) {
-            Ok(true) => self.platform.log("info", "Done storing almanac"),
-            Ok(false) => self.platform.log("error", "Error storing almanac"),
-            Err(Error::Timeout) => Ok(()),
+            Ok(true) => {
+                self.platform.log("info", "Done storing almanac")?;
+                Ok(AlmanacSave::Saved)
+            }
+            Ok(false) => {
+                self.platform.log("error", "Error storing almanac")?;
+                Ok(AlmanacSave::Nack)
+            }
+            Err(Error::Timeout) => Ok(AlmanacSave::Timeout),
             Err(error) => Err(error),
         }
+    }
+    pub fn save_almanac(&mut self) -> Result<(), Error> {
+        self.save_almanac_outcome().map(|_| ())
     }
     fn configure(&mut self) -> Result<(), Error> {
         for command in CONFIG_COMMANDS {
@@ -270,5 +329,66 @@ mod tests {
             platform: FakePlatform::new(vec![UBLOX_ACK[..3].to_vec(), UBLOX_ACK[3..].to_vec()]),
         };
         assert!(pigeon.wait_ack(UBLOX_ACK, UBLOX_NACK).unwrap());
+    }
+
+    #[test]
+    fn almanac_backup_guard_pauses_only_after_repeated_explicit_nacks() {
+        let mut guard = AlmanacBackupGuard::default();
+        assert!(guard.should_attempt());
+        // Single NACK followed by timeout keeps retrying; ACK resets the streak.
+        assert!(!guard.observe(AlmanacSave::Nack));
+        assert!(guard.should_attempt());
+        assert!(!guard.observe(AlmanacSave::Timeout));
+        assert!(guard.should_attempt());
+        assert!(!guard.observe(AlmanacSave::Saved));
+        assert!(guard.should_attempt());
+
+        // Two consecutive explicit NACKs pause further periodic saves once.
+        assert!(!guard.observe(AlmanacSave::Nack));
+        assert!(guard.should_attempt());
+        assert!(guard.observe(AlmanacSave::Nack));
+        assert!(!guard.should_attempt());
+        assert!(!guard.observe(AlmanacSave::Nack));
+
+        // Receiver re-initialization restores periodic save attempts.
+        guard.reset();
+        assert!(guard.should_attempt());
+    }
+
+    #[test]
+    fn save_almanac_outcome_classifies_ack_nack_and_timeout() {
+        let mut ack_pigeon = Pigeon {
+            platform: FakePlatform::new(vec![UBLOX_SOS_ACK.to_vec()]),
+        };
+        assert_eq!(
+            ack_pigeon.save_almanac_outcome().unwrap(),
+            AlmanacSave::Saved
+        );
+        assert!(ack_pigeon
+            .platform
+            .logs
+            .iter()
+            .any(|(lvl, msg)| lvl == "info" && msg == "Done storing almanac"));
+
+        let mut nack_pigeon = Pigeon {
+            platform: FakePlatform::new(vec![UBLOX_SOS_NACK.to_vec()]),
+        };
+        assert_eq!(
+            nack_pigeon.save_almanac_outcome().unwrap(),
+            AlmanacSave::Nack
+        );
+        assert!(nack_pigeon
+            .platform
+            .logs
+            .iter()
+            .any(|(lvl, msg)| lvl == "error" && msg == "Error storing almanac"));
+
+        let mut timeout_pigeon = Pigeon {
+            platform: FakePlatform::new(Vec::new()),
+        };
+        assert_eq!(
+            timeout_pigeon.save_almanac_outcome().unwrap(),
+            AlmanacSave::Timeout
+        );
     }
 }

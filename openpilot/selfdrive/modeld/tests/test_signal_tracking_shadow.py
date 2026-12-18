@@ -214,8 +214,9 @@ def test_should_log_shadow_throttles_idle_and_emits_changes_tracks_and_heartbeat
   assert emit is True
   emit2, sig2 = should_log_shadow(idle, sig, 10.0, 10.1)
   assert emit2 is False
-  assert should_log_shadow(idle, sig2, 10.0, 11.0)[0] is False
-  emit3, _ = should_log_shadow(idle, sig2, 10.0, 15.0)
+  assert should_log_shadow(idle, sig2, 10.0, 15.0)[0] is False
+  assert should_log_shadow(idle, sig2, 10.0, 39.9)[0] is False
+  emit3, _ = should_log_shadow(idle, sig2, 10.0, 40.0)
   assert emit3 is True
 
   with_active_track = {**idle, 'tracks': [{'id': 1, 'state': 'red'}]}
@@ -235,7 +236,7 @@ def test_should_log_shadow_throttles_daytime_unknown_tracks_and_emits_active_tra
   emit0, sig0 = should_log_shadow(idle, None, 0.0, 10.0)
   assert emit0 is True
 
-  # Daytime rejected/unconfirmed unknown tracks stay subject to the 5.0 s throttle.
+  # Daytime rejected/unconfirmed unknown tracks stay subject to the 30.0 s throttle.
   rejected_tracks = {
     **idle,
     'tracks': [
@@ -255,8 +256,9 @@ def test_should_log_shadow_throttles_daytime_unknown_tracks_and_emits_active_tra
   emit_rejected, sig_rejected = should_log_shadow(rejected_tracks, sig0, 10.0, 10.1)
   assert emit_rejected is False
   assert sig_rejected == sig0
-  assert should_log_shadow(rejected_tracks, sig_rejected, 10.0, 11.0)[0] is False
-  emit_rejected_hb, _ = should_log_shadow(rejected_tracks, sig_rejected, 10.0, 15.0)
+  assert should_log_shadow(rejected_tracks, sig_rejected, 10.0, 15.0)[0] is False
+  assert should_log_shadow(rejected_tracks, sig_rejected, 10.0, 39.9)[0] is False
+  emit_rejected_hb, _ = should_log_shadow(rejected_tracks, sig_rejected, 10.0, 40.0)
   assert emit_rejected_hb is True
 
   # Active colored track bypasses the throttle even while overall prediction stays unknown.
@@ -273,7 +275,7 @@ def test_should_log_shadow_throttles_daytime_unknown_tracks_and_emits_active_tra
   assert emit_active_cont is True
 
   # Dropping back from an active track to unknown tracks logs the transition immediately,
-  # then resumes 5.0 s throttling on subsequent unchanged unknown frames.
+  # then resumes 30.0 s throttling on subsequent unchanged unknown frames.
   emit_clear, sig_clear = should_log_shadow(rejected_tracks, sig_active2, 10.2, 10.3)
   assert emit_clear is True
   emit_after_clear, _ = should_log_shadow(rejected_tracks, sig_clear, 10.3, 10.4)

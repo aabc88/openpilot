@@ -1254,8 +1254,8 @@ class GuiApplication:
       else:
         cloudlog.error(f"raylib: Unknown level {log_level}: {text_str}")
 
-    # ensure we get all the logs forwarded to us
-    rl.set_trace_log_level(rl.TraceLogLevel.LOG_DEBUG)
+    # Forward warnings and errors without flooding swaglog with per-asset INFO loads.
+    rl.set_trace_log_level(rl.TraceLogLevel.LOG_WARNING)
 
     # Store callback reference
     self._trace_log_callback = trace_log_callback

@@ -1,7 +1,7 @@
 use crate::{
     native::{self, Config, Native},
     parser::Parser,
-    pigeon::{Pigeon, Platform},
+    pigeon::{AlmanacBackupGuard, Pigeon, Platform},
     Error,
 };
 use openpilot_cereal::log_capnp::event;
@@ -48,6 +48,7 @@ fn build_ublox_raw_event(bytes: &[u8], log_mono_time_ns: u64) -> Vec<u8> {
 fn receive_loop(pigeon: &mut Pigeon<Native>, publisher: &mut PubMaster) -> Result<(), Error> {
     pigeon.init()?;
     let mut last_save = pigeon.platform.monotonic();
+    let mut almanac_guard = AlmanacBackupGuard::default();
     loop {
         let bytes = pigeon.platform.receive()?;
         if bytes.first() == Some(&0) {
@@ -55,6 +56,8 @@ fn receive_loop(pigeon: &mut Pigeon<Native>, publisher: &mut PubMaster) -> Resul
                 .platform
                 .log("warning", "received invalid data from ublox, re-initing!")?;
             pigeon.init()?;
+            almanac_guard.reset();
+            last_save = pigeon.platform.monotonic();
             continue;
         }
         if bytes.is_empty() {
@@ -64,7 +67,15 @@ fn receive_loop(pigeon: &mut Pigeon<Native>, publisher: &mut PubMaster) -> Resul
         let packet = build_ublox_raw_event(&bytes, native::monotonic_ns());
         publisher.send("ubloxRaw", &packet)?;
         if pigeon.platform.monotonic() - last_save > 300. {
-            pigeon.save_almanac()?;
+            if almanac_guard.should_attempt() {
+                let outcome = pigeon.save_almanac_outcome()?;
+                if almanac_guard.observe(outcome) {
+                    pigeon.platform.log(
+                        "warning",
+                        "Almanac flash backup unsupported (repeated NACK); pausing periodic saves",
+                    )?;
+                }
+            }
             last_save = pigeon.platform.monotonic();
         }
     }

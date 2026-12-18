@@ -135,16 +135,47 @@ class TTYPigeon:
         return True
     return False
 
-def save_almanac(pigeon: TTYPigeon) -> None:
+class AlmanacBackupGuard:
+  MAX_CONSECUTIVE_NACKS = 2
+
+  def __init__(self) -> None:
+    self.consecutive_nacks = 0
+    self.disabled = False
+
+  def should_attempt(self) -> bool:
+    return not self.disabled
+
+  def reset(self) -> None:
+    self.consecutive_nacks = 0
+    self.disabled = False
+
+  def observe(self, outcome: bool | None) -> bool:
+    if outcome is True:
+      self.consecutive_nacks = 0
+      return False
+    if outcome is None:
+      return False
+    if self.disabled:
+      return False
+    self.consecutive_nacks += 1
+    if self.consecutive_nacks >= self.MAX_CONSECUTIVE_NACKS:
+      self.disabled = True
+      return True
+    return False
+
+
+def save_almanac(pigeon: TTYPigeon) -> bool | None:
   # store almanac in flash
   pigeon.send(b"\xB5\x62\x09\x14\x04\x00\x00\x00\x00\x00\x21\xEC")
   try:
     if pigeon.wait_for_ack(ack=UBLOX_SOS_ACK, nack=UBLOX_SOS_NACK):
       cloudlog.info("Done storing almanac")
+      return True
     else:
       cloudlog.error("Error storing almanac")
+      return False
   except TimeoutError:
-    pass
+    return None
 
 def init_baudrate(pigeon: TTYPigeon):
   # ublox default setting on startup is 9600 baudrate
@@ -278,12 +309,15 @@ def run_receiving(duration: int = 0):
 
   start_time = time.monotonic()
   last_almanac_save = time.monotonic()
+  almanac_guard = AlmanacBackupGuard()
   while (duration == 0) or (time.monotonic() - start_time < duration):
     dat = pigeon.receive()
     if len(dat) > 0:
       if dat[0] == 0x00:
         cloudlog.warning("received invalid data from ublox, re-initing!")
         init(pigeon)
+        almanac_guard.reset()
+        last_almanac_save = time.monotonic()
         continue
 
       # send out to socket
@@ -293,7 +327,9 @@ def run_receiving(duration: int = 0):
 
       # save almanac every 5 minutes
       if (time.monotonic() - last_almanac_save) > 60*5:
-        save_almanac(pigeon)
+        if almanac_guard.should_attempt():
+          if almanac_guard.observe(save_almanac(pigeon)):
+            cloudlog.warning("Almanac flash backup unsupported (repeated NACK); pausing periodic saves")
         last_almanac_save = time.monotonic()
     else:
       # prevent locking up a CPU core if ublox disconnects

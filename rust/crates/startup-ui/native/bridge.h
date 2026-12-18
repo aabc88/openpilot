@@ -54,7 +54,7 @@ public:
 };
 class Surface {
 public:
-  Surface(int32_t width, int32_t height, rust::Str title, uint32_t flags, int32_t level=LOG_DEBUG, bool apply_flags=true);
+  Surface(int32_t width, int32_t height, rust::Str title, uint32_t flags, int32_t level=LOG_WARNING, bool apply_flags=true);
   ~Surface();
   uint32_t texture(Image &image, int32_t logical_width, int32_t logical_height);
   void clear(uint32_t color) noexcept;
