@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod lane_input;
 pub mod obd;
 pub mod peripherals;
+mod printable;
 
 /// Same storage as openpilot.common.big_model_catalog, including isolated host tests.
 pub fn internal_model_store() -> Option<std::path::PathBuf> {
@@ -63,11 +64,7 @@ fn identity_entry(v: &Value, storage: Option<&Path>) -> Option<catalog::ModelEnt
 }
 pub fn selected(p: &Params) -> Result<Option<Model>, Error> {
     let current = slot(p, ACTIVE)?;
-    Ok(if current.is_null() {
-        model("default")
-    } else {
-        identity(&current)
-    })
+    Ok(identity(&current).or_else(|| model("default")))
 }
 pub fn schedule(p: &Params, key: &str) -> Result<bool, Error> {
     let Some(entry) = catalog::model_with_additions(None, key) else {
@@ -83,15 +80,23 @@ pub fn schedule(p: &Params, key: &str) -> Result<bool, Error> {
     Ok(true)
 }
 pub fn library(p: &Params, value: &mut Value, parked: bool) -> Result<(), Error> {
-    let active = catalog::selected_with_additions(p, None)?.map(|m| m.sha);
-    let next = identity_entry(&slot(p, NEXT)?, None)
+    library_with_storage(p, value, parked, None)
+}
+fn library_with_storage(
+    p: &Params,
+    value: &mut Value,
+    parked: bool,
+    storage: Option<&Path>,
+) -> Result<(), Error> {
+    let active = catalog::selected_with_additions(p, storage)?.map(|m| m.sha);
+    let next = identity_entry(&slot(p, NEXT)?, storage)
         .map(|m| m.sha)
         .filter(|s| active.as_deref() != Some(s.as_str()));
     let editable = (p.get_bool("IsOffroad")? && !p.get_bool("IsOnroad")?) || parked;
     value["orin_model"] = json!(active);
     value["orin_next_model"] = json!(next);
     value["orin_models"] = Value::Array(
-        catalog::all_models(None)
+        catalog::all_models(storage)
             .into_iter()
             .map(|m| json!([m.sha, m.name, m.sha]))
             .collect(),
@@ -384,5 +389,72 @@ mod tests {
             .update_with_boot_and_parked(&p, true, "boot-1", true)
             .unwrap());
         assert_eq!(selected(&p).unwrap().unwrap().0, second.0);
+    }
+
+    #[test]
+    fn selected_and_library_fall_back_to_fairy_and_append_additions_after_builtins() {
+        let directory = tempfile::tempdir().unwrap();
+        let p = Params::open(directory.path(), "d").unwrap();
+        let storage = directory.path().join("models");
+        fs::create_dir_all(&storage).unwrap();
+
+        let fairy = model("default").unwrap();
+        assert_eq!(fairy.0, catalog::FAIRY_SHA);
+
+        // Missing, malformed, non-object, alias, and unknown/stale SHAs all fall back to FAIRY.
+        assert_eq!(selected(&p).unwrap(), Some(fairy));
+        for payload in [
+            "{broken",
+            "null",
+            "[]",
+            "{}",
+            r#"{"sha256":123}"#,
+            r#"{"sha256":"n16"}"#,
+            r#"{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        ] {
+            p.put(ACTIVE, payload.as_bytes()).unwrap();
+            assert_eq!(selected(&p).unwrap(), Some(fairy), "payload={payload}");
+        }
+
+        // Write a valid dynamic catalog with two additions (lexicographically reversed SHAs
+        // to prove feed order is preserved after built-ins).
+        let first_extra = "f".repeat(64);
+        let second_extra = "2".repeat(64);
+        let mut rows: Vec<Value> = MODELS
+            .iter()
+            .map(|&(sha, name, size)| json!({"sha": sha, "name": name, "size": size}))
+            .collect();
+        rows.push(json!({
+            "sha": first_extra,
+            "name": "Extra Alpha",
+            "size": 766_137_036,
+            "jetlink": "standard-v1",
+        }));
+        rows.push(json!({
+            "sha": second_extra,
+            "name": "Extra Beta",
+            "size": 766_000_000,
+            "jetlink": "standard-v1",
+        }));
+        fs::write(
+            catalog::cache_path(&storage),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+
+        let mut web = json!({});
+        library_with_storage(&p, &mut web, false, Some(&storage)).unwrap();
+        assert_eq!(web["orin_model"], catalog::FAIRY_SHA);
+        let listed = web["orin_models"].as_array().unwrap();
+        assert_eq!(listed.len(), MODELS.len() + 2);
+        assert_eq!(listed[0], json!([MODELS[0].0, MODELS[0].1, MODELS[0].0]));
+        assert_eq!(
+            listed[MODELS.len()],
+            json!([first_extra, "Extra Alpha", first_extra])
+        );
+        assert_eq!(
+            listed[MODELS.len() + 1],
+            json!([second_extra, "Extra Beta", second_extra])
+        );
     }
 }

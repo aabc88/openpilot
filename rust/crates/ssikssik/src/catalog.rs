@@ -128,48 +128,12 @@ fn valid_export(value: &str) -> bool {
         && right.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Exact character printability matching Python's `str.isprintable()`:
-/// allows ASCII printable characters (`0x20..=0x7e`) and printable Unicode
-/// characters while rejecting control (`Cc`), separator/whitespace (`Zl`/`Zp`/`Zs`
-/// except `' '`), format (`Cf`), private-use (`Co`), and noncharacter (`Cn`)
-/// code points.
+/// Exact character printability matching Python 3.12's `str.isprintable()`
+/// across all Unicode scalar values, rejecting control (`Cc`), format (`Cf`),
+/// private-use (`Co`), unassigned (`Cn`, e.g. `U+0378`), and non-ASCII
+/// separator (`Zl`/`Zp`/`Zs`) code points.
 fn is_printable(c: char) -> bool {
-    if c.is_ascii() {
-        return (0x20..=0x7e).contains(&u32::from(c));
-    }
-    if c.is_control() || c.is_whitespace() {
-        return false;
-    }
-    if (u32::from(c) & 0xfffe) == 0xfffe {
-        return false;
-    }
-    !matches!(
-        c,
-        '\u{00ad}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061c}'
-            | '\u{06dd}'
-            | '\u{070f}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08e2}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{e000}'..='\u{f8ff}'
-            | '\u{fdd0}'..='\u{fdef}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{110bd}'
-            | '\u{110cd}'
-            | '\u{13430}'..='\u{1343f}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}'
-            | '\u{f0000}'..='\u{ffffd}'
-            | '\u{100000}'..='\u{10fffd}'
-    )
+    crate::printable::is_printable(c)
 }
 
 fn is_printable_name(name: &str) -> bool {
@@ -311,25 +275,29 @@ pub fn model_with_additions(storage: Option<&Path>, key: &str) -> Option<ModelEn
         .find(|entry| entry.sha == key)
 }
 
-/// All available models: validated dynamic `standard-v1` additions first in feed order
-/// (matching `jetlink_models.model_groups`), followed by all built-in models in catalog order.
+/// All available models: built-in models in catalog order followed by validated
+/// dynamic `standard-v1` additions in feed order (matching `jetlink_models.available_models()`).
 #[must_use]
 pub fn all_models(storage: Option<&Path>) -> Vec<ModelEntry> {
-    let mut entries = Vec::new();
+    let mut entries: Vec<ModelEntry> = MODELS
+        .iter()
+        .map(|&(sha, name, size)| ModelEntry {
+            sha: sha.to_owned(),
+            name: name.to_owned(),
+            size,
+            export: builtin_export(sha).map(str::to_owned),
+        })
+        .collect();
     if let Some(dir) = resolve_storage(storage) {
         entries.extend(read_additions(&dir));
     }
-    entries.extend(MODELS.iter().map(|&(sha, name, size)| ModelEntry {
-        sha: sha.to_owned(),
-        name: name.to_owned(),
-        size,
-        export: builtin_export(sha).map(str::to_owned),
-    }));
     entries
 }
 
 /// Read the active Jetlink selection from `Params`, supporting both built-in models
-/// and validated dynamic `standard-v1` additions.
+/// and validated dynamic `standard-v1` additions. Falls back to `FAIRY` (`default`)
+/// whenever `SsikssikJetlinkModel` is missing, malformed, has no `"sha256"`, or
+/// references an unknown/expired SHA (matching `openpilot/jetlink_models.py:selected_sha`).
 pub fn selected_with_additions(
     p: &Params,
     storage: Option<&Path>,
@@ -338,13 +306,12 @@ pub fn selected_with_additions(
         .get(ACTIVE)?
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .unwrap_or(Value::Null);
-    if current.is_null() {
-        return Ok(model_with_additions(storage, "default"));
+    if let Some(sha) = current.get("sha256").and_then(Value::as_str) {
+        if let Some(entry) = model_with_additions(storage, sha).filter(|entry| entry.sha == sha) {
+            return Ok(Some(entry));
+        }
     }
-    let Some(sha) = current["sha256"].as_str() else {
-        return Ok(None);
-    };
-    Ok(model_with_additions(storage, sha).filter(|entry| entry.sha == sha))
+    Ok(model_with_additions(storage, "default"))
 }
 
 #[cfg(test)]
@@ -422,9 +389,9 @@ mod tests {
         );
         let all = all_models(Some(dir.path()));
         assert_eq!(all.len(), MODELS.len() + 2);
-        assert_eq!(all[0].sha, sha_with_export);
-        assert_eq!(all[1].sha, sha_lfs);
-        assert_eq!(all[2].sha, MODELS[0].0);
+        assert_eq!(all[0].sha, MODELS[0].0);
+        assert_eq!(all[MODELS.len()].sha, sha_with_export);
+        assert_eq!(all[MODELS.len() + 1].sha, sha_lfs);
     }
 
     #[test]
@@ -478,6 +445,7 @@ mod tests {
             json!({"sha": "1".repeat(64), "name": "Private\u{e000}Use", "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": "Tag\u{e0041}Char", "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": "Nonchar\u{ffff}", "size": 100, "jetlink": "standard-v1"}),
+            json!({"sha": "1".repeat(64), "name": "Unassigned\u{0378}Cn", "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": "springbok", "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": "x".repeat(65), "size": 100, "jetlink": "standard-v1"}),
             json!({"sha": "1".repeat(64), "name": "", "size": 100, "jetlink": "standard-v1"}),
@@ -514,6 +482,71 @@ mod tests {
         assert_eq!(
             builtin_export("09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec"),
             None
+        );
+    }
+
+    #[test]
+    fn selected_with_additions_falls_back_to_fairy_on_unknown_stale_or_malformed_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        let storage = dir.path().join("models");
+        std::fs::create_dir_all(&storage).unwrap();
+
+        let fairy = model_with_additions(Some(&storage), "default").unwrap();
+        assert_eq!(fairy.sha, FAIRY_SHA);
+
+        // Missing slot -> FAIRY.
+        assert_eq!(
+            selected_with_additions(&params, Some(&storage)).unwrap(),
+            Some(fairy.clone())
+        );
+
+        // Malformed JSON, non-object, missing sha256, alias, and unknown SHA -> FAIRY.
+        for payload in [
+            "{broken",
+            "null",
+            "[1, 2]",
+            "{}",
+            r#"{"sha256":42}"#,
+            r#"{"sha256":"n16"}"#,
+            r#"{"sha256":"deadbeef"}"#,
+            r#"{"sha256":"9999999999999999999999999999999999999999999999999999999999999999"}"#,
+        ] {
+            params.put(ACTIVE, payload.as_bytes()).unwrap();
+            assert_eq!(
+                selected_with_additions(&params, Some(&storage)).unwrap(),
+                Some(fairy.clone()),
+                "payload={payload}"
+            );
+        }
+
+        // Dynamic addition resolves while present in cache, and falls back to FAIRY once expired/removed.
+        let dynamic_sha = "a".repeat(64);
+        let mut rows = base_rows();
+        rows.push(json!({
+            "sha": dynamic_sha,
+            "name": "Dynamic Test Model",
+            "size": 766_137_036,
+            "jetlink": "standard-v1",
+        }));
+        std::fs::write(cache_path(&storage), serde_json::to_vec(&rows).unwrap()).unwrap();
+        params
+            .put(
+                ACTIVE,
+                serde_json::to_vec(&json!({"sha256": dynamic_sha, "displayName": "Dynamic Test Model"}))
+                    .unwrap()
+                    .as_slice(),
+            )
+            .unwrap();
+        let resolved = selected_with_additions(&params, Some(&storage))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.sha, dynamic_sha);
+
+        std::fs::remove_file(cache_path(&storage)).unwrap();
+        assert_eq!(
+            selected_with_additions(&params, Some(&storage)).unwrap(),
+            Some(fairy)
         );
     }
 }

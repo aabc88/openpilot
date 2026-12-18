@@ -129,12 +129,25 @@ fn should_fallback_to_usb(
 
 fn link_disabled(params: &Params, usb_devices: &Path) -> bool {
     openpilot_jetlink::gadget::egpu_present(usb_devices).unwrap_or(false)
-        || params
-            .get(openpilot_ssikssik::USB)
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some(b"0")
+        || !params.get_bool(openpilot_ssikssik::USB).unwrap_or(false)
+}
+
+fn step_port_recovery(
+    recovery: &mut Recovery,
+    now: f64,
+    dormant: bool,
+    connected: bool,
+    mut is_parked: impl FnMut() -> bool,
+    observe: impl FnOnce(bool) -> recovery::Cable,
+    mut apply: impl FnMut(Action) -> bool,
+) {
+    let cable = observe(!connected && !dormant && is_parked());
+    recovery.step(now, cable, |action| {
+        if matches!(action, Action::Retry | Action::Restart) && (dormant || !is_parked()) {
+            return false;
+        }
+        apply(action)
+    });
 }
 
 fn gadget_ready(gadget: &Path, mount: &Path, composite: bool) -> bool {
@@ -767,28 +780,29 @@ fn run() -> Result<(), EntryError> {
                     },
                 )
             });
-            if !dormancy.is_dormant()
-                && (recovery.held()
-                    || recovery.charging()
-                    || charge_phone
-                    || params.get_bool(openpilot_ssikssik::USB).unwrap_or(false))
+            if recovery.held()
+                || recovery.charging()
+                || charge_phone
+                || params.get_bool(openpilot_ssikssik::USB).unwrap_or(false)
             {
-                let cable = recovery::observe_with_charging(
-                    !connected && parked(&params),
+                step_port_recovery(
+                    &mut recovery,
+                    now,
+                    dormancy.is_dormant(),
                     connected,
-                    charge_phone,
+                    || parked(&params),
+                    |allow_recovery| {
+                        recovery::observe_with_charging(allow_recovery, connected, charge_phone)
+                    },
+                    |action| {
+                        let stamp = openpilot_jetlink::now_ns();
+                        usb_helper(&["--recover-cable", action.name(), &stamp.to_string()])
+                            .unwrap_or_else(|err| {
+                                eprintln!("Jetlink USB {action:?}: {err}");
+                                false
+                            })
+                    },
                 );
-                recovery.step(now, cable, |action| {
-                    let stamp = openpilot_jetlink::now_ns();
-                    if matches!(action, Action::Retry | Action::Restart) && !parked(&params) {
-                        return false;
-                    }
-                    usb_helper(&["--recover-cable", action.name(), &stamp.to_string()])
-                        .unwrap_or_else(|err| {
-                            eprintln!("Jetlink USB {action:?}: {err}");
-                            false
-                        })
-                });
             }
         }
         if agnos {
@@ -1303,8 +1317,13 @@ mod tests {
         let params = Params::open(dir.path(), "d").unwrap();
         let usb = dir.path().join("usb");
         fs::create_dir_all(&usb).unwrap();
-        // Missing param and no eGPU -> enabled.
-        assert!(!link_disabled(&params, &usb));
+        // Missing, empty, or non-"1" param -> disabled (matches settings.py:mode() and get_bool).
+        assert!(link_disabled(&params, &usb));
+        params.put(openpilot_ssikssik::USB, b"").unwrap();
+        assert!(link_disabled(&params, &usb));
+        params.put(openpilot_ssikssik::USB, b"2").unwrap();
+        assert!(link_disabled(&params, &usb));
+        // Explicit USB on ("1") and no eGPU -> enabled.
         params.put_bool(openpilot_ssikssik::USB, true).unwrap();
         assert!(!link_disabled(&params, &usb));
         // Explicit USB off -> disabled even without eGPU.
@@ -1317,5 +1336,209 @@ mod tests {
         fs::write(dev.join("idVendor"), "174c\n").unwrap();
         fs::write(dev.join("idProduct"), "2464\n").unwrap();
         assert!(link_disabled(&params, &usb));
+    }
+
+    #[test]
+    fn dormancy_suppresses_retry_and_restart_while_permitting_release_and_stop() {
+        use openpilot_jetlink::recovery::{Cable, Role};
+
+        // 1. Retry is suppressed while dormant (and not burned), then runs once awake.
+        let mut retry_recovery = Recovery::default();
+        let mut actions = Vec::new();
+        for t in [0., 3.] {
+            step_port_recovery(
+                &mut retry_recovery,
+                t,
+                false,
+                false,
+                || true,
+                |parked| Cable {
+                    role: Role::Source,
+                    parked,
+                    jetson: true,
+                    ..Default::default()
+                },
+                |a| {
+                    actions.push((t, a));
+                    false // initial Hold fails -> settled = true, held = false
+                },
+            );
+        }
+        assert_eq!(actions, [(3., Action::Hold)]);
+        for t in [4., 6., 8., 10., 12.] {
+            step_port_recovery(
+                &mut retry_recovery,
+                t,
+                true, // dormant
+                false,
+                || true,
+                |parked| {
+                    assert!(!parked, "dormancy must clear Cable.parked");
+                    Cable {
+                        role: Role::Source,
+                        parked,
+                        jetson: true,
+                        ..Default::default()
+                    }
+                },
+                |a| {
+                    actions.push((t, a));
+                    true
+                },
+            );
+        }
+        assert_eq!(actions, [(3., Action::Hold)]);
+        // Once awake and parked, Retry fires cleanly.
+        for t in [14., 16., 18.] {
+            step_port_recovery(
+                &mut retry_recovery,
+                t,
+                false,
+                false,
+                || true,
+                |parked| {
+                    assert!(parked);
+                    Cable {
+                        role: Role::Source,
+                        parked,
+                        jetson: true,
+                        ..Default::default()
+                    }
+                },
+                |a| {
+                    actions.push((t, a));
+                    true
+                },
+            );
+        }
+        assert_eq!(actions, [(3., Action::Hold), (14., Action::Retry)]);
+        assert!(retry_recovery.held());
+
+        // 2. While dormant with an active hold, stalled Sink never triggers Restart,
+        //    whereas unplugging to Empty still triggers Release and Stop.
+        let mut cleanup_recovery = Recovery::default();
+        let mut cleanup_actions = Vec::new();
+        for t in [0., 3.] {
+            step_port_recovery(
+                &mut cleanup_recovery,
+                t,
+                false,
+                false,
+                || true,
+                |parked| Cable {
+                    role: Role::Source,
+                    parked,
+                    ..Default::default()
+                },
+                |a| {
+                    cleanup_actions.push((t, a));
+                    true // Hold succeeds -> held = true
+                },
+            );
+        }
+        assert!(cleanup_recovery.held());
+        assert_eq!(cleanup_actions, [(3., Action::Hold)]);
+
+        // Stalled Sink while dormant must not trigger Restart.
+        for t in [4., 6., 18., 22., 30.] {
+            step_port_recovery(
+                &mut cleanup_recovery,
+                t,
+                true, // dormant
+                false,
+                || true,
+                |parked| {
+                    assert!(!parked);
+                    Cable {
+                        role: Role::Sink,
+                        parked,
+                        stalled: true,
+                        ..Default::default()
+                    }
+                },
+                |a| {
+                    cleanup_actions.push((t, a));
+                    true
+                },
+            );
+        }
+        assert_eq!(cleanup_actions, [(3., Action::Hold)]);
+
+        // Unplugging while dormant must still Release the sink hold after 5 s
+        // and Stop UDC peripheral mode 1.5 s later.
+        for t in [31., 36., 37.5] {
+            step_port_recovery(
+                &mut cleanup_recovery,
+                t,
+                true, // dormant
+                false,
+                || true,
+                |parked| {
+                    assert!(!parked);
+                    Cable {
+                        role: Role::Empty,
+                        parked,
+                        peripheral_on: true,
+                        ..Default::default()
+                    }
+                },
+                |a| {
+                    cleanup_actions.push((t, a));
+                    true
+                },
+            );
+        }
+        assert!(!cleanup_recovery.held());
+        assert_eq!(
+            cleanup_actions,
+            [
+                (3., Action::Hold),
+                (36., Action::Release),
+                (37.5, Action::Stop),
+            ]
+        );
+
+        // 3. Defense-in-depth closure check blocks Retry and Restart during dormancy
+        //    even if Cable.parked were true.
+        let mut guard_recovery = Recovery::default();
+        let mut guard_actions = Vec::new();
+        for t in [0., 3.] {
+            step_port_recovery(
+                &mut guard_recovery,
+                t,
+                false,
+                false,
+                || true,
+                |parked| Cable {
+                    role: Role::Source,
+                    parked,
+                    ..Default::default()
+                },
+                |a| {
+                    guard_actions.push(a);
+                    true
+                },
+            );
+        }
+        for t in [4., 6., 18., 22.] {
+            step_port_recovery(
+                &mut guard_recovery,
+                t,
+                true, // dormant
+                false,
+                || true,
+                |_| Cable {
+                    role: Role::Sink,
+                    parked: true,
+                    stalled: true,
+                    ..Default::default()
+                },
+                |a| {
+                    guard_actions.push(a);
+                    true
+                },
+            );
+        }
+        assert_eq!(guard_actions, [Action::Hold]);
     }
 }

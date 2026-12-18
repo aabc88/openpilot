@@ -768,8 +768,11 @@ mod tests {
             set(ACTIVE, other);
             assert!(!peer.accepts(other));
         }
+        // Unknown/stale active SHA falls back to FAIRY (matching openpilot/jetlink_models.py:selected_sha).
         set(ACTIVE, "invalid");
-        assert!(matches!(Peer::ssikssik(&params), Peer::Off));
+        let fallback = Peer::ssikssik(&params);
+        assert!(fallback.accepts(openpilot_ssikssik::catalog::FAIRY_SHA));
+        assert!(!fallback.accepts("invalid"));
     }
 
     #[test]
