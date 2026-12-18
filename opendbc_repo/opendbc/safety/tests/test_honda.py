@@ -254,15 +254,23 @@ class HondaBase(common.PandaCarSafetyTest):
     self.assertFalse(self.safety.get_controls_allowed())
 
   def test_steer_safety_check(self):
+    # origin/main always-on-lateral parity: healthy RX permits steering while disengaged;
+    # RX check timeout revokes lateral steering immediately.
     self.safety.set_controls_allowed(0)
+    self.assertTrue(self._tx(self._send_steer_msg(0x0000)))
+    self.assertTrue(self._tx(self._send_steer_msg(0x1000)))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
     self.assertTrue(self._tx(self._send_steer_msg(0x0000)))
     self.assertFalse(self._tx(self._send_steer_msg(0x1000)))
 
   def test_always_on_lateral_steering_only(self):
-    self.safety.set_controls_allowed(0)
-    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
-    self.assertTrue(self._tx(self._send_steer_msg(0x1000)))
-    self.assertFalse(self.safety.get_controls_allowed())
+    for alt_exp in (ALTERNATIVE_EXPERIENCE.DEFAULT, ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL):
+      self.safety.set_controls_allowed(0)
+      self.safety.set_alternative_experience(alt_exp)
+      self.assertTrue(self._tx(self._send_steer_msg(0x1000)))
+      self.assertFalse(self.safety.get_controls_allowed())
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
     self.assertFalse(self._tx(self._send_steer_msg(0x1000)))

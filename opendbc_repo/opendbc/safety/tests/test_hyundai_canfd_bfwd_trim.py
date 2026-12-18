@@ -243,13 +243,10 @@ def test_cancel_revokes_pending_and_reused_commands(native, address, reuse):
     data[3] = 0x20
     data[6] = 32
   stock = bytes(len(data))
-  if address == 0x1A0:
-    # Non-EV4 CAMERA_SCC restores origin/main AutoCruiseControl admission on 0x1A0;
-    # re-init cleanly so the FIFO reuse test starts empty, then verify cancel revokes queued/reused frames.
-    assert h.tx(address, data, 500) == 3
-    h = Hooks(native, PARAM)
-  else:
-    assert h.tx(address, data, 500) == 0
+  # Non-EV4 CAMERA_SCC restores origin/main AutoCruiseControl (0x1A0) and always-on-lateral (0x12A/0xCB)
+  # admission while RX checks are healthy; re-init cleanly so the FIFO reuse test starts empty.
+  assert h.tx(address, data, 500) == 3
+  h = Hooks(native, PARAM)
   native.cluster_test_controls(True)
   for i in range(2):
     assert h.tx(address, data, 1000 + i) == 3
@@ -257,6 +254,15 @@ def test_cancel_revokes_pending_and_reused_commands(native, address, reuse):
     for i in range(2):
       assert h.rx(address, stock, 2000 + i)[1][3:] == data[3:]
   native.cluster_test_controls(False)
-  assert h.rx(address, stock, 3000) == (0, stock)
-  native.cluster_test_controls(True)
-  assert h.rx(address, stock, 4000) == (0, stock)
+  if address == 0x1A0:
+    assert h.rx(address, stock, 3000) == (0, stock)
+    native.cluster_test_controls(True)
+    assert h.rx(address, stock, 4000) == (0, stock)
+  else:
+    # Non-EV4 lateral stays continuous across cruise disengage while RX is healthy,
+    # and revokes pending/reused commands immediately on RX check timeout.
+    native.cluster_test_rx_invalid(True)
+    assert h.rx(address, stock, 3000) == (0, stock)
+    native.cluster_test_rx_invalid(False)
+    native.cluster_test_controls(True)
+    assert h.rx(address, stock, 4000) == (0, stock)

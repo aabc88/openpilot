@@ -298,9 +298,9 @@ class TestFordSafetyBase(common.PandaCarSafetyTest):
                   self._reset_curvature_measurement(curvature, speed)
 
                   should_tx = path_offset == 0 and path_angle == 0 and curvature_rate == 0
-                  # when request bit is 0, only allow curvature of 0 since the signal range
-                  # is not large enough to enforce it tracking measured
-                  should_tx = should_tx and (controls_allowed if steer_control_enabled else curvature == 0)
+                  # origin/main always-on-lateral parity: healthy RX permits active curvature
+                  # regardless of controls_allowed; when request bit is 0, only curvature 0 is allowed.
+                  should_tx = should_tx and (True if steer_control_enabled else curvature == 0)
 
                   # Only CAN FD has the max lateral acceleration limit
                   if self.STEER_MESSAGE == MSG_LateralMotionControl2:
@@ -310,6 +310,15 @@ class TestFordSafetyBase(common.PandaCarSafetyTest):
                                     path_offset=path_offset, path_angle=path_angle, curvature_rate=curvature_rate,
                                     curvature=curvature):
                     self.assertEqual(should_tx, self._tx(self._lat_ctl_msg(steer_control_enabled, path_offset, path_angle, curvature, curvature_rate)))
+
+    # RX check timeout revokes active curvature commands when controls_allowed is False
+    self.safety.set_controls_allowed(False)
+    self._reset_curvature_measurement(0, 0)
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
+    self._set_prev_desired_angle(0)
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0, 0, 0)))
+    self.assertTrue(self._tx(self._lat_ctl_msg(False, 0, 0, 0, 0)))
 
   def test_curvature_rate_limits(self):
     """

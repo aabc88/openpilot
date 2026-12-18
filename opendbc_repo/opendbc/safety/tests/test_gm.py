@@ -206,13 +206,14 @@ class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSaf
     self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE, 0)))
 
   def test_always_on_lateral_steering_only(self):
-    self.safety.set_controls_allowed(False)
-    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
-    self._set_prev_torque(0)
-    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
-    # RX check failure revokes ALWAYS_ON_LATERAL immediately.
+    for alt_exp in (ALTERNATIVE_EXPERIENCE.DEFAULT, ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL):
+      self.safety.set_controls_allowed(False)
+      self.safety.set_alternative_experience(alt_exp)
+      self._set_prev_torque(0)
+      self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+      self.assertFalse(self.safety.get_controls_allowed())
+      self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+    # RX check failure revokes lateral steering immediately.
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
     self._set_prev_torque(0)

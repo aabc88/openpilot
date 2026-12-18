@@ -517,8 +517,9 @@ static bool hyundai_tx_hook(const CANPacket_t *to_send) {
     tx = hyundai_mdps_feedback(to_send);
   }
 
-  // FCA11: Block any potential actuation
-  if (addr == 0x38D) {
+  // FCA11: Block any potential actuation on radar longitudinal; camera-SCC passes
+  // through stock-copied FCA11 (e.g. Casper EV fault suppression) matching origin/main.
+  if ((addr == 0x38D) && !hyundai_camera_scc) {
     int CR_VSM_DecCmd = GET_BYTE(to_send, 1);
     bool FCA_CmdAct = GET_BIT(to_send, 20U);
     bool CF_VSM_DecCmdAct = GET_BIT(to_send, 31U);
@@ -528,12 +529,14 @@ static bool hyundai_tx_hook(const CANPacket_t *to_send) {
     }
   }
 
-  // ACCEL: safety check (origin/main AutoCruiseControl admission + HYUNDAI_LONG_LIMITS, while blocking AEB)
+  // ACCEL: safety check (origin/main AutoCruiseControl admission + HYUNDAI_LONG_LIMITS;
+  // camera-SCC passes through stock-copied SCC12 AEB bits matching origin/main).
   if (addr == 0x421) {
     const int desired_accel_raw = (int)(GET_BYTES(to_send, 3, 2) & 0x7FFU) - 1023;
     const int desired_accel_val = (int)((GET_BYTES(to_send, 4, 2) >> 5U) & 0x7FFU) - 1023;
     const uint32_t cruise_engaged = (GET_BYTES(to_send, 0, 4) >> 13U) & 0x3U;
-    const bool aeb = (GET_BYTE(to_send, 2) != 0U) || GET_BIT(to_send, 1U) || GET_BIT(to_send, 54U) || GET_BIT(to_send, 55U);
+    const bool aeb = !hyundai_camera_scc &&
+                     ((GET_BYTE(to_send, 2) != 0U) || GET_BIT(to_send, 1U) || GET_BIT(to_send, 54U) || GET_BIT(to_send, 55U));
     const bool accel_ok = (desired_accel_raw >= HYUNDAI_LONG_LIMITS.min_accel) &&
                           (desired_accel_raw <= HYUNDAI_LONG_LIMITS.max_accel) &&
                           (desired_accel_val >= HYUNDAI_LONG_LIMITS.min_accel) &&

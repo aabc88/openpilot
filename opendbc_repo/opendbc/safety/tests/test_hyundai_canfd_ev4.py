@@ -260,11 +260,17 @@ def test_gas_policy_relay_fault_and_bounds_apply_without_cruise():
 
 
 def test_missing_profile_or_config_reset_does_not_retain_grants():
-  for param in (EV4 | ALWAYS, 189, 189 | ALWAYS, (EV4 | ALWAYS) & ~8):
+  for param in (EV4 | ALWAYS, EV4, 189 | ALWAYS, (EV4 | ALWAYS) & ~8):
     stream = Inputs(param)
     stream.tick()
     assert tx_angle() == (param == EV4 | ALWAYS)
     assert not panda.get_controls_allowed()
+  # Switching from EV4 | ALWAYS to non-EV4 (189) resets EV4 state cleanly:
+  # non-EV4 allows lateral steering without EV4's +-175 deg cap while keeping controls_allowed False.
+  stream = Inputs(189)
+  stream.tick()
+  assert tx_angle() and tx_angle(1751)
+  assert not panda.get_controls_allowed()
 
 
 RESUME = ALTERNATIVE_EXPERIENCE.EV4_BRAKE_RESUME

@@ -757,7 +757,8 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
       hyundai_canfd_reset_commands(keep_angle || keep_inactive);
     } else if (was_lateral_allowed && get_lateral_allowed()) {
       // Non-EV4 always-on lateral stays continuous across cruise transitions;
-      // clear only queued longitudinal commands.
+      // clear only queued longitudinal commands and any pending HDA2 mirror.
+      hyundai_canfd_mirror_pending = false;
       CanfdBufferedFwd *scc = canfd_bfwd_find(0x1A0, 0);
       if (scc != NULL) {
         canfd_bfwd_reset(scc);
@@ -808,21 +809,32 @@ static bool hyundai_canfd_angle_allowed(const CANPacket_t *pkt) {
   const bool alt = GET_ADDR(pkt) == 0xCB;
   const uint32_t active = (GET_BYTE(pkt, alt ? 3 : 9) >> 4U) & 3U;
   const uint32_t limit = GET_BYTE(pkt, alt ? 6 : 12);
+  if (!hyundai_ev4.enabled) {
+    // Non-EV4 matches origin/main: no +-175 deg Panda angle cap (allows SteerAngleTest and
+    // stock emergency_steering passthrough including active=3 or nonzero limit) while lateral
+    // is allowed; inactive tracking frames stay allowed even after RX timeout.
+    return ((active <= 1U) && (limit == 0U)) || get_lateral_allowed();
+  }
   const int angle = to_signed((int)((alt ? GET_BYTES(pkt, 4, 2) : (GET_BYTES(pkt, 10, 2) >> 2U)) & 0x3FFFU), 14);
   // Inactive packets can track the measured wheel angle, without torque.
   if (active != 2U) {
     return (active <= 1U) && (limit == 0U);
   }
-  const bool allowed = hyundai_ev4.enabled ? (alt && hyundai_ev4_angle_allowed()) : get_lateral_allowed();
-  return allowed && (angle >= -1750) && (angle <= 1750);
+  return alt && hyundai_ev4_angle_allowed() && (angle >= -1750) && (angle <= 1750);
 }
 
 // On the angle-control camera harness the companion LFA carries a reserved
-// torque code. Only the neutral shape emitted by camera_steering is valid.
+// torque code (-1024, raw 0) with STEER_REQ=0. EV4 enforces the exact neutral
+// shape; non-EV4 CAMERA_SCC also allows stock emergency_steering LFA copies.
 static bool hyundai_canfd_lfa_marker(const CANPacket_t *pkt) {
-  return hyundai_camera_scc && (GET_ADDR(pkt) == 0x12A) && (GET_BUS(pkt) == 0) &&
-         (canfd_bfwd_lfa_torque(pkt) == -1024) && !GET_BIT(pkt, 52U) &&
-         ((GET_BYTE(pkt, 3) & 7U) == 0U) && ((GET_BYTE(pkt, 9) & 0x3FU) == 10U) &&
+  if (!hyundai_camera_scc || (GET_ADDR(pkt) != 0x12A) || (GET_BUS(pkt) != 0) ||
+      (canfd_bfwd_lfa_torque(pkt) != -1024) || GET_BIT(pkt, 52U)) {
+    return false;
+  }
+  if (!hyundai_ev4.enabled) {
+    return true;
+  }
+  return ((GET_BYTE(pkt, 3) & 7U) == 0U) && ((GET_BYTE(pkt, 9) & 0x3FU) == 10U) &&
          ((GET_BYTES(pkt, 10, 2) >> 2U) == 256U) && (GET_BYTE(pkt, 12) == 0U);
 }
 
@@ -836,10 +848,9 @@ static bool hyundai_canfd_steering_allowed(const CANPacket_t *pkt) {
   if (hyundai_canfd_lfa_marker(pkt)) {
     return true;
   }
-  const bool angle_active = ((GET_BYTE(pkt, 9) >> 4U) & 3U) == 2U;
   const bool torque_active = GET_BIT(pkt, 52U) || (canfd_bfwd_lfa_torque(pkt) != 0);
   const bool torque_allowed = hyundai_ev4.enabled ? controls_allowed : get_lateral_allowed();
-  return !torque_active || (torque_allowed && !angle_active);
+  return !torque_active || torque_allowed;
 }
 
 static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {

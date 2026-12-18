@@ -42,6 +42,8 @@ def native(tmp_path_factory):
 def load_native(output):
   lib = ctypes.CDLL(str(output))
   lib.alt2_test_init.argtypes = [ctypes.c_int]
+  lib.cluster_test_controls.argtypes = [ctypes.c_bool]
+  lib.cluster_test_rx_invalid.argtypes = [ctypes.c_bool]
   lib.cluster_test_packet.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_uint8),
                                     ctypes.c_uint32, ctypes.c_bool, ctypes.c_bool, ctypes.c_bool]
   lib.cluster_test_packet.restype = ctypes.c_int

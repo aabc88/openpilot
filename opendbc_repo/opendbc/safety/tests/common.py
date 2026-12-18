@@ -224,14 +224,23 @@ class TorqueSteeringSafetyTestBase(PandaSafetyTestBase, abc.ABC):
     self.safety.set_rt_torque_last(t)
 
   def test_steer_safety_check(self):
+    # origin/main always-on-lateral parity: healthy RX permits steering within MAX_TORQUE
+    # regardless of controls_allowed; RX check timeout revokes lateral steering.
     for enabled in [0, 1]:
       for t in range(int(-self.MAX_TORQUE * 1.5), int(self.MAX_TORQUE * 1.5)):
         self.safety.set_controls_allowed(enabled)
         self._set_prev_torque(t)
-        if abs(t) > self.MAX_TORQUE or (not enabled and abs(t) > 0):
+        if abs(t) > self.MAX_TORQUE:
           self.assertFalse(self._tx(self._torque_cmd_msg(t)))
         else:
           self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+
+    self.safety.set_controls_allowed(0)
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
+    for t in (-self.MAX_TORQUE, -1, 0, 1, self.MAX_TORQUE):
+      self._set_prev_torque(t)
+      self.assertEqual(t == 0, self._tx(self._torque_cmd_msg(t)))
 
   def test_non_realtime_limit_up(self):
     self.safety.set_controls_allowed(True)
@@ -495,12 +504,18 @@ class MotorTorqueSteeringSafetyTest(TorqueSteeringSafetyTestBase, abc.ABC):
         self.safety.set_torque_meas(torque, torque)
         self.safety.set_desired_torque_last(torque - self.MAX_RATE_UP)
 
-        if controls_allowed:
-          send = (-self.MAX_TORQUE <= torque <= self.MAX_TORQUE)
-        else:
-          send = torque == 0
-
+        send = (-self.MAX_TORQUE <= torque <= self.MAX_TORQUE)
         self.assertEqual(send, self._tx(self._torque_cmd_msg(torque)))
+
+    # RX check timeout revokes lateral steering when controls_allowed is False
+    self.safety.set_controls_allowed(False)
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
+    for torque in (-self.MAX_TORQUE, -self.MAX_RATE_UP, 0, self.MAX_RATE_UP, self.MAX_TORQUE):
+      self.safety.set_rt_torque_last(torque)
+      self.safety.set_torque_meas(torque, torque)
+      self.safety.set_desired_torque_last(torque - self.MAX_RATE_UP)
+      self.assertEqual(torque == 0, self._tx(self._torque_cmd_msg(torque)))
 
   def test_non_realtime_limit_down(self):
     self.safety.set_controls_allowed(True)
@@ -696,8 +711,8 @@ class AngleSteeringSafetyTest(PandaSafetyTestBase):
         self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(a, False)))
 
   def test_angle_cmd_when_disabled(self):
-    # Tests that only angles close to the meas are allowed while
-    # steer actuation bit is 0, regardless of controls allowed.
+    # origin/main always-on-lateral parity: healthy RX permits active angle commands
+    # regardless of controls_allowed; inactive commands must still track measured angle.
     for controls_allowed in (True, False):
       self.safety.set_controls_allowed(controls_allowed)
 
@@ -708,9 +723,17 @@ class AngleSteeringSafetyTest(PandaSafetyTestBase):
           for angle_cmd in np.arange(-90, 91, 10):
             self._set_prev_desired_angle(angle_cmd)
 
-            # controls_allowed is checked if actuation bit is 1, else the angle must be close to meas (inactive)
-            should_tx = controls_allowed if steer_control_enabled else angle_cmd == angle_meas
+            should_tx = True if steer_control_enabled else angle_cmd == angle_meas
             self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(angle_cmd, steer_control_enabled)))
+
+    # RX check timeout revokes active angle commands when controls_allowed is False
+    self.safety.set_controls_allowed(False)
+    self._reset_angle_measurement(0)
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
+    self._set_prev_desired_angle(0)
+    self.assertFalse(self._tx(self._angle_cmd_msg(0, True)))
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
 
 
 class PandaSafetyTest(PandaSafetyTestBase):

@@ -72,10 +72,11 @@ class TestMazdaSafety(common.PandaCarSafetyTest, common.DriverTorqueSteeringSafe
     return self.packer.make_can_msg_panda("CRZ_BTNS", 0, values)
 
   def test_buttons(self):
-    # only cancel allows while controls not allowed
+    # origin/main parity: Mazda allows disengaged RESUME (0x09D) for stock-ACC AutoCruiseControl.
     self.safety.set_controls_allowed(0)
     self.assertTrue(self._tx(self._button_msg(cancel=True)))
-    self.assertFalse(self._tx(self._button_msg(resume=True)))
+    self.assertTrue(self._tx(self._button_msg(resume=True)))
+    self.assertFalse(self.safety.get_controls_allowed())
 
     # do not block resume if we are engaged already
     self.safety.set_controls_allowed(1)
@@ -83,17 +84,19 @@ class TestMazdaSafety(common.PandaCarSafetyTest, common.DriverTorqueSteeringSafe
     self.assertTrue(self._tx(self._button_msg(resume=True)))
 
   def test_always_on_lateral_steering_only(self):
-    self.safety.set_controls_allowed(False)
-    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
-    self._set_prev_torque(0)
-    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    for alt_exp in (ALTERNATIVE_EXPERIENCE.DEFAULT, ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL):
+      self.safety.set_controls_allowed(False)
+      self.safety.set_alternative_experience(alt_exp)
+      self._set_prev_torque(0)
+      self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+      self.assertFalse(self.safety.get_controls_allowed())
+      self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+      self._set_prev_torque(0)
+      self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP + 1)))
+    # Disengaged RESUME matches origin/main AutoCruiseControl without enabling controls_allowed.
+    self.assertTrue(self._tx(self._button_msg(resume=True)))
     self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
-    self._set_prev_torque(0)
-    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP + 1)))
-    # Non-cancel buttons remain blocked when !controls_allowed.
-    self.assertFalse(self._tx(self._button_msg(resume=True)))
-    # RX check failure revokes ALWAYS_ON_LATERAL immediately.
+    # RX check failure revokes lateral steering immediately.
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
     self._set_prev_torque(0)

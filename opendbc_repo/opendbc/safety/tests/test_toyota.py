@@ -150,11 +150,12 @@ class TestToyotaSafetyTorque(TestToyotaSafetyBase, common.MotorTorqueSteeringSaf
     self.safety.init_tests()
 
   def test_always_on_lateral_torque_only(self):
-    self.safety.set_controls_allowed(False)
-    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
-    self._set_prev_torque(0)
-    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
-    self.assertFalse(self.safety.get_controls_allowed())
+    for alt_exp in (ALTERNATIVE_EXPERIENCE.DEFAULT, ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL):
+      self.safety.set_controls_allowed(False)
+      self.safety.set_alternative_experience(alt_exp)
+      self._set_prev_torque(0)
+      self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+      self.assertFalse(self.safety.get_controls_allowed())
     self.assertFalse(self._tx(self._accel_msg(self.MAX_ACCEL + 0.5)))
     self.assertFalse(self.safety.get_controls_allowed())
     self.safety.set_timer(2_000_000)
@@ -189,12 +190,13 @@ class TestToyotaSafetyAngle(TestToyotaSafetyBase, common.AngleSteeringSafetyTest
     self.safety.init_tests()
 
   def test_always_on_lateral_angle_only(self):
-    self.safety.set_controls_allowed(False)
-    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
-    self._reset_angle_measurement(0)
-    self._set_prev_desired_angle(0)
-    self.assertTrue(self._tx(self._lta_msg(1, 1, 0, 100)))
-    self.assertFalse(self.safety.get_controls_allowed())
+    for alt_exp in (ALTERNATIVE_EXPERIENCE.DEFAULT, ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL):
+      self.safety.set_controls_allowed(False)
+      self.safety.set_alternative_experience(alt_exp)
+      self._reset_angle_measurement(0)
+      self._set_prev_desired_angle(0)
+      self.assertTrue(self._tx(self._lta_msg(1, 1, 0, 100)))
+      self.assertFalse(self.safety.get_controls_allowed())
     self.assertFalse(self._tx(self._accel_msg(self.MAX_ACCEL + 0.5)))
     self.assertFalse(self.safety.get_controls_allowed())
     self.safety.set_timer(2_000_000)
@@ -234,17 +236,20 @@ class TestToyotaSafetyAngle(TestToyotaSafetyBase, common.AngleSteeringSafetyTest
     for controls_allowed in (True, False):
       for angle in np.arange(-90, 90, 1):
         self.safety.set_controls_allowed(controls_allowed)
+        for _ in range(6):
+          self._rx(self._torque_meas_msg(0, 0))
         self._reset_angle_measurement(angle)
         self._set_prev_desired_angle(angle)
 
         self.assertTrue(self._tx(self._lta_msg(0, 0, angle, 0)))
-        if controls_allowed:
-          # Test the two steer request bits and TORQUE_WIND_DOWN torque wind down signal
-          for req, req2, torque_wind_down in itertools.product([0, 1], [0, 1], [0, 50, 100]):
-            mismatch = not (req or req2) and torque_wind_down != 0
-            should_tx = req == req2 and (torque_wind_down in (0, 100)) and not mismatch
-            self.assertEqual(should_tx, self._tx(self._lta_msg(req, req2, angle, torque_wind_down)))
+        # origin/main always-on-lateral parity: healthy RX permits LTA steering
+        # regardless of controls_allowed while enforcing request/wind-down/override checks.
+        for req, req2, torque_wind_down in itertools.product([0, 1], [0, 1], [0, 50, 100]):
+          mismatch = not (req or req2) and torque_wind_down != 0
+          should_tx = req == req2 and (torque_wind_down in (0, 100)) and not mismatch
+          self.assertEqual(should_tx, self._tx(self._lta_msg(req, req2, angle, torque_wind_down)))
 
+        if controls_allowed:
           # Test max EPS torque and driver override thresholds
           cases = itertools.product(
             (0, self.MAX_MEAS_TORQUE - 1, self.MAX_MEAS_TORQUE, self.MAX_MEAS_TORQUE + 1, self.MAX_MEAS_TORQUE * 2),
@@ -261,11 +266,15 @@ class TestToyotaSafetyAngle(TestToyotaSafetyBase, common.AngleSteeringSafetyTest
               self.assertEqual(should_tx, self._tx(self._lta_msg(1, 1, angle, 100)))
               self.assertTrue(self._tx(self._lta_msg(1, 1, angle, 0)))  # should tx if we wind down torque
 
-        else:
-          # Controls not allowed
-          for req, req2, torque_wind_down in itertools.product([0, 1], [0, 1], [0, 50, 100]):
-            should_tx = not (req or req2) and torque_wind_down == 0
-            self.assertEqual(should_tx, self._tx(self._lta_msg(req, req2, angle, torque_wind_down)))
+    # RX check timeout revokes lateral steering when controls_allowed is False
+    self.safety.set_controls_allowed(False)
+    self._reset_angle_measurement(0)
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
+    self._set_prev_desired_angle(0)
+    for req, req2, torque_wind_down in itertools.product([0, 1], [0, 1], [0, 50, 100]):
+      should_tx = not (req or req2) and torque_wind_down == 0
+      self.assertEqual(should_tx, self._tx(self._lta_msg(req, req2, 0, torque_wind_down)))
 
   def test_angle_measurements(self):
     """
