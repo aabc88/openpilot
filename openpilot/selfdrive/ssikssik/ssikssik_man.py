@@ -545,18 +545,13 @@ class SsikssikMan:
     at = geometry.position(self.navi_points_start_index, start_point)
     v_ego = self.sm['carState'].vEgo
     deceleration = self.ssikssik_serv.autoNaviSpeedDecelRate
-    road_limit = self.ssikssik_serv.nRoadLimitSpeed
-    points, distances, speeds = geometry.speeds(at, route_horizon(v_ego, deceleration), road_limit)
+    points, distances, speeds = geometry.speeds(at, route_horizon(v_ego, deceleration), self.ssikssik_serv.nRoadLimitSpeed)
     # Plan against the same physical targets that update_navi will select.
     # Apply the user's factor/floor before braking, not to the braking slope.
     factor = max(.01, self.ssikssik_serv.mapTurnSpeedFactor)
-    floor = self.ssikssik_serv.autoCurveSpeedLowerLimit
-    positions = distances[:len(speeds)]
-    if floor > 0.:
-      positions, speeds = geometry.constraints(at, distances, speeds, road_limit)
-    targets = np.maximum(speeds * factor, floor)
-    lead_mask = geometry.extra_lead_mask(at + positions)
-    out_speed = route_turn_speed_preview(targets, 10., v_ego, deceleration, extra_lead_mask=lead_mask, distances=positions) / factor
+    targets = np.maximum(speeds * factor, self.ssikssik_serv.autoCurveSpeedLowerLimit)
+    lead_mask = geometry.extra_lead_mask(at + distances[:len(targets)])
+    out_speed = route_turn_speed_preview(targets, 10., v_ego, deceleration, extra_lead_mask=lead_mask) / factor
 
     # Keep the existing display coordinate convention and 300 m display horizon.
     heading = math.radians(self.ssikssik_serv.bearing)

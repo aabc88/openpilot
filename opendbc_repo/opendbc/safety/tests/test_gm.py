@@ -176,21 +176,35 @@ class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSaf
     values = {"ACCButtons": buttons}
     return self.packer.make_can_msg_panda("ASCMSteeringButton", self.BUTTONS_BUS, values)
 
-  # origin/main parity: safety_gm.h enforces get_lateral_allowed() and MAX_TORQUE without dropping
-  # in-bounds CustomSteer ramps (rate_up=20/rate_down=25) or stock driver-override unwinds (STEER_DELTA_DOWN=7).
+  # origin/main parity: safety_gm.h enforces get_lateral_allowed() without blocking
+  # CustomSteerMax > 300, CustomSteer ramps (rate_up=20/rate_down=25), or stock driver-override unwinds.
+  def test_steer_safety_check(self):
+    for enabled in [0, 1]:
+      for t in range(int(-self.MAX_TORQUE * 1.5), int(self.MAX_TORQUE * 1.5)):
+        self.safety.set_controls_allowed(enabled)
+        self._set_prev_torque(t)
+        self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+
+    self.safety.set_controls_allowed(0)
+    self.safety.set_timer(2_000_000)
+    self.safety.safety_tick_current_safety_config()
+    for t in (-self.MAX_TORQUE - 1, -self.MAX_TORQUE, -1, 0, 1, self.MAX_TORQUE, self.MAX_TORQUE + 1):
+      self._set_prev_torque(t)
+      self.assertEqual(t == 0, self._tx(self._torque_cmd_msg(t)))
+
   def test_non_realtime_limit_up(self):
     self.safety.set_controls_allowed(True)
     self._set_prev_torque(0)
     self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
     self.assertTrue(self._tx(self._torque_cmd_msg(-self.MAX_RATE_UP)))
-    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
 
   def test_realtime_limits(self):
     self.safety.set_controls_allowed(True)
     self._set_prev_torque(0)
     for t in range(0, self.MAX_TORQUE + 1, self.MAX_RATE_UP):
       self.assertTrue(self._tx(self._torque_cmd_msg(t)))
-    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
 
   def test_against_torque_driver(self):
     self.safety.set_controls_allowed(True)
@@ -198,7 +212,7 @@ class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSaf
     self._set_prev_torque(self.MAX_TORQUE)
     # Stock GM STEER_DELTA_DOWN=7 unwind must not be dropped during driver override.
     self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE - 7)))
-    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
 
   def test_steer_req_bit(self):
     self.safety.set_controls_allowed(True)
@@ -212,12 +226,13 @@ class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSaf
       self._set_prev_torque(0)
       self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
       self.assertFalse(self.safety.get_controls_allowed())
-      self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+      self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
     # RX check failure revokes lateral steering immediately.
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
     self._set_prev_torque(0)
     self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
     self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
 
 

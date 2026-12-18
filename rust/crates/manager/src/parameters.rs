@@ -163,19 +163,6 @@ pub fn migrate_lateral_geometry(params: &impl Parameters) -> Result<(), Error> {
     Ok(())
 }
 
-/// JetlinkJoinDriving became 1 by default (2026-12-03): users wondered why the
-/// internal model kept driving with the phone ready. A device that already
-/// stored the old default 0 is switched to 1 once; a later choice of 0 stays.
-pub fn migrate_jetlink_join(params: &impl Parameters) -> Result<(), Error> {
-    const MARKER: &str = "JetlinkJoinDrivingDefaulted";
-    if params.get(MARKER)?.is_none() {
-        // The value first, so an interruption leaves the migration retryable.
-        params.put("JetlinkJoinDriving", b"1")?;
-        params.put_bool(MARKER, true)?;
-    }
-    Ok(())
-}
-
 pub const DEFAULT_MEMORY_PARAMS_ROOT: &str = "/dev/shm/params";
 
 /// Remove session-scoped `NavDestinationTemporary` from memory-backed Params
@@ -436,22 +423,21 @@ mod tests {
     }
 
     #[test]
-    fn jetlink_join_turns_on_once_and_a_later_zero_stays() {
-        let old = Store::with(&[("JetlinkJoinDriving", b"0")]);
-        migrate_jetlink_join(&old).unwrap();
-        assert_eq!(old.value("JetlinkJoinDriving").as_deref(), Some(&b"1"[..]));
+    fn jetlink_join_defaults_off_and_preserves_explicit_opt_in() {
+        let new = Store::with(&[]);
+        set_defaults(&new, false).unwrap();
+        assert_eq!(new.value("JetlinkJoinDriving").as_deref(), Some(&b"0"[..]));
+
+        let off = Store::with(&[("JetlinkJoinDriving", b"0")]);
+        set_defaults(&off, false).unwrap();
+        assert_eq!(off.value("JetlinkJoinDriving").as_deref(), Some(&b"0"[..]));
+
+        let opt_in = Store::with(&[("JetlinkJoinDriving", b"1")]);
+        set_defaults(&opt_in, false).unwrap();
         assert_eq!(
-            old.value("JetlinkJoinDrivingDefaulted").as_deref(),
+            opt_in.value("JetlinkJoinDriving").as_deref(),
             Some(&b"1"[..])
         );
-        // the driver switches it off again: the next start keeps that
-        old.put("JetlinkJoinDriving", b"0").unwrap();
-        migrate_jetlink_join(&old).unwrap();
-        assert_eq!(old.value("JetlinkJoinDriving").as_deref(), Some(&b"0"[..]));
-        // a new device
-        let new = Store::with(&[]);
-        migrate_jetlink_join(&new).unwrap();
-        assert_eq!(new.value("JetlinkJoinDriving").as_deref(), Some(&b"1"[..]));
     }
 
     #[test]
@@ -567,9 +553,9 @@ fn ev4_isolated_profile_preserves_opaque_learning_and_operating_copy() {
         configure_monitoring(&trial).unwrap();
         migrate_atc(&trial).unwrap();
         migrate_lateral_geometry(&trial).unwrap();
-        migrate_jetlink_join(&trial).unwrap();
         set_defaults(&trial, false).unwrap();
         assert_eq!(trial.get("AutoTurnControl").unwrap().unwrap(), b"1");
+        assert_eq!(trial.get("JetlinkJoinDriving").unwrap().unwrap(), b"0");
         for &(name, bytes) in keys {
             assert_eq!(trial.get(name).unwrap().unwrap(), bytes, "{name}");
         }

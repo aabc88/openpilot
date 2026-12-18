@@ -1649,7 +1649,7 @@ impl DesireHelper {
                     && (!self.next_lane_change || self.atc_repeat_crossed)
                     && input.indicator.valid
                     && input.indicator.assistant_valid
-                    && (!non_ev4_pre_lane_move || input.indicator.navigation_valid)
+                    && input.indicator.navigation_valid
                     && input.lateral_active
                     && car.can_valid
                     && !trailer
@@ -3896,7 +3896,7 @@ mod atc_lane_line_check_tests {
             input.model.orientation_rate_z = vec![0.0; N];
             input.indicator.valid = true;
             input.indicator.assistant_valid = true;
-            input.indicator.navigation_valid = ev4;
+            input.indicator.navigation_valid = true;
             input.ev4 = Some(Road {
                 rear_available: true,
                 radar_valid: true,
@@ -4016,6 +4016,19 @@ mod atc_lane_line_check_tests {
     }
 
     #[test]
+    fn non_ev4_right_atc_blocks_when_navigation_invalid() {
+        let mut drive = AtcDrive::new(false);
+        drive.input.indicator.navigation_valid = false;
+        drive.input.car.right_lane_line = 10;
+        assert_eq!(drive.step(20), State::PreLaneChange);
+        assert!(!drive.helper.atc_lane_change);
+
+        drive.input.indicator.navigation_valid = true;
+        assert_eq!(drive.step(5), State::Starting);
+        assert!(drive.helper.atc_lane_change);
+    }
+
+    #[test]
     fn atc_new_lane_obeys_lane_line_check() {
         for repeat in [false, true] {
             for mode in [0, 1, 2] {
@@ -4114,6 +4127,7 @@ mod atc_lane_line_check_tests {
                 "bsd_raw",
                 "radar",
                 "inputs",
+                "nav_invalid",
                 "front_gap",
                 "earlier_exit",
                 "torque_setting",
@@ -4155,6 +4169,7 @@ mod atc_lane_line_check_tests {
                 }
                 drive.input.car.right_blindspot = block == "bsd_raw";
                 drive.input.indicator.valid = block != "inputs";
+                drive.input.indicator.navigation_valid = block != "nav_invalid";
                 if block == "front_gap" {
                     drive.input.objects[1].push(Lead {
                         status: true,

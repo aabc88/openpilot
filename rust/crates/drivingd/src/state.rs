@@ -31,7 +31,7 @@ impl State {
                 longitudinal_delay: longitudinal_actuator_delay + 0.3,
                 v_ego_stopping,
                 camera_yaw_trim,
-                jetlink_join_driving: true,
+                jetlink_join_driving: false,
             },
             lateral_delay: 0.0,
             previous_action: Action::default(),
@@ -184,8 +184,8 @@ mod tests {
     }
 
     #[test]
-    fn state_new_defaults_jetlink_join_driving_true() {
+    fn state_new_defaults_jetlink_join_driving_false() {
         let state = State::new(0.2, 0.5, 0.0);
-        assert!(state.settings.jetlink_join_driving);
+        assert!(!state.settings.jetlink_join_driving);
     }
 }
