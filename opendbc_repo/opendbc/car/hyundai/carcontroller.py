@@ -987,7 +987,6 @@ class CarController(CarControllerBase):
     angle_control = self.CP.flags & _HF.ANGLE_CONTROL
 
     # steering torque
-    self.params.apply_classic_limits(self.CP.flags)
     new_torque = int(round(actuators.torque * self.params.STEER_MAX))
     apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.params)
 
@@ -1184,7 +1183,7 @@ class CarController(CarControllerBase):
 
     self.runtime_timing.mark('hyundai_steering')
     # accel + longitudinal
-    accel = clip_float(actuators.accel, self.params.ACCEL_MIN, self.params.ACCEL_MAX)
+    accel = clip_float(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX)
     stopping = actuators.longControlState == LongCtrlState.stopping
     set_speed_in_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
 
@@ -1504,7 +1503,7 @@ class CarController(CarControllerBase):
 
       if self.last_button_frame != self.frame:
         send_button = self.make_spam_button(CC, CS)
-        if send_button in (Buttons.RES_ACCEL, Buttons.SET_DECEL) and CS.out.cruiseState.enabled and not CC.cruiseControl.cancel:
+        if send_button > 0:
           can_sends.append(hyundaican.create_clu11_button(self.packer, self.frame, CS.clu11, send_button, self.CP))
 
     else:

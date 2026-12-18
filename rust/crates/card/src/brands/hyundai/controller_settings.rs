@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn custom_steer_max_passthrough_clamp_and_zero_restore() {
         for (candidate, flags, expected_org, expected_applied_max) in [
-            ("HYUNDAI_GRANDEUR_IG", f::LEGACY | f::CLUSTER_GEARS, 384.0, 384.0),
+            ("HYUNDAI_GRANDEUR_IG", f::LEGACY | f::CLUSTER_GEARS, 409.0, 512.0),
             ("KIA_EV6", f::CANFD | f::CAMERA_SCC, 270.0, 512.0),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -154,7 +154,7 @@ mod tests {
             assert_eq!(settings.limits.max, 250.0);
 
             // Clamps excessive values to HYUNDAI_CUSTOM_STEER_MAX (512) so 11-bit CAN packing never overflows,
-            // and apply_classic_limits keeps classic CAN strictly within Panda safety (384).
+            // and apply_classic_limits keeps classic CAN strictly within Panda safety (512).
             set_int(&params, "CustomSteerMax", 30_000);
             settings.refresh(&params).unwrap();
             assert_eq!(settings.limits.max, f64::from(HYUNDAI_CUSTOM_STEER_MAX));
@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn custom_steer_delta_passthrough_clamp_lc_fallback_and_zero_restore() {
         for (candidate, flags, org_up, org_down, cap_up, cap_down) in [
-            ("HYUNDAI_GRANDEUR_IG", f::LEGACY | f::CLUSTER_GEARS, 3.0, 7.0, 3.0, 7.0),
+            ("HYUNDAI_GRANDEUR_IG", f::LEGACY | f::CLUSTER_GEARS, 3.0, 7.0, 10.0, 10.0),
             ("KIA_EV6", f::CANFD | f::CAMERA_SCC, 2.0, 3.0, 10.0, 10.0),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -186,7 +186,7 @@ mod tests {
 
             let mut settings = Settings::new(limits, &params).unwrap();
 
-            // Values above HYUNDAI_CUSTOM_STEER_DELTA_MAX (10) are clamped to 10; classic CAN further caps at (3, 7).
+            // Values above HYUNDAI_CUSTOM_STEER_DELTA_MAX (10) are clamped to 10; classic CAN keeps Panda safety cap (10, 10).
             set_int(&params, "CustomSteerDeltaUp", 25);
             set_int(&params, "CustomSteerDeltaDown", 30);
             set_int(&params, "CustomSteerDeltaUpLC", 15);

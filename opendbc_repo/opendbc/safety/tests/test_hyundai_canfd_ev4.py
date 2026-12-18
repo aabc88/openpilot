@@ -505,11 +505,11 @@ def test_ev4_accelerator_step2_rollover_and_faults():
     assert panda.safety_rx_hook(_raw_ev4_accel(raw))
   assert panda.get_controls_allowed() and tx_scc() and tx_angle()
 
-  # Fault: raw +0 stalls, +4 skips a 7-bit step, +1 repeats the shifted counter (33>>1 == 32>>1).
-  # Five consecutive bad 0x35 frames must trip MAX_WRONG_COUNTERS and revoke EV4 authority.
+  # Fault: raw +0 stalls, +6 skips >=2 7-bit steps (+3 shifted, beyond global +1||+2 RxCheck grace),
+  # and +1 repeats the shifted counter (33>>1 == 32>>1). Five consecutive bad 0x35 frames trip MAX_WRONG_COUNTERS.
   for bad_seq in (
     [9, 9, 9, 9, 9, 9],        # stuck (+0)
-    [11, 15, 19, 23, 27, 31],  # skipped frame (+4 raw == +2 shifted)
+    [11, 17, 23, 29, 35, 41],  # skipped >=2 frames (+6 raw == +3 shifted)
     [32, 33, 33, 33, 33, 33],  # raw +1 repeats shifted counter
   ):
     stream = Inputs()

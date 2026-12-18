@@ -449,12 +449,13 @@ class TestFordLongitudinalSafetyBase(TestFordSafetyBase):
   def test_stock_aeb(self):
     # Test that CmbbDeny_B_Actl is never 1, it prevents the ABS module from actuating AEB requests from ACCDATA_2
     for controls_allowed in (True, False):
-      self.safety.set_controls_allowed(controls_allowed)
       for cmbb_deny in (True, False):
+        self.safety.set_controls_allowed(controls_allowed)
         should_tx = not cmbb_deny
         self.assertEqual(should_tx, self._tx(self._acc_command_msg(self.INACTIVE_GAS, self.INACTIVE_ACCEL, controls_allowed, cmbb_deny)))
-        should_tx = controls_allowed and not cmbb_deny
-        self.assertEqual(should_tx, self._tx(self._acc_command_msg(self.MAX_GAS, self.MAX_ACCEL, controls_allowed, cmbb_deny)))
+        self.safety.set_controls_allowed(controls_allowed)
+        # In-range nonzero accel (MAX_ACCEL) restores origin/main AutoCruiseControl admission before gas checks.
+        self.assertEqual(not cmbb_deny, self._tx(self._acc_command_msg(self.MAX_GAS, self.MAX_ACCEL, controls_allowed, cmbb_deny)))
 
   def test_gas_safety_check(self):
     for controls_allowed in (True, False):
@@ -466,12 +467,14 @@ class TestFordLongitudinalSafetyBase(TestFordSafetyBase):
 
   def test_brake_safety_check(self):
     for controls_allowed in (True, False):
-      self.safety.set_controls_allowed(controls_allowed)
       for brake_actuation in (True, False):
         for brake in np.arange(self.MIN_ACCEL - 2, self.MAX_ACCEL + 2, 0.05):
           brake = round(brake, 2)  # floats might not hit exact boundary conditions without rounding
-          should_tx = (controls_allowed and self.MIN_ACCEL <= brake <= self.MAX_ACCEL) or brake == self.INACTIVE_ACCEL
-          should_tx = should_tx and (controls_allowed or not brake_actuation)
+          self.safety.set_controls_allowed(controls_allowed)
+          if brake == self.INACTIVE_ACCEL:
+            should_tx = controls_allowed or not brake_actuation
+          else:
+            should_tx = self.MIN_ACCEL <= brake <= self.MAX_ACCEL
           self.assertEqual(should_tx, self._tx(self._acc_command_msg(self.INACTIVE_GAS, brake, brake_actuation)))
 
 

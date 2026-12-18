@@ -135,7 +135,7 @@ const CanMsg HYUNDAI_CANFD_HDA1_TX_MSGS[] = {
 // *** Addresses checked in rx hook ***
 // EV, ICE, HYBRID: ACCELERATOR (0x35), ACCELERATOR_BRAKE_ALT (0x100), ACCELERATOR_ALT (0x105)
 #define HYUNDAI_CANFD_COMMON_RX_CHECKS(pt_bus)                                                                              \
-  {.msg = {{0x35, (pt_bus), 32, .max_counter = 0xffU, .frequency = 100U, .allow_step2 = true}, \
+  {.msg = {{0x35, (pt_bus), 32, .max_counter = 0xffU, .frequency = 100U},                   \
            {0x100, (pt_bus), 32, .max_counter = 0xffU, .frequency = 100U},                  \
            {0x105, (pt_bus), 32, .max_counter = 0xffU, .frequency = 100U}}},                \
   {.msg = {{0x175, (pt_bus), 24, .max_counter = 0xffU, .frequency = 50U}, { 0 }, { 0 }}},  \
@@ -143,7 +143,7 @@ const CanMsg HYUNDAI_CANFD_HDA1_TX_MSGS[] = {
   {.msg = {{0xea, (pt_bus), 24, .max_counter = 0xffU, .frequency = 100U}, { 0 }, { 0 }}},   \
 
 #define HYUNDAI_CANFD_BUTTONS_ADDR_CHECK(pt_bus)                                                                            \
-  {.msg = {{0x1cf, (pt_bus), 8, .ignore_checksum = true, .max_counter = 0xfU, .frequency = 50U, .allow_step2 = true}, { 0 }, { 0 }}}, \
+  {.msg = {{0x1cf, (pt_bus), 8, .ignore_checksum = true, .max_counter = 0xfU, .frequency = 50U}, { 0 }, { 0 }}}, \
 
 #define HYUNDAI_CANFD_ALT_BUTTONS_ADDR_CHECK(pt_bus)                                                                            \
   {.msg = {{0x1aa, (pt_bus), 16, .ignore_checksum = true, .max_counter = 0xffU, .frequency = 50U}, { 0 }, { 0 }}},   \
@@ -793,6 +793,17 @@ static bool hyundai_canfd_scc_allowed(const CANPacket_t *pkt) {
           (value >= HYUNDAI_LONG_LIMITS.min_accel) && (value <= HYUNDAI_LONG_LIMITS.max_accel));
 }
 
+static bool hyundai_canfd_scc_fwd_allowed(const CANPacket_t *pkt) {
+  if (hyundai_ev4.enabled) {
+    return hyundai_canfd_scc_allowed(pkt);
+  }
+  const int value = (int)(GET_BYTES(pkt, 16, 2) & 0x7FFU) - 1023;
+  const int raw = (int)((GET_BYTES(pkt, 17, 2) >> 4U) & 0x7FFU) - 1023;
+  const uint32_t mode = (GET_BYTE(pkt, 8) >> 4U) & 7U;
+  const bool idle = (value == 0) && (raw == 0) && ((GET_BYTE(pkt, 23) & 3U) == 0U);
+  return (idle && ((mode == 0U) || (mode == 4U))) || controls_allowed;
+}
+
 static bool hyundai_canfd_angle_allowed(const CANPacket_t *pkt) {
   const bool alt = GET_ADDR(pkt) == 0xCB;
   const uint32_t active = (GET_BYTE(pkt, alt ? 3 : 9) >> 4U) & 3U;
@@ -914,7 +925,12 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
         hyundai_canfd_mirror_pending = false;
       } else {
         const bool main_before = acc_main_on;
-        tx = !steer_torque_cmd_checks(torque, req, HYUNDAI_CANFD_STEERING_LIMITS);
+        if (steer_torque_cmd_checks(torque, req, HYUNDAI_CANFD_STEERING_LIMITS)) {
+          if (hyundai_ev4.enabled || (torque > HYUNDAI_CANFD_STEERING_LIMITS.max_steer) ||
+              (torque < -HYUNDAI_CANFD_STEERING_LIMITS.max_steer)) {
+            tx = false;
+          }
+        }
         acc_main_on = main_before;
         hyundai_canfd_mirror_pending = tx && hyundai_canfd_hda2 && hyundai_longitudinal && !hyundai_camera_scc;
         if (hyundai_canfd_mirror_pending) {
@@ -1040,7 +1056,48 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     }
   }
 
-  if (!tx || ((addr == 0x1A0) && ((GET_BUS(to_send) != ecan) || !hyundai_canfd_scc_allowed(to_send)))) {
+  // ACCEL: safety check (EV4 keeps strict physical-input safety; non-EV4 restores origin/main AutoCruiseControl)
+  if (addr == 0x1A0) {
+    if (GET_BUS(to_send) != ecan) {
+      return false;
+    }
+    if (hyundai_ev4.enabled) {
+      if (!hyundai_canfd_scc_allowed(to_send)) {
+        return false;
+      }
+    } else {
+      const int desired_accel_val = (int)(GET_BYTES(to_send, 16, 2) & 0x7FFU) - 1023;
+      const int desired_accel_raw = (int)((GET_BYTES(to_send, 17, 2) >> 4U) & 0x7FFU) - 1023;
+      if (hyundai_longitudinal) {
+        const bool accel_ok = (desired_accel_raw >= HYUNDAI_LONG_LIMITS.min_accel) &&
+                              (desired_accel_raw <= HYUNDAI_LONG_LIMITS.max_accel) &&
+                              (desired_accel_val >= HYUNDAI_LONG_LIMITS.min_accel) &&
+                              (desired_accel_val <= HYUNDAI_LONG_LIMITS.max_accel);
+        if (!accel_ok) {
+          tx = false;
+          print("long violation"); putui((uint32_t)desired_accel_raw); print(","); putui((uint32_t)desired_accel_val); print("\n");
+        } else {
+          const uint32_t cruise_status = (GET_BYTE(to_send, 8) >> 4U) & 0x7U;
+          const bool cruise_engaged = (cruise_status == 1U) || (cruise_status == 2U) || (cruise_status == 4U);
+          if (cruise_engaged) {
+            if (!controls_allowed) {
+              print("automatic controls_allowed enabled....\n");
+            }
+            controls_allowed = true;
+          }
+          tx = !longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS) &&
+               !longitudinal_accel_checks(desired_accel_val, HYUNDAI_LONG_LIMITS);
+        }
+      } else {
+        // only used to cancel on here
+        if ((desired_accel_raw != 0) || (desired_accel_val != 0)) {
+          tx = false;
+          print("no long violation\n");
+        }
+      }
+    }
+  }
+  if (!tx) {
     return false;
   }
   if (hyundai_canfd_buffered_fwd) {
@@ -1198,7 +1255,7 @@ static int hyundai_canfd_fwd_hook(CANPacket_t* to_send) {
         }
       }
 
-      if (use_buffered && (((addr == 0x1A0) && !hyundai_canfd_scc_allowed(&buffered_pkt)) ||
+      if (use_buffered && (((addr == 0x1A0) && !hyundai_canfd_scc_fwd_allowed(&buffered_pkt)) ||
                            (((addr == 0x12A) || (addr == 0xCB)) && !hyundai_canfd_steering_allowed(&buffered_pkt)))) {
         canfd_bfwd_reset(bfwd);
         use_buffered = false;

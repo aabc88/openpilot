@@ -84,34 +84,31 @@ def extract_tx_torque(messages, *, canfd):
   return ((int.from_bytes(data, "little") >> 16) & 0x7FF) - 1024
 
 
-@pytest.mark.parametrize("canfd, expected_org, expected_sat", [
-  (False, 384, 384),
-  (True, 270, 512),
+@pytest.mark.parametrize("canfd, expected_org", [
+  (False, 409),
+  (True, 270),
 ])
-def test_custom_steer_max_passthrough_clamp_and_zero_restore(monkeypatch, canfd, expected_org, expected_sat):
-  # Classic CAN keeps Panda safety cap (384) via apply_classic_limits; CAN-FD allows up to HYUNDAI_CUSTOM_STEER_MAX (512).
-  controller, cs, cc, cfg = setup_controller(monkeypatch, canfd=canfd, settings={"CustomSteerMax": 250})
+def test_custom_steer_max_passthrough_clamp_and_zero_restore(monkeypatch, canfd, expected_org):
+  controller, cs, cc, cfg = setup_controller(monkeypatch, canfd=canfd, settings={"CustomSteerMax": 409})
   assert controller.steerMaxOrg == expected_org
 
-  # Lower CustomSteerMax passes through on both classic CAN and CAN-FD.
+  # CustomSteerMax=409 passes through on both classic CAN and CAN-FD.
   step(controller, cs, cc)
-  assert controller.params.STEER_MAX == 250
+  assert controller.params.STEER_MAX == 409
 
-  # CustomSteerMax=30000 clamps to 512 (never overflows 11-bit CAN packing),
-  # and classic CAN apply_classic_limits further keeps STEER_MAX at 384.
+  # CustomSteerMax=30000 clamps to 512 (never overflows 11-bit CAN packing).
   cfg["CustomSteerMax"] = 30000
   cfg["CustomSteerDeltaUp"] = 10
   cc.actuators.torque = 1.0
   advance_to_param_refresh(controller, cs, cc)
-  assert controller.params.STEER_MAX == expected_sat
+  assert controller.params.STEER_MAX == carcontroller.HYUNDAI_CUSTOM_STEER_MAX == 512
 
-  # Ramp to full positive saturation and verify CAN value and actuatorsOutput stay bounded.
-  ramp_steps = 140 if not canfd else 60
-  for _ in range(ramp_steps):
+  # Ramp to full positive saturation and verify CAN value and actuatorsOutput stay at 512.
+  for _ in range(60):
     actuators, messages = step(controller, cs, cc)
   tx_torque = extract_tx_torque(messages, canfd=canfd)
-  assert tx_torque == expected_sat
-  assert actuators.torqueOutputCan == expected_sat
+  assert tx_torque == 512
+  assert actuators.torqueOutputCan == 512
   assert actuators.torque == pytest.approx(1.0)
 
   # Resetting CustomSteerMax=0 restores steerMaxOrg.
@@ -141,15 +138,13 @@ def test_custom_steer_delta_clamps_to_10_for_normal_and_lane_change(monkeypatch,
   assert controller.steerDeltaDown == 10
   assert controller.steerDeltaUpLC == 10
   assert controller.steerDeltaDownLC == 10
-  expected_up = 10 if canfd else 3
-  expected_down = 10 if canfd else 7
-  assert controller.params.STEER_DELTA_UP == expected_up
-  assert controller.params.STEER_DELTA_DOWN == expected_down
+  assert controller.params.STEER_DELTA_UP == 10
+  assert controller.params.STEER_DELTA_DOWN == 10
 
-  # Rapid recovery from 0 -> -45 counts must step by at most expected_up counts/frame.
+  # Rapid recovery from 0 -> -45 counts must step by at most 10 counts/frame.
   cc.latActive = True
   cc.actuators.torque = -45.0 / controller.params.STEER_MAX
-  expected_sequence = [-10, -20, -30, -40, -45, -45] if canfd else [-3, -6, -9, -12, -15, -18]
+  expected_sequence = [-10, -20, -30, -40, -45, -45]
   prev_tx = 0
   prev_act = 0.0
   for expected in expected_sequence:
@@ -159,8 +154,8 @@ def test_custom_steer_delta_clamps_to_10_for_normal_and_lane_change(monkeypatch,
     assert tx_torque == expected
     assert actuators.torqueOutputCan == expected
     assert act_counts == pytest.approx(expected, abs=1e-3)
-    assert abs(tx_torque - prev_tx) <= expected_up
-    assert abs(act_counts - prev_act) <= expected_up + 1e-3
+    assert abs(tx_torque - prev_tx) <= 10
+    assert abs(act_counts - prev_act) <= 10.0 + 1e-3
     prev_tx = tx_torque
     prev_act = act_counts
 
@@ -184,11 +179,11 @@ def test_driver_torque_override_boundary_oscillation_bounded_classic_can(monkeyp
   actuators, _ = step(controller, cs, cc)
   prev_counts = actuators.torqueOutputCan
 
-  # Ramp up torque so override boundary actively cuts and releases torque (classic rate up <= 3).
-  for _ in range(90):
+  # Ramp up torque so override boundary actively cuts and releases torque.
+  for _ in range(30):
     actuators, messages = step(controller, cs, cc)
     tx_torque = extract_tx_torque(messages, canfd=False)
-    assert abs(tx_torque - prev_counts) <= 7
+    assert abs(tx_torque - prev_counts) <= 10
     prev_counts = tx_torque
   assert prev_counts >= 250
 
@@ -204,8 +199,8 @@ def test_driver_torque_override_boundary_oscillation_bounded_classic_can(monkeyp
     act_counts = actuators.torque * controller.params.STEER_MAX
     assert tx_torque == actuators.torqueOutputCan
     assert act_counts == pytest.approx(tx_torque, abs=1e-3)
-    assert abs(tx_torque - prev_counts) <= 7
-    assert abs(act_counts - prev_counts) <= 7.0 + 1e-3
+    assert abs(tx_torque - prev_counts) <= 10
+    assert abs(act_counts - prev_counts) <= 10.0 + 1e-3
     prev_counts = tx_torque
 
 
@@ -218,8 +213,8 @@ def test_custom_steer_delta_normal_values_and_zero_restore(monkeypatch, canfd, o
     monkeypatch,
     canfd=canfd,
     settings={
-      "CustomSteerDeltaUp": 2 if not canfd else 3,
-      "CustomSteerDeltaDown": 5 if not canfd else 7,
+      "CustomSteerDeltaUp": 3,
+      "CustomSteerDeltaDown": 7,
       "CustomSteerDeltaUpLC": 4,
       "CustomSteerDeltaDownLC": 8,
     },
@@ -229,19 +224,17 @@ def test_custom_steer_delta_normal_values_and_zero_restore(monkeypatch, canfd, o
 
   # Normal in-bounds values remain unchanged.
   step(controller, cs, cc)
-  base_up = 2 if not canfd else 3
-  base_down = 5 if not canfd else 7
-  assert controller.steerDeltaUp == base_up
-  assert controller.steerDeltaDown == base_down
+  assert controller.steerDeltaUp == 3
+  assert controller.steerDeltaDown == 7
   assert controller.steerDeltaUpLC == 4
   assert controller.steerDeltaDownLC == 8
-  assert controller.params.STEER_DELTA_UP == base_up
-  assert controller.params.STEER_DELTA_DOWN == base_down
+  assert controller.params.STEER_DELTA_UP == 3
+  assert controller.params.STEER_DELTA_DOWN == 7
 
   cc.hudControl.modelDesire = 3
   step(controller, cs, cc)
-  assert controller.params.STEER_DELTA_UP == (3 if not canfd else 4)
-  assert controller.params.STEER_DELTA_DOWN == (7 if not canfd else 8)
+  assert controller.params.STEER_DELTA_UP == 4
+  assert controller.params.STEER_DELTA_DOWN == 8
 
   # Resetting CustomSteerDelta* to 0 restores steerDeltaUpOrg / steerDeltaDownOrg
   # and LC deltas fall back to steerDeltaUp / steerDeltaDown.

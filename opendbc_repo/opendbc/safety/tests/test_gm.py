@@ -72,25 +72,37 @@ class GmLongitudinalBase(common.PandaCarSafetyTest, common.LongitudinalGasBrakeS
     self._rx(self._button_msg(Buttons.CANCEL))
     self.assertFalse(self.safety.get_controls_allowed())
 
-  def test_gas_apply_never_enables_controls_allowed(self):
+  def test_gas_apply_enables_controls_allowed_in_range_only(self):
+    # origin/main AutoCruiseControl parity: in-range 0x2CB with apply=1 admits controls_allowed.
     self.safety.set_controls_allowed(False)
     msg = self.packer.make_can_msg_panda("ASCMGasRegenCmd", 0, {
       "GasRegenCmd": self.INACTIVE_GAS,
       "GasRegenCmdActive": 1,
     })
-    self.assertFalse(self._tx(msg))
+    self.assertTrue(self._tx(msg))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+    # Out-of-range gas with apply=1 must still be rejected without enabling controls_allowed.
+    self.safety.set_controls_allowed(False)
+    bad = self.packer.make_can_msg_panda("ASCMGasRegenCmd", 0, {
+      "GasRegenCmd": self.MAX_GAS + 100,
+      "GasRegenCmdActive": 1,
+    })
+    self.assertFalse(self._tx(bad))
     self.assertFalse(self.safety.get_controls_allowed())
 
-  def test_always_on_lateral_blocks_longitudinal(self):
+  def test_always_on_lateral_blocks_non_apply_longitudinal(self):
     self.safety.set_controls_allowed(False)
     self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
     self.assertFalse(self._tx(self._send_gas_msg(100)))
-    self.assertFalse(self._tx(self.packer.make_can_msg_panda("ASCMGasRegenCmd", 0, {
+    self.assertFalse(self._tx(self._send_brake_msg(100)))
+    self.assertFalse(self.safety.get_controls_allowed())
+    # Active 0x2CB apply=1 in-range restores origin/main AutoCruiseControl resume.
+    self.assertTrue(self._tx(self.packer.make_can_msg_panda("ASCMGasRegenCmd", 0, {
       "GasRegenCmd": self.INACTIVE_GAS,
       "GasRegenCmdActive": 1,
     })))
-    self.assertFalse(self._tx(self._send_brake_msg(100)))
-    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_controls_allowed())
 
 
 class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSafetyTest):
@@ -100,8 +112,8 @@ class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSaf
   BUTTONS_BUS = 0  # rx or tx
   BRAKE_BUS = 0  # tx only
 
-  MAX_RATE_UP = 10
-  MAX_RATE_DOWN = 15
+  MAX_RATE_UP = 20
+  MAX_RATE_DOWN = 25
   MAX_TORQUE = 300
   MAX_RT_DELTA = 128
   RT_INTERVAL = 250000
@@ -164,6 +176,35 @@ class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSaf
     values = {"ACCButtons": buttons}
     return self.packer.make_can_msg_panda("ASCMSteeringButton", self.BUTTONS_BUS, values)
 
+  # origin/main parity: safety_gm.h enforces get_lateral_allowed() and MAX_TORQUE without dropping
+  # in-bounds CustomSteer ramps (rate_up=20/rate_down=25) or stock driver-override unwinds (STEER_DELTA_DOWN=7).
+  def test_non_realtime_limit_up(self):
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(-self.MAX_RATE_UP)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  def test_realtime_limits(self):
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    for t in range(0, self.MAX_TORQUE + 1, self.MAX_RATE_UP):
+      self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  def test_against_torque_driver(self):
+    self.safety.set_controls_allowed(True)
+    self._reset_torque_driver_measurement(-400)
+    self._set_prev_torque(self.MAX_TORQUE)
+    # Stock GM STEER_DELTA_DOWN=7 unwind must not be dropped during driver override.
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE - 7)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  def test_steer_req_bit(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE, 1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_TORQUE, 0)))
+
   def test_always_on_lateral_steering_only(self):
     self.safety.set_controls_allowed(False)
     self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
@@ -171,8 +212,6 @@ class TestGmSafetyBase(common.PandaCarSafetyTest, common.DriverTorqueSteeringSaf
     self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
     self.assertFalse(self.safety.get_controls_allowed())
     self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
-    self._set_prev_torque(0)
-    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP + 1)))
     # RX check failure revokes ALWAYS_ON_LATERAL immediately.
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()

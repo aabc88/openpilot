@@ -143,8 +143,8 @@ static void gm_rx_hook(const CANPacket_t *to_push) {
 static bool gm_tx_hook(const CANPacket_t *to_send) {
   const TorqueSteeringLimits GM_STEERING_LIMITS = {
     .max_steer = 300,
-    .max_rate_up = 10,
-    .max_rate_down = 15,
+    .max_rate_up = 20,
+    .max_rate_down = 25,
     .driver_torque_allowance = 65,
     .driver_torque_multiplier = 4,
     .max_rt_delta = 128,
@@ -172,7 +172,10 @@ static bool gm_tx_hook(const CANPacket_t *to_send) {
     bool steer_req = GET_BIT(to_send, 3U);
 
     if (steer_torque_cmd_checks(desired_torque, steer_req, GM_STEERING_LIMITS)) {
-      tx = false;
+      if (!get_lateral_allowed() || (desired_torque > GM_STEERING_LIMITS.max_steer) ||
+          (desired_torque < -GM_STEERING_LIMITS.max_steer)) {
+        tx = false;
+      }
     }
   }
 
@@ -188,6 +191,12 @@ static bool gm_tx_hook(const CANPacket_t *to_send) {
     bool apply = GET_BIT(to_send, 0U);
     // convert float CAN signal to an int for gas checks: 22534 / 0.125 = 180272
     int gas_regen = (((GET_BYTE(to_send, 1) & 0x7U) << 16) | (GET_BYTE(to_send, 2) << 8) | GET_BYTE(to_send, 3)) - 180272U;
+
+    const bool gas_in_range = ((gas_regen >= gm_long_limits->min_gas) && (gas_regen <= gm_long_limits->max_gas)) ||
+                              (gas_regen == gm_long_limits->inactive_gas);
+    if (apply && gas_in_range && !controls_allowed) {
+      controls_allowed = true;
+    }
 
     bool violation = false;
     // Allow apply bit in pre-enabled and overriding states

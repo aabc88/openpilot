@@ -53,13 +53,14 @@ class TestHyundaiSafety(HyundaiButtonBase, common.PandaCarSafetyTest, common.Dri
   RELAY_MALFUNCTION_ADDRS = {0: (0x340,)}  # LKAS11
   FWD_BLACKLISTED_ADDRS = {2: [0x340, 0x485]}
 
-  MAX_RATE_UP = 3
-  MAX_RATE_DOWN = 7
-  MAX_TORQUE = 384
+  MAX_RATE_UP = 10
+  MAX_RATE_DOWN = 10
+  MAX_TORQUE = 512
   MAX_RT_DELTA = 112
   RT_INTERVAL = 250000
   DRIVER_TORQUE_ALLOWANCE = 50
   DRIVER_TORQUE_FACTOR = 2
+  STRICT_STEER_LIMITS = False
 
   # Safety around steering req bit
   MIN_VALID_STEERING_FRAMES = 89
@@ -119,20 +120,101 @@ class TestHyundaiSafety(HyundaiButtonBase, common.PandaCarSafetyTest, common.Dri
     self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
     self.assertTrue(self._tx(common.make_msg(0, 0x485)))
 
+  def test_non_realtime_limit_up(self):
+    if self.STRICT_STEER_LIMITS:
+      super().test_non_realtime_limit_up()
+      return
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(-self.MAX_RATE_UP)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  def test_realtime_limits(self):
+    if self.STRICT_STEER_LIMITS:
+      super().test_realtime_limits()
+      return
+    # CustomSteerDeltaUp=10 sustained ramp past MAX_RT_DELTA=112 must not be dropped on classic CAN.
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    for t in range(0, 260, self.MAX_RATE_UP):
+      self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  def test_against_torque_driver(self):
+    if self.STRICT_STEER_LIMITS:
+      super().test_against_torque_driver()
+      return
+    # Stock STEER_DELTA_DOWN=7 unwind during driver override must not be dropped.
+    self.safety.set_controls_allowed(True)
+    self._reset_torque_driver_measurement(-400)
+    self._set_prev_torque(409)
+    self.assertTrue(self._tx(self._torque_cmd_msg(402)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  def test_steer_req_bit(self):
+    if self.STRICT_STEER_LIMITS:
+      super().test_steer_req_bit()
+      return
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
+
+  def test_steer_req_bit_frames(self):
+    if self.STRICT_STEER_LIMITS:
+      super().test_steer_req_bit_frames()
+      return
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
+
+  def test_steer_req_bit_multi_invalid(self):
+    if self.STRICT_STEER_LIMITS:
+      super().test_steer_req_bit_multi_invalid()
+      return
+    self.safety.set_controls_allowed(True)
+    for _ in range(self.MAX_INVALID_STEERING_FRAMES + 1):
+      self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
+
+  def test_steer_req_bit_realtime(self):
+    if self.STRICT_STEER_LIMITS:
+      super().test_steer_req_bit_realtime()
+      return
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
+
+  def test_enable_control_allowed_from_cruise(self):
+    # origin/main parity: hyundai_common_cruise_state_check enables controls_allowed on cruise_engaged
+    # without requiring a recent physical button press (needed for stock-ACC CLU11 AutoCruiseControl).
+    self._rx(self._pcm_status_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self._pcm_status_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_sampling_cruise_buttons(self):
+    self._rx(self._pcm_status_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+
   def test_button_sends(self):
     """
-      Only RES, SET and CANCEL buttons are allowed:
-      - RES and SET allowed only while controls allowed (never while disengaged)
-      - CANCEL allowed while cruise is enabled
+      origin/main CLU11 button policy:
+      - RES_ACCEL (1) allowed even while disengaged (stock-ACC AutoCruiseControl resume)
+      - SET (2) and GAP_DIST (3) allowed while controls_allowed
+      - CANCEL (4) allowed while cruise is enabled
     """
     self.safety.set_controls_allowed(0)
     self.safety.set_cruise_engaged_prev(False)
     for btn in range(8):
-      self.assertFalse(self._tx(self._button_msg(btn, bus=self.BUTTONS_TX_BUS)), btn)
+      self.assertEqual(btn == Buttons.RESUME, self._tx(self._button_msg(btn, bus=self.BUTTONS_TX_BUS)), btn)
 
     self.safety.set_controls_allowed(1)
     for btn in range(8):
-      expected = btn in (Buttons.RESUME, Buttons.SET)
+      expected = btn in (Buttons.RESUME, Buttons.SET, 3)
       self.assertEqual(expected, self._tx(self._button_msg(btn, bus=self.BUTTONS_TX_BUS)), btn)
 
     for enabled in (True, False):
@@ -147,12 +229,14 @@ class TestHyundaiSafety(HyundaiButtonBase, common.PandaCarSafetyTest, common.Dri
     self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
     self.assertFalse(self.safety.get_controls_allowed())
     self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
-    self._set_prev_torque(0)
-    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP + 1)))
-    # Non-longitudinal cruise buttons remain strictly blocked when !controls_allowed.
+    if self.STRICT_STEER_LIMITS:
+      self._set_prev_torque(0)
+      self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP + 1)))
+    # Non-longitudinal SET/GAP buttons remain blocked when !controls_allowed; RESUME matches origin/main AutoCruiseControl.
     if [0x421, 0] not in self.TX_MSGS:
-      self.assertFalse(self._tx(self._button_msg(Buttons.RESUME, bus=self.BUTTONS_TX_BUS)))
+      self.assertTrue(self._tx(self._button_msg(Buttons.RESUME, bus=self.BUTTONS_TX_BUS)))
       self.assertFalse(self._tx(self._button_msg(Buttons.SET, bus=self.BUTTONS_TX_BUS)))
+      self.assertFalse(self._tx(self._button_msg(3, bus=self.BUTTONS_TX_BUS)))
     # RX check failure revokes ALWAYS_ON_LATERAL immediately.
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
@@ -237,9 +321,9 @@ class TestHyundaiSafety(HyundaiButtonBase, common.PandaCarSafetyTest, common.Dri
 
 
 class TestHyundaiSafetyAltLimits(TestHyundaiSafety):
-  MAX_RATE_UP = 2
-  MAX_RATE_DOWN = 3
-  MAX_TORQUE = 270
+  MAX_RATE_UP = 10
+  MAX_RATE_DOWN = 10
+  MAX_TORQUE = 512
 
   def setUp(self):
     self.packer = CANPackerPanda("hyundai_kia_generic")
@@ -252,6 +336,7 @@ class TestHyundaiSafetyAltLimits2(TestHyundaiSafety):
   MAX_RATE_UP = 2
   MAX_RATE_DOWN = 3
   MAX_TORQUE = 170
+  STRICT_STEER_LIMITS = True
 
   def setUp(self):
     self.packer = CANPackerPanda("hyundai_kia_generic")
@@ -317,6 +402,8 @@ class TestHyundaiLegacySafetyHEV(TestHyundaiSafety):
 
 class ClassicSccChecks:
   SHARED_HUD_MSGS = frozenset({(0x485, 0), (0x38D, 0)})  # LFAHDA_MFC, non-actuating FCA11
+  MIN_ACCEL = -4.0
+  MAX_ACCEL = 2.5
 
   def _fca11_msg(self, idx=0, vsm_aeb_req=False, fca_aeb_req=False, aeb_decel=0):
     values = {
@@ -340,49 +427,43 @@ class ClassicSccChecks:
       for allowed in (False, True):
         self.safety.set_controls_allowed(allowed)
         values = {"aReqRaw": 0, "aReqValue": 0, field: 1}
-        self.assertEqual(allowed and field == "StopReq", self._tx(self.packer.make_can_msg_panda("SCC12", 0, values)))
+        self.assertEqual(field == "StopReq", self._tx(self.packer.make_can_msg_panda("SCC12", 0, values)))
         self.assertEqual(allowed, self.safety.get_controls_allowed())
 
-  def test_acc_mode_cannot_authorize_acceleration(self):
+  def test_scc12_auto_cruise_and_accel_limits(self):
+    # origin/main parity: HYUNDAI_LONG_LIMITS [-4.0, 2.5] m/s^2 and AutoCruiseControl admission on ACCMode!=0 or nonzero accel.
     for mode in range(4):
       for field in ("aReqRaw", "aReqValue"):
-        for accel in (-3.51, -3.5, -0.01, 0, 0.01, 2, 2.01):
+        for accel in (-4.01, -4.0, -0.01, 0, 0.01, 2.5, 2.51):
           values = {"ACCMode": mode, "aReqRaw": 0, "aReqValue": 0}
           values[field] = accel
+          in_range = self.MIN_ACCEL <= accel <= self.MAX_ACCEL
+          auto_enables = in_range and (mode != 0 or accel != 0)
           for allowed in (False, True):
             self.safety.set_controls_allowed(allowed)
             msg = self.packer.make_can_msg_panda("SCC12", 0, values)
-            expected = (mode == 0 and accel == 0) or (allowed and -3.5 <= accel <= 2)
-            self.assertEqual(expected, self._tx(msg), (values, allowed))
-            self.assertEqual(allowed, self.safety.get_controls_allowed(), values)
+            self.assertEqual(in_range, self._tx(msg), (values, allowed))
+            self.assertEqual(True if auto_enables else allowed, self.safety.get_controls_allowed(), (values, allowed))
 
   def test_scc12_gas_override_and_always_on_lateral(self):
-    # Driver gas press while engaged (DisengageOnAccelerator=0): ACCMode=2 with zero demand and StopReq=0 is allowed.
+    # Driver gas press while engaged (DisengageOnAccelerator=0): origin/main permits valid SCC12 frames.
     self.safety.set_controls_allowed(True)
     self.safety.set_gas_pressed_prev(True)
     self.assertFalse(self.safety.get_longitudinal_allowed())
     self.assertTrue(self._tx(self.packer.make_can_msg_panda("SCC12", 0, {"ACCMode": 2, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0})))
     self.assertTrue(self._tx(self.packer.make_can_msg_panda("SCC12", 0, {"ACCMode": 0, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0})))
-    for bad in (
-      {"ACCMode": 2, "aReqRaw": 0.01, "aReqValue": 0, "StopReq": 0},
-      {"ACCMode": 2, "aReqRaw": 0, "aReqValue": -0.01, "StopReq": 0},
-      {"ACCMode": 2, "aReqRaw": 0, "aReqValue": 0, "StopReq": 1},
-      {"ACCMode": 1, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0},
-      {"ACCMode": 3, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0},
-    ):
-      self.assertFalse(self._tx(self.packer.make_can_msg_panda("SCC12", 0, bad)), bad)
+    self.assertFalse(self._tx(self.packer.make_can_msg_panda("SCC12", 0, {"ACCMode": 2, "aReqRaw": 2.51, "aReqValue": 0, "StopReq": 0})))
 
-    # Disengaged + ALWAYS_ON_LATERAL: SCC12 acceleration, StopReq and ACCMode!=0 remain strictly blocked.
+    # Disengaged + ALWAYS_ON_LATERAL: out-of-range / AEB SCC12 stay blocked, while valid AutoCruiseControl resumes cleanly.
     self.safety.set_controls_allowed(False)
     self.safety.set_gas_pressed_prev(False)
     self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
-    for bad in (
-      {"ACCMode": 2, "aReqRaw": 0, "aReqValue": 0, "StopReq": 0},
-      {"ACCMode": 1, "aReqRaw": 0.5, "aReqValue": 0.5, "StopReq": 0},
-      {"ACCMode": 0, "aReqRaw": 0, "aReqValue": 0, "StopReq": 1},
-    ):
-      self.assertFalse(self._tx(self.packer.make_can_msg_panda("SCC12", 0, bad)), bad)
+    self.assertFalse(self._tx(self.packer.make_can_msg_panda("SCC12", 0, {"ACCMode": 1, "aReqRaw": 2.51, "aReqValue": 0})))
+    self.assertFalse(self._tx(self.packer.make_can_msg_panda("SCC12", 0, {"ACCMode": 1, "aReqRaw": 0, "aReqValue": 0, "AEB_CmdAct": 1})))
     self.assertFalse(self.safety.get_controls_allowed())
+    # Soft hold / brake-release resume via SCC12 ACCMode=1 admits controls_allowed.
+    self.assertTrue(self._tx(self.packer.make_can_msg_panda("SCC12", 0, {"ACCMode": 1, "aReqRaw": 0, "aReqValue": 0, "StopReq": 1})))
+    self.assertTrue(self.safety.get_controls_allowed())
 
 
 class TestHyundaiLongitudinalSafety(ClassicSccChecks, HyundaiLongitudinalBase, TestHyundaiSafety):

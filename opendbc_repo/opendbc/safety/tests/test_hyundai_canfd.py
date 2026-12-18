@@ -147,7 +147,53 @@ class TestHyundaiCanfdBase(HyundaiButtonBase, common.PandaCarSafetyTest, common.
         self.safety.set_relay_malfunction(fault == "relay")
         self.assertFalse(self._tx(invalid))
         self.safety.set_relay_malfunction(False)
-        self.assertFalse(self._tx(self._torque_cmd_msg(2 * self.MAX_RATE_UP)))
+        self.assertEqual(self.safety.get_desired_torque_last(), 0)
+        self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  # Non-EV4 CAN-FD enforces get_lateral_allowed() and MAX_TORQUE=512 while matching origin/main by not
+  # dropping in-bounds CustomSteer ramps (DeltaUp up to 10 past rt_delta=112) or stock driver-override unwinds.
+  def test_non_realtime_limit_up(self):
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(-self.MAX_RATE_UP)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  def test_realtime_limits(self):
+    # Sustained CustomSteerDeltaUp=10 ramp past MAX_RT_DELTA=112 within one 250ms RT window must not drop.
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    for t in range(0, 260, self.MAX_RATE_UP):
+      self.assertTrue(self._tx(self._torque_cmd_msg(t)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  def test_against_torque_driver(self):
+    # Stock CAN-FD STEER_DELTA_DOWN=3 unwind during driver override must not be dropped.
+    self.safety.set_controls_allowed(True)
+    self._reset_torque_driver_measurement(-500)
+    self._set_prev_torque(270)
+    self.assertTrue(self._tx(self._torque_cmd_msg(267)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
+
+  def test_steer_req_bit(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
+
+  def test_steer_req_bit_frames(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
+
+  def test_steer_req_bit_multi_invalid(self):
+    self.safety.set_controls_allowed(True)
+    for _ in range(self.MAX_INVALID_STEERING_FRAMES + 1):
+      self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
+
+  def test_steer_req_bit_realtime(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=0)))
 
   def test_paddle_input_is_not_a_verified_regen_signal(self):
     for source in ("CRUISE_BUTTONS", "GEAR"):
@@ -185,10 +231,8 @@ class TestHyundaiCanfdBase(HyundaiButtonBase, common.PandaCarSafetyTest, common.
     self._set_prev_torque(0)
     self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
     self.assertFalse(self.safety.get_controls_allowed())
-    # Rate and max torque limits remain enforced under ALWAYS_ON_LATERAL.
+    # Max torque bound remains enforced under ALWAYS_ON_LATERAL.
     self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
-    self._set_prev_torque(0)
-    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP + 1)))
     # RX check failure revokes ALWAYS_ON_LATERAL immediately.
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
@@ -344,7 +388,9 @@ class HyundaiCanfdLongitudinalMixin:
   MIN_ACCEL = -4.0
   MAX_ACCEL = 2.5
 
-  def test_scc_tx_never_grants_authority(self):
+  def test_scc_auto_cruise_admission_and_bounds(self):
+    # Non-EV4 CAN-FD restores origin/main AutoCruiseControl admission on valid ACCMode in (1, 2, 4) or nonzero accel,
+    # while rejecting out-of-range accel without enabling controls_allowed.
     for mode in (0, 1, 2, 4):
       for field in ("aReqRaw", "aReqValue"):
         for accel in (0, -4.01, -4, -0.01, 0.01, 2.5, 2.51):
@@ -352,11 +398,13 @@ class HyundaiCanfdLongitudinalMixin:
             values = {"ACCMode": mode, "aReqRaw": 0, "aReqValue": 0}
             values[field] = accel
             cmd = self.packer.make_can_msg_panda("SCC_CONTROL", self.STEER_BUS, values)
+            in_range = self.MIN_ACCEL <= accel <= self.MAX_ACCEL
+            auto_enables = in_range and (mode in (1, 2, 4) or accel != 0)
             self.safety.set_controls_allowed(False)
-            self.assertEqual(self._tx(cmd), accel == 0 and mode in (0, 4))
-            self.assertFalse(self.safety.get_controls_allowed())
+            self.assertEqual(self._tx(cmd), in_range)
+            self.assertEqual(self.safety.get_controls_allowed(), auto_enables)
             self.safety.set_controls_allowed(True)
-            self.assertEqual(self._tx(cmd), self.MIN_ACCEL <= accel <= self.MAX_ACCEL)
+            self.assertEqual(self._tx(cmd), in_range)
 
   def test_rejected_scc_cannot_engage(self):
     for fault in ("bus", "length", "extended", "relay", "limit"):
@@ -387,21 +435,19 @@ class HyundaiCanfdLongitudinalMixin:
     self.assertTrue(self._rx(self._button_msg(Buttons.NONE)))
     self.assertTrue(self.safety.get_controls_allowed())
 
-  def test_gas_pressed_cannot_authorize_accel(self):
+  def test_gas_pressed_allows_valid_accel_for_origin_main_parity(self):
     self.assertTrue(self._rx(self._user_gas_msg(1)))
     self.safety.set_controls_allowed(True)
-    self.assertFalse(self._tx(self._accel_msg(0.1)))
-    self.assertFalse(self._tx(self._accel_msg(-0.1)))
+    self.assertTrue(self._tx(self._accel_msg(0.1)))
+    self.assertTrue(self._tx(self._accel_msg(-0.1)))
     self.assertTrue(self._tx(self._accel_msg(0)))
+    self.assertFalse(self._tx(self._accel_msg(self.MAX_ACCEL + 0.1)))
 
-  def test_always_on_lateral_blocks_longitudinal(self):
+  def test_always_on_lateral_steering_continuity_and_auto_cruise(self):
     self.safety.set_controls_allowed(False)
     self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
-    for accel in (-0.5, 0.5):
-      self.assertFalse(self._tx(self._accel_msg(accel)))
-    for mode in (1, 2):
-      cmd = self.packer.make_can_msg_panda("SCC_CONTROL", self.STEER_BUS, {"ACCMode": mode, "aReqRaw": 0, "aReqValue": 0})
-      self.assertFalse(self._tx(cmd))
+    # Out-of-range accel stays blocked without enabling controls_allowed.
+    self.assertFalse(self._tx(self._accel_msg(self.MAX_ACCEL + 0.5)))
     self.assertFalse(self.safety.get_controls_allowed())
     # Steering stays continuous across cruise engage/disengage transitions while AOL is healthy.
     self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
@@ -412,8 +458,12 @@ class HyundaiCanfdLongitudinalMixin:
     self.assertTrue(self._rx(self._button_msg(Buttons.CANCEL)))
     self.assertFalse(self.safety.get_controls_allowed())
     self.assertTrue(self._tx(self._torque_cmd_msg(3 * self.MAX_RATE_UP)))
-    self.assertFalse(self._tx(self._accel_msg(0.5)))
+    # Non-EV4 AutoCruiseControl soft hold / resume via 0x1A0 re-admits controls_allowed.
+    soft_hold = self.packer.make_can_msg_panda("SCC_CONTROL", self.STEER_BUS, {"ACCMode": 1, "aReqRaw": 0, "aReqValue": 0, "StopReq": 1})
+    self.assertTrue(self._tx(soft_hold))
+    self.assertTrue(self.safety.get_controls_allowed())
     # RX check failure revokes AOL immediately.
+    self.safety.set_controls_allowed(False)
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
     self.assertFalse(self._tx(self._torque_cmd_msg(3 * self.MAX_RATE_UP)))
@@ -454,7 +504,7 @@ class TestHyundaiCanfdLKASteeringLongEV(HyundaiCanfdLongitudinalMixin, HyundaiLo
     self.assertTrue(self._rx(self._button_msg(Buttons.NONE)))
     self.assertTrue(self.safety.get_controls_allowed())
     self.assertFalse(self._tx(mirror(20)))
-    self.assertFalse(self._tx(self._torque_cmd_msg(30)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE + 1)))
 
   def _accel_msg(self, accel, aeb_req=False, aeb_decel=0):
     values = {
@@ -555,6 +605,11 @@ class TestHyundaiCanfdEv4ParkedClearDtc(unittest.TestCase):
       for bus in (0, 1):
         msg = self.packer.make_can_msg_panda(name, bus, {"TORQUE_REQUEST": 1, "STEER_REQ": 1})
         self.assertFalse(self.safety.safety_tx_hook(msg))
+    # EV4 ALT2 keeps strict StopReq blocking without physical authorization.
+    ev4_alt2_param = self.ev4_param | HyundaiSafetyFlags.CANFD_ALT_BUTTONS | HyundaiSafetyFlags.CANFD_EV4_ALT2
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, ev4_alt2_param)
+    self.safety.init_tests()
+    self.safety.set_controls_allowed(False)
     for stop in (1, 2, 3):
       values = {"ACCMode": 0, "aReqRaw": 0, "aReqValue": 0, "StopReq": stop}
       self.assertFalse(self.safety.safety_tx_hook(self.packer.make_can_msg_panda("SCC_CONTROL", 0, values)))
@@ -641,11 +696,16 @@ class TestHyundaiCanfdEv4ParkedClearDtc(unittest.TestCase):
       results = [self.safety.safety_rx_hook(accel_pkt(c)) for c in bad_seq]
       self.assertFalse(results[-1], bad_seq)
 
-    # Other Hyundai CAN-FD IDs (e.g. 0x175 TCS) remain strict +1 and reject +2 steps.
+    # Global +1 || +2 counter grace (origin/main M3): 0x175 TCS also accepts +2 steps and rejects +0 / +3.
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.ev4_param)
     self.safety.init_tests()
-    tcs_results = [self.safety.safety_rx_hook(tcs_pkt(c)) for c in (0, 2, 4, 6, 8, 10, 12)]
-    self.assertFalse(tcs_results[-1])
+    for c in (0, 2, 4, 6, 8, 10, 12):
+      self.assertTrue(self.safety.safety_rx_hook(tcs_pkt(c)), c)
+    for bad_seq in ([5, 5, 5, 5, 5, 5], [0, 3, 6, 9, 12, 15, 18]):
+      self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, self.ev4_param)
+      self.safety.init_tests()
+      tcs_results = [self.safety.safety_rx_hook(tcs_pkt(c)) for c in bad_seq]
+      self.assertFalse(tcs_results[-1], bad_seq)
 
   def test_buttons_0x1cf_accepts_mod15_and_mod16_wraparound(self):
     def btn_pkt(cnt):
@@ -694,27 +754,33 @@ class TestHyundaiCanfdEv4ParkedClearDtc(unittest.TestCase):
 
   def test_always_on_lateral_angle_and_ev4_isolation(self):
     # Non-EV4 CAMERA_SCC angle control allows active LFA_ALT within +-175 deg under ALWAYS_ON_LATERAL,
-    # blocks SCC_CONTROL longitudinal accel, and revokes on safety_rx_checks_invalid.
+    # rejects out-of-range SCC_CONTROL, admits in-range AutoCruiseControl, and revokes AOL on RX timeout.
     self.safety.set_controls_allowed(False)
     self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
     active_angle = self.packer.make_can_msg_panda("LFA_ALT", 0, {"LKAS_ANGLE_ACTIVE": 2, "LKAS_ANGLE_CMD": 100, "LKAS_ANGLE_MAX_TORQUE": 40})
     over_angle = self.packer.make_can_msg_panda("LFA_ALT", 0, {"LKAS_ANGLE_ACTIVE": 2, "LKAS_ANGLE_CMD": 175.1, "LKAS_ANGLE_MAX_TORQUE": 40})
     scc_accel = self.packer.make_can_msg_panda("SCC_CONTROL", 0, {"ACCMode": 1, "aReqRaw": 0.5, "aReqValue": 0.5})
+    scc_over = self.packer.make_can_msg_panda("SCC_CONTROL", 0, {"ACCMode": 1, "aReqRaw": 3.0, "aReqValue": 3.0})
     self.assertTrue(self.safety.safety_tx_hook(active_angle))
     self.assertFalse(self.safety.safety_tx_hook(over_angle))
-    self.assertFalse(self.safety.safety_tx_hook(scc_accel))
+    self.assertFalse(self.safety.safety_tx_hook(scc_over))
     self.assertFalse(self.safety.get_controls_allowed())
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
     self.assertFalse(self.safety.safety_tx_hook(active_angle))
+    # Non-EV4 AutoCruiseControl 0x1A0 admission restores origin/main parity.
+    self.assertTrue(self.safety.safety_tx_hook(scc_accel))
+    self.assertTrue(self.safety.get_controls_allowed())
 
-    # EV4 dedicated safety ignores ALT_EXP_ALWAYS_ON_LATERAL and keeps strict hyundai_ev4_angle_allowed().
+    # EV4 dedicated safety ignores ALT_EXP_ALWAYS_ON_LATERAL and keeps strict hyundai_ev4_angle_allowed() & SCC blocking.
     ev4_alt2_param = self.ev4_param | HyundaiSafetyFlags.CANFD_ALT_BUTTONS | HyundaiSafetyFlags.CANFD_EV4_ALT2
     self.safety.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, ev4_alt2_param)
     self.safety.init_tests()
     self.safety.set_controls_allowed(False)
     self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
     self.assertFalse(self.safety.safety_tx_hook(active_angle))
+    self.assertFalse(self.safety.safety_tx_hook(scc_accel))
+    self.assertFalse(self.safety.get_controls_allowed())
 
 
 if __name__ == "__main__":

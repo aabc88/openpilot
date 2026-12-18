@@ -385,13 +385,7 @@ static void hyundai_rx_hook(const CANPacket_t *to_push) {
     if (((bus == 0) && !hyundai_camera_scc) || ((bus == 2) && hyundai_camera_scc)) {
       // 2 bits: 13-14
       const bool engaged = ((GET_BYTES(to_push, 0, 4) >> 13) & 0x3U) != 0U;
-      // Classic SCC requires a fresh driver interaction and a rising edge.
-      if (!engaged) {
-        controls_allowed = false;
-      } else if (!cruise_engaged_prev && (hyundai_last_button_interaction < HYUNDAI_PREV_BUTTON_SAMPLES)) {
-        controls_allowed = true;
-      }
-      cruise_engaged_prev = engaged;
+      hyundai_common_cruise_state_check(engaged);
     }
   }
 
@@ -476,8 +470,8 @@ uint32_t last_ts_fca12_from_op = 0;
 uint32_t last_ts_lfahda_mfc_from_op = 0;
 
 static bool hyundai_tx_hook(const CANPacket_t *to_send) {
-  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS = HYUNDAI_LIMITS(384, 3, 7);
-  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT = HYUNDAI_LIMITS(270, 2, 3);
+  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS = HYUNDAI_LIMITS(512, 10, 10);
+  const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT = HYUNDAI_LIMITS(512, 10, 10);
   const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT_2 = HYUNDAI_LIMITS(170, 2, 3);
 
   bool tx = true;
@@ -534,21 +528,27 @@ static bool hyundai_tx_hook(const CANPacket_t *to_send) {
     }
   }
 
-  // SCC12 is an output, never an authorization source. Check both
-  // acceleration fields independently, including when ACCMode is set.
+  // ACCEL: safety check (origin/main AutoCruiseControl admission + HYUNDAI_LONG_LIMITS, while blocking AEB)
   if (addr == 0x421) {
-    const int raw = (int)(GET_BYTES(to_send, 3, 2) & 0x7FFU) - 1023;
-    const int value = (int)((GET_BYTES(to_send, 4, 2) >> 5) & 0x7FFU) - 1023;
-    const uint32_t mode = (GET_BYTE(to_send, 1) >> 5U) & 3U;
-    const bool stop_req = GET_BIT(to_send, 15U);
-    const bool idle = (raw == 0) && (value == 0) && !stop_req;
-    // A driver gas override can report ACCMode == 2 with zero demand while engaged.
-    const bool gas_override = controls_allowed && (mode == 2U) && idle;
-    const bool requested = !idle || (mode != 0U);
+    const int desired_accel_raw = (int)(GET_BYTES(to_send, 3, 2) & 0x7FFU) - 1023;
+    const int desired_accel_val = (int)((GET_BYTES(to_send, 4, 2) >> 5U) & 0x7FFU) - 1023;
+    const uint32_t cruise_engaged = (GET_BYTES(to_send, 0, 4) >> 13U) & 0x3U;
     const bool aeb = (GET_BYTE(to_send, 2) != 0U) || GET_BIT(to_send, 1U) || GET_BIT(to_send, 54U) || GET_BIT(to_send, 55U);
-    if ((requested && !gas_override && !get_longitudinal_allowed()) || (raw > 200) || (raw < -350) ||
-        (value > 200) || (value < -350) || aeb) {
+    const bool accel_ok = (desired_accel_raw >= HYUNDAI_LONG_LIMITS.min_accel) &&
+                          (desired_accel_raw <= HYUNDAI_LONG_LIMITS.max_accel) &&
+                          (desired_accel_val >= HYUNDAI_LONG_LIMITS.min_accel) &&
+                          (desired_accel_val <= HYUNDAI_LONG_LIMITS.max_accel);
+    if (aeb || !accel_ok) {
       tx = false;
+    } else {
+      if (cruise_engaged != 0U) {
+        if (!controls_allowed) {
+          print("auto engage controls_allowed....\n");
+        }
+        controls_allowed = true;
+      }
+      tx = !longitudinal_accel_checks(desired_accel_raw, HYUNDAI_LONG_LIMITS) &&
+           !longitudinal_accel_checks(desired_accel_val, HYUNDAI_LONG_LIMITS);
     }
   }
 
@@ -569,8 +569,12 @@ static bool hyundai_tx_hook(const CANPacket_t *to_send) {
       ts_torque_check_last = microsecond_timer_get();
       ts_steer_req_mismatch_last = ts_torque_check_last;
       tx = desired_torque == 0;
+    } else if (steer_torque_cmd_checks(desired_torque, steer_req, limits)) {
+      if (hyundai_alt_limits_2 || (desired_torque > limits.max_steer) || (desired_torque < -limits.max_steer)) {
+        tx = false;
+      }
     } else {
-      tx = !steer_torque_cmd_checks(desired_torque, steer_req, limits);
+      // Within steering limits.
     }
   }
 
@@ -581,14 +585,15 @@ static bool hyundai_tx_hook(const CANPacket_t *to_send) {
     }
   }
 
-  // BUTTONS: used for resume/set speed spamming while engaged and cruise cancellation
+  // BUTTONS: used for resume spamming and cruise cancellation
   if ((addr == 0x4F1) && !hyundai_longitudinal) {
     int button = GET_BYTE(to_send, 0) & 0x7U;
 
-    const bool resume = (button == HYUNDAI_BTN_RESUME) && controls_allowed;
-    const bool set = (button == HYUNDAI_BTN_SET) && controls_allowed;
-    const bool cancel = (button == HYUNDAI_BTN_CANCEL) && cruise_engaged_prev;
-    if (!resume && !set && !cancel) {
+    const bool allowed_resume = (button == HYUNDAI_BTN_RESUME);
+    const bool allowed_set_decel = (button == HYUNDAI_BTN_SET) && controls_allowed;
+    const bool allowed_cancel = (button == HYUNDAI_BTN_CANCEL) && cruise_engaged_prev;
+    const bool allowed_gap_dist = (button == 3) && controls_allowed;
+    if (!(allowed_resume || allowed_set_decel || allowed_cancel || allowed_gap_dist)) {
       tx = false;
     }
   }

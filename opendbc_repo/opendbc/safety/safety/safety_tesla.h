@@ -187,7 +187,7 @@ static bool tesla_tx_hook(const CANPacket_t *to_send) {
     bool steer_control_enabled = (steer_control_type == angle_ctrl_type) ||  // ANGLE_CONTROL
                                  (steer_control_type == lkas_ctrl_type);     // LANE_KEEP_ASSIST
 
-    if (steer_angle_cmd_checks_aol(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS)) {
+    if (steer_angle_cmd_checks(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS)) {
       violation = true;
     }
 

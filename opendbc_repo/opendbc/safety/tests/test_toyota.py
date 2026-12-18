@@ -155,12 +155,17 @@ class TestToyotaSafetyTorque(TestToyotaSafetyBase, common.MotorTorqueSteeringSaf
     self._set_prev_torque(0)
     self.assertTrue(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
     self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self._tx(self._accel_msg(0.5)))
+    self.assertFalse(self._tx(self._accel_msg(self.MAX_ACCEL + 0.5)))
+    self.assertFalse(self.safety.get_controls_allowed())
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
     self._set_prev_torque(0)
     self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
     self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
+    # In-range accel restores origin/main AutoCruiseControl admission only when longitudinal is enabled.
+    self.assertEqual(self.LONGITUDINAL, self._tx(self._accel_msg(0.5)))
+    if self.LONGITUDINAL:
+      self.assertTrue(self.safety.get_controls_allowed())
 
 
 class TestToyotaSafetyAngle(TestToyotaSafetyBase, common.AngleSteeringSafetyTest):
@@ -190,11 +195,16 @@ class TestToyotaSafetyAngle(TestToyotaSafetyBase, common.AngleSteeringSafetyTest
     self._set_prev_desired_angle(0)
     self.assertTrue(self._tx(self._lta_msg(1, 1, 0, 100)))
     self.assertFalse(self.safety.get_controls_allowed())
-    self.assertFalse(self._tx(self._accel_msg(0.5)))
+    self.assertFalse(self._tx(self._accel_msg(self.MAX_ACCEL + 0.5)))
+    self.assertFalse(self.safety.get_controls_allowed())
     self.safety.set_timer(2_000_000)
     self.safety.safety_tick_current_safety_config()
     self.assertFalse(self._tx(self._lta_msg(1, 1, 0, 100)))
     self.assertTrue(self._tx(self._lta_msg(0, 0, 0, 0)))
+    # In-range accel restores origin/main AutoCruiseControl admission only when longitudinal is enabled.
+    self.assertEqual(self.LONGITUDINAL, self._tx(self._accel_msg(0.5)))
+    if self.LONGITUDINAL:
+      self.assertTrue(self.safety.get_controls_allowed())
 
   # Only allow LKA msgs with no actuation
   def test_lka_steer_cmd(self):

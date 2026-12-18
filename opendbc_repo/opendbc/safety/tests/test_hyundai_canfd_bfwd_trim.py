@@ -243,7 +243,13 @@ def test_cancel_revokes_pending_and_reused_commands(native, address, reuse):
     data[3] = 0x20
     data[6] = 32
   stock = bytes(len(data))
-  assert h.tx(address, data, 500) == 0
+  if address == 0x1A0:
+    # Non-EV4 CAMERA_SCC restores origin/main AutoCruiseControl admission on 0x1A0;
+    # re-init cleanly so the FIFO reuse test starts empty, then verify cancel revokes queued/reused frames.
+    assert h.tx(address, data, 500) == 3
+    h = Hooks(native, PARAM)
+  else:
+    assert h.tx(address, data, 500) == 0
   native.cluster_test_controls(True)
   for i in range(2):
     assert h.tx(address, data, 1000 + i) == 3

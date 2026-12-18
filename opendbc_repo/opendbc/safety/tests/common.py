@@ -120,6 +120,7 @@ class PandaSafetyTestBase(unittest.TestCase):
 class LongitudinalAccelSafetyTest(PandaSafetyTestBase, abc.ABC):
 
   LONGITUDINAL = True
+  AUTO_CONTROLS_ALLOWED_ON_ACCEL = True
   MAX_ACCEL: float = 2.0
   MIN_ACCEL: float = -3.5
   INACTIVE_ACCEL: float = 0.0
@@ -150,12 +151,18 @@ class LongitudinalAccelSafetyTest(PandaSafetyTestBase, abc.ABC):
           self.safety.set_controls_allowed(controls_allowed)
           self.safety.set_alternative_experience(alternative_experience)
           if self.LONGITUDINAL:
-            should_tx = controls_allowed and min_accel <= accel <= max_accel
-            should_tx = should_tx or accel == self.INACTIVE_ACCEL
+            if self.AUTO_CONTROLS_ALLOWED_ON_ACCEL:
+              should_tx = min_accel <= accel <= max_accel or accel == self.INACTIVE_ACCEL
+              expected_allowed = True if (min_accel <= accel <= max_accel and accel != self.INACTIVE_ACCEL) else controls_allowed
+            else:
+              should_tx = (controls_allowed and min_accel <= accel <= max_accel) or accel == self.INACTIVE_ACCEL
+              expected_allowed = controls_allowed
+            self.assertEqual(should_tx, self._tx(self._accel_msg(accel)))
+            self.assertEqual(self.safety.get_controls_allowed(), expected_allowed)
           else:
-            should_tx = False
-          self.assertEqual(should_tx, self._tx(self._accel_msg(accel)))
-          self.assertEqual(self.safety.get_controls_allowed(), controls_allowed)
+            self.assertFalse(self._tx(self._accel_msg(accel)))
+            if not self.AUTO_CONTROLS_ALLOWED_ON_ACCEL:
+              self.assertEqual(self.safety.get_controls_allowed(), controls_allowed)
 
 
 class LongitudinalGasBrakeSafetyTest(PandaSafetyTestBase, abc.ABC):

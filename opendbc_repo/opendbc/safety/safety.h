@@ -179,15 +179,10 @@ static void update_addr_timestamp(RxCheck addr_list[], int index) {
 
 static void update_counter(RxCheck addr_list[], int index, uint8_t counter) {
   if (index != -1) {
-    const CanMsgCheck *msg = &addr_list[index].msg[addr_list[index].status.index];
-    const uint16_t mod = (uint16_t)msg->max_counter + 1U;
+    const uint16_t mod = (uint16_t)addr_list[index].msg[addr_list[index].status.index].max_counter + 1U;
     uint8_t expected_counter = (uint8_t)(((uint16_t)addr_list[index].status.last_counter + 1U) % mod);
-    bool counter_ok = (expected_counter == counter);
-    if (!counter_ok && msg->allow_step2) {
-      uint8_t expected_counter2 = (uint8_t)(((uint16_t)addr_list[index].status.last_counter + 2U) % mod);
-      counter_ok = (expected_counter2 == counter);
-    }
-    addr_list[index].status.wrong_counters += counter_ok ? -1 : 1;
+    uint8_t expected_counter2 = (uint8_t)(((uint16_t)addr_list[index].status.last_counter + 2U) % mod);
+    addr_list[index].status.wrong_counters += ((expected_counter == counter) || (expected_counter2 == counter)) ? -1 : 1;
     addr_list[index].status.wrong_counters = CLAMP(addr_list[index].status.wrong_counters, 0, MAX_WRONG_COUNTERS);
     addr_list[index].status.last_counter = counter;
   }
@@ -628,8 +623,14 @@ int ROUND(float val) {
 
 // Safety checks for longitudinal actuation
 bool longitudinal_accel_checks(int desired_accel, const LongitudinalLimits limits) {
-  bool accel_valid = get_longitudinal_allowed() && !max_limit_check(desired_accel, limits.max_accel, limits.min_accel);
+  bool accel_valid = !max_limit_check(desired_accel, limits.max_accel, limits.min_accel);
   bool accel_inactive = desired_accel == limits.inactive_accel;
+  if (!accel_inactive && accel_valid) {
+    if (!controls_allowed) {
+      print("@@@@@@@@ longitudinal_accel_checks... auto controls_allowed enabled...\n");
+    }
+    controls_allowed = true;
+  }
   return !(accel_valid || accel_inactive);
 }
 
@@ -748,9 +749,9 @@ bool steer_torque_cmd_checks(int desired_torque, int steer_req, const TorqueStee
 }
 
 // Safety checks for angle-based steering commands
-static bool steer_angle_cmd_checks_common(int desired_angle, bool steer_control_enabled,
-                                          const AngleSteeringLimits limits, bool lateral_allowed) {
+bool steer_angle_cmd_checks(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
   bool violation = false;
+  const bool lateral_allowed = get_lateral_allowed();
 
   if (lateral_allowed && steer_control_enabled) {
     // convert floating point angle rate limits to integers in the scale of the desired angle on CAN,
@@ -842,14 +843,6 @@ static bool steer_angle_cmd_checks_common(int desired_angle, bool steer_control_
   violation |= !lateral_allowed && steer_control_enabled;
 
   return violation;
-}
-
-bool steer_angle_cmd_checks(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
-  return steer_angle_cmd_checks_common(desired_angle, steer_control_enabled, limits, get_lateral_allowed());
-}
-
-bool steer_angle_cmd_checks_aol(int desired_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
-  return steer_angle_cmd_checks_common(desired_angle, steer_control_enabled, limits, true);
 }
 
 void pcm_cruise_check(bool cruise_engaged) {

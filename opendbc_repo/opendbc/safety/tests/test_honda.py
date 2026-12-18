@@ -113,11 +113,19 @@ class HondaButtonEnableBase(common.PandaCarSafetyTest):
         self.assertFalse(self.safety.get_controls_allowed())
 
     # counter
-    # reset wrong_counters to zero by sending valid messages
-    for i in range(MAX_WRONG_COUNTERS + 1):
+    # Global +1 || +2 counter grace (origin/main M3): +2 steps stay valid, +3 steps trip MAX_WRONG_COUNTERS.
+    for _ in range(MAX_WRONG_COUNTERS + 1):
       self.__class__.cnt_speed += 1
       self.__class__.cnt_button += 1
       self.__class__.cnt_powertrain_data += 1
+      self.assertTrue(self._rx(self._button_msg(Btn.SET)))
+      self.assertTrue(self._rx(self._speed_msg(0)))
+      self.assertTrue(self._rx(self._user_gas_msg(0)))
+
+    for i in range(MAX_WRONG_COUNTERS + 1):
+      self.__class__.cnt_speed += 2
+      self.__class__.cnt_button += 2
+      self.__class__.cnt_powertrain_data += 2
       if i < MAX_WRONG_COUNTERS:
         self.safety.set_controls_allowed(1)
         self._rx(self._button_msg(Btn.SET))
@@ -516,7 +524,8 @@ class TestHondaBoschLongSafety(HondaButtonEnableBase, TestHondaBoschSafetyBase):
       for gas in np.arange(self.NO_GAS, self.MAX_GAS + 2000, 100):
         accel = 0 if gas < 0 else gas / 1000
         self.safety.set_controls_allowed(controls_allowed)
-        send = (controls_allowed and 0 <= gas <= self.MAX_GAS) or gas == self.NO_GAS
+        # Positive gas sends nonzero accel=gas/1000, which restores origin/main AutoCruiseControl admission in range.
+        send = (0 < gas <= self.MAX_GAS) or (controls_allowed and gas == 0) or gas == self.NO_GAS
         self.assertEqual(send, self._tx(self._send_gas_brake_msg(gas, accel)), (controls_allowed, gas, accel))
 
   def test_brake_safety_check(self):
@@ -524,15 +533,19 @@ class TestHondaBoschLongSafety(HondaButtonEnableBase, TestHondaBoschSafetyBase):
       for accel in np.arange(self.MIN_ACCEL - 1, self.MAX_ACCEL + 1, 0.01):
         accel = round(accel, 2)  # floats might not hit exact boundary conditions without rounding
         self.safety.set_controls_allowed(controls_allowed)
-        send = self.MIN_ACCEL <= accel <= self.MAX_ACCEL if controls_allowed else accel == 0
+        send = (self.MIN_ACCEL <= accel <= self.MAX_ACCEL) or accel == 0
         self.assertEqual(send, self._tx(self._send_gas_brake_msg(self.NO_GAS, accel)), (controls_allowed, accel))
 
   def test_always_on_lateral_blocks_longitudinal(self):
     self.safety.set_controls_allowed(False)
     self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
-    self.assertFalse(self._tx(self._send_gas_brake_msg(500, 0.5)))
-    self.assertFalse(self._tx(self._send_gas_brake_msg(self.NO_GAS, -1.0)))
+    # Gas with zero accel and out-of-range accel remain blocked without enabling controls_allowed.
+    self.assertFalse(self._tx(self._send_gas_brake_msg(500, 0.0)))
+    self.assertFalse(self._tx(self._send_gas_brake_msg(self.NO_GAS, self.MAX_ACCEL + 0.5)))
     self.assertFalse(self.safety.get_controls_allowed())
+    # In-range accel restores origin/main AutoCruiseControl admission.
+    self.assertTrue(self._tx(self._send_gas_brake_msg(self.NO_GAS, -1.0)))
+    self.assertTrue(self.safety.get_controls_allowed())
 
 
 class TestHondaBoschRadarlessSafetyBase(TestHondaBoschSafetyBase):
