@@ -402,7 +402,7 @@ def test_joining_strips_parallax_req_for_small_model():
   state._small_frames = 0
   state._maybe_swap = lambda: None
   state._log = Mock()
-  state._demote = lambda why: None
+  state._demote = lambda why, failure=None: None
 
   payload = {"desire_pulse": np.zeros(8), "_parallax_req": (2, 10., 0., 0, 0, 1, 1, False)}
   state.run({}, {}, payload)

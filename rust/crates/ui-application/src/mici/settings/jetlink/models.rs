@@ -15,6 +15,10 @@ use std::{
 };
 
 pub const FAIRY: &str = "be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7";
+pub const SPRINGBOCK: &str = "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432";
+pub const PARALLAX_SHA: &str = openpilot_jetlink::parallax::PARALLAX_SHA;
+pub const PARALLAX_NAME: &str = "Springbok + Parallax Personal v3.5";
+pub const PARALLAX_BYTES: u64 = openpilot_jetlink::parallax::PARALLAX_NBYTES;
 pub const ETCW: &str = "613f7910e59f3053c98a8656da8fe65b0a82d203f744e9926f2033b31c662d4a";
 pub const BEHAVIOR_SOURCE: &str =
     "ef60867c007aae2da342f84fb5689e2801a1ff9affacecb32acd9f0a89614332";
@@ -69,11 +73,7 @@ const BUILTIN_GROUPS: &[(&str, &[BuiltinRow])] = &[
                 "Impala",
                 766_137_036,
             ),
-            (
-                "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432",
-                "Springbok",
-                766_137_036,
-            ),
+            (SPRINGBOCK, "Springbok", 766_137_036),
             (
                 "4eca9a8288968bf0a7d2e0d783b2d4cf02438ed189b06d25380872f06ec7c772",
                 "Warthog",
@@ -354,9 +354,11 @@ pub fn parse_catalog(data: &[u8]) -> Result<Vec<ModelEntry>, &'static str> {
         .map(|row| row.0[..16].to_owned())
         .collect();
     prefixes.insert(BEHAVIOR_SOURCE[..16].to_owned());
+    prefixes.insert(PARALLAX_SHA[..16].to_owned());
     let mut names: HashSet<String> = builtin_models()
         .map(|row| row.1.to_lowercase())
         .collect();
+    names.insert(PARALLAX_NAME.to_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
     let mut extra: Vec<ModelEntry> = Vec::new();
 
@@ -373,6 +375,12 @@ pub fn parse_catalog(data: &[u8]) -> Result<Vec<ModelEntry>, &'static str> {
         let size_val = map.get("size");
         if let Some(builtin) = lookup_builtin(sha) {
             if size_val.and_then(Value::as_u64) != Some(builtin.size) {
+                return Err("built-in model size changed");
+            }
+            continue;
+        }
+        if sha == PARALLAX_SHA {
+            if size_val.and_then(Value::as_u64) != Some(PARALLAX_BYTES) {
                 return Err("built-in model size changed");
             }
             continue;
@@ -477,11 +485,52 @@ pub fn model_groups() -> Vec<ModelGroup> {
     model_groups_with(&additions())
 }
 
+pub fn parallax_entry() -> ModelEntry {
+    ModelEntry {
+        sha: PARALLAX_SHA.to_owned(),
+        name: PARALLAX_NAME.to_owned(),
+        size: PARALLAX_BYTES,
+    }
+}
+
+pub fn parallax_requested(params: &impl Read) -> bool {
+    let Ok(Some(bytes)) = params.bytes("CarrotCruiseMode") else {
+        return false;
+    };
+    std::str::from_utf8(bytes.trim_ascii())
+        .ok()
+        .and_then(|text| text.parse::<i32>().ok())
+        .is_some_and(|mode| matches!(mode, 1 | 2))
+}
+
+pub fn base_sha(sha: &str) -> &str {
+    if sha == PARALLAX_SHA {
+        SPRINGBOCK
+    } else {
+        sha
+    }
+}
+
+pub fn effective_sha<'a>(params: &impl Read, sha: &'a str) -> &'a str {
+    let base = base_sha(sha);
+    if base == SPRINGBOCK && parallax_requested(params) {
+        PARALLAX_SHA
+    } else {
+        base
+    }
+}
+
 pub fn lookup_with(sha: &str, extra: &[ModelEntry]) -> Option<ModelEntry> {
+    if sha == PARALLAX_SHA {
+        return Some(parallax_entry());
+    }
     lookup_builtin(sha).or_else(|| extra.iter().find(|entry| entry.sha == sha).cloned())
 }
 
 pub fn lookup(sha: &str) -> Option<ModelEntry> {
+    if sha == PARALLAX_SHA {
+        return Some(parallax_entry());
+    }
     lookup_builtin(sha).or_else(|| additions().into_iter().find(|entry| entry.sha == sha))
 }
 
@@ -548,7 +597,7 @@ pub fn choose_model_with(
     let payload = serde_json::to_vec(&json!({ "sha256": sha, "boot": boot }))
         .map_err(|error| Error::Io(std::io::Error::other(error)))?;
     params.put(NEXT_MODEL_KEY, &payload)?;
-    if sha == current {
+    if effective_sha(params, sha) == current {
         on_park_request();
     }
     Ok(true)
@@ -562,19 +611,23 @@ pub fn choose_model(params: &Store, sha: &str) -> Result<bool, Error> {
     })
 }
 
-/// Group overview button subtitle (`jetlink.py:25`).
+/// Group overview button subtitle (`jetlink.py:25-26`).
 pub fn group_detail(group: &ModelGroup, current_sha: &str) -> String {
-    group
-        .models
-        .iter()
-        .find(|model| model.sha == current_sha)
-        .map(|model| model.name.clone())
-        .unwrap_or_else(|| format!("{} models", group.models.len()))
+    let base_current = base_sha(current_sha);
+    if let Some(model) = group.models.iter().find(|model| model.sha == base_current) {
+        if current_sha == PARALLAX_SHA {
+            PARALLAX_NAME.to_owned()
+        } else {
+            model.name.clone()
+        }
+    } else {
+        format!("{} models", group.models.len())
+    }
 }
 
-/// Group detail model button subtitle (`jetlink.py:31-35`).
+/// Group detail model button subtitle (`jetlink.py:31-36`).
 pub fn model_detail(sha: &str, size: u64, current_sha: &str, group: &str) -> String {
-    let mut detail = if sha == current_sha {
+    let mut detail = if sha == base_sha(current_sha) {
         "selected".to_owned()
     } else {
         format!("{} MB", size / 1_000_000)

@@ -150,7 +150,11 @@ def lookup(sha):
 
 
 def selected_sha(params) -> str:
-  return model_policy.jetlink_sha(params.get(MODEL_KEY), MODELS, additions, FAIRY)
+  slot = params.get(MODEL_KEY)
+  sha = slot.get("sha256") if isinstance(slot, dict) else None
+  if sha == PARALLAX_SHA:
+    return PARALLAX_SHA
+  return model_policy.jetlink_sha(slot, MODELS, additions, FAIRY)
 
 
 def n16_selected(params) -> bool:
@@ -158,7 +162,11 @@ def n16_selected(params) -> bool:
 
 
 def requested_sha(params) -> str | None:
-  return model_policy.jetlink_sha(params.get(NEXT_MODEL_KEY), MODELS, additions)
+  request = params.get(NEXT_MODEL_KEY)
+  sha = request.get("sha256") if isinstance(request, dict) else None
+  if sha == PARALLAX_SHA:
+    return PARALLAX_SHA
+  return model_policy.jetlink_sha(request, MODELS, additions)
 
 
 def choose_model(params, sha: str) -> bool:

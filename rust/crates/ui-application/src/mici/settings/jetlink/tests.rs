@@ -5,10 +5,11 @@ use super::{
     },
     assets::JetlinkAssets,
     models::{
-        additions_from, builtin_models, choose_model_with, group_detail, is_n16, is_printable,
-        lookup_with, model_detail, model_groups_with, parse_catalog, selected_sha_with,
-        ADDITIONS_GROUP, BEHAVIOR_SOURCE, FAIRY, N16_BYTES, N16_KR5_SHA, N16_KR8_SHA, N16_SHA,
-        N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA,
+        additions_from, base_sha, builtin_models, choose_model_with, effective_sha, group_detail,
+        is_n16, is_printable, lookup_with, model_detail, model_groups_with, parse_catalog,
+        selected_sha_with, ADDITIONS_GROUP, BEHAVIOR_SOURCE, FAIRY, N16_BYTES, N16_KR5_SHA,
+        N16_KR8_SHA, N16_SHA, N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA, PARALLAX_BYTES,
+        PARALLAX_NAME, PARALLAX_SHA, SPRINGBOCK,
     },
     park::{self, editable_with, PARK_FILE, TTL_NS},
     wifi::{
@@ -1846,4 +1847,117 @@ fn device_jetlink_button_wiring_and_updater_index() {
 
     // Device scroller places Info at 0, Jetlink at 1, and Updater at 2.
     assert_eq!(device::UPDATER_INDEX, 2);
+}
+
+#[test]
+fn parallax_models_lookup_selection_detail_and_catalog_parity() {
+    let groups = model_groups_with(&[]);
+    let nov_dec = &groups[0];
+
+    let entry = lookup_with(PARALLAX_SHA, &[]).expect("parallax lookup");
+    assert_eq!(entry.sha, PARALLAX_SHA);
+    assert_eq!(entry.name, PARALLAX_NAME);
+    assert_eq!(entry.size, PARALLAX_BYTES);
+    assert_eq!(base_sha(PARALLAX_SHA), SPRINGBOCK);
+    assert_eq!(base_sha(FAIRY), FAIRY);
+
+    // Group overview shows Parallax full label on Nov - Dec; Springbok row shows "selected".
+    assert_eq!(group_detail(nov_dec, PARALLAX_SHA), PARALLAX_NAME);
+    assert_eq!(group_detail(&groups[1], PARALLAX_SHA), "4 models");
+    assert_eq!(
+        model_detail(SPRINGBOCK, 766_137_036, PARALLAX_SHA, "Nov - Dec"),
+        "selected"
+    );
+    assert_eq!(
+        model_detail(FAIRY, 766_137_036, PARALLAX_SHA, "Nov - Dec"),
+        "766 MB"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let context = test_context(&tmp);
+    context.params.put_bool(USB_KEY, true).unwrap();
+    context.params.put_bool("IsOffroad", true).unwrap();
+    context
+        .params
+        .put(MODEL_KEY, format!(r#"{{"sha256":"{PARALLAX_SHA}"}}"#).as_bytes())
+        .unwrap();
+    assert_eq!(selected_sha_with(context.params.as_ref(), &[]), PARALLAX_SHA);
+
+    // effective_sha promotes Springbok to Parallax only when CarrotCruiseMode is 1 or 2.
+    context.params.put("CarrotCruiseMode", b"0").unwrap();
+    assert_eq!(effective_sha(context.params.as_ref(), SPRINGBOCK), SPRINGBOCK);
+    let park_requests = Cell::new(0usize);
+    assert!(choose_model_with(
+        &context.params,
+        SPRINGBOCK,
+        &[],
+        "boot-1",
+        || park_requests.set(park_requests.get() + 1),
+    )
+    .unwrap());
+    assert_eq!(park_requests.get(), 0);
+
+    context.params.put("CarrotCruiseMode", b"2").unwrap();
+    assert_eq!(effective_sha(context.params.as_ref(), SPRINGBOCK), PARALLAX_SHA);
+    assert!(choose_model_with(
+        &context.params,
+        SPRINGBOCK,
+        &[],
+        "boot-1",
+        || park_requests.set(park_requests.get() + 1),
+    )
+    .unwrap());
+    assert_eq!(park_requests.get(), 1);
+
+    // Settings layout refresh renders Parallax display name instead of Fairy fallback.
+    let shm = tmp.path().join("shm");
+    fs::create_dir_all(&shm).unwrap();
+    let clock = Rc::new(Cell::new(10_000_000_000u64));
+    let env = test_env(&shm, clock);
+    let assets = JetlinkAssets::dummy();
+    let mut layout =
+        JetlinkSettingsLayout::new_with(context.clone(), assets, env, Rc::new(RefCell::new(None)))
+            .unwrap();
+    layout.refresh().unwrap();
+    assert_eq!(button_at(&layout.scroller, 1).value, PARALLAX_NAME);
+
+    // Catalog parsing skips matching Parallax row, rejects altered size, and reserves name/prefix.
+    let mut base: Vec<Value> = builtin_models()
+        .map(|(sha, _, size)| json!({"sha": sha, "size": size}))
+        .collect();
+    base.push(json!({
+        "sha": PARALLAX_SHA,
+        "name": PARALLAX_NAME,
+        "size": PARALLAX_BYTES,
+        "jetlink": "standard-v1"
+    }));
+    assert!(parse_catalog(&serde_json::to_vec(&base).unwrap())
+        .unwrap()
+        .is_empty());
+
+    let mut bad_size = base.clone();
+    bad_size.last_mut().unwrap()["size"] = json!(PARALLAX_BYTES + 1);
+    assert!(parse_catalog(&serde_json::to_vec(&bad_size).unwrap()).is_err());
+
+    let mut bad_name: Vec<Value> = builtin_models()
+        .map(|(sha, _, size)| json!({"sha": sha, "size": size}))
+        .collect();
+    bad_name.push(json!({
+        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "name": PARALLAX_NAME,
+        "size": 700_000_000u64,
+        "jetlink": "standard-v1"
+    }));
+    assert!(parse_catalog(&serde_json::to_vec(&bad_name).unwrap()).is_err());
+
+    let mut bad_prefix: Vec<Value> = builtin_models()
+        .map(|(sha, _, size)| json!({"sha": sha, "size": size}))
+        .collect();
+    bad_prefix.push(json!({
+        "sha": format!("{}{}", &PARALLAX_SHA[..16], "0".repeat(48)),
+        "name": "Collision Model",
+        "size": 700_000_000u64,
+        "jetlink": "standard-v1"
+    }));
+    assert!(parse_catalog(&serde_json::to_vec(&bad_prefix).unwrap()).is_err());
 }
