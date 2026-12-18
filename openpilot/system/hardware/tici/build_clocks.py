@@ -1,5 +1,6 @@
-"""Temporary CPU/GPU clock modes for comma four startup builds, before hardwared runs."""
+"""Temporary CPU/GPU clock modes for comma four boot and startup builds, before hardwared runs."""
 import select
+import signal
 from contextlib import contextmanager
 import sys
 from pathlib import Path
@@ -94,4 +95,21 @@ def monitor(hardware, finished, params_dir=Path("/data/params/d")):
 
 
 if __name__ == "__main__":
-  monitor(Tici(), lambda timeout: bool(select.select([sys.stdin], [], [], timeout)[0]))
+  _stopped = False
+
+  def _handle_stop(_signum, _frame):
+    global _stopped
+    _stopped = True
+
+  signal.signal(signal.SIGTERM, _handle_stop)
+  signal.signal(signal.SIGINT, _handle_stop)
+
+  def _finished(timeout):
+    if _stopped:
+      return True
+    try:
+      return bool(select.select([sys.stdin], [], [], timeout)[0]) or _stopped
+    except InterruptedError:
+      return True
+
+  monitor(Tici(), _finished)

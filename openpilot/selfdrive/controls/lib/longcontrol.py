@@ -5,6 +5,7 @@ from openpilot.common.realtime import DT_CTRL
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ssikssik.ssikssik_man_input import LANE_CHANGE_BOOST_HOLD_S
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
+from openpilot.selfdrive.controls.lib.carrot_cruise import longitudinal_targets
 from openpilot.common.pid import PIDController
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.params import Params
@@ -271,13 +272,13 @@ class LongControl:
     self._response_clear_frames = 0
 
   def update(self, active, CS, long_plan, accel_limits, t_since_plan, radarState, radar_valid=True, radar_age=0.0,
-             *, lane_changing=False, curve_kph=math.inf, plan_valid=False):
+             *, lane_changing=False, curve_kph=math.inf, plan_valid=False, parallax=None):
 
     soft_hold_active = CS.softHoldActive > 0
     a_target_ff = long_plan.aTarget
     v_target_now = long_plan.vTargetNow
     j_target_now = long_plan.jTargetNow
-    should_stop = long_plan.shouldStop
+    a_target_ff, v_target_now, should_stop = longitudinal_targets(parallax, CS.vEgo, a_target_ff, v_target_now, long_plan.shouldStop)
     fresh_radar = radar_valid and 0.0 <= radar_age <= GAS_RELEASE_MAX_RADAR_AGE
     hold_gas_release = self.gas_release_lead_guard is not None and self.gas_release_lead_guard.update(
       active, CS, radarState.leadOne, fresh_radar,
@@ -317,6 +318,7 @@ class LongControl:
 
     smooth_lead_stop = (
       getattr(long_plan, "smoothLeadStop", False)
+      and parallax is None
       and active and radar_valid and not soft_hold_active and not CS.brakePressed and not CS.gasPressed and not CS.standstill
       and self.long_control_state in (LongCtrlState.pid, LongCtrlState.stopping)
       and not long_plan.fcw

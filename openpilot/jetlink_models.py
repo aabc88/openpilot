@@ -2,12 +2,16 @@
 from jetlink.openpilot.models import Models
 from jetlink.registry.index import NetworkError, Pointer, RegistryError, VerifyError
 from jetlink.registry.lfs import lfs_download
-from jetlink.spec import N16_BYTES, N16_KR5_SHA, N16_KR8_SHA, N16_SHA, N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA
+from jetlink.spec import (N16_BYTES, N16_KR5_SHA, N16_KR8_SHA, N16_SHA, N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA,
+                          PARALLAX_BYTES, PARALLAX_SHA)
 from openpilot.jetlink_catalog import additions
 from openpilot.common import model_policy
 from openpilot.jetlink_adapter import MODEL_KEY, NEXT_MODEL_KEY, USB_KEY, park
 
 FAIRY = "be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7"
+SPRINGBOCK = "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432"
+PARALLAX_URL = "https://upload.shind0.synology.me/models/carrot-parallax-v35-74830595ed4276e9/big_driving_supercombo.onnx"
+PARALLAX_ENTRY = ("Springbok + Parallax Personal v3.5", PARALLAX_BYTES, PARALLAX_URL)
 ETCW = "613f7910e59f3053c98a8656da8fe65b0a82d203f744e9926f2033b31c662d4a"
 ETCW_URL = ("https://huggingface.co/datasets/sunnypilot/sunnypilot_models_v1/resolve/main/models/onnx/"
             "ETCW%20Driving%20%28November%2021%2C%202026%29/big_driving_supercombo.onnx")
@@ -119,7 +123,27 @@ def available_models():
   return {**MODELS, **additions()}
 
 
+def parallax_requested(params) -> bool:
+  try:
+    return int(params.get_int("CarrotCruiseMode")) in (1, 2)
+  except Exception:
+    return False
+
+
+def base_sha(sha: str | None) -> str | None:
+  return SPRINGBOCK if sha == PARALLAX_SHA else sha
+
+
+def effective_sha(params, sha: str) -> str:
+  base = base_sha(sha)
+  if base == SPRINGBOCK and parallax_requested(params):
+    return PARALLAX_SHA
+  return base
+
+
 def lookup(sha):
+  if sha == PARALLAX_SHA:
+    return PARALLAX_ENTRY
   if isinstance(sha, str):
     return MODELS.get(sha) or additions().get(sha)
   return None
@@ -143,7 +167,7 @@ def choose_model(params, sha: str) -> bool:
     return False
   current = selected_sha(params)
   params.put(NEXT_MODEL_KEY, {"sha256": sha, "boot": boot_id()})
-  if sha == current:
+  if effective_sha(params, sha) == current:
     # Re-selecting an unprepared model must wake the worker even without a slot change.
     park.request()
   return True

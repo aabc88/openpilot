@@ -370,7 +370,7 @@ def put_typed(params: "Params", key: str, value: Any, p: Optional[Dict[str, Any]
 # Pairing and trust must only be written by the dedicated Jetlink flow, never by a backup or generic parameter edit.
 INTERNAL_SESSION_PARAMS = frozenset({"DriverMonitoringSessionDisabled", "JetsonLegacyUpdatePending",
                                      "SsikssikJetlinkWifi", "SsikssikJetlinkWifiStatus"})
-BACKUP_EXCLUDED_PARAMS = frozenset({"DriverMonitoringEnabled"})
+BACKUP_EXCLUDED_PARAMS = frozenset({"DriverMonitoringEnabled", "ModelVSignalDecel"})
 
 
 def _canonical_backup_values(values: dict) -> dict:

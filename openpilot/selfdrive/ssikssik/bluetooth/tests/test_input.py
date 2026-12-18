@@ -66,6 +66,38 @@ def test_entering_test_mode_cancels_pending_action(tmp_path):
   assert reader.read(now=11.2) is None
 
 
+def test_idle_polls_skip_auxiliary_reads_but_fresh_commands_recheck(tmp_path, monkeypatch):
+  from openpilot.selfdrive.ssikssik.bluetooth import model
+  reads = []
+  original = model.read_json_path
+
+  def read(base, name=None, cache=None, default=None, sibling=False):
+    reads.append(base.name if name is None else name)
+    return original(base, name, cache, default, sibling)
+
+  monkeypatch.setattr(model, 'read_json_path', read)
+  reader = CommandReader('cruise', tmp_path)
+  reader.started = 10.
+  writer = CommandWriter(tmp_path)
+  writer.publish('cruise')
+  assert reader.read(now=10.) is None
+  writer.send('pad', 'accelCruise', 10.)
+  assert reader.read(now=10.5) is None
+  assert reads == ['cruise.json']*2
+  writer.send('pad', 'accelCruise', 11.)
+  assert reader.read(now=11.1) == 'accelCruise'
+  assert reads[-3:] == ['cruise.json', 'learn.json', 'cancelled.json']
+  reads.clear()
+  assert reader.read(now=11.15) is None
+  assert reads == ['cruise.json']
+  writer.send('pad', 'decelCruise', 11.2)
+  atomic_json(tmp_path / 'cancelled.json', {'pad': 11.21})
+  assert reader.read(now=11.25) is None
+  assert reads[-3:] == ['cruise.json', 'learn.json', 'cancelled.json']
+  atomic_json(tmp_path / 'cancelled.json', {})
+  assert reader.read(now=11.3) is None
+
+
 @pytest.mark.parametrize('device', [
   {'profile': 'shell'}, {'profile': 'generic', 'enabled': 'true'},
   {'profile': 'generic', 'mapping': {'key:999': 'accelCruise'}},

@@ -15,20 +15,21 @@ def editable():
 class JetlinkModelPage(NavScroller):
   def __init__(self, settings, group: str | None = None):
     super().__init__()
-    from openpilot.jetlink_models import N16_SHAS, model_groups, selected_sha
+    from openpilot.jetlink_models import N16_SHAS, base_sha, lookup, model_groups, selected_sha
     groups = model_groups()
     self._settings = settings
     current = selected_sha(ui_state.params)
+    base_current = base_sha(current)
     buttons = []
     if group is None:
       for title, models in groups.items():
-        detail = models[current][0] if current in models else f"{len(models)} models"
+        detail = lookup(current)[0] if base_current in models else f"{len(models)} models"
         button = BigButton(title, detail)
         button.set_click_callback(lambda key=title: gui_app.push_widget(JetlinkModelPage(settings, key)))
         buttons.append(button)
     else:
       for sha, (name, size, _) in groups.get(group, {}).items():
-        detail = "selected" if sha == current else f"{size // 1_000_000} MB"
+        detail = "selected" if sha == base_current else f"{size // 1_000_000} MB"
         if sha in N16_SHAS:
           detail += " · N16 server"
         elif group in ("Archive", "Exports"):

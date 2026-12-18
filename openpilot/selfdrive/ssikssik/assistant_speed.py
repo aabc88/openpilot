@@ -10,6 +10,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.assistant_lane import ROOT, IDE
 class AssistantSpeed:
   def __init__(self, root=ROOT / 'speed', clock=time.monotonic):
     self.root, self.clock = Path(root), clock
+    self.request_path = self.root / 'request.json'
     self.started = clock()
     self.seen = deque(maxlen=128)
     self.active = None

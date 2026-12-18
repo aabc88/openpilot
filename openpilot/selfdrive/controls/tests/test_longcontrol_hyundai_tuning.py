@@ -346,3 +346,17 @@ def test_ev4_queue_eases_positive_accel_and_preserves_braking(monkeypatch):
   plan.aTarget = .6
   lead.dPath = 2.9
   assert accel() == pytest.approx(.6)
+
+
+@pytest.mark.parametrize("px_accel, expected", [(-.7, -.7), (1.5, .2)])
+def test_parallax_respects_planner_and_pid_bounds(monkeypatch, px_accel, expected):
+  monkeypatch.setattr(longcontrol_module, "Params", RejectingParams)
+  control = LongControl(make_cp())
+  cs, plan, radar = stop_inputs()
+  cs.vEgo = plan.vTargetNow = 14.
+  plan.aTarget, plan.shouldStop = .2, False
+  action = SimpleNamespace(parallaxAcceleration=px_accel, parallaxShouldStop=False)
+  output, target, _ = control.update(True, cs, plan, (-1., 1.), 0., radar, parallax=action)
+  assert target == expected
+  assert -1. <= output <= 1.
+  assert control.update(True, cs, plan, (-1., 1.), 0., radar)[1] == .2

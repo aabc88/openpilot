@@ -113,6 +113,8 @@ class WikiSettingsGeneratorTest(unittest.TestCase):
     self.assertIn("CenterToFrontRatio", result.index["settings"])
     self.assertNotIn("SteerHandoverMode", result.index["settings"])
     self.assertIn("SignalAssistMode", result.index["settings"])
+    self.assertIn("ModelVSignalDecel", result.index["settings"])
+    self.assertIn("CarrotCruiseMode", result.index["settings"])
     self.assertIn("CruiseCoastingPercent", result.index["settings"])
     self.assertIn("RadarTrackFlip", result.index["settings"])
     self.assertIn("DriverMonitoringEnabled", result.index["settings"])

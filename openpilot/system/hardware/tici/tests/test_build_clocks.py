@@ -116,3 +116,84 @@ def test_build_stays_capped_if_fan_request_fails(fan_gpio, mocker, tmp_path):
   monitor(board, mocker.Mock(side_effect=[False, True]), tmp_path)
   board.apply_clock_modes.assert_any_call(2, 2, thermal_capped=True)
   assert mocker.call(2, 2, thermal_capped=False) not in board.apply_clock_modes.call_args_list
+
+
+def test_launch_chffrplus_boot_clocks_lifecycle_and_sconstruct_dedup(tmp_path):
+  import os
+  import re
+  import shlex
+  import subprocess
+  import sys
+  import time
+  from pathlib import Path
+
+  repo = Path(__file__).resolve().parents[5]
+  sconstruct = (repo / "SConstruct").read_text(encoding="utf-8")
+  assert 'os.environ.get("SSIKSSIK_BOOT_CLOCKS_ACTIVE") != "1"' in sconstruct
+
+  launcher_text = (repo / "launch_chffrplus.sh").read_text(encoding="utf-8")
+  start_pos = launcher_text.index("start_boot_clocks\n")
+  stop_pos = launcher_text.index("stop_boot_clocks\n  start_big_model_update\n  if ! run_startup_command start_manager")
+  assert start_pos < stop_pos
+  assert "exec 7>&- 9>&-\n    unset CARROT_BOOT_LOCK_FD\n    start_ssikssik_web" in launcher_text
+  assert "stop_boot_clocks" in launcher_text.split("function show_startup_failure", 1)[1].split("function start_jetlink_usb", 1)[0]
+
+  m_fns = re.search(r"(BOOT_CLOCKS_PID=\"\".*?function stop_boot_clocks \{.*?\n\})", launcher_text, re.S)
+  assert m_fns is not None
+  events = tmp_path / "events.log"
+  fake_pkg = tmp_path / "py"
+  (fake_pkg / "openpilot/cereal").mkdir(parents=True)
+  (fake_pkg / "openpilot/system/hardware/tici").mkdir(parents=True)
+  for pkg_dir in (
+    fake_pkg / "openpilot",
+    fake_pkg / "openpilot/cereal",
+    fake_pkg / "openpilot/system",
+    fake_pkg / "openpilot/system/hardware",
+    fake_pkg / "openpilot/system/hardware/tici",
+  ):
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+  (fake_pkg / "openpilot/cereal/log.py").write_text("pass\n", encoding="utf-8")
+  (fake_pkg / "openpilot/system/hardware/tici/build_clocks.py").write_text(
+    "import os, sys\n"
+    f"ev = {str(events)!r}\n"
+    "def is_open(fd):\n"
+    "  try:\n"
+    "    os.fstat(fd)\n"
+    "    return True\n"
+    "  except OSError:\n"
+    "    return False\n"
+    "with open(ev, 'a') as f:\n"
+    "  f.write(f'START:fd6={is_open(6)},fd9={is_open(9)}\\n')\n"
+    "sys.stdin.read()\n"
+    "with open(ev, 'a') as f:\n"
+    "  f.write('RESTORED\\n')\n",
+    encoding="utf-8",
+  )
+
+  lock_file = tmp_path / "repo.lock"
+  script = "\n".join([
+    "set -euo pipefail",
+    f"exec 9>{shlex.quote(str(lock_file))}",
+    m_fns.group(1),
+    "trap stop_boot_clocks EXIT",
+    "SSIKSSIK_BOOT_CLOCKS_TEST=1 start_boot_clocks",
+    'test "${SSIKSSIK_BOOT_CLOCKS_ACTIVE:-0}" = "1"',
+    "( exec 7>&- 9>&-; sleep 1.5 ) & bg_pid=$!",
+    "sleep 0.15",
+    f"echo BOOT_WORK_DONE >> {shlex.quote(str(events))}",
+    "stop_boot_clocks",
+    'test "${SSIKSSIK_BOOT_CLOCKS_ACTIVE:-0}" = "0"',
+    "kill \"$bg_pid\" 2>/dev/null || true",
+    "wait \"$bg_pid\" 2>/dev/null || true",
+  ])
+  env = dict(os.environ, PYTHONPATH=str(fake_pkg), PATH=f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}")
+  t0 = time.monotonic()
+  res = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+  elapsed = time.monotonic() - t0
+  assert res.returncode == 0, res.stderr
+  assert elapsed < 1.5, f"stop_boot_clocks took {elapsed:.2f}s (expected prompt EOF exit)"
+  assert events.read_text(encoding="utf-8").splitlines() == [
+    "START:fd6=False,fd9=False",
+    "BOOT_WORK_DONE",
+    "RESTORED",
+  ]

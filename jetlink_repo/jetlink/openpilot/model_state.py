@@ -35,6 +35,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from jetlink.protocol import NotFinite
+from jetlink.spec import PARALLAX_SHA
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 SLOW_FRAME = 0.05  # the full 20 Hz budget, not just the largest outliers
@@ -204,6 +205,10 @@ class JetlinkModelState:
     self.behind: str | None = None
     # whether the last frame published the one before it: the runtime record's
     self.held = False
+    self._parallax_runner = None
+    self._parallax_req = None
+    self._parallax_reset = True
+    self._parallax_next_log = 0.0
 
   def slice_outputs(self, model_outputs: np.ndarray, output_slices: dict[str, slice]) -> dict[str, np.ndarray]:
     return {k: model_outputs[np.newaxis, v] for k, v in output_slices.items()}
@@ -229,6 +234,7 @@ class JetlinkModelState:
     what the host has answered so far (a held frame's late reply) and pack
     the rest of the inputs. send() puts it on the link and end() waits for
     its answer."""
+    self._parallax_req = inputs.pop('_parallax_req', None)
     t0 = time.perf_counter()
     early = None
     if self.ahead is not None:
@@ -289,6 +295,8 @@ class JetlinkModelState:
     loop on a host that is behind."""
     frame = self._frame
     self._frame_id += 1
+    if self._need_reset:
+      self._parallax_reset = True
     frame.telemetry = want_telemetry or time.monotonic() - self._last_logged >= TELEMETRY_PERIOD
     try:
       # the image went ahead (ahead.AheadWarp), or goes in the request as it always has
@@ -330,6 +338,10 @@ class JetlinkModelState:
         raise
     t4 = time.perf_counter()
     held = self.held = model_output is None
+    if held:
+      if self._parallax_req is None:
+        self._parallax_reset = True
+      self._parallax_req = None
     self.behind = self._note_hold(held)
     self.trips.record(t4 - frame.t0, self.client.last_timings[2])
     if self.ahead is not None and not held:
@@ -403,10 +415,46 @@ class JetlinkModelState:
       return f'held {len(self._holds)} frames in {HOLD_WINDOW:.0f} s'
     return None
 
+  def _step_parallax(self, model_output: np.ndarray, req) -> np.ndarray | None:
+    if req is None:
+      if self._parallax_runner is not None:
+        self._parallax_runner.reset()
+      self._parallax_reset = False
+      return None
+    try:
+      mode, speed, curvature, left, right, frame_id, timestamp_eof, rhd = req
+      if mode not in (1, 2):
+        raise ValueError(f"invalid Parallax mode {mode!r}")
+      if self._parallax_runner is None:
+        from openpilot.selfdrive.modeld.parallax.context.runtime import Context
+        from openpilot.selfdrive.modeld.parallax.runner import ParallaxRunner
+        self._parallax_runner = ParallaxRunner(context=Context(max_bridge=1))
+      runner = self._parallax_runner
+      if self._parallax_reset:
+        runner.reset()
+        self._parallax_reset = False
+      runner.context.rhd = bool(rhd)
+      pred = runner.step_output(frame_id, timestamp_eof, speed, curvature, left, right, model_output)
+      if pred is None:
+        return None
+      return np.array([float(mode), float(pred.acceleration),
+                       float(pred.curvature) if mode == 2 else 0.0,
+                       float(pred.should_stop)], dtype=np.float32)
+    except Exception as exc:
+      if self._parallax_runner is not None:
+        self._parallax_runner.reset()
+      self._parallax_reset = False
+      now = time.monotonic()
+      if now >= self._parallax_next_log:
+        self._parallax_next_log = now + 10.0
+        self._log.warning("jetlink: discarding Parallax frame: %s", exc)
+      return None
+
   def _outputs(self, model_output: np.ndarray) -> dict[str, np.ndarray]:
     """The output as modeld reads it. An array parsed before (a held frame's)
     gives the same dict again: the parser's softmax works in place on it."""
     if self._parsed is not None and self._parsed[0] is model_output:
+      self._parsed[1].pop('_parallax', None)
       return self._parsed[1]
     # the server checks first (Status.NOT_FINITE, which the client raises as
     # this). This is for one that did not, or bytes the link changed: a raw
@@ -419,6 +467,11 @@ class JetlinkModelState:
     # a finite output can still parse to inf, by a parser that does not clip
     if not np.isfinite(sum(float(value.sum()) for value in outputs_dict.values())):
       raise NotFinite(f"frame {self._frame_id}: the parsed output is not finite")
+    if self.spec.sha256 == PARALLAX_SHA:
+      req, self._parallax_req = self._parallax_req, None
+      result = self._step_parallax(model_output, req)
+      if result is not None:
+        outputs_dict['_parallax'] = result
     if SEND_RAW_PRED:
       outputs_dict['raw_pred'] = model_output.copy()
     self._parsed = (model_output, outputs_dict)

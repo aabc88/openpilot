@@ -31,7 +31,8 @@ from typing import NamedTuple
 import numpy as np
 
 from jetlink import protocol as P
-from jetlink.spec import CHUNK, DEFAULT_FRAME_SKIP, N16_BYTES, N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA, ModelSpec
+from jetlink.spec import (CHUNK, DEFAULT_FRAME_SKIP, N16_BYTES, N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA,
+                          PARALLAX_BYTES, PARALLAX_OUTPUTS, PARALLAX_SHA, ModelSpec)
 from jetlink.transport.base import LinkError, LinkTimeout, Message, Transport
 
 
@@ -87,6 +88,7 @@ class JetlinkClient:
     self.deadline = deadline
     # Flag.WANT_HIDDEN on every frame; see RAW_PRED_ENV
     self.want_hidden = bool(os.environ.get(RAW_PRED_ENV)) if want_hidden is None else want_hidden
+    self._force_hidden = False
     # Who the server logs this connection as. The nonce is per client object,
     # so two processes taking turns on one gadget, or one process reopening
     # the link, are separable in a journal whose clock is wrong anyway.
@@ -252,6 +254,7 @@ class JetlinkClient:
       client['ssikssik_host_ip'] = 1
     self.host_sample = self.last_state = None
     self.n16 = False
+    self._force_hidden = False
     self._last_map = None
     if pick is not None:
       client['pick'] = pick
@@ -357,6 +360,7 @@ class JetlinkClient:
     if sha256 in N16_SHAS and not self.n16:
       raise LinkError("N16 requires the ssikssik Jetlink server")
     self._last_map = None
+    self._force_hidden = False
     self.progress_cb = progress
     self._should_stop = should_stop or (lambda: False)
     self.spec = None
@@ -398,9 +402,16 @@ class JetlinkClient:
               and (not t6w5 or spec.output_slices.get('noo_aux') == slice(18580, 18597))
               and spec.nbytes == (N16_T6W5_BYTES if t6w5 else N16_BYTES)):
         raise LinkError("wrong N16 layout")
+    elif sha256 == PARALLAX_SHA:
+      if not (spec.stateful and spec.output_shapes.get('outputs') == (1, PARALLAX_OUTPUTS)
+              and spec.output_slices.get('hidden_state') == slice(2066, 18450)
+              and spec.nbytes == PARALLAX_BYTES
+              and 'nav_map' not in spec.input_shapes and 'navigation' not in spec.input_shapes):
+        raise LinkError("wrong Parallax layout")
     elif 'nav_map' in spec.input_shapes or 'navigation' in spec.input_shapes:
       raise LinkError("unknown navigation model")
     self.spec = spec
+    self._force_hidden = sha256 == PARALLAX_SHA
     return spec
 
   def _stopped(self) -> None:
@@ -522,7 +533,7 @@ class JetlinkClient:
       raise LinkError(f"no answer to {len(self._in_flight)} frames in {self.deadline:.1f}s; link abandoned")
     packed = _as_bytes(packed, self.spec.packed_nbytes, 'packed')
     flags = ((P.Flag.RESET_QUEUES if reset else 0) | (P.Flag.WANT_STATE if want_state else 0)
-             | (P.Flag.WANT_HIDDEN if self.want_hidden else 0))
+             | (P.Flag.WANT_HIDDEN if (self.want_hidden or self._force_hidden) else 0))
     include_map = False
     if nav_map is not None:
       if not self.n16 or self.spec.sha256 not in N16_SHAS or not isinstance(nav_map, bytes) or len(nav_map) != 65536:

@@ -20,15 +20,15 @@ def cache_path():
 
 
 def parse(data):
-  from openpilot.jetlink_models import BEHAVIOR_SOURCE, MODELS
+  from openpilot.jetlink_models import BEHAVIOR_SOURCE, MODELS, PARALLAX_BYTES, PARALLAX_ENTRY, PARALLAX_SHA
   if len(data) > LIMIT:
     raise ValueError("oversized Jetlink catalog")
   rows = json.loads(data)
   if not isinstance(rows, list) or not rows or len(rows) > 512:
     raise ValueError("invalid Jetlink catalog")
   extra = {}
-  prefixes = {sha[:16] for sha in (*MODELS, BEHAVIOR_SOURCE)}
-  names = {row[0].casefold() for row in MODELS.values()}
+  prefixes = {sha[:16] for sha in (*MODELS, BEHAVIOR_SOURCE, PARALLAX_SHA)}
+  names = {row[0].casefold() for row in (*MODELS.values(), PARALLAX_ENTRY)}
   seen = set()
   for row in rows:
     if not isinstance(row, dict):
@@ -39,6 +39,10 @@ def parse(data):
     seen.add(sha)
     if sha in MODELS:
       if size != MODELS[sha][1]:
+        raise ValueError("built-in model size changed")
+      continue
+    if sha == PARALLAX_SHA:
+      if size != PARALLAX_BYTES:
         raise ValueError("built-in model size changed")
       continue
     # New navigation layouts require client and server support, not just an ONNX.

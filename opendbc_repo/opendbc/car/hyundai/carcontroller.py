@@ -1706,7 +1706,7 @@ class HyundaiJerk:
     if ssikssik_cruise_atc_decel >= 0 and 0 < hud_control.atcDistance < 500:
       ssikssik_cruise_decel = max(ssikssik_cruise_decel, ssikssik_cruise_atc_decel)
     self.ssikssik_cruise = 0
-    if CS.out.carrotCruise > 0 and not CC.cruiseControl.override:
+    if CS.out.carrotCruise > 0 and not CC.cruiseControl.override and not (CC.longActive and CC.actuators.parallaxActive):
       if CS.softHoldActive == 0 and not stopping:
         if CS.out.vEgo > 10/3.6:
           if ssikssik_cruise_decel < 0:
