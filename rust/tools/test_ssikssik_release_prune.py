@@ -171,6 +171,123 @@ class ReleasePruneTests(unittest.TestCase):
     self.assertEqual(summary["deleted_companions"], [])
     self.assertEqual(summary["deleted_bins_pools"], [])
 
+  def test_prune_fails_closed_when_pinned_commit_missing_from_api_listing(self):
+    c_new = _commit_tag("3")
+    c_old = _commit_tag("1")
+    releases = [
+      # GitHub eventual consistency: c_new was just published and is not yet in list_releases().
+      prune.ReleaseRecord(1, c_old, "2026-12-18T01:00:00Z", "2026-12-18T01:00:00Z",
+                          (prune.ReleaseAsset(10, "runtime-release.json", "https://ex/c1"),)),
+      prune.ReleaseRecord(60, "runtime-bins-v1", "2026-12-18T00:00:00Z", "2026-12-18T00:00:00Z", ()),
+    ]
+    full_assets = {
+      60: [
+        prune.ReleaseAsset(601, "bin-openpilot-launch-3333333333333333.gz", "https://ex/new-launch"),
+        prune.ReleaseAsset(602, "bin-openpilot-launch-1111111111111111.gz", "https://ex/old-launch"),
+      ],
+    }
+    json_by_url = {
+      "https://ex/c1": {
+        "schema": 3,
+        "bundles": {},
+        "delta_files": {
+          "rust/bin/openpilot-launch": {
+            "release_tag": "runtime-bins-v1",
+            "asset": "bin-openpilot-launch-1111111111111111.gz",
+          },
+        },
+      },
+    }
+    client = FakeReleaseClient(releases, full_assets, json_by_url)
+    summary = prune.prune_releases(
+      client,
+      keep_commits=2,
+      keep_tags={c_new},
+      active_bins_pool="runtime-bins-v1",
+    )
+    self.assertTrue(summary["shared_prune_skipped"])
+    self.assertEqual(summary["deleted_pool_assets"], {})
+    self.assertEqual(summary["deleted_commits"], [])
+    self.assertEqual(client.events, [])
+
+  def test_prune_preserves_new_assets_via_local_keep_descriptor_despite_api_lag(self):
+    c_new_sha = "3" * 40
+    c_new = f"runtime-{c_new_sha}"
+    c_mid = _commit_tag("2")
+    c_old = _commit_tag("1")
+    comp_live = "runtime-companions-aaaaaaaaaaaaaaaa"
+    meta_new = "runtime-metadata-3333333333333333"
+    releases = [
+      # c_new is NOT yet returned by list_releases() due to GitHub eventual consistency.
+      prune.ReleaseRecord(2, c_mid, "2026-12-18T02:00:00Z", "2026-12-18T02:00:00Z",
+                          (prune.ReleaseAsset(20, "runtime-release.json", "https://ex/c2"),)),
+      prune.ReleaseRecord(1, c_old, "2026-12-18T01:00:00Z", "2026-12-18T01:00:00Z",
+                          (prune.ReleaseAsset(10, "runtime-release.json", "https://ex/c1"),)),
+      prune.ReleaseRecord(40, comp_live, "2026-12-18T00:00:00Z", "2026-12-18T00:00:00Z", ()),
+      prune.ReleaseRecord(50, meta_new, "2026-12-18T00:00:00Z", "2026-12-18T00:00:00Z", ()),
+      prune.ReleaseRecord(60, "runtime-bins-v1", "2026-12-18T00:00:00Z", "2026-12-18T00:00:00Z", ()),
+    ]
+    full_assets = {
+      60: [
+        prune.ReleaseAsset(601, "bin-openpilot-launch-3333333333333333.gz", "https://ex/new-launch"),
+        prune.ReleaseAsset(602, "bin-openpilot-launch-2222222222222222.gz", "https://ex/mid-launch"),
+        prune.ReleaseAsset(603, "bin-openpilot-launch-1111111111111111.gz", "https://ex/old-launch"),
+        prune.ReleaseAsset(604, "bins-meta.json", "https://ex/v1-meta"),
+      ],
+    }
+    json_by_url = {
+      "https://ex/c2": {
+        "schema": 3,
+        "bundles": {"companions": {"release_tag": comp_live}},
+        "delta_files": {
+          "rust/bin/openpilot-launch": {
+            "release_tag": "runtime-bins-v1",
+            "asset": "bin-openpilot-launch-2222222222222222.gz",
+          },
+        },
+      },
+      "https://ex/v1-meta": {
+        "schema": 1,
+        "pool_tag": "runtime-bins-v1",
+        "assets": {
+          "bin-openpilot-launch-3333333333333333.gz": {},
+          "bin-openpilot-launch-2222222222222222.gz": {},
+          "bin-openpilot-launch-1111111111111111.gz": {},
+        },
+      },
+    }
+    local_desc = {
+      "schema": 3,
+      "source_commit": c_new_sha,
+      "bundles": {
+        "companions": {"release_tag": comp_live},
+        "metadata": {"release_tag": meta_new},
+      },
+      "delta_files": {
+        "rust/bin/openpilot-launch": {
+          "release_tag": "runtime-bins-v1",
+          "asset": "bin-openpilot-launch-3333333333333333.gz",
+        },
+      },
+    }
+    client = FakeReleaseClient(releases, full_assets, json_by_url)
+    summary = prune.prune_releases(
+      client,
+      keep_commits=2,
+      keep_tags={c_new},
+      keep_descriptors=[local_desc],
+      active_bins_pool="runtime-bins-v1",
+    )
+    self.assertFalse(summary["shared_prune_skipped"])
+    self.assertEqual(summary["kept_commits"], [c_new, c_mid])
+    self.assertEqual(summary["deleted_commits"], [c_old])
+    self.assertEqual(summary["deleted_companions"], [])
+    self.assertEqual(summary["deleted_metadata"], [])
+    self.assertEqual(
+      summary["deleted_pool_assets"],
+      {"runtime-bins-v1": ["bin-openpilot-launch-1111111111111111.gz"]},
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

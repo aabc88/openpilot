@@ -313,4 +313,5 @@ jobs:
             --repo "${{ github.repository }}" \
             --keep-commits "$KEEP_COMMITS" \
             --keep-tag "runtime-${{ github.sha }}" \
+            --keep-descriptor "$RELEASE_OUT/runtime-release.json" \
             --active-bins-pool "$BINS_TAG"

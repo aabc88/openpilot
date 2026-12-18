@@ -221,6 +221,7 @@ def prune_releases(
   *,
   keep_commits: int = 8,
   keep_tags: set[str] | None = None,
+  keep_descriptors: list[dict] | None = None,
   active_bins_pool: str | None = None,
   dry_run: bool = False,
 ) -> dict:
@@ -229,8 +230,11 @@ def prune_releases(
   Safety invariants:
   - Always keeps at least `keep_commits` newest `runtime-<40hex>` releases plus all `keep_tags`.
   - Never touches non-managed releases (e.g., `runtime-local-models-*`, `rust-mixed-*`, `agnos-*`).
-  - Fetches `runtime-release.json` for every kept per-commit release; if ANY kept release
-    descriptor cannot be read, aborts pruning shared pools/assets so live assets are never dropped.
+  - Merges any locally supplied `keep_descriptors` (e.g. the just-published `runtime-release.json`)
+    so GitHub API listing lag can never cause newly uploaded pool assets to appear unreferenced.
+  - Fails closed (`shared_prune_skipped=True`) if ANY pinned `runtime-<40hex>` tag is neither
+    returned by `list_releases()` nor covered by a valid local `keep_descriptor`, or if ANY kept
+    release descriptor cannot be read.
   - When compacting a `runtime-bins-v*` pool, uploads the pruned `bins-meta.json` BEFORE deleting
     unreferenced `bin-*.gz` assets so metadata never points to deleted files.
   """
@@ -238,6 +242,25 @@ def prune_releases(
     raise ValueError("keep_commits must be >= 1")
   pinned = set(keep_tags or ())
   releases = client.list_releases()
+
+  local_companions: set[str] = set()
+  local_metadata: set[str] = set()
+  local_pool_assets: dict[str, set[str]] = {}
+  local_covered_commits: set[str] = set()
+  for descriptor in (keep_descriptors or ()):
+    if not isinstance(descriptor, dict) or descriptor.get("schema") not in (1, 2, 3):
+      raise ValueError("keep_descriptors entries must be valid runtime-release.json dicts")
+    commit = descriptor.get("source_commit")
+    if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit):
+      commit_tag = f"runtime-{commit}"
+      local_covered_commits.add(commit_tag)
+    else:
+      commit_tag = ""
+    c_tags, m_tags, p_assets = _extract_references(descriptor, commit_tag)
+    local_companions |= c_tags
+    local_metadata |= m_tags
+    for pool_tag, names in p_assets.items():
+      local_pool_assets.setdefault(pool_tag, set()).update(names)
 
   commit_releases = [r for r in releases if COMMIT_RELEASE_RE.match(r.tag)]
   commit_releases.sort(
@@ -250,16 +273,23 @@ def prune_releases(
   for rel in commit_releases:
     if rel.tag in pinned:
       kept_commits.append(rel)
+  listed_kept_tags = {r.tag for r in kept_commits}
+  # Reserve keep_commits slots for pinned commit releases not yet visible in GitHub's listing.
+  unlisted_pinned_commits = sorted(
+    tag for tag in pinned if COMMIT_RELEASE_RE.match(tag) and tag not in listed_kept_tags
+  )
+  effective_kept_count = len(kept_commits) + len(unlisted_pinned_commits)
   for rel in commit_releases:
     if rel.tag in pinned:
       continue
-    if len(kept_commits) < keep_commits:
+    if effective_kept_count < keep_commits:
       kept_commits.append(rel)
+      effective_kept_count += 1
     else:
       expired_commits.append(rel)
 
   summary = {
-    "kept_commits": [r.tag for r in kept_commits],
+    "kept_commits": sorted(unlisted_pinned_commits) + [r.tag for r in kept_commits],
     "deleted_commits": [],
     "deleted_companions": [],
     "deleted_metadata": [],
@@ -274,10 +304,21 @@ def prune_releases(
       client.delete_release_and_tag(rel.tag)
     summary["deleted_commits"].append(rel.tag)
 
-  # 2. Gather exact live references from EVERY kept commit release.
-  live_companions: set[str] = set()
-  live_metadata: set[str] = set()
-  live_pool_assets: dict[str, set[str]] = {}
+  # Fail closed on shared pruning if any pinned commit release is missing from both
+  # GitHub's listing (eventual consistency) and local keep_descriptors.
+  uncovered_pinned = [
+    tag for tag in unlisted_pinned_commits if tag not in local_covered_commits
+  ]
+  if uncovered_pinned:
+    summary["shared_prune_skipped"] = True
+    return summary
+
+  # 2. Gather exact live references from EVERY kept commit release + local keep_descriptors.
+  live_companions: set[str] = set(local_companions)
+  live_metadata: set[str] = set(local_metadata)
+  live_pool_assets: dict[str, set[str]] = {
+    pool_tag: set(names) for pool_tag, names in local_pool_assets.items()
+  }
 
   for rel in kept_commits:
     desc_asset = next((a for a in rel.assets if a.name == "runtime-release.json"), None)
@@ -367,6 +408,13 @@ def main() -> None:
   prune_p.add_argument("--repo", required=True, help="GitHub owner/repo")
   prune_p.add_argument("--keep-commits", type=int, default=8, help="Number of newest runtime-<sha> releases to keep")
   prune_p.add_argument("--keep-tag", action="append", default=[], help="Extra release tag(s) to unconditionally keep")
+  prune_p.add_argument(
+    "--keep-descriptor",
+    action="append",
+    type=Path,
+    default=[],
+    help="Local runtime-release.json descriptor(s) whose references must always be treated as live",
+  )
   prune_p.add_argument("--active-bins-pool", default=None, help="Currently active runtime-bins-vN tag")
   prune_p.add_argument("--dry-run", action="store_true", help="Report planned deletions without mutating GitHub")
 
@@ -380,10 +428,15 @@ def main() -> None:
       "pools": {tag: len(data["live_assets"]) for tag, data in pools.items()},
     }, sort_keys=True))
   elif args.command == "prune":
+    local_descriptors = [
+      json.loads(path.read_text(encoding="utf-8"))
+      for path in args.keep_descriptor
+    ]
     summary = prune_releases(
       client,
       keep_commits=args.keep_commits,
       keep_tags=set(args.keep_tag),
+      keep_descriptors=local_descriptors,
       active_bins_pool=args.active_bins_pool or None,
       dry_run=args.dry_run,
     )
