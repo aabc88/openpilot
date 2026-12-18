@@ -287,48 +287,27 @@ fn is_valid_export(export: &str) -> bool {
         && right.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Exact character printability matching Python's `str.isprintable()`:
-/// allows ASCII printable characters (`0x20..=0x7e`) and printable Unicode
-/// characters while rejecting control (`Cc`), separator/whitespace (`Zl`/`Zp`/`Zs`
-/// except `' '`), format (`Cf`), private-use (`Co`), and noncharacter (`Cn`)
-/// code points.
-fn is_printable(c: char) -> bool {
-    if c.is_ascii() {
-        return (0x20..=0x7e).contains(&u32::from(c));
+/// Exact character printability matching Python 3.12's `str.isprintable()`
+/// across all Unicode code points (`0x0..=0x10FFFF`): allows ASCII space (`' '`)
+/// and printable Unicode characters while rejecting all `C` (`Cc`/`Cf`/`Cs`/`Co`/`Cn`,
+/// including unassigned code points such as `U+0378`) and `Z` (`Zl`/`Zp`/`Zs`
+/// except `' '`) code points via binary search over the sorted non-printable table.
+pub(crate) fn is_printable(c: char) -> bool {
+    let cp = u32::from(c);
+    if cp < 0x80 {
+        return (0x20..=0x7e).contains(&cp);
     }
-    if c.is_control() || c.is_whitespace() {
-        return false;
-    }
-    if (u32::from(c) & 0xfffe) == 0xfffe {
-        return false;
-    }
-    !matches!(
-        c,
-        '\u{00ad}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061c}'
-            | '\u{06dd}'
-            | '\u{070f}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08e2}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{e000}'..='\u{f8ff}'
-            | '\u{fdd0}'..='\u{fdef}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{110bd}'
-            | '\u{110cd}'
-            | '\u{13430}'..='\u{1343f}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}'
-            | '\u{f0000}'..='\u{ffffd}'
-            | '\u{100000}'..='\u{10fffd}'
-    )
+    super::printable_ranges::NON_PRINTABLE_RANGES
+        .binary_search_by(|&(start, end)| {
+            if end < cp {
+                std::cmp::Ordering::Less
+            } else if start > cp {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_err()
 }
 
 pub fn builtin_models() -> impl Iterator<Item = BuiltinRow> {

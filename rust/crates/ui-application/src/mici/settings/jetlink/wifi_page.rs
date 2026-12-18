@@ -1,5 +1,9 @@
-//! Parked USB Wi-Fi sharing controls (`jetlink.py:JetlinkWifiPage`).
-use super::{assets::JetlinkAssets, wifi, JetlinkEnv};
+//! Parked USB Wi-Fi sharing controls (`jetlink.py:JetlinkWifiPage`, `jetlinkd-rs` RPC).
+use super::{
+    assets::JetlinkAssets,
+    wifi::{PrimaryAction, StopAction},
+    JetlinkEnv,
+};
 use crate::context::{Action, Context};
 use openpilot_ui_framework::{
     canvas::Canvas,
@@ -37,126 +41,116 @@ impl JetlinkWifiPage {
         scroller.indicator = Some(assets.scroll_indicator);
         let dismiss = Rc::new(Cell::new(false));
 
-        let (config, status) = wifi::state(context.params.as_ref())?;
-        let peer = wifi::confirm_peer(&config, &status).map(str::to_owned);
+        let snapshot = env.wifi_view(context.params.as_ref())?;
+        let primary = snapshot.primary_action();
+        let stop = snapshot.stop_action();
+        let saved_config = snapshot.saved_config;
 
         let mut info = assets.button("")?;
         info.set_grey();
         info.value = INFO_TEXT.to_owned();
         scroller.add(Box::new(info))?;
 
-        let mut action = if config.peer().is_some() {
-            let mut button = assets.button("Sync now")?;
-            button.value = "current Wi-Fi".into();
-            let ctx = context.clone();
-            let env_c = env.clone();
-            let cfg = config.clone();
-            let dismiss_c = dismiss.clone();
-            let refresh_c = refresh_at.clone();
-            button.state.click = Some(Box::new(move || {
-                if !env_c.editable(&ctx) {
-                    return;
-                }
-                match env_c.wifi_retry(&ctx.params, &cfg) {
-                    Ok(true) => {
-                        refresh_c.set(0.0);
-                        dismiss_c.set(true);
+        let (mut action, action_can_run) = match primary {
+            PrimaryAction::Sync {
+                peer,
+                value,
+                can_run,
+            } => {
+                let mut button = assets.button("Sync now")?;
+                button.value = value.to_owned();
+                let ctx = context.clone();
+                let env_c = env.clone();
+                let dismiss_c = dismiss.clone();
+                let refresh_c = refresh_at.clone();
+                button.state.click = Some(Box::new(move || {
+                    if !can_run || !env_c.editable(&ctx) {
+                        return;
                     }
-                    Ok(false) => {}
-                    Err(error) => ctx.actions.push(Action::Failure(error)),
-                }
-            }));
-            button
-        } else if let Some(peer) = peer {
-            let mut button = assets.button("Trust Jetson")?;
-            button.value = peer[..12].to_owned();
-            let ctx = context.clone();
-            let env_c = env.clone();
-            let cfg = config.clone();
-            let dismiss_c = dismiss.clone();
-            let refresh_c = refresh_at.clone();
-            button.state.click = Some(Box::new(move || {
-                if !env_c.editable(&ctx) {
-                    return;
-                }
-                match wifi::state(ctx.params.as_ref()) {
-                    Ok((current, _)) if current == cfg => {
-                        match env_c.wifi_select(&ctx.params, wifi::Choice::Trust(&peer)) {
-                            Ok(true) => {
-                                refresh_c.set(0.0);
-                                dismiss_c.set(true);
-                            }
-                            Ok(false) => {}
-                            Err(error) => ctx.actions.push(Action::Failure(error)),
+                    match env_c.wifi_sync(&ctx.params, &peer) {
+                        Ok(true) => {
+                            refresh_c.set(0.0);
+                            dismiss_c.set(true);
                         }
+                        Ok(false) => refresh_c.set(0.0),
+                        Err(error) => ctx.actions.push(Action::Failure(error)),
                     }
-                    Ok(_) => {}
-                    Err(error) => ctx.actions.push(Action::Failure(error)),
-                }
-            }));
-            button
-        } else {
-            let mut button = assets.button("Find Jetson")?;
-            button.value = "USB only".into();
-            let ctx = context.clone();
-            let env_c = env.clone();
-            let cfg = config.clone();
-            let dismiss_c = dismiss.clone();
-            let refresh_c = refresh_at.clone();
-            button.state.click = Some(Box::new(move || {
-                if !env_c.editable(&ctx) {
-                    return;
-                }
-                match wifi::state(ctx.params.as_ref()) {
-                    Ok((current, _)) if current == cfg => {
-                        match env_c.wifi_select(&ctx.params, wifi::Choice::Find) {
-                            Ok(true) => {
-                                refresh_c.set(0.0);
-                                dismiss_c.set(true);
-                            }
-                            Ok(false) => {}
-                            Err(error) => ctx.actions.push(Action::Failure(error)),
+                }));
+                (button, can_run)
+            }
+            PrimaryAction::Trust { peer, can_run } => {
+                let mut button = assets.button("Trust Jetson")?;
+                button.value = peer[..12].to_owned();
+                let ctx = context.clone();
+                let env_c = env.clone();
+                let dismiss_c = dismiss.clone();
+                let refresh_c = refresh_at.clone();
+                button.state.click = Some(Box::new(move || {
+                    if !can_run || !env_c.editable(&ctx) {
+                        return;
+                    }
+                    match env_c.wifi_trust(&ctx.params, &peer) {
+                        Ok(true) => {
+                            refresh_c.set(0.0);
+                            dismiss_c.set(true);
                         }
+                        Ok(false) => refresh_c.set(0.0),
+                        Err(error) => ctx.actions.push(Action::Failure(error)),
                     }
-                    Ok(_) => {}
-                    Err(error) => ctx.actions.push(Action::Failure(error)),
-                }
-            }));
-            button
+                }));
+                (button, can_run)
+            }
+            PrimaryAction::Find { value, can_run } => {
+                let mut button = assets.button("Find Jetson")?;
+                button.value = value.to_owned();
+                let ctx = context.clone();
+                let env_c = env.clone();
+                let dismiss_c = dismiss.clone();
+                let refresh_c = refresh_at.clone();
+                button.state.click = Some(Box::new(move || {
+                    if !can_run || !env_c.editable(&ctx) {
+                        return;
+                    }
+                    match env_c.wifi_find(&ctx.params) {
+                        Ok(true) => {
+                            refresh_c.set(0.0);
+                            dismiss_c.set(true);
+                        }
+                        Ok(false) => refresh_c.set(0.0),
+                        Err(error) => ctx.actions.push(Action::Failure(error)),
+                    }
+                }));
+                (button, can_run)
+            }
         };
 
         let ctx_e = context.clone();
         let env_e = env.clone();
-        action.state.enabled = Property::Dynamic(Box::new(move || env_e.editable(&ctx_e)));
+        action.state.enabled =
+            Property::Dynamic(Box::new(move || action_can_run && env_e.editable(&ctx_e)));
         scroller.add(Box::new(action))?;
 
-        if !config.is_empty() {
+        if let Some(StopAction { peer, can_run }) = stop {
             let mut disable = assets.button("Stop sharing")?;
             disable.value = "keeps saved Wi-Fi".into();
             let ctx_e = context.clone();
             let env_e = env.clone();
-            disable.state.enabled = Property::Dynamic(Box::new(move || env_e.editable(&ctx_e)));
+            disable.state.enabled =
+                Property::Dynamic(Box::new(move || can_run && env_e.editable(&ctx_e)));
             let ctx = context.clone();
             let env_c = env.clone();
-            let cfg = config;
             let dismiss_c = dismiss.clone();
             let refresh_c = refresh_at;
             disable.state.click = Some(Box::new(move || {
-                if !env_c.editable(&ctx) {
+                if !can_run || !env_c.editable(&ctx) {
                     return;
                 }
-                match wifi::state(ctx.params.as_ref()) {
-                    Ok((current, _)) if current == cfg => {
-                        match env_c.wifi_select(&ctx.params, wifi::Choice::Disable) {
-                            Ok(true) => {
-                                refresh_c.set(0.0);
-                                dismiss_c.set(true);
-                            }
-                            Ok(false) => {}
-                            Err(error) => ctx.actions.push(Action::Failure(error)),
-                        }
+                match env_c.wifi_stop(&ctx.params, peer.as_deref(), &saved_config) {
+                    Ok(true) => {
+                        refresh_c.set(0.0);
+                        dismiss_c.set(true);
                     }
-                    Ok(_) => {}
+                    Ok(false) => refresh_c.set(0.0),
                     Err(error) => ctx.actions.push(Action::Failure(error)),
                 }
             }));

@@ -1,10 +1,21 @@
-//! Jetlink Wi-Fi sharing state and actions (`openpilot/jetlink_wifi.py`).
+//! Jetlink Wi-Fi sharing state and `jetlinkd-rs` Unix socket RPC actions.
 use super::adapter::{USB_KEY, WIFI_KEY, WIFI_STATUS};
 use crate::{
     params::{store::Store, Read},
     Error,
 };
-use serde_json::{json, Map, Value};
+pub use openpilot_jetlink::wifi::{
+    Action as RpcAction, Fault as RpcFault, Request as RpcRequest, Stage as RpcStage,
+    View as RpcView,
+};
+use serde_json::{Map, Value};
+use std::rc::Rc;
+
+pub type Rpc = Rc<dyn Fn(RpcRequest, u64) -> Result<RpcView, RpcFault>>;
+
+pub fn native_rpc() -> Rpc {
+    Rc::new(openpilot_jetlink::wifi::request_issued)
+}
 
 pub const LABELS: &[(&str, &str)] = &[
     ("search", "finding Jetson"),
@@ -23,6 +34,23 @@ pub fn label_for(state: &str) -> Option<&'static str> {
     LABELS
         .iter()
         .find_map(|(key, label)| (*key == state).then_some(*label))
+}
+
+pub fn stage_label(stage: RpcStage) -> &'static str {
+    match stage {
+        RpcStage::Off => "off",
+        RpcStage::Search => "finding Jetson",
+        RpcStage::Confirm => "confirm Jetson",
+        RpcStage::Paired => "paired",
+        RpcStage::Sent => "sent",
+        RpcStage::Missing => "connect Wi-Fi",
+        RpcStage::Unsupported => "WPA2/3 only",
+        RpcStage::Different => "different Jetson",
+        RpcStage::Upgrade => "update server",
+        RpcStage::Failed => "retry",
+        RpcStage::Busy => "Jetson busy",
+        RpcStage::Disconnected => "disconnected",
+    }
 }
 
 pub fn is_valid_peer(peer: &str) -> bool {
@@ -49,7 +77,17 @@ impl WifiConfig {
             .is_some_and(|value| value == &Value::Bool(true))
     }
 
-    pub fn peer(&self) -> Option<&str> {
+    /// Trusted peer persisted by `jetlinkd-rs` (`{"rust_peer": "<64hex>"}`).
+    pub fn rust_peer(&self) -> Option<&str> {
+        self.raw
+            .as_ref()
+            .and_then(|map| map.get("rust_peer"))
+            .and_then(Value::as_str)
+            .filter(|peer| is_valid_peer(peer))
+    }
+
+    /// Legacy Python trusted peer (`{"peer": "<64hex>"}`).
+    pub fn legacy_peer(&self) -> Option<&str> {
         self.raw
             .as_ref()
             .and_then(|map| map.get("peer"))
@@ -57,15 +95,9 @@ impl WifiConfig {
             .filter(|peer| is_valid_peer(peer))
     }
 
-    pub fn retry_truthy(&self) -> bool {
-        match self.raw.as_ref().and_then(|map| map.get("retry")) {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(flag)) => *flag,
-            Some(Value::Number(num)) => num.as_f64().is_some_and(|n| n != 0.0),
-            Some(Value::String(text)) => !text.is_empty(),
-            Some(Value::Array(items)) => !items.is_empty(),
-            Some(Value::Object(map)) => !map.is_empty(),
-        }
+    /// Trusted peer fingerprint, preferring `rust_peer` over legacy `peer`.
+    pub fn peer(&self) -> Option<&str> {
+        self.rust_peer().or_else(|| self.legacy_peer())
     }
 }
 
@@ -94,14 +126,185 @@ impl WifiStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Choice<'a> {
-    /// Request a public fingerprint (`peer=None` in Python).
-    Find,
-    /// Disable Wi-Fi sharing (`peer=""` in Python).
-    Disable,
-    /// Trust the confirmed 64-char hex peer fingerprint (`peer="<64hex>"` in Python).
-    Trust(&'a str),
+#[derive(Debug, PartialEq, Eq)]
+pub enum WifiSource {
+    /// Live state returned by `jetlinkd-rs` over the local Unix socket RPC.
+    Live(RpcView),
+    /// Offline fallback read from `SsikssikJetlinkWifi` / `SsikssikJetlinkWifiStatus`
+    /// when `jetlinkd-rs` is unavailable (off / tests / offline).
+    Fallback {
+        config: WifiConfig,
+        status: WifiStatus,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WifiSnapshot {
+    pub source: WifiSource,
+    pub saved_config: WifiConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrimaryAction {
+    Sync {
+        peer: String,
+        value: &'static str,
+        can_run: bool,
+    },
+    Trust {
+        peer: String,
+        can_run: bool,
+    },
+    Find {
+        value: &'static str,
+        can_run: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopAction {
+    pub peer: Option<String>,
+    pub can_run: bool,
+}
+
+impl WifiSnapshot {
+    /// Summary label displayed on the `Jetson Wi-Fi` button.
+    pub fn label(&self) -> &'static str {
+        match &self.source {
+            WifiSource::Live(view) => {
+                if view.state == RpcStage::Off && self.saved_config.rust_peer().is_some() {
+                    "paired"
+                } else {
+                    stage_label(view.state)
+                }
+            }
+            WifiSource::Fallback { config, status } => status_label(config, status),
+        }
+    }
+
+    pub fn primary_action(&self) -> PrimaryAction {
+        match &self.source {
+            WifiSource::Live(view) => {
+                let valid_peer = view.peer.as_deref().filter(|peer| is_valid_peer(peer));
+                if view.trusted {
+                    if let Some(peer) = valid_peer {
+                        let (value, can_run) = match view.state {
+                            RpcStage::Search => ("finding Jetson", false),
+                            RpcStage::Different => ("different Jetson", false),
+                            _ => ("current Wi-Fi", view.editable),
+                        };
+                        return PrimaryAction::Sync {
+                            peer: peer.to_owned(),
+                            value,
+                            can_run,
+                        };
+                    }
+                }
+                if view.state == RpcStage::Confirm {
+                    if let Some(peer) = valid_peer {
+                        return PrimaryAction::Trust {
+                            peer: peer.to_owned(),
+                            can_run: view.editable,
+                        };
+                    }
+                }
+                if view.state == RpcStage::Disconnected {
+                    if let Some(rust_peer) = self.saved_config.rust_peer() {
+                        return PrimaryAction::Sync {
+                            peer: rust_peer.to_owned(),
+                            value: "disconnected",
+                            can_run: false,
+                        };
+                    }
+                    return PrimaryAction::Find {
+                        value: "disconnected",
+                        can_run: false,
+                    };
+                }
+                if view.state == RpcStage::Search {
+                    return PrimaryAction::Find {
+                        value: "finding Jetson",
+                        can_run: false,
+                    };
+                }
+                if let Some(rust_peer) = self.saved_config.rust_peer() {
+                    return PrimaryAction::Sync {
+                        peer: rust_peer.to_owned(),
+                        value: "current Wi-Fi",
+                        can_run: view.editable,
+                    };
+                }
+                PrimaryAction::Find {
+                    value: "USB only",
+                    can_run: view.editable,
+                }
+            }
+            WifiSource::Fallback { config, status } => {
+                if let Some(peer) = config.peer() {
+                    PrimaryAction::Sync {
+                        peer: peer.to_owned(),
+                        value: "current Wi-Fi",
+                        can_run: true,
+                    }
+                } else if let Some(peer) = confirm_peer(config, status) {
+                    PrimaryAction::Trust {
+                        peer: peer.to_owned(),
+                        can_run: true,
+                    }
+                } else {
+                    PrimaryAction::Find {
+                        value: "USB only",
+                        can_run: true,
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn stop_action(&self) -> Option<StopAction> {
+        match &self.source {
+            WifiSource::Live(view) => {
+                let valid_peer = view.peer.as_deref().filter(|peer| is_valid_peer(peer));
+                if view.trusted {
+                    return Some(StopAction {
+                        peer: valid_peer
+                            .or_else(|| self.saved_config.rust_peer())
+                            .map(str::to_owned),
+                        can_run: view.editable,
+                    });
+                }
+                if view.state == RpcStage::Disconnected {
+                    return self.saved_config.rust_peer().map(|peer| StopAction {
+                        peer: Some(peer.to_owned()),
+                        can_run: true,
+                    });
+                }
+                if view.state == RpcStage::Off {
+                    return self.saved_config.rust_peer().map(|peer| StopAction {
+                        peer: Some(peer.to_owned()),
+                        can_run: view.editable,
+                    });
+                }
+                Some(StopAction {
+                    peer: valid_peer.map(str::to_owned),
+                    can_run: view.editable,
+                })
+            }
+            WifiSource::Fallback { config, status } => {
+                if config.is_empty() {
+                    return None;
+                }
+                let peer = config
+                    .peer()
+                    .or_else(|| confirm_peer(config, status))
+                    .map(str::to_owned);
+                Some(StopAction {
+                    peer,
+                    can_run: true,
+                })
+            }
+        }
+    }
 }
 
 fn read_json_object(params: &impl Read, key: &str) -> Result<Option<Map<String, Value>>, Error> {
@@ -118,15 +321,21 @@ pub fn permitted(params: &impl Read, in_park: bool) -> Result<bool, Error> {
     Ok(params.boolean(USB_KEY)? && (params.boolean("IsOffroad")? || in_park))
 }
 
-/// Reads and validates `(config, status)` from `WIFI_KEY` and `WIFI_STATUS` (`jetlink_wifi.py:state`).
+/// Reads and validates `(config, status)` from `WIFI_KEY` and `WIFI_STATUS`.
+/// Recognizes `jetlinkd-rs`'s `{"rust_peer": "<64hex>"}` as well as legacy
+/// `{"peer": "<64hex>"}` and `{"pair": true}`.
 pub fn state(params: &impl Read) -> Result<(WifiConfig, WifiStatus), Error> {
     let config = match read_json_object(params, WIFI_KEY)? {
         Some(map)
-            if map.get("pair") == Some(&Value::Bool(true))
+            if map
+                .get("rust_peer")
+                .and_then(Value::as_str)
+                .is_some_and(is_valid_peer)
                 || map
                     .get("peer")
                     .and_then(Value::as_str)
-                    .is_some_and(is_valid_peer) =>
+                    .is_some_and(is_valid_peer)
+                || map.get("pair") == Some(&Value::Bool(true)) =>
         {
             WifiConfig { raw: Some(map) }
         }
@@ -141,20 +350,23 @@ pub fn state(params: &impl Read) -> Result<(WifiConfig, WifiStatus), Error> {
     Ok((config, status))
 }
 
-/// Returns the valid 64-char peer awaiting confirmation (`jetlink.py:57-59`).
+/// Returns the valid 64-char legacy peer awaiting confirmation.
 pub fn confirm_peer<'a>(config: &WifiConfig, status: &'a WifiStatus) -> Option<&'a str> {
-    if !config.pair() || status.state() != Some("confirm") {
+    if config.peer().is_some() || !config.pair() || status.state() != Some("confirm") {
         return None;
     }
     status.peer().filter(|peer| is_valid_peer(peer))
 }
 
-/// Summary label displayed on the `Jetson Wi-Fi` button (`jetlink.py:118-120`).
+/// Fallback summary label when `jetlinkd-rs` socket is unavailable.
 pub fn status_label(config: &WifiConfig, status: &WifiStatus) -> &'static str {
     if config.is_empty() {
         return "off";
     }
-    let default = if config.peer().is_some() {
+    if config.rust_peer().is_some() {
+        return "paired";
+    }
+    let default = if config.legacy_peer().is_some() {
         "paired"
     } else {
         "finding Jetson"
@@ -162,95 +374,186 @@ pub fn status_label(config: &WifiConfig, status: &WifiStatus) -> &'static str {
     status.state().and_then(label_for).unwrap_or(default)
 }
 
-/// Applies a Wi-Fi sharing transition (`jetlink_wifi.py:select`).
-pub fn select_with(
+/// Reads live `jetlinkd-rs` state via `Action::View`, falling back cleanly to
+/// `SsikssikJetlinkWifi` (including `rust_peer` and legacy `peer`) when the
+/// Unix socket is unavailable.
+pub fn view_with(
+    params: &impl Read,
+    now_ns: u64,
+    rpc: &dyn Fn(RpcRequest, u64) -> Result<RpcView, RpcFault>,
+) -> Result<WifiSnapshot, Error> {
+    let (saved_config, saved_status) = state(params)?;
+    let source = match rpc(
+        RpcRequest {
+            action: RpcAction::View,
+            peer: None,
+        },
+        now_ns,
+    ) {
+        Ok(view) => WifiSource::Live(view),
+        Err(_) => WifiSource::Fallback {
+            config: saved_config.clone(),
+            status: saved_status,
+        },
+    };
+    Ok(WifiSnapshot {
+        source,
+        saved_config,
+    })
+}
+
+pub fn view(params: &impl Read) -> Result<WifiSnapshot, Error> {
+    view_with(
+        params,
+        openpilot_jetlink::now_ns(),
+        &openpilot_jetlink::wifi::request_issued,
+    )
+}
+
+/// Requests Jetson discovery via `jetlinkd-rs` `Action::Find`.
+/// Never writes legacy `{"pair": true}` to `SsikssikJetlinkWifi` and never
+/// overwrites a persisted `rust_peer`.
+pub fn find_with(
     params: &Store,
-    choice: Choice<'_>,
     in_park: bool,
-    mut on_park_request: impl FnMut(),
+    now_ns: u64,
+    rpc: &dyn Fn(RpcRequest, u64) -> Result<RpcView, RpcFault>,
 ) -> Result<bool, Error> {
     if !permitted(params, in_park)? {
         return Ok(false);
     }
-    match choice {
-        Choice::Disable => {
+    if state(params)?.0.rust_peer().is_some() {
+        return Ok(false);
+    }
+    Ok(rpc(
+        RpcRequest {
+            action: RpcAction::Find,
+            peer: None,
+        },
+        now_ns,
+    )
+    .is_ok())
+}
+
+pub fn find(params: &Store) -> Result<bool, Error> {
+    find_with(
+        params,
+        super::park::in_park(),
+        openpilot_jetlink::now_ns(),
+        &openpilot_jetlink::wifi::request_issued,
+    )
+}
+
+/// Confirms the exact 64-hex pending Jetson via `jetlinkd-rs` `Action::Trust`.
+pub fn trust_with(
+    params: &Store,
+    peer: &str,
+    in_park: bool,
+    now_ns: u64,
+    rpc: &dyn Fn(RpcRequest, u64) -> Result<RpcView, RpcFault>,
+) -> Result<bool, Error> {
+    if !permitted(params, in_park)? || !is_valid_peer(peer) {
+        return Ok(false);
+    }
+    Ok(rpc(
+        RpcRequest {
+            action: RpcAction::Trust,
+            peer: Some(peer.to_owned()),
+        },
+        now_ns,
+    )
+    .is_ok())
+}
+
+pub fn trust(params: &Store, peer: &str) -> Result<bool, Error> {
+    trust_with(
+        params,
+        peer,
+        super::park::in_park(),
+        openpilot_jetlink::now_ns(),
+        &openpilot_jetlink::wifi::request_issued,
+    )
+}
+
+/// Triggers a one-shot Wi-Fi sync to the trusted Jetson via `jetlinkd-rs` `Action::Sync`.
+pub fn sync_with(
+    params: &Store,
+    peer: &str,
+    in_park: bool,
+    now_ns: u64,
+    rpc: &dyn Fn(RpcRequest, u64) -> Result<RpcView, RpcFault>,
+) -> Result<bool, Error> {
+    if !permitted(params, in_park)? || !is_valid_peer(peer) {
+        return Ok(false);
+    }
+    Ok(rpc(
+        RpcRequest {
+            action: RpcAction::Sync,
+            peer: Some(peer.to_owned()),
+        },
+        now_ns,
+    )
+    .is_ok())
+}
+
+pub fn sync(params: &Store, peer: &str) -> Result<bool, Error> {
+    sync_with(
+        params,
+        peer,
+        super::park::in_park(),
+        openpilot_jetlink::now_ns(),
+        &openpilot_jetlink::wifi::request_issued,
+    )
+}
+
+/// Stops Wi-Fi sharing / clears trust via `jetlinkd-rs` `Action::Stop`.
+/// Only falls back to clearing `SsikssikJetlinkWifi` when the daemon socket is
+/// `Fault::Unavailable` and the persisted config matches `expected_config`.
+pub fn stop_with(
+    params: &Store,
+    peer: Option<&str>,
+    expected_config: &WifiConfig,
+    in_park: bool,
+    now_ns: u64,
+    rpc: &dyn Fn(RpcRequest, u64) -> Result<RpcView, RpcFault>,
+) -> Result<bool, Error> {
+    if !permitted(params, in_park)? {
+        return Ok(false);
+    }
+    if peer.is_some_and(|p| !is_valid_peer(p)) {
+        return Ok(false);
+    }
+    match rpc(
+        RpcRequest {
+            action: RpcAction::Stop,
+            peer: peer.map(str::to_owned),
+        },
+        now_ns,
+    ) {
+        Ok(_) => Ok(true),
+        Err(RpcFault::Unavailable) => {
+            if expected_config.is_empty() || state(params)?.0 != *expected_config {
+                return Ok(false);
+            }
             params.remove(WIFI_KEY)?;
             params.remove(WIFI_STATUS)?;
             Ok(true)
         }
-        Choice::Trust(peer) => {
-            let (config, status) = state(params)?;
-            if !config.pair() {
-                return Ok(false);
-            }
-            if !is_valid_peer(peer)
-                || status.state() != Some("confirm")
-                || status.peer() != Some(peer)
-            {
-                return Ok(false);
-            }
-            let status_bytes = serde_json::to_vec(&json!({ "state": "paired" }))
-                .map_err(|error| Error::Io(std::io::Error::other(error)))?;
-            let config_bytes = serde_json::to_vec(&json!({ "peer": peer }))
-                .map_err(|error| Error::Io(std::io::Error::other(error)))?;
-            params.put(WIFI_STATUS, &status_bytes)?;
-            params.put(WIFI_KEY, &config_bytes)?;
-            on_park_request();
-            Ok(true)
-        }
-        Choice::Find => {
-            let status_bytes = serde_json::to_vec(&json!({ "state": "search" }))
-                .map_err(|error| Error::Io(std::io::Error::other(error)))?;
-            let config_bytes = serde_json::to_vec(&json!({ "pair": true }))
-                .map_err(|error| Error::Io(std::io::Error::other(error)))?;
-            params.put(WIFI_STATUS, &status_bytes)?;
-            params.put(WIFI_KEY, &config_bytes)?;
-            on_park_request();
-            Ok(true)
-        }
+        Err(_) => Ok(false),
     }
 }
 
-pub fn select(params: &Store, choice: Choice<'_>) -> Result<bool, Error> {
-    let in_park = super::park::in_park();
-    select_with(params, choice, in_park, || {
-        super::park::request();
-    })
-}
-
-/// Wakes the parked worker for the same trusted Jetson (`jetlink_wifi.py:retry`).
-pub fn retry_with(
+pub fn stop(
     params: &Store,
-    config: &WifiConfig,
-    in_park: bool,
-    mut on_park_request: impl FnMut(),
+    peer: Option<&str>,
+    expected_config: &WifiConfig,
 ) -> Result<bool, Error> {
-    if !permitted(params, in_park)? {
-        return Ok(false);
-    }
-    let Some(peer) = config.peer() else {
-        return Ok(false);
-    };
-    let current = read_json_object(params, WIFI_KEY)?;
-    if config.raw.is_none() || current != config.raw {
-        return Ok(false);
-    }
-    let status_bytes = serde_json::to_vec(&json!({ "state": "search" }))
-        .map_err(|error| Error::Io(std::io::Error::other(error)))?;
-    let config_bytes = serde_json::to_vec(&json!({
-        "peer": peer,
-        "retry": !config.retry_truthy(),
-    }))
-    .map_err(|error| Error::Io(std::io::Error::other(error)))?;
-    params.put(WIFI_STATUS, &status_bytes)?;
-    params.put(WIFI_KEY, &config_bytes)?;
-    on_park_request();
-    Ok(true)
-}
-
-pub fn retry(params: &Store, config: &WifiConfig) -> Result<bool, Error> {
-    let in_park = super::park::in_park();
-    retry_with(params, config, in_park, || {
-        super::park::request();
-    })
+    stop_with(
+        params,
+        peer,
+        expected_config,
+        super::park::in_park(),
+        openpilot_jetlink::now_ns(),
+        &openpilot_jetlink::wifi::request_issued,
+    )
 }

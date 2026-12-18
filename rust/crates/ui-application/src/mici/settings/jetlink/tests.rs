@@ -5,13 +5,16 @@ use super::{
     },
     assets::JetlinkAssets,
     models::{
-        additions_from, builtin_models, choose_model_with, group_detail, is_n16, lookup_with,
-        model_detail, model_groups_with, parse_catalog, selected_sha_with, ADDITIONS_GROUP,
-        BEHAVIOR_SOURCE, FAIRY, N16_BYTES, N16_KR5_SHA, N16_KR8_SHA, N16_SHA, N16_SHAS,
-        N16_T6W5_BYTES, N16_T6W5_SHA,
+        additions_from, builtin_models, choose_model_with, group_detail, is_n16, is_printable,
+        lookup_with, model_detail, model_groups_with, parse_catalog, selected_sha_with,
+        ADDITIONS_GROUP, BEHAVIOR_SOURCE, FAIRY, N16_BYTES, N16_KR5_SHA, N16_KR8_SHA, N16_SHA,
+        N16_SHAS, N16_T6W5_BYTES, N16_T6W5_SHA,
     },
     park::{self, editable_with, PARK_FILE, TTL_NS},
-    wifi::{self, confirm_peer, label_for, retry_with, select_with, Choice, LABELS},
+    wifi::{
+        self, confirm_peer, find_with, label_for, stage_label, stop_with, sync_with, trust_with,
+        view_with, RpcAction, RpcFault, RpcRequest, RpcStage, RpcView, LABELS,
+    },
     wifi_page::INFO_TEXT,
     CatalogSource, JetlinkEnv, JetlinkModelPage, JetlinkSettingsLayout, JetlinkWifiPage,
 };
@@ -149,6 +152,10 @@ fn test_context(tmp: &tempfile::TempDir) -> Context {
     }
 }
 
+fn offline_wifi_rpc() -> wifi::Rpc {
+    Rc::new(|_, _| Err(RpcFault::Unavailable))
+}
+
 fn test_env(dir: &Path, clock_ns: Rc<Cell<u64>>) -> JetlinkEnv {
     JetlinkEnv {
         shm_dir: Some(dir.to_path_buf()),
@@ -156,6 +163,181 @@ fn test_env(dir: &Path, clock_ns: Rc<Cell<u64>>) -> JetlinkEnv {
         catalog: CatalogSource::Empty,
         boot_id: Some("boot-test-1".into()),
         now_ns: Rc::new(move || clock_ns.get()),
+        wifi_rpc: offline_wifi_rpc(),
+    }
+}
+
+#[derive(Clone)]
+struct MockWifiDaemon {
+    state: Rc<RefCell<MockWifiState>>,
+}
+
+struct MockWifiState {
+    params: Rc<Store>,
+    view: RpcView,
+    fault: Option<RpcFault>,
+    calls: Vec<(RpcRequest, u64)>,
+}
+
+impl MockWifiDaemon {
+    fn new(params: Rc<Store>, view: RpcView) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(MockWifiState {
+                params,
+                view,
+                fault: None,
+                calls: Vec::new(),
+            })),
+        }
+    }
+
+    fn set_view(&self, view: RpcView) {
+        self.state.borrow_mut().view = view;
+    }
+
+    fn set_fault(&self, fault: Option<RpcFault>) {
+        self.state.borrow_mut().fault = fault;
+    }
+
+    fn calls(&self) -> Vec<(RpcRequest, u64)> {
+        self.state
+            .borrow()
+            .calls
+            .iter()
+            .map(|(req, ts)| {
+                (
+                    RpcRequest {
+                        action: req.action,
+                        peer: req.peer.clone(),
+                    },
+                    *ts,
+                )
+            })
+            .collect()
+    }
+
+    fn clear_calls(&self) {
+        self.state.borrow_mut().calls.clear();
+    }
+
+    fn rpc(&self) -> wifi::Rpc {
+        let state = self.state.clone();
+        Rc::new(move |request, issued_ns| {
+            let mut s = state.borrow_mut();
+            s.calls.push((
+                RpcRequest {
+                    action: request.action,
+                    peer: request.peer.clone(),
+                },
+                issued_ns,
+            ));
+            if let Some(fault) = s.fault {
+                return Err(fault);
+            }
+            let reply = match request.action {
+                RpcAction::View => {
+                    if request.peer.is_some() {
+                        return Err(RpcFault::Conflict);
+                    }
+                    RpcView {
+                        enabled: s.view.enabled,
+                        editable: s.view.editable,
+                        state: s.view.state,
+                        trusted: s.view.trusted,
+                        peer: s.view.peer.clone(),
+                    }
+                }
+                RpcAction::Find => {
+                    if !s.view.editable || s.view.trusted || request.peer.is_some() {
+                        return Err(RpcFault::Conflict);
+                    }
+                    s.view.state = RpcStage::Search;
+                    s.view.peer = None;
+                    RpcView {
+                        enabled: s.view.enabled,
+                        editable: s.view.editable,
+                        state: s.view.state,
+                        trusted: s.view.trusted,
+                        peer: s.view.peer.clone(),
+                    }
+                }
+                RpcAction::Trust => {
+                    let Some(peer) = request.peer else {
+                        return Err(RpcFault::Conflict);
+                    };
+                    if !s.view.editable
+                        || s.view.trusted
+                        || s.view.state != RpcStage::Confirm
+                        || s.view.peer.as_deref() != Some(peer.as_str())
+                    {
+                        return Err(RpcFault::Conflict);
+                    }
+                    let bytes = serde_json::to_vec(&json!({ "rust_peer": peer })).unwrap();
+                    s.params.put(WIFI_KEY, &bytes).unwrap();
+                    s.view.trusted = true;
+                    s.view.state = RpcStage::Paired;
+                    s.view.peer = Some(peer);
+                    RpcView {
+                        enabled: s.view.enabled,
+                        editable: s.view.editable,
+                        state: s.view.state,
+                        trusted: s.view.trusted,
+                        peer: s.view.peer.clone(),
+                    }
+                }
+                RpcAction::Sync => {
+                    let Some(peer) = request.peer else {
+                        return Err(RpcFault::Conflict);
+                    };
+                    if !s.view.editable
+                        || !s.view.trusted
+                        || matches!(s.view.state, RpcStage::Search | RpcStage::Different)
+                        || s.view.peer.as_deref() != Some(peer.as_str())
+                    {
+                        return Err(RpcFault::Conflict);
+                    }
+                    s.view.state = RpcStage::Search;
+                    RpcView {
+                        enabled: s.view.enabled,
+                        editable: s.view.editable,
+                        state: s.view.state,
+                        trusted: s.view.trusted,
+                        peer: s.view.peer.clone(),
+                    }
+                }
+                RpcAction::Stop => {
+                    let saved = wifi::state(s.params.as_ref())
+                        .unwrap()
+                        .0
+                        .rust_peer()
+                        .map(str::to_owned);
+                    let expected_peer = if s.view.state == RpcStage::Disconnected {
+                        saved.as_deref()
+                    } else {
+                        s.view.peer.as_deref()
+                    };
+                    if request.peer.as_deref() != expected_peer {
+                        return Err(RpcFault::Conflict);
+                    }
+                    if saved.is_some() {
+                        s.params.remove(WIFI_KEY).unwrap();
+                    }
+                    s.view.trusted = false;
+                    s.view.peer = None;
+                    if s.view.state != RpcStage::Disconnected {
+                        s.view.state = RpcStage::Off;
+                    }
+                    RpcView {
+                        enabled: s.view.enabled,
+                        editable: s.view.editable,
+                        state: s.view.state,
+                        trusted: s.view.trusted,
+                        peer: s.view.peer.clone(),
+                    }
+                }
+            };
+            Ok(reply)
+        })
     }
 }
 
@@ -318,7 +500,7 @@ fn wifi_labels_cover_all_known_states_and_fallbacks() {
     let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
     assert_eq!(wifi::status_label(&cfg, &st), "confirm Jetson");
 
-    // Paired config falls back to "paired" when status is absent or unknown.
+    // Paired legacy config falls back to "paired" when status is absent or unknown.
     context
         .params
         .put(WIFI_KEY, format!(r#"{{"peer":"{peer}"}}"#).as_bytes())
@@ -333,6 +515,39 @@ fn wifi_labels_cover_all_known_states_and_fallbacks() {
         .unwrap();
     let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
     assert_eq!(wifi::status_label(&cfg, &st), "connect Wi-Fi");
+
+    // Web-paired rust_peer always shows "paired" in offline fallback (never "off"),
+    // ignoring any stale legacy WIFI_STATUS.
+    context
+        .params
+        .put(WIFI_KEY, format!(r#"{{"rust_peer":"{peer}"}}"#).as_bytes())
+        .unwrap();
+    context
+        .params
+        .put(WIFI_STATUS, br#"{"state":"failed"}"#)
+        .unwrap();
+    let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+    assert_eq!(cfg.rust_peer(), Some(peer.as_str()));
+    assert_eq!(cfg.peer(), Some(peer.as_str()));
+    assert_eq!(wifi::status_label(&cfg, &st), "paired");
+
+    // Live jetlinkd-rs stage labels cover all 12 RpcStage variants.
+    for (stage, label) in [
+        (RpcStage::Off, "off"),
+        (RpcStage::Search, "finding Jetson"),
+        (RpcStage::Confirm, "confirm Jetson"),
+        (RpcStage::Paired, "paired"),
+        (RpcStage::Sent, "sent"),
+        (RpcStage::Missing, "connect Wi-Fi"),
+        (RpcStage::Unsupported, "WPA2/3 only"),
+        (RpcStage::Different, "different Jetson"),
+        (RpcStage::Upgrade, "update server"),
+        (RpcStage::Failed, "retry"),
+        (RpcStage::Busy, "Jetson busy"),
+        (RpcStage::Disconnected, "disconnected"),
+    ] {
+        assert_eq!(stage_label(stage), label);
+    }
 }
 
 #[test]
@@ -352,12 +567,30 @@ fn wifi_state_validates_config_status_and_64_char_peer() {
         &format!(r#"{{"peer":"{}"}}"#, "a".repeat(65)),
         &format!(r#"{{"peer":"{}"}}"#, "A".repeat(64)),
         &format!(r#"{{"peer":"{}"}}"#, "g".repeat(64)),
-        &format!(r#"{{"rust_peer":"{valid_peer}"}}"#),
+        &format!(r#"{{"rust_peer":"{}"}}"#, "a".repeat(63)),
+        &format!(r#"{{"rust_peer":"{}"}}"#, "a".repeat(65)),
+        &format!(r#"{{"rust_peer":"{}"}}"#, "A".repeat(64)),
+        &format!(r#"{{"rust_peer":"{}"}}"#, "g".repeat(64)),
     ] {
         context.params.put(WIFI_KEY, raw.as_bytes()).unwrap();
         let (cfg, _) = wifi::state(context.params.as_ref()).unwrap();
         assert!(cfg.is_empty(), "expected empty config for {raw}");
     }
+
+    // Valid rust_peer is recognized as paired (never empty / never "off").
+    context
+        .params
+        .put(
+            WIFI_KEY,
+            format!(r#"{{"rust_peer":"{valid_peer}"}}"#).as_bytes(),
+        )
+        .unwrap();
+    let (cfg, st) = wifi::state(context.params.as_ref()).unwrap();
+    assert!(!cfg.is_empty());
+    assert_eq!(cfg.rust_peer(), Some(valid_peer.as_str()));
+    assert_eq!(cfg.legacy_peer(), None);
+    assert_eq!(cfg.peer(), Some(valid_peer.as_str()));
+    assert_eq!(wifi::status_label(&cfg, &st), "paired");
 
     // Invalid statuses normalize to empty.
     for raw in ["null", "[]", "{}", r#"{"state":123}"#, r#"{"state":null}"#] {
@@ -412,131 +645,172 @@ fn wifi_state_validates_config_status_and_64_char_peer() {
 }
 
 #[test]
-fn wifi_select_retry_and_optimistic_config_match_guard() {
+fn wifi_rpc_dispatches_find_trust_sync_stop_and_never_clobbers_rust_peer() {
     let tmp = tempfile::tempdir().unwrap();
     let context = test_context(&tmp);
     let peer = "0123456789abcdef".repeat(4);
     let other_peer = "fedcba9876543210".repeat(4);
-    let park_calls = Cell::new(0usize);
+    let daemon = MockWifiDaemon::new(
+        context.params.clone(),
+        RpcView {
+            enabled: true,
+            editable: true,
+            state: RpcStage::Off,
+            trusted: false,
+            peer: None,
+        },
+    );
+    let rpc = daemon.rpc();
 
-    // Denied when USB is off or neither offroad nor parked.
-    assert!(!select_with(&context.params, Choice::Find, false, || {
-        park_calls.set(park_calls.get() + 1)
-    })
-    .unwrap());
+    // Denied when USB is off or neither offroad nor parked (no RPC sent).
+    assert!(!find_with(&context.params, false, 100, rpc.as_ref()).unwrap());
     context.params.put_bool(USB_KEY, true).unwrap();
-    assert!(!select_with(&context.params, Choice::Find, false, || {
-        park_calls.set(park_calls.get() + 1)
-    })
-    .unwrap());
-    assert_eq!(park_calls.get(), 0);
+    assert!(!find_with(&context.params, false, 100, rpc.as_ref()).unwrap());
+    assert!(daemon.calls().is_empty());
 
-    // Permitted when in_park even with IsOffroad false.
-    assert!(select_with(&context.params, Choice::Find, true, || {
-        park_calls.set(park_calls.get() + 1)
-    })
-    .unwrap());
-    assert_eq!(park_calls.get(), 1);
+    // Find sends Action::Find with peer=None and exact issued_ns; NEVER writes {"pair": true}.
+    assert!(find_with(&context.params, true, 123_456, rpc.as_ref()).unwrap());
     assert_eq!(
-        read_param_json(&context.params, WIFI_KEY),
-        Some(json!({"pair": true}))
+        daemon.calls(),
+        vec![(
+            RpcRequest {
+                action: RpcAction::Find,
+                peer: None,
+            },
+            123_456
+        )]
     );
-    assert_eq!(
-        read_param_json(&context.params, WIFI_STATUS),
-        Some(json!({"state": "search"}))
-    );
-
-    // Trust rejected before status reaches "confirm" or for mismatched/invalid peer.
-    assert!(
-        !select_with(&context.params, Choice::Trust(&peer), true, || {
-            park_calls.set(park_calls.get() + 1)
-        })
-        .unwrap()
-    );
-    context
-        .params
-        .put(
-            WIFI_STATUS,
-            format!(r#"{{"state":"confirm","peer":"{peer}"}}"#).as_bytes(),
-        )
-        .unwrap();
-    assert!(
-        !select_with(&context.params, Choice::Trust(&other_peer), true, || {
-            park_calls.set(park_calls.get() + 1)
-        })
-        .unwrap()
-    );
-    assert!(
-        !select_with(&context.params, Choice::Trust("short"), true, || {
-            park_calls.set(park_calls.get() + 1)
-        })
-        .unwrap()
-    );
-
-    // Matching confirm peer succeeds.
-    assert!(
-        select_with(&context.params, Choice::Trust(&peer), true, || {
-            park_calls.set(park_calls.get() + 1)
-        })
-        .unwrap()
-    );
-    assert_eq!(park_calls.get(), 2);
-    assert_eq!(
-        read_param_json(&context.params, WIFI_KEY),
-        Some(json!({"peer": peer}))
-    );
-    assert_eq!(
-        read_param_json(&context.params, WIFI_STATUS),
-        Some(json!({"state": "paired"}))
-    );
-
-    // Retry flips retry bool and enforces optimistic config match against WIFI_KEY.
-    let (cfg1, _) = wifi::state(context.params.as_ref()).unwrap();
-    assert!(retry_with(&context.params, &cfg1, true, || {
-        park_calls.set(park_calls.get() + 1)
-    })
-    .unwrap());
-    assert_eq!(park_calls.get(), 3);
-    assert_eq!(
-        read_param_json(&context.params, WIFI_KEY),
-        Some(json!({"peer": peer, "retry": true}))
-    );
-    assert_eq!(
-        read_param_json(&context.params, WIFI_STATUS),
-        Some(json!({"state": "search"}))
-    );
-
-    // Stale cfg1 is rejected because WIFI_KEY now has retry: true.
-    assert!(!retry_with(&context.params, &cfg1, true, || {
-        park_calls.set(park_calls.get() + 1)
-    })
-    .unwrap());
-    assert_eq!(park_calls.get(), 3);
-
-    // Fresh cfg2 flips retry back to false.
-    let (cfg2, _) = wifi::state(context.params.as_ref()).unwrap();
-    assert!(retry_with(&context.params, &cfg2, true, || {
-        park_calls.set(park_calls.get() + 1)
-    })
-    .unwrap());
-    assert_eq!(park_calls.get(), 4);
-    assert_eq!(
-        read_param_json(&context.params, WIFI_KEY),
-        Some(json!({"peer": peer, "retry": false}))
-    );
-
-    // Disable removes both keys without triggering a park request.
-    assert!(select_with(&context.params, Choice::Disable, true, || {
-        park_calls.set(park_calls.get() + 1)
-    })
-    .unwrap());
-    assert_eq!(park_calls.get(), 4);
     assert_eq!(context.params.bytes(WIFI_KEY).unwrap(), None);
     assert_eq!(context.params.bytes(WIFI_STATUS).unwrap(), None);
+
+    // Confirm stage: invalid or mismatched peer rejected; exact 64-hex peer calls Action::Trust.
+    daemon.set_view(RpcView {
+        enabled: true,
+        editable: true,
+        state: RpcStage::Confirm,
+        trusted: false,
+        peer: Some(peer.clone()),
+    });
+    daemon.clear_calls();
+    assert!(!trust_with(&context.params, "short", true, 200, rpc.as_ref()).unwrap());
+    assert!(daemon.calls().is_empty());
+    assert!(!trust_with(&context.params, &other_peer, true, 201, rpc.as_ref()).unwrap());
+    assert!(trust_with(&context.params, &peer, true, 202, rpc.as_ref()).unwrap());
+    assert_eq!(
+        daemon.calls().last().unwrap(),
+        &(
+            RpcRequest {
+                action: RpcAction::Trust,
+                peer: Some(peer.clone()),
+            },
+            202
+        )
+    );
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"rust_peer": peer}))
+    );
+
+    // Guard: Find refuses when rust_peer is persisted (never overwrites Web-paired rust_peer).
+    daemon.clear_calls();
+    assert!(!find_with(&context.params, true, 250, rpc.as_ref()).unwrap());
+    assert!(daemon.calls().is_empty());
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"rust_peer": peer}))
+    );
+
+    // Sync dispatches Action::Sync with exact 64-hex peer (never writes legacy retry field).
+    assert!(sync_with(&context.params, &peer, true, 300, rpc.as_ref()).unwrap());
+    assert_eq!(
+        daemon.calls(),
+        vec![(
+            RpcRequest {
+                action: RpcAction::Sync,
+                peer: Some(peer.clone()),
+            },
+            300
+        )]
+    );
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"rust_peer": peer}))
+    );
+
+    // Stop while daemon rejects with Conflict preserves rust_peer (no fallback clobber!).
+    let (saved_cfg, _) = wifi::state(context.params.as_ref()).unwrap();
+    assert!(!stop_with(
+        &context.params,
+        Some(&other_peer),
+        &saved_cfg,
+        true,
+        350,
+        rpc.as_ref()
+    )
+    .unwrap());
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"rust_peer": peer}))
+    );
+
+    // Stop with exact peer succeeds via daemon RPC and removes rust_peer.
+    assert!(stop_with(
+        &context.params,
+        Some(&peer),
+        &saved_cfg,
+        true,
+        400,
+        rpc.as_ref()
+    )
+    .unwrap());
+    assert_eq!(context.params.bytes(WIFI_KEY).unwrap(), None);
+
+    // Offline fallback: when daemon is Fault::Unavailable, view reads rust_peer as "paired",
+    // Find/Sync leave rust_peer intact, and Stop cleanly clears only on optimistic config match.
+    context
+        .params
+        .put(WIFI_KEY, format!(r#"{{"rust_peer":"{peer}"}}"#).as_bytes())
+        .unwrap();
+    let offline = offline_wifi_rpc();
+    let snapshot = view_with(context.params.as_ref(), 500, offline.as_ref()).unwrap();
+    assert_eq!(snapshot.label(), "paired");
+    assert!(!sync_with(&context.params, &peer, true, 501, offline.as_ref()).unwrap());
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"rust_peer": peer}))
+    );
+
+    // Mismatched expected_config blocks offline fallback Stop.
+    let stale_cfg = wifi::WifiConfig::default();
+    assert!(!stop_with(
+        &context.params,
+        Some(&peer),
+        &stale_cfg,
+        true,
+        502,
+        offline.as_ref()
+    )
+    .unwrap());
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"rust_peer": peer}))
+    );
+
+    // Matching expected_config allows offline fallback Stop to clear rust_peer.
+    assert!(stop_with(
+        &context.params,
+        Some(&peer),
+        &snapshot.saved_config,
+        true,
+        503,
+        offline.as_ref()
+    )
+    .unwrap());
+    assert_eq!(context.params.bytes(WIFI_KEY).unwrap(), None);
 }
 
 #[test]
-fn wifi_page_renders_states_guards_optimistic_config_and_dismisses() {
+fn wifi_page_wires_rpc_actions_preserves_web_rust_peer_and_handles_all_stages() {
     let tmp = tempfile::tempdir().unwrap();
     let shm = tmp.path().join("shm");
     fs::create_dir_all(&shm).unwrap();
@@ -544,15 +818,26 @@ fn wifi_page_renders_states_guards_optimistic_config_and_dismisses() {
     context.params.put_bool(USB_KEY, true).unwrap();
     context.params.put_bool("IsOffroad", true).unwrap();
     let clock = Rc::new(Cell::new(10_000_000_000u64));
-    let env = test_env(&shm, clock);
-    let assets = JetlinkAssets::dummy();
     let peer = "0123456789abcdef".repeat(4);
+    let daemon = MockWifiDaemon::new(
+        context.params.clone(),
+        RpcView {
+            enabled: true,
+            editable: true,
+            state: RpcStage::Off,
+            trusted: false,
+            peer: None,
+        },
+    );
+    let mut env = test_env(&shm, clock.clone());
+    env.wifi_rpc = daemon.rpc();
+    let assets = JetlinkAssets::dummy();
     let keyboard = KeyboardInput::default();
     let navigation = NavigationQueue::default();
     let frame = frame_at(10.0, &keyboard, &navigation);
     let mut draw = DummyDraw;
 
-    // 1. Empty config: grey info + "Find Jetson"/"USB only", no "Stop sharing".
+    // 1. Live Off state: grey info + "Find Jetson"/"USB only", no "Stop sharing".
     let mut page = JetlinkWifiPage::new_with(
         context.clone(),
         assets,
@@ -568,43 +853,53 @@ fn wifi_page_renders_states_guards_optimistic_config_and_dismisses() {
     assert_eq!(button_at(&page.scroller, 1).text, "Find Jetson");
     assert_eq!(button_at(&page.scroller, 1).value, "USB only");
 
-    // Concurrent modification blocks optimistic config-match guard (no write, no dismiss).
+    // Concurrent Web pairing writes rust_peer -> clicking stale Find button NEVER overwrites it.
     context
         .params
-        .put(WIFI_KEY, format!(r#"{{"peer":"{peer}"}}"#).as_bytes())
+        .put(WIFI_KEY, format!(r#"{{"rust_peer":"{peer}"}}"#).as_bytes())
         .unwrap();
+    daemon.clear_calls();
     button_mut_at(&mut page.scroller, 1)
         .mouse_release(Point::default(), &frame, &mut draw)
         .unwrap();
     assert!(!page.dismiss_requested());
+    assert!(daemon.calls().is_empty());
     assert_eq!(
         read_param_json(&context.params, WIFI_KEY),
-        Some(json!({"peer": peer}))
+        Some(json!({"rust_peer": peer}))
     );
 
-    // Matching empty config starts Find Jetson and requests dismiss.
+    // Clean Off state -> clicking "Find Jetson" dispatches Action::Find (no legacy {"pair": true}).
     context.params.remove(WIFI_KEY).unwrap();
     let refresh = Rc::new(Cell::new(50.0));
     let mut page =
         JetlinkWifiPage::new_with(context.clone(), assets, env.clone(), refresh.clone()).unwrap();
+    daemon.clear_calls();
     button_mut_at(&mut page.scroller, 1)
         .mouse_release(Point::default(), &frame, &mut draw)
         .unwrap();
     assert!(page.dismiss_requested());
     assert_eq!(refresh.get(), 0.0);
     assert_eq!(
-        read_param_json(&context.params, WIFI_KEY),
-        Some(json!({"pair": true}))
+        daemon.calls(),
+        vec![(
+            RpcRequest {
+                action: RpcAction::Find,
+                peer: None,
+            },
+            10_000_000_000
+        )]
     );
+    assert_eq!(context.params.bytes(WIFI_KEY).unwrap(), None);
 
-    // 2. Confirm state with valid 64-char peer: "Trust Jetson" / peer[..12] + "Stop sharing".
-    context
-        .params
-        .put(
-            WIFI_STATUS,
-            format!(r#"{{"state":"confirm","peer":"{peer}"}}"#).as_bytes(),
-        )
-        .unwrap();
+    // 2. Live Confirm state: "Trust Jetson" / peer[..12] + "Stop sharing".
+    daemon.set_view(RpcView {
+        enabled: true,
+        editable: true,
+        state: RpcStage::Confirm,
+        trusted: false,
+        peer: Some(peer.clone()),
+    });
     let mut page = JetlinkWifiPage::new_with(
         context.clone(),
         assets,
@@ -622,23 +917,35 @@ fn wifi_page_renders_states_guards_optimistic_config_and_dismisses() {
     context.ui.borrow_mut().started = true;
     assert!(!button_at(&page.scroller, 1).state.enabled.get());
     assert!(!button_at(&page.scroller, 2).state.enabled.get());
+    daemon.clear_calls();
     button_mut_at(&mut page.scroller, 1)
         .mouse_release(Point::default(), &frame, &mut draw)
         .unwrap();
     assert!(!page.dismiss_requested());
+    assert!(daemon.calls().is_empty());
 
-    // Offroad allows Trust Jetson and requests dismiss.
+    // Offroad allows Trust Jetson -> sends Action::Trust with exact 64-hex peer and dismisses.
     context.ui.borrow_mut().started = false;
     button_mut_at(&mut page.scroller, 1)
         .mouse_release(Point::default(), &frame, &mut draw)
         .unwrap();
     assert!(page.dismiss_requested());
     assert_eq!(
+        daemon.calls(),
+        vec![(
+            RpcRequest {
+                action: RpcAction::Trust,
+                peer: Some(peer.clone()),
+            },
+            10_000_000_000
+        )]
+    );
+    assert_eq!(
         read_param_json(&context.params, WIFI_KEY),
-        Some(json!({"peer": peer}))
+        Some(json!({"rust_peer": peer}))
     );
 
-    // 3. Paired state: "Sync now" / "current Wi-Fi" + "Stop sharing".
+    // 3. Live Paired state: "Sync now" / "current Wi-Fi" + "Stop sharing".
     let mut page = JetlinkWifiPage::new_with(
         context.clone(),
         assets,
@@ -649,29 +956,118 @@ fn wifi_page_renders_states_guards_optimistic_config_and_dismisses() {
     assert_eq!(page.scroller.len(), 3);
     assert_eq!(button_at(&page.scroller, 1).text, "Sync now");
     assert_eq!(button_at(&page.scroller, 1).value, "current Wi-Fi");
+    daemon.clear_calls();
     button_mut_at(&mut page.scroller, 1)
         .mouse_release(Point::default(), &frame, &mut draw)
         .unwrap();
     assert!(page.dismiss_requested());
     assert_eq!(
+        daemon.calls(),
+        vec![(
+            RpcRequest {
+                action: RpcAction::Sync,
+                peer: Some(peer.clone()),
+            },
+            10_000_000_000
+        )]
+    );
+    assert_eq!(
         read_param_json(&context.params, WIFI_KEY),
-        Some(json!({"peer": peer, "retry": true}))
+        Some(json!({"rust_peer": peer}))
     );
 
-    // Stop sharing clears both keys and requests dismiss.
-    let mut page = JetlinkWifiPage::new_with(
+    // 4. Live Different state: "Sync now" disabled ("different Jetson"), "Stop sharing" enabled.
+    daemon.set_view(RpcView {
+        enabled: true,
+        editable: true,
+        state: RpcStage::Different,
+        trusted: true,
+        peer: Some(peer.clone()),
+    });
+    let page = JetlinkWifiPage::new_with(
         context.clone(),
         assets,
-        env,
+        env.clone(),
         Rc::new(Cell::new(50.0)),
     )
     .unwrap();
+    assert_eq!(button_at(&page.scroller, 1).text, "Sync now");
+    assert_eq!(button_at(&page.scroller, 1).value, "different Jetson");
+    assert!(!button_at(&page.scroller, 1).state.enabled.get());
+    assert!(button_at(&page.scroller, 2).state.enabled.get());
+
+    // 5. Live Disconnected state with persisted Web-paired rust_peer:
+    // NEVER shows "Find Jetson"; disables "Sync now", keeps "Stop sharing" able to unpair.
+    daemon.set_view(RpcView {
+        enabled: true,
+        editable: false,
+        state: RpcStage::Disconnected,
+        trusted: false,
+        peer: None,
+    });
+    let mut page = JetlinkWifiPage::new_with(
+        context.clone(),
+        assets,
+        env.clone(),
+        Rc::new(Cell::new(50.0)),
+    )
+    .unwrap();
+    assert_eq!(page.scroller.len(), 3);
+    assert_eq!(button_at(&page.scroller, 1).text, "Sync now");
+    assert_eq!(button_at(&page.scroller, 1).value, "disconnected");
+    assert!(!button_at(&page.scroller, 1).state.enabled.get());
+    assert_eq!(button_at(&page.scroller, 2).text, "Stop sharing");
+    assert!(button_at(&page.scroller, 2).state.enabled.get());
+
+    // Stop sharing dispatches Action::Stop with persisted rust_peer and dismisses.
+    daemon.clear_calls();
+    button_mut_at(&mut page.scroller, 2)
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(page.dismiss_requested());
+    assert_eq!(
+        daemon.calls(),
+        vec![(
+            RpcRequest {
+                action: RpcAction::Stop,
+                peer: Some(peer.clone()),
+            },
+            10_000_000_000
+        )]
+    );
+    assert_eq!(context.params.bytes(WIFI_KEY).unwrap(), None);
+
+    // 6. Offline fallback with Web-paired rust_peer: shows "Sync now" + "Stop sharing" (never "Find Jetson").
+    context
+        .params
+        .put(WIFI_KEY, format!(r#"{{"rust_peer":"{peer}"}}"#).as_bytes())
+        .unwrap();
+    let offline_env = test_env(&shm, clock);
+    let mut page = JetlinkWifiPage::new_with(
+        context.clone(),
+        assets,
+        offline_env,
+        Rc::new(Cell::new(50.0)),
+    )
+    .unwrap();
+    assert_eq!(page.scroller.len(), 3);
+    assert_eq!(button_at(&page.scroller, 1).text, "Sync now");
+    assert_eq!(button_at(&page.scroller, 1).value, "current Wi-Fi");
+    // Clicking Sync now while offline fails cleanly without clobbering rust_peer.
+    button_mut_at(&mut page.scroller, 1)
+        .mouse_release(Point::default(), &frame, &mut draw)
+        .unwrap();
+    assert!(!page.dismiss_requested());
+    assert_eq!(
+        read_param_json(&context.params, WIFI_KEY),
+        Some(json!({"rust_peer": peer}))
+    );
+    // Stop sharing while offline falls back cleanly to removing WIFI_KEY.
     button_mut_at(&mut page.scroller, 2)
         .mouse_release(Point::default(), &frame, &mut draw)
         .unwrap();
     assert!(page.dismiss_requested());
     assert_eq!(context.params.bytes(WIFI_KEY).unwrap(), None);
-    assert_eq!(context.params.bytes(WIFI_STATUS).unwrap(), None);
 }
 
 #[test]
@@ -898,7 +1294,15 @@ fn models_catalog_additions_parse_and_reject_invalid_entries() {
         json!({"sha": second_sha, "name": "Bad\u{feff}Bom", "size": 100, "jetlink": "standard-v1"}),
         json!({"sha": second_sha, "name": "Bad\u{00ad}Shy", "size": 100, "jetlink": "standard-v1"}),
         json!({"sha": second_sha, "name": "Bad\u{e000}Pua", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\u{0378}UnassignedCn", "size": 100, "jetlink": "standard-v1"}),
+        json!({"sha": second_sha, "name": "Bad\u{0530}UnassignedCn", "size": 100, "jetlink": "standard-v1"}),
     ];
+    assert!(!is_printable('\u{0378}'));
+    assert!(!is_printable('\u{0379}'));
+    assert!(!is_printable('\u{0530}'));
+    assert!(is_printable(' '));
+    assert!(is_printable('새'));
+    assert!(is_printable('A'));
     for bad in bad_rows {
         let mut feed = base.clone();
         feed.push(bad);
@@ -1323,7 +1727,18 @@ fn wifi_page_navigation_pushes_from_settings_and_dismisses_back() {
     context.params.put_bool(USB_KEY, true).unwrap();
     context.params.put_bool("IsOffroad", true).unwrap();
     let clock = Rc::new(Cell::new(10_000_000_000u64));
-    let env = test_env(&shm, clock);
+    let daemon = MockWifiDaemon::new(
+        context.params.clone(),
+        RpcView {
+            enabled: true,
+            editable: true,
+            state: RpcStage::Off,
+            trusted: false,
+            peer: None,
+        },
+    );
+    let mut env = test_env(&shm, clock);
+    env.wifi_rpc = daemon.rpc();
     let assets = JetlinkAssets::dummy();
     let keyboard = KeyboardInput::default();
     let navigation = NavigationQueue::default();
@@ -1353,7 +1768,7 @@ fn wifi_page_navigation_pushes_from_settings_and_dismisses_back() {
     stack.render(&frame1, viewport(), &mut draw).unwrap();
     assert_eq!(stack.len(), 3);
 
-    // Click "Find Jetson" -> updates params and dismisses back to JetlinkSettingsLayout.
+    // Click "Find Jetson" -> calls jetlinkd-rs Action::Find (no legacy params write) and dismisses.
     let wifi_handle = stack.active().unwrap();
     {
         let mut nav = wifi_handle.get_mut::<NavWidget>().unwrap();
@@ -1364,6 +1779,7 @@ fn wifi_page_navigation_pushes_from_settings_and_dismisses_back() {
             .mouse_release(Point::default(), &frame1, &mut draw)
             .unwrap();
     }
+    assert_eq!(context.params.bytes(WIFI_KEY).unwrap(), None);
     for step in 0..80 {
         let frame = frame_at(10.10 + f64::from(step) * 0.05, &keyboard, &navigation);
         stack.render(&frame, viewport(), &mut draw).unwrap();
@@ -1374,14 +1790,31 @@ fn wifi_page_navigation_pushes_from_settings_and_dismisses_back() {
     assert_eq!(stack.len(), 2);
     assert!(stack.active().unwrap().same(&settings));
 
-    // Returning refreshes Jetson Wi-Fi label immediately (even before 1s elapsed).
+    // Returning refreshes Jetson Wi-Fi label immediately via Action::View (even before 1s elapsed).
     let frame_after = frame_at(10.95, &keyboard, &navigation);
     stack.render(&frame_after, viewport(), &mut draw).unwrap();
+    {
+        let nav = settings.get::<NavWidget>().unwrap();
+        let content = (nav.content.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<JetlinkSettingsLayout>()
+            .unwrap();
+        assert_eq!(button_at(&content.scroller, 2).value, "finding Jetson");
+    }
+
+    // Web-paired rust_peer while jetlinkd-rs is unavailable still renders "paired" (never "off").
+    let peer = "a".repeat(64);
+    context
+        .params
+        .put(WIFI_KEY, format!(r#"{{"rust_peer":"{peer}"}}"#).as_bytes())
+        .unwrap();
+    daemon.set_fault(Some(RpcFault::Unavailable));
+    let frame_offline = frame_at(20.0, &keyboard, &navigation);
+    stack.render(&frame_offline, viewport(), &mut draw).unwrap();
     let nav = settings.get::<NavWidget>().unwrap();
     let content = (nav.content.as_ref() as &dyn std::any::Any)
         .downcast_ref::<JetlinkSettingsLayout>()
         .unwrap();
-    assert_eq!(button_at(&content.scroller, 2).value, "finding Jetson");
+    assert_eq!(button_at(&content.scroller, 2).value, "paired");
 }
 
 #[test]

@@ -5,6 +5,7 @@ mod assets;
 mod model_page;
 pub mod models;
 pub mod park;
+mod printable_ranges;
 pub mod wifi;
 mod wifi_page;
 
@@ -59,6 +60,7 @@ pub struct JetlinkEnv {
     pub catalog: CatalogSource,
     pub boot_id: Option<String>,
     pub now_ns: Rc<dyn Fn() -> u64>,
+    pub wifi_rpc: wifi::Rpc,
 }
 
 impl JetlinkEnv {
@@ -69,6 +71,7 @@ impl JetlinkEnv {
             catalog: CatalogSource::Native,
             boot_id: None,
             now_ns: Rc::new(openpilot_jetlink::now_ns),
+            wifi_rpc: wifi::native_rpc(),
         }
     }
 
@@ -115,26 +118,52 @@ impl JetlinkEnv {
         })
     }
 
-    pub fn wifi_select(
-        &self,
-        params: &Store,
-        choice: wifi::Choice<'_>,
-    ) -> Result<bool, crate::Error> {
-        let in_park = self.in_park();
-        wifi::select_with(params, choice, in_park, || {
-            let _ = self.park_request();
-        })
+    pub fn wifi_view(&self, params: &impl Read) -> Result<wifi::WifiSnapshot, crate::Error> {
+        wifi::view_with(params, (self.now_ns)(), self.wifi_rpc.as_ref())
     }
 
-    pub fn wifi_retry(
+    pub fn wifi_find(&self, params: &Store) -> Result<bool, crate::Error> {
+        let in_park = self.in_park();
+        wifi::find_with(params, in_park, (self.now_ns)(), self.wifi_rpc.as_ref())
+    }
+
+    pub fn wifi_trust(&self, params: &Store, peer: &str) -> Result<bool, crate::Error> {
+        let in_park = self.in_park();
+        wifi::trust_with(
+            params,
+            peer,
+            in_park,
+            (self.now_ns)(),
+            self.wifi_rpc.as_ref(),
+        )
+    }
+
+    pub fn wifi_sync(&self, params: &Store, peer: &str) -> Result<bool, crate::Error> {
+        let in_park = self.in_park();
+        wifi::sync_with(
+            params,
+            peer,
+            in_park,
+            (self.now_ns)(),
+            self.wifi_rpc.as_ref(),
+        )
+    }
+
+    pub fn wifi_stop(
         &self,
         params: &Store,
-        config: &wifi::WifiConfig,
+        peer: Option<&str>,
+        expected_config: &wifi::WifiConfig,
     ) -> Result<bool, crate::Error> {
         let in_park = self.in_park();
-        wifi::retry_with(params, config, in_park, || {
-            let _ = self.park_request();
-        })
+        wifi::stop_with(
+            params,
+            peer,
+            expected_config,
+            in_park,
+            (self.now_ns)(),
+            self.wifi_rpc.as_ref(),
+        )
     }
 }
 
@@ -286,8 +315,8 @@ impl JetlinkSettingsLayout {
         self.button_mut(MODEL_INDEX)?.state.visible = enabled.into();
         self.button_mut(WIFI_INDEX)?.state.visible = enabled.into();
         if enabled {
-            let (config, status) = wifi::state(self.context.params.as_ref())?;
-            let label = wifi::status_label(&config, &status);
+            let snapshot = self.env.wifi_view(self.context.params.as_ref())?;
+            let label = snapshot.label();
             let wifi_btn = self.button_mut(WIFI_INDEX)?;
             if wifi_btn.value != label {
                 wifi_btn.value = label.to_owned();

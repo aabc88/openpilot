@@ -124,17 +124,7 @@ impl Big {
             width: WIDTH,
             height: rect.height,
         };
-        let offset = if self.sidebar.state.visible.get() {
-            WIDTH
-        } else {
-            0.0
-        };
-        self.content_rect = Rect {
-            x: float(f64::from(rect.y) + f64::from(offset)),
-            y: rect.y,
-            width: rect.width - offset,
-            height: rect.height,
-        };
+        self.content_rect = compute_content_rect(rect, self.sidebar.state.visible.get());
     }
     pub fn paint(
         &mut self,
@@ -210,5 +200,41 @@ impl Big {
     }
     pub fn sidebar_visible(&self) -> bool {
         self.sidebar.state.visible.get()
+    }
+}
+
+fn compute_content_rect(rect: Rect, sidebar_visible: bool) -> Rect {
+    let offset = if sidebar_visible { WIDTH } else { 0.0 };
+    Rect {
+        x: float(f64::from(rect.x) + f64::from(offset)),
+        y: rect.y,
+        width: rect.width - offset,
+        height: rect.height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_rect_offsets_from_rect_x_not_rect_y() {
+        let rect = Rect {
+            x: 40.0,
+            y: 120.0,
+            width: 2160.0,
+            height: 1080.0,
+        };
+        let with_sidebar = compute_content_rect(rect, true);
+        assert_eq!(with_sidebar.x, 40.0 + WIDTH);
+        assert_eq!(with_sidebar.y, 120.0);
+        assert_eq!(with_sidebar.width, 2160.0 - WIDTH);
+        assert_eq!(with_sidebar.height, 1080.0);
+
+        let without_sidebar = compute_content_rect(rect, false);
+        assert_eq!(without_sidebar.x, rect.x);
+        assert_eq!(without_sidebar.y, rect.y);
+        assert_eq!(without_sidebar.width, rect.width);
+        assert_eq!(without_sidebar.height, rect.height);
     }
 }

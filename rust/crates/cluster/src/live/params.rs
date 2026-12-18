@@ -32,15 +32,32 @@ impl Settings {
             // The phone HUD is the external compute itself: no comma link files.
             #[cfg(feature = "device")]
             {
-                let saved = status::read_json(Path::new(status::LINK_STATUS));
-                let link = status::read_fresh(Path::new(status::LINK_STATUS), now);
-                let model = status::read_fresh(Path::new(status::MODEL_STATUS), now);
-                self.external_compute_label = status::badge(&saved, &link, &model, now)
-                    .filter(|badge| badge.style == "active")
-                    .map_or_else(String::new, |badge| badge.text);
+                self.external_compute_label = self.read_jetlink_label(
+                    Path::new(status::LINK_STATUS),
+                    Path::new(status::MODEL_STATUS),
+                    now,
+                );
             }
             self.next_egpu = now + 1.0;
         }
+    }
+    #[cfg(feature = "device")]
+    fn read_jetlink_label(&self, link_path: &Path, model_path: &Path, now: f64) -> String {
+        if !self.persistent.get_bool("SsikssikJetlinkUSB").unwrap_or(false) {
+            return String::new();
+        }
+        let saved = status::read_json(link_path);
+        let link = status::read_fresh(link_path, now);
+        let model = status::read_fresh(model_path, now);
+        status::badge(&saved, &link, &model, now)
+            .filter(|badge| badge.style == "active")
+            .map_or_else(String::new, |badge| {
+                if badge.text == "jetSON" {
+                    "jetSON 사용 중".into()
+                } else {
+                    badge.text
+                }
+            })
     }
     pub fn float(&self, key: &str, scale: f64) -> Option<f64> {
         let bytes = self.persistent.get(key).ok().flatten().unwrap_or_default();
@@ -114,5 +131,77 @@ impl Input {
             }
         }
         self.params = Some(Settings::new(params, memory));
+    }
+}
+
+#[cfg(all(test, feature = "device"))]
+mod tests {
+    use super::{status, Params, Settings};
+    use serde_json::json;
+
+    #[test]
+    fn jetlink_label_requires_usb_param_and_formats_active_jetson() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "params").unwrap();
+        let link_path = dir.path().join("carrot-jetlink.json");
+        let model_path = dir.path().join("carrot-jetlink-model.json");
+        let now = 100.5;
+
+        status::write(
+            &link_path,
+            &json!({
+                "state": "ready",
+                "transport": "usb",
+                "updated": 100.0,
+                "peer": {"protocol": 3, "backend": "trt", "device": "NVIDIA Orin"},
+                "telemetry_updated": 100.0,
+                "telemetry": {
+                    "carrot_health": {
+                        "age_s": 0.0,
+                        "severity": "ok"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        status::write(&model_path, &json!({"active": true, "updated": 100.2})).unwrap();
+
+        let settings = Settings::new(params.clone(), None);
+
+        // Disabled by default: badge is hidden even while link/model status files are fresh.
+        assert_eq!(settings.read_jetlink_label(&link_path, &model_path, now), "");
+
+        // Enabled + active jetSON emits "jetSON 사용 중" matching origin/main jetlink_adapter.py:229.
+        params.put_bool("SsikssikJetlinkUSB", true).unwrap();
+        assert_eq!(
+            settings.read_jetlink_label(&link_path, &model_path, now),
+            "jetSON 사용 중"
+        );
+
+        // Disabling SsikssikJetlinkUSB hides the badge immediately without waiting 3s for staleness.
+        params.put_bool("SsikssikJetlinkUSB", false).unwrap();
+        assert_eq!(settings.read_jetlink_label(&link_path, &model_path, now), "");
+
+        // Non-active style ("ready") returns empty string even when USB is enabled.
+        params.put_bool("SsikssikJetlinkUSB", true).unwrap();
+        status::write(&model_path, &json!({"active": false, "updated": 100.2})).unwrap();
+        assert_eq!(settings.read_jetlink_label(&link_path, &model_path, now), "");
+
+        // Non-jetSON active host (e.g. MAC) preserves its active label unchanged.
+        status::write(
+            &link_path,
+            &json!({
+                "state": "ready",
+                "transport": "usb",
+                "updated": 100.0,
+                "peer": {"carrot_host": "mac"}
+            }),
+        )
+        .unwrap();
+        status::write(&model_path, &json!({"active": true, "updated": 100.2})).unwrap();
+        assert_eq!(
+            settings.read_jetlink_label(&link_path, &model_path, now),
+            "MAC"
+        );
     }
 }
