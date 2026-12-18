@@ -58,7 +58,7 @@ start_ui() {
   local fifo=$store/spinner.fifo
   rm -f "$fifo" && mkfifo "$fifo" || return 0
   : > "$status_file"
-  rust/bin/openpilot-spinner --source-root "$root" < "$fifo" >> "$log" 2>&1 &
+  rust/bin/openpilot-spinner --source-root "$root" --build < "$fifo" >> "$log" 2>&1 &
   ui=$!
   tail -n +1 -F "$status_file" 2>/dev/null > "$fifo" &
   feeder=$!

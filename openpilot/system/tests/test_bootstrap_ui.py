@@ -11,6 +11,12 @@ def test_build_spinner_uses_only_bootstrap_fonts():
   assert "FontWeight.UNIFONT" not in spinner[spinner.index("def main():"):]
 
 
+def test_spinner_defaults_to_stock_comma_ui():
+  spinner = (REPO_ROOT / "openpilot/system/ui/spinner.py").read_text(encoding="utf-8")
+  assert "def __init__(self, *, build_ui: bool = True):" in spinner
+  assert "spinner = Spinner(build_ui=True)" in spinner
+
+
 def test_continue_script_is_durable_before_installer_waits():
   installer = (REPO_ROOT / "openpilot/selfdrive/ui/installer/installer.cc").read_text(encoding="utf-8")
   write_start = installer.index("// write continue.sh")

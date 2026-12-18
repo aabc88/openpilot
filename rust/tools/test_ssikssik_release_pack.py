@@ -434,6 +434,7 @@ class ReleasePackTests(unittest.TestCase):
       fake_spinner.write_text(
         "#!/usr/bin/env bash\n"
         f"trap 'touch {sigterm_flag}; exit 0' TERM\n"
+        f"printf 'ARGS:%s\\n' \"$*\" >> {log}\n"
         f"while IFS= read -r line; do printf '%s\\n' \"$line\" >> {log}; done\n"
         "while true; do sleep 0.05; done\n",
         encoding="utf-8",
@@ -451,7 +452,9 @@ class ReleasePackTests(unittest.TestCase):
       res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=10)
       self.assertEqual(res.returncode, 0, res.stderr)
       self.assertTrue(sigterm_flag.is_file(), "bootstrap spinner should exit cleanly on SIGTERM")
-      self.assertIn("Downloading runtime...", log.read_text(encoding="utf-8"))
+      spinner_log = log.read_text(encoding="utf-8")
+      self.assertIn("--build", spinner_log)
+      self.assertIn("Downloading runtime...", spinner_log)
 
 
 if __name__ == "__main__":

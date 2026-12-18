@@ -5,7 +5,7 @@ use crate::{
     text::{self, Font, Measure},
     Error,
 };
-#[derive(Default, Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 pub struct Spinner {
     pub rotation: f64,
     pub progress: Option<u8>,
@@ -14,11 +14,19 @@ pub struct Spinner {
     #[serde(skip)]
     pub build_ui: bool,
 }
+impl Default for Spinner {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
 impl Spinner {
     pub fn new(build_ui: bool) -> Self {
         Self {
+            rotation: 0.0,
+            progress: None,
+            status: String::new(),
+            lines: Vec::new(),
             build_ui,
-            ..Self::default()
         }
     }
     pub fn icon_prefix(&self) -> &'static str {
@@ -228,10 +236,10 @@ mod tests {
     }
 
     #[test]
-    fn build_mode_uses_build_prefix_resets_progress_on_text_and_hides_recovery_ip() {
+    fn default_spinner_uses_stock_comma_ui_resets_progress_on_text_and_hides_recovery_ip() {
         let cfg = config();
         let mut draw = MockDraw::default();
-        let mut build = Spinner::new(true);
+        let mut build = Spinner::default();
         assert_eq!(build.icon_prefix(), "images/spinner_");
 
         build.set_text("42", cfg, &draw).unwrap();
@@ -247,10 +255,10 @@ mod tests {
     }
 
     #[test]
-    fn normal_mode_keeps_progress_updates_status_and_draws_recovery_ip() {
+    fn legacy_non_build_mode_keeps_progress_updates_status_and_draws_recovery_ip() {
         let cfg = config();
         let mut draw = MockDraw::default();
-        let mut normal = Spinner::default();
+        let mut normal = Spinner::new(false);
         assert_eq!(normal.icon_prefix(), "img_spinner_");
 
         normal.set_text("42", cfg, &draw).unwrap();

@@ -73,6 +73,7 @@ impl BootSpinner {
         let child = Command::new(&self.binary)
             .arg("--source-root")
             .arg(&self.root)
+            .arg("--build")
             .stdin(Stdio::piped())
             .spawn()?;
         let child = Server(child);
@@ -221,6 +222,7 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert!(lines[0].contains("--source-root"), "{lines:?}");
+        assert!(lines[0].contains("--build"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "Applying update..."), "{lines:?}");
         assert!(lines.iter().any(|l| l == "Verifying runtime..."), "{lines:?}");
         assert!(lines.iter().any(|l| l == "Starting openpilot..."), "{lines:?}");

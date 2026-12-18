@@ -192,7 +192,7 @@ start_ui() {
     rm -f "$fifo" && mkfifo "$fifo" || return 0
     : > "$status_file"
     LD_LIBRARY_PATH="$root/rust/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-      "$spinner_bin" --source-root "$root" < "$fifo" 7>&- 8>&- >> "$log" 2>&1 &
+      "$spinner_bin" --source-root "$root" --build < "$fifo" 7>&- 8>&- >> "$log" 2>&1 &
     ui=$!
     tail -n +1 -F "$status_file" 2>/dev/null > "$fifo" 7>&- 8>&- &
     feeder=$!

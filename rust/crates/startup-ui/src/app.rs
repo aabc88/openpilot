@@ -18,7 +18,7 @@ pub fn run(kind: Kind) -> Result<(), Error> {
     let mut args = std::env::args().skip(1);
     let mut root = std::env::current_dir()?;
     let mut text = None;
-    let mut build_ui = false;
+    let mut build_ui = true;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--source-root" => {

@@ -131,7 +131,7 @@ bootstrap_rust_runtime() {
       status_file="$tmp/spinner.status"
       printf 'Downloading runtime...\n' > "$status_file"
       LD_LIBRARY_PATH="$spinner_root/rust/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        "$spinner_root/rust/bin/openpilot-spinner" --source-root "$DIR" < "$tmp/spinner.fifo" >/dev/null 2>&1 &
+        "$spinner_root/rust/bin/openpilot-spinner" --source-root "$DIR" --build < "$tmp/spinner.fifo" >/dev/null 2>&1 &
       spinner_pid=$!
       tail -n +1 -F "$status_file" 2>/dev/null > "$tmp/spinner.fifo" &
       feeder_pid=$!

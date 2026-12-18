@@ -65,7 +65,7 @@ def fit_single_line(text: str, font: rl.Font, font_size: float, max_width: float
 
 
 class Spinner(Widget):
-  def __init__(self, *, build_ui: bool = False):
+  def __init__(self, *, build_ui: bool = True):
     super().__init__()
     self._build_ui = build_ui
     prefix = "images/spinner_" if build_ui else "img_spinner_"
@@ -171,7 +171,7 @@ def main():
   # Loading only these fonts avoids generating the large CJK atlases in parallel
   # with the build.
   gui_app.init_window("Spinner", font_weights=(FontWeight.NORMAL, FontWeight.PRETENDARD))
-  spinner = Spinner(build_ui="--build" in sys.argv[1:])
+  spinner = Spinner(build_ui=True)
   for _ in gui_app.render():
     text_list = _read_stdin()
     for text in text_list:
