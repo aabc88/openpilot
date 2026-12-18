@@ -120,6 +120,60 @@ impl<T: Transport> Client<T> {
         }
         Ok(state)
     }
+    /// Download any built-in or dynamic `standard-v1` Orin model (`ETCW`, `BEHAVIOR`,
+    /// HuggingFace exports, or comma LFS) on the comma and upload it to the Jetson.
+    pub(super) fn upload_orin_entry(
+        &mut self,
+        cache: &Path,
+        entry: &openpilot_ssikssik::catalog::ModelEntry,
+    ) -> Result<Value, Error> {
+        self.require_parked_setup()?;
+        let app = self
+            .app
+            .as_ref()
+            .ok_or(Error::Contract("App setup missing"))?;
+        let connected = app.connected.clone();
+        let parked = app.parked.clone();
+        let in_park = app.in_park.clone();
+        let status = self.status.clone();
+        let mut last_progress = 0u64;
+        let message = format!("Downloading {} for Jetlink", entry.name);
+        let path = super::model_cache::download_orin_model(
+            cache,
+            entry,
+            move || {
+                if !(connected)() || (!parked() && !in_park()) {
+                    return Err(Error::Closed);
+                }
+                Ok(())
+            },
+            move |stage, fraction| {
+                let now = crate::now_ns();
+                if now.saturating_sub(last_progress) < 1_000_000_000 {
+                    return;
+                }
+                last_progress = now;
+                if let Ok(mut value) = status.lock() {
+                    value["state"] = json!("loading");
+                    value["preparation"] =
+                        json!({"stage":stage,"fraction":fraction,"message":message});
+                }
+            },
+        )?;
+        self.require_parked_setup()?;
+        let deadline = Deadline::after(Duration::from_secs(60))?;
+        let sequence = self.send(
+            3,
+            &serde_json::to_vec(&json!({"sha256":entry.sha,"nbytes":entry.size,"frame_skip":4}))?,
+            deadline,
+        )?;
+        let state: Value =
+            serde_json::from_slice(&self.expect_setup(4, sequence, deadline)?.payload)?;
+        if state["state"] != "need_upload" {
+            return Ok(state);
+        }
+        self.upload_stream(File::open(&path)?, entry.size, &state, true)
+    }
     pub(super) fn require_parked_setup(&self) -> Result<(), Error> {
         self.require_setup()?;
         if self.app.as_ref().is_some_and(|app| (app.parked)() || (app.in_park)()) {

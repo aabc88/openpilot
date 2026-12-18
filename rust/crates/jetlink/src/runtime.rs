@@ -169,11 +169,11 @@ impl SpeedGate {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Peer {
     Legacy,
     Off,
-    Selected(&'static str),
+    Selected(String),
 }
 
 impl Peer {
@@ -183,13 +183,13 @@ impl Peer {
         if !params.get_bool(openpilot_ssikssik::USB).unwrap_or(false) {
             return Self::Off;
         }
-        match openpilot_ssikssik::selected(params) {
-            Ok(Some((sha, _, _))) => Self::Selected(sha),
+        match openpilot_ssikssik::catalog::selected_with_additions(params, None) {
+            Ok(Some(entry)) => Self::Selected(entry.sha),
             _ => Self::Off,
         }
     }
 
-    fn accepts(self, sha: &str) -> bool {
+    fn accepts(&self, sha: &str) -> bool {
         match self {
             Self::Legacy => true,
             Self::Off => false,
@@ -714,7 +714,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut runtime = Runtime::new(&root.path().join("mock")).unwrap();
         let selected = crate::jetson_pick::T6W5_SHA;
-        runtime.peer = Peer::Selected(selected);
+        runtime.peer = Peer::Selected(selected.to_owned());
         runtime.selected_sha = selected.to_owned();
         runtime.navigation_model = true;
         runtime.status.validated = true;

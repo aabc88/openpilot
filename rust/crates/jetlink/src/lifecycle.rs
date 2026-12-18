@@ -19,6 +19,17 @@ pub const DORMANT_PATH: &str = "/dev/shm/jetlink-dormant";
 /// Power-off request written by hardwared (`gadget.py:162`).
 pub const SHUTDOWN_REQUEST_PATH: &str = "/dev/shm/jetlink-shutdown";
 
+/// Owner startup timestamps for crash-loop backoff (`gadget.py:165`, `owner.py:87-95`).
+pub const STARTS_PATH: &str = "/dev/shm/jetlink/starts.json";
+pub const CRASH_WINDOW_S: f64 = 600.0;
+pub const CRASH_FREE: usize = 3;
+pub const CRASH_BACKOFF_S: f64 = 10.0;
+pub const CRASH_BACKOFF_MAX_S: f64 = 300.0;
+
+/// NCM receive-steering retries per bind (`owner.py:370-388`).
+pub const RPS_STEER_TRIES: usize = 6;
+pub const RPS_STEER_BACKOFF_S: f64 = 10.0;
+
 /// Bridges brief physical detach glitches for up to `PRESENCE_HOLD_S`.
 #[derive(Clone, Debug, Default)]
 pub struct PresenceHold {
@@ -164,7 +175,168 @@ pub fn set_dormant_marker(path: &Path, on: bool) {
 }
 
 pub fn shutdown_requested(path: &Path) -> bool {
-    path.exists()
+    pending_shutdown(path).is_some()
+}
+
+/// Read the pending Jetson shutdown reason from `/dev/shm/jetlink-shutdown`, if present
+/// (`gadget.py:465-475`).
+pub fn pending_shutdown(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return Some(String::new()),
+    };
+    let Some(obj) = value.as_object() else {
+        return Some(String::new());
+    };
+    let reason = match obj.get("reason") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    };
+    Some(reason)
+}
+
+/// Atomically queue a Jetson power-off request (`gadget.py:453-462`).
+pub fn request_shutdown(path: &Path, reason: &str) -> std::io::Result<()> {
+    write_atomic_json(path, &serde_json::json!({"reason": reason}))
+}
+
+/// Consume/remove `/dev/shm/jetlink-shutdown` once handled (`gadget.py:477-478`).
+pub fn finish_shutdown(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != ErrorKind::NotFound {
+            eprintln!(
+                "jetlink: could not remove shutdown request {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn write_atomic_json(path: &Path, value: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("record path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".jetlink-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    serde_json::to_writer(&mut tmp, value)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    tmp.flush()?;
+    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn read_starts(path: &Path) -> Vec<f64> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| v.as_f64().filter(|n| n.is_finite()))
+        .collect()
+}
+
+/// Backoff duration in seconds for `died` unclean starts inside `CRASH_WINDOW_S`
+/// (`owner.py:151-153`): 0 for <3, then 10, 20, 40, 80, 160, 300 s.
+#[must_use]
+pub fn backoff_seconds(died: usize) -> f64 {
+    if died < CRASH_FREE {
+        0.0
+    } else {
+        let exp = (died - CRASH_FREE).min(16) as i32;
+        (CRASH_BACKOFF_S * 2f64.powi(exp)).min(CRASH_BACKOFF_MAX_S)
+    }
+}
+
+/// Record this daemon startup in `starts.json` and return `(wait_seconds, unclean_count)`
+/// (`owner.py:145-154`).
+pub fn note_start(path: &Path, now: f64) -> (f64, usize) {
+    let mut starts: Vec<f64> = read_starts(path)
+        .into_iter()
+        .filter(|&t| {
+            let age = now - t;
+            (0.0..CRASH_WINDOW_S).contains(&age)
+        })
+        .collect();
+    let died = starts.len();
+    starts.push(now);
+    if let Err(error) = write_atomic_json(path, &serde_json::json!(starts)) {
+        eprintln!(
+            "jetlink: could not record owner starts in {}: {error}",
+            path.display()
+        );
+    }
+    (backoff_seconds(died), died)
+}
+
+/// Remove a clean stop's own startup timestamp from `starts.json` (`owner.py:156-158`).
+pub fn forget_start(path: &Path, started: f64) {
+    let remaining: Vec<f64> = read_starts(path)
+        .into_iter()
+        .filter(|&t| t != started)
+        .collect();
+    if let Err(error) = write_atomic_json(path, &serde_json::json!(remaining)) {
+        eprintln!(
+            "jetlink: could not update owner starts in {}: {error}",
+            path.display()
+        );
+    }
+}
+
+/// Steers NCM cable RX onto core 6 (`RPS_CPUS=40`) once a drive starts, retrying up to
+/// `RPS_STEER_TRIES` (6) times per bind at `RPS_STEER_BACKOFF_S` (10 s) intervals
+/// (`owner.py:370-388`).
+#[derive(Clone, Debug, Default)]
+pub struct RpsSteerer {
+    steered: bool,
+    tries: usize,
+    next_attempt: f64,
+}
+
+impl RpsSteerer {
+    pub fn reset(&mut self) {
+        self.steered = false;
+        self.tries = 0;
+        self.next_attempt = 0.0;
+    }
+
+    pub fn is_steered(&self) -> bool {
+        self.steered
+    }
+
+    pub fn tries(&self) -> usize {
+        self.tries
+    }
+
+    pub fn step(
+        &mut self,
+        now: f64,
+        offroad: bool,
+        net_ready: bool,
+        mut apply: impl FnMut() -> bool,
+    ) -> bool {
+        if offroad || self.steered || !net_ready || self.tries >= RPS_STEER_TRIES {
+            return false;
+        }
+        if now < self.next_attempt {
+            return false;
+        }
+        self.next_attempt = now + RPS_STEER_BACKOFF_S;
+        self.tries += 1;
+        self.steered = apply();
+        self.steered
+    }
 }
 
 #[cfg(test)]
@@ -353,5 +525,84 @@ mod tests {
 
         fs::write(&shutdown, "{}").unwrap();
         assert!(shutdown_requested(&shutdown));
+        assert_eq!(pending_shutdown(&shutdown).as_deref(), Some(""));
+        request_shutdown(&shutdown, "low-battery").unwrap();
+        assert_eq!(pending_shutdown(&shutdown).as_deref(), Some("low-battery"));
+        finish_shutdown(&shutdown);
+        assert!(pending_shutdown(&shutdown).is_none());
+        assert!(!shutdown_requested(&shutdown));
+    }
+
+    #[test]
+    fn crash_loop_backoff_tracks_unclean_starts_and_forgets_clean_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let starts = dir.path().join("jetlink/starts.json");
+
+        // First three unclean starts have zero backoff.
+        assert_eq!(note_start(&starts, 100.0), (0.0, 0));
+        assert_eq!(note_start(&starts, 110.0), (0.0, 1));
+        assert_eq!(note_start(&starts, 120.0), (0.0, 2));
+
+        // 4th..9th unclean starts back off 10, 20, 40, 80, 160, 300, 300 s.
+        assert_eq!(note_start(&starts, 130.0), (10.0, 3));
+        assert_eq!(note_start(&starts, 140.0), (20.0, 4));
+        assert_eq!(note_start(&starts, 150.0), (40.0, 5));
+        assert_eq!(note_start(&starts, 160.0), (80.0, 6));
+        assert_eq!(note_start(&starts, 170.0), (160.0, 7));
+        assert_eq!(note_start(&starts, 180.0), (300.0, 8));
+        assert_eq!(note_start(&starts, 190.0), (300.0, 9));
+
+        // Clean stop removes its own timestamp so it doesn't count against next start.
+        forget_start(&starts, 190.0);
+        assert_eq!(note_start(&starts, 200.0), (300.0, 9));
+
+        // Entries older than CRASH_WINDOW_S (600 s) expire.
+        assert_eq!(note_start(&starts, 900.0), (0.0, 0));
+        forget_start(&starts, 900.0);
+        assert_eq!(note_start(&starts, 905.0), (0.0, 0));
+    }
+
+    #[test]
+    fn rps_steerer_retries_up_to_six_times_onroad_and_resets_on_rebind() {
+        let mut steerer = RpsSteerer::default();
+        let mut calls = 0;
+
+        // Offroad or net not ready does nothing.
+        assert!(!steerer.step(0.0, true, true, || {
+            calls += 1;
+            true
+        }));
+        assert!(!steerer.step(0.0, false, false, || {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 0);
+
+        // Fails 6 times onroad spaced 10 s apart, then stops retrying.
+        for i in 0..8 {
+            let t = i as f64 * 10.0;
+            assert!(!steerer.step(t, false, true, || {
+                calls += 1;
+                false
+            }));
+        }
+        assert_eq!(calls, 6);
+        assert_eq!(steerer.tries(), 6);
+        assert!(!steerer.is_steered());
+
+        // Rebind resets tries and succeeds once core 6 is online.
+        steerer.reset();
+        assert!(steerer.step(100.0, false, true, || {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 7);
+        assert!(steerer.is_steered());
+        // Already steered: no more calls.
+        assert!(!steerer.step(200.0, false, true, || {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 7);
     }
 }

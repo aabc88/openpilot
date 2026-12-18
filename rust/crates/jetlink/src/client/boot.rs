@@ -9,10 +9,10 @@ impl<T: Transport> Client<T> {
         if hello["carrot_host"] != "jetson" || hello["carrot_boot_update_v1"] != true {
             return Ok(());
         }
-        let release = include_bytes!("../../data/host_release.json");
+        let release = crate::host_release::selected_bytes();
         while self.app.as_ref().is_some_and(|app| (app.connected)()) {
             let deadline = Deadline::after(Duration::from_secs(2))?;
-            self.send(0x4003, release, deadline)?;
+            self.send(0x4003, &release, deadline)?;
             let sequence = self.send(12, b"{}", deadline)?;
             let state: Value =
                 serde_json::from_slice(&self.expect_setup(13, sequence, deadline)?.payload)?;

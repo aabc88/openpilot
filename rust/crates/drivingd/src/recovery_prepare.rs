@@ -54,6 +54,14 @@ impl Preparation {
         let binding = worker_artifact::bind(model, assets).map_err(|error| {
             openpilot_usbgpu::Error::Protocol(format!("native model assets: {error}"))
         })?;
+        if binding.is_python_fallback()
+            && !openpilot_usbgpu::client::python_worker_available(worker, model)
+        {
+            return Err(openpilot_usbgpu::Error::Protocol(
+                "precompiled Python eGPU worker unavailable".into(),
+            )
+            .into());
+        }
         Ok(Self {
             model: model.to_owned(),
             worker: worker.to_owned(),
@@ -97,6 +105,14 @@ impl Preparation {
         })?;
         if binding.manifest_sha256() != self.asset_manifest_sha256 {
             return Err(Error::Contract("eGPU recovery asset manifest changed"));
+        }
+        if binding.is_python_fallback()
+            && !openpilot_usbgpu::client::python_worker_available(&self.worker, &self.model)
+        {
+            return Err(openpilot_usbgpu::Error::Protocol(
+                "precompiled Python eGPU worker unavailable".into(),
+            )
+            .into());
         }
         let mut model = UsbModel::launch_recovery_with_assets(
             Launch {
@@ -153,4 +169,60 @@ pub fn mem_available(value: &str) -> Option<u64> {
         return None;
     }
     count.checked_mul(1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn springbock_captures_for_python_fallback_without_native_hcq_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("openpilot");
+        let worker = repo.join("rust/bin/openpilot-usbgpu-worker");
+        let script = repo.join("openpilot/selfdrive/modeld/precompiled_worker.py");
+        fs::create_dir_all(worker.parent().unwrap()).unwrap();
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+
+        let assets = dir.path().join("usbgpu-assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let sha = openpilot_usbgpu::model_delivery::assets::NATIVE_HCQ_PENDING_MODELS[0].1;
+        let runtime_sha = "a".repeat(64);
+        let runtime_dir = format!("runtime-{}", &runtime_sha[..16]);
+        let model_dir = dir.path().join("models/precompiled").join(sha);
+        fs::create_dir_all(model_dir.join(&runtime_dir)).unwrap();
+        let model = model_dir.join("model.pkl");
+        fs::write(&model, vec![0u8; 64]).unwrap();
+        fs::write(
+            model_dir.join("installed.json"),
+            json!({
+                "protocol": 1,
+                "format": "comma-generic-onnx",
+                "serialization": "persistent-buffer-v1",
+                "model_sha256": sha,
+                "model_checkpoint": "83fa09bf",
+                "gpu_arch": "gfx1200",
+                "frame_skip": 4,
+                "camera_resolutions": [[1928, 1208], [1344, 760]],
+                "pickle": {"url": "https://nas.example/models/model.pkl", "size": 64, "sha256": sha},
+                "runtime": {"url": "https://nas.example/models/runtime.tar.gz", "size": 128, "sha256": runtime_sha},
+                "runtime_directory": runtime_dir,
+                "catalog_url": "https://nas.example/models/precompiled.json",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let captured = Preparation::capture(&model, &worker, &assets, [1344, 760]).unwrap();
+        assert!(captured
+            .asset_manifest_sha256
+            .starts_with("python-precompiled:"));
+
+        // Without precompiled_worker.py, fallback capture fails closed.
+        fs::remove_file(&script).unwrap();
+        assert!(Preparation::capture(&model, &worker, &assets, [1344, 760]).is_err());
+    }
 }

@@ -49,6 +49,26 @@ pub fn pending_native_hcq_model(digest: &str) -> Option<&'static str> {
         .find_map(|(name, sha)| (*sha == digest).then_some(*name))
 }
 
+/// Returns true when `root` declares a native asset manifest specifically for `digest`.
+/// A missing package directory or a root manifest pinned to a different model returns false.
+#[must_use]
+pub fn has_manifest_for(root: &Path, digest: &str) -> bool {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if regular(root, &format!("models/{digest}/manifest.json")).is_ok() {
+        return true;
+    }
+    let Ok(path) = regular(root, "manifest.json") else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    serde_json::from_slice::<PackageManifest>(&bytes)
+        .is_ok_and(|manifest| manifest.model_sha256 == digest)
+}
+
 pub(super) fn regular(root: &Path, relative: &str) -> Result<PathBuf, Error> {
     let mut path = root.to_path_buf();
     let components = Path::new(relative).components().collect::<Vec<_>>();
@@ -324,5 +344,31 @@ mod tests {
             Err(err) => panic!("expected Error::Invalid from strict validator, got: {err:?}"),
             Ok(_) => panic!("incomplete springbock package must not validate"),
         }
+        assert!(has_manifest_for(dir.path(), digest));
+        assert!(!has_manifest_for(dir.path(), &other_digest));
+    }
+
+    #[test]
+    fn has_manifest_for_distinguishes_missing_other_and_matching_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        assert!(!has_manifest_for(dir.path(), &digest_a));
+        assert!(!has_manifest_for(dir.path(), "not-a-sha"));
+
+        // A root manifest for digest_a does not claim companions for digest_b.
+        fs::write(
+            dir.path().join("manifest.json"),
+            format!(r#"{{"version":1,"model_sha256":"{digest_a}","files":[]}}"#),
+        )
+        .unwrap();
+        assert!(has_manifest_for(dir.path(), &digest_a));
+        assert!(!has_manifest_for(dir.path(), &digest_b));
+
+        // A per-model manifest claims companions for digest_b specifically.
+        let model_b = dir.path().join("models").join(&digest_b);
+        fs::create_dir_all(&model_b).unwrap();
+        fs::write(model_b.join("manifest.json"), "{}").unwrap();
+        assert!(has_manifest_for(dir.path(), &digest_b));
     }
 }

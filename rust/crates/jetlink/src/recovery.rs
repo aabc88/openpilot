@@ -7,11 +7,43 @@ const USB: &str = "/sys/bus/usb/devices";
 const VOTER: &str = "/sys/kernel/debug/pmic-votable/DISABLE_POWER_ROLE_SWITCH";
 const MODE: &str = "/sys/devices/platform/soc/a600000.ssusb/mode";
 const ORIENTATION: &str = "/sys/class/power_supply/usb/typec_cc_orientation";
+const DATA_ROLE: &str = "/sys/class/usbpd/usbpd0/current_dr";
+const CONTRACT: &str = "/sys/class/usbpd/usbpd0/contract";
+const HARD_RESET: &str = "/sys/class/usbpd/usbpd0/hard_reset";
+const DUAL_ROLE_DATA: &str = "/sys/class/dual_role_usb/otg_default/data_role";
+const DUAL_ROLE_POWER: &str = "/sys/class/dual_role_usb/otg_default/power_role";
+const THERMAL: &str = "/sys/devices/virtual/thermal";
+
+const HOT_ZONES: &[&str] = &[
+    "cpu0-silver-usr",
+    "cpu1-silver-usr",
+    "cpu2-silver-usr",
+    "cpu3-silver-usr",
+    "cpu0-gold-usr",
+    "cpu1-gold-usr",
+    "cpu2-gold-usr",
+    "cpu3-gold-usr",
+    "gpu0-usr",
+    "gpu1-usr",
+    "ddr-usr",
+    "pm8998_tz",
+    "pm8005_tz",
+];
+pub const HOT_C: f64 = 90.0;
+const HOT_SMOOTHING: f64 = 0.2;
+const SWAP_TRIES: u8 = 3;
+const RETRY_AFTER: f64 = 2.0;
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub enum Role {
     Source,
+    /// Comma powers the far end while remaining the USB device (e.g. an iPhone
+    /// hosting the link while charging from the comma via USB PD PR_Swap).
+    SourceUfp,
     Sink,
+    /// Far end powers the comma while the comma is still USB host. A power-role
+    /// hold cannot fix this; needs USB PD DR_Swap followed by PD Hard Reset.
+    SinkDfp,
     Empty,
     #[default]
     Other,
@@ -26,6 +58,11 @@ pub struct Cable {
     pub jetson: bool,
     pub stalled: bool,
     pub peripheral_off: bool,
+    pub peripheral_on: bool,
+    pub configured: bool,
+    pub charge_phone: bool,
+    pub pd_explicit: bool,
+    pub temp_c: Option<f64>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -36,6 +73,11 @@ pub enum Action {
     Off,
     Restart,
     Start,
+    Stop,
+    Device,
+    Reset,
+    PowerSource,
+    PowerSink,
 }
 
 impl Action {
@@ -47,6 +89,11 @@ impl Action {
             Self::Off => "off",
             Self::Restart => "restart",
             Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Device => "device",
+            Self::Reset => "reset",
+            Self::PowerSource => "source",
+            Self::PowerSink => "sink",
         }
     }
 }
@@ -60,6 +107,12 @@ pub struct Recovery {
     settled: bool,
     retried: bool,
     restarted: bool,
+    unplugged: bool,
+    asks: u8,
+    next_ask: f64,
+    charge_asked: bool,
+    charging: bool,
+    smoothed_temp: Option<f64>,
     jetson_since: Option<f64>,
     unattached: Option<f64>,
     next_probe: f64,
@@ -69,12 +122,54 @@ pub struct Recovery {
 impl Recovery {
     pub fn step(&mut self, now: f64, c: Cable, mut apply: impl FnMut(Action) -> bool) {
         if self.role != c.role {
+            if self.charging && c.role == Role::Sink {
+                // Phone took the source role back; do not ask again until next plug.
+                self.charging = false;
+            }
             self.role = c.role;
             self.since = now;
             self.jetson_since = None;
             self.unattached = None;
+            if c.role != Role::Empty {
+                self.unplugged = false;
+            }
         }
         let elapsed = now - self.since;
+        // iPhone PD charging: ask once per plug once configured, unless hot.
+        if c.role == Role::Sink
+            && c.configured
+            && c.charge_phone
+            && !self.charge_asked
+            && elapsed >= 3.
+            && c.pd_explicit
+            && !c.egpu
+        {
+            let hot = if let Some(temp) = c.temp_c {
+                let smoothed = match self.smoothed_temp {
+                    None => temp,
+                    Some(prev) => prev + (temp - prev) * HOT_SMOOTHING,
+                };
+                self.smoothed_temp = Some(smoothed);
+                smoothed >= HOT_C
+            } else {
+                false
+            };
+            if !hot {
+                self.charge_asked = true;
+                if self.held {
+                    self.held = false;
+                    apply(Action::Off);
+                }
+                if apply(Action::PowerSource) {
+                    self.charging = true;
+                }
+            }
+        }
+        // If the link dropped while charging the phone, hand the source role back.
+        if self.charging && !c.configured && c.role == Role::SourceUfp {
+            self.charging = false;
+            apply(Action::PowerSink);
+        }
         if c.busy {
             self.unattached = None;
             self.jetson_since = None;
@@ -88,10 +183,14 @@ impl Recovery {
                 }
             }
             Role::Empty if !self.held && elapsed >= 1.5 => {
+                if !self.unplugged && c.peripheral_on && c.parked && !c.egpu {
+                    apply(Action::Stop);
+                }
                 *self = Self {
                     role: Role::Empty,
                     since: self.since,
                     cleared: self.cleared,
+                    unplugged: true,
                     ..Self::default()
                 };
             }
@@ -116,6 +215,21 @@ impl Recovery {
                     if now - *self.jetson_since.get_or_insert(now) >= 3. && c.parked {
                         self.retried = true;
                         self.held = apply(Action::Retry);
+                    }
+                }
+            }
+            Role::SinkDfp if !self.held && !self.settled && elapsed >= 3. && now >= self.next_ask => {
+                if self.asks == 0 && c.egpu {
+                    self.settled = true;
+                } else if c.parked && !c.egpu {
+                    self.asks += 1;
+                    self.next_ask = now + RETRY_AFTER;
+                    if self.asks <= SWAP_TRIES {
+                        apply(Action::Device);
+                    } else if self.asks == SWAP_TRIES + 1 {
+                        apply(Action::Reset);
+                    } else {
+                        self.settled = true;
                     }
                 }
             }
@@ -149,6 +263,10 @@ impl Recovery {
     }
     pub fn held(&self) -> bool {
         self.held
+    }
+
+    pub fn charging(&self) -> bool {
+        self.charging
     }
 
     pub fn cleared(&self) -> bool {
@@ -187,15 +305,62 @@ fn read(path: impl AsRef<Path>) -> String {
         .to_string()
 }
 
-fn roles() -> Role {
-    let pr = read(openpilot_runtime_core::jetlink_power::POWER_ROLE);
-    let dr = read("/sys/class/usbpd/usbpd0/current_dr");
-    match (pr.as_str(), dr.as_str()) {
-        ("source", "dfp") => Role::Source,
+/// Releases a PMIC debugfs voter (`jetlink-root.sh: release_voter`), zeroing
+/// `force_val` after disabling `force_active`.
+pub fn release_voter(voter: &Path) -> io::Result<()> {
+    fs::write(voter.join("force_active"), "0\n")?;
+    fs::write(voter.join("force_val"), "0\n")
+}
+
+/// Restores the `USB_ICL` input-current draw voter only when the USB-C port is
+/// empty (`owner.py: steer_draw(False)`). Returns `Ok(true)` if restored.
+pub fn restore_usb_draw(role: &Path, voter: &Path) -> io::Result<bool> {
+    if read(role) != "none" {
+        return Ok(false);
+    }
+    release_voter(voter)?;
+    Ok(true)
+}
+
+/// Hottest temperature in degrees C across `HOT_ZONES` under `thermal_root`,
+/// matching `port.py: thermal_zones()` / `hottest()`.
+pub fn hottest_temp_c(thermal_root: &Path) -> Option<f64> {
+    let entries = fs::read_dir(thermal_root).ok()?;
+    let mut hottest: Option<f64> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("thermal_zone") {
+            continue;
+        }
+        let path = entry.path();
+        let kind = read(path.join("type"));
+        if !HOT_ZONES.contains(&kind.as_str()) {
+            continue;
+        }
+        let Ok(milli_c) = read(path.join("temp")).parse::<i64>() else {
+            continue;
+        };
+        let temp = milli_c as f64 / 1000.0;
+        hottest = Some(hottest.map_or(temp, |prev| prev.max(temp)));
+    }
+    hottest
+}
+
+pub fn roles_from(pr: &str, dr: &str) -> Role {
+    match (pr, dr) {
+        ("source", "ufp") => Role::SourceUfp,
+        ("source", _) => Role::Source,
         ("sink", "ufp") => Role::Sink,
+        ("sink", "dfp") => Role::SinkDfp,
         ("none", _) => Role::Empty,
         _ => Role::Other,
     }
+}
+
+fn roles() -> Role {
+    let pr = read(openpilot_runtime_core::jetlink_power::POWER_ROLE);
+    let dr = read(DATA_ROLE);
+    roles_from(pr.as_str(), dr.as_str())
 }
 fn jetson(usb: &Path) -> bool {
     fs::read_dir(usb).into_iter().flatten().flatten().any(|d| {
@@ -215,31 +380,79 @@ pub fn host_attached() -> bool {
 }
 
 pub fn observe(parked: bool, connected: bool) -> Cable {
+    observe_with_charging(parked, connected, false)
+}
+
+pub fn observe_with_charging(parked: bool, connected: bool, charge_phone: bool) -> Cable {
     let role = roles();
-    if connected || role == Role::Other {
-        return Cable {
-            role,
-            busy: true,
-            ..Default::default()
-        };
-    }
     let udc = read(Path::new(GADGET).join("UDC"));
     let state = if !udc.is_empty() && !udc.contains('/') {
         read(Path::new("/sys/class/udc").join(&udc).join("state"))
     } else {
         String::new()
     };
+    let configured = !udc.is_empty() && state == "configured";
+    if connected || role == Role::Other {
+        let usb = Path::new(USB);
+        let egpu = if charge_phone && role == Role::Sink && configured {
+            egpu_present(usb).unwrap_or(true)
+        } else {
+            false
+        };
+        return Cable {
+            role,
+            parked,
+            busy: true,
+            egpu,
+            configured,
+            charge_phone,
+            pd_explicit: charge_phone && role == Role::Sink && read(CONTRACT) == "explicit",
+            temp_c: if charge_phone && role == Role::Sink && configured {
+                hottest_temp_c(Path::new(THERMAL))
+            } else {
+                None
+            },
+            ..Default::default()
+        };
+    }
     let busy = !udc.is_empty() && state != "not attached";
-    if busy || role == Role::Empty {
+    if busy {
+        let usb = Path::new(USB);
+        let egpu = if charge_phone && role == Role::Sink && configured {
+            egpu_present(usb).unwrap_or(true)
+        } else {
+            false
+        };
         return Cable {
             role,
             busy,
             parked,
+            egpu,
+            configured,
+            charge_phone,
+            pd_explicit: charge_phone && role == Role::Sink && read(CONTRACT) == "explicit",
+            temp_c: if charge_phone && role == Role::Sink && configured {
+                hottest_temp_c(Path::new(THERMAL))
+            } else {
+                None
+            },
             ..Default::default()
         };
     }
     let usb = Path::new(USB);
     let egpu = egpu_present(usb).unwrap_or(true);
+    if role == Role::Empty {
+        return Cable {
+            role,
+            busy: false,
+            parked,
+            egpu,
+            peripheral_on: read(MODE) == "peripheral",
+            configured,
+            charge_phone,
+            ..Default::default()
+        };
+    }
     let live = role == Role::Sink && matches!(read(ORIENTATION).as_str(), "1" | "2");
     let mode = if live { read(MODE) } else { String::new() };
     Cable {
@@ -250,6 +463,11 @@ pub fn observe(parked: bool, connected: bool) -> Cable {
         jetson: role == Role::Source && !egpu && jetson(usb),
         stalled: state == "not attached" && mode == "peripheral",
         peripheral_off: mode == "none",
+        peripheral_on: mode == "peripheral",
+        configured,
+        charge_phone,
+        pd_explicit: false,
+        temp_c: None,
     }
 }
 
@@ -262,24 +480,39 @@ pub fn apply(name: &str, observed: u64) -> io::Result<()> {
             .checked_sub(observed)
             .is_some_and(|elapsed| elapsed < 250_000_000)
     };
-    let c = observe(true, false);
-    if !valid() || c.busy || (c.egpu && !matches!(name, "release" | "off")) || roles() != c.role {
+    let c = observe_with_charging(true, false, false);
+    let egpu = egpu_present(Path::new(USB)).unwrap_or(true);
+    let allow_busy = matches!(name, "off" | "source" | "sink");
+    if !valid()
+        || (!allow_busy && c.busy)
+        || (egpu && !matches!(name, "release" | "off"))
+        || roles() != c.role
+    {
         return Err(io::Error::other("USB recovery interlock"));
     }
     match name {
-        "release" if c.role == Role::Empty => fs::write(voter.join("force_active"), "0\n"),
-        "off" => fs::write(voter.join("force_active"), "0\n"),
+        "release" if c.role == Role::Empty => release_voter(voter),
+        "off" => release_voter(voter),
         "hold" | "retry" if c.role == Role::Source && (name == "hold" || c.jetson) => {
             fs::write(voter.join("force_val"), "1\n")?;
             fs::write(voter.join("force_active"), "1\n")
         }
+        "device" if c.role == Role::SinkDfp => fs::write(DUAL_ROLE_DATA, "device\n"),
+        "reset" if c.role == Role::SinkDfp => fs::write(HARD_RESET, "1\n"),
         "start" if c.peripheral_off => fs::write(MODE, "peripheral\n"),
+        "stop" if c.role == Role::Empty && c.peripheral_on => fs::write(MODE, "none\n"),
         "restart" if c.stalled => {
             fs::write(MODE, "none\n")?;
             if roles() == Role::Sink {
                 fs::write(MODE, "peripheral\n")?;
             }
             Ok(())
+        }
+        "source" if c.role == Role::Sink && c.configured && read(CONTRACT) == "explicit" => {
+            fs::write(DUAL_ROLE_POWER, "source\n")
+        }
+        "sink" if c.role == Role::SourceUfp && !c.configured => {
+            fs::write(DUAL_ROLE_POWER, "sink\n")
         }
         _ => Err(io::Error::other("USB roles changed")),
     }
@@ -483,5 +716,245 @@ mod tests {
             true
         }));
         assert_eq!(actions, [Action::Hold, Action::Off]);
+    }
+
+    #[test]
+    fn roles_from_classifies_sink_dfp_and_source_ufp() {
+        assert_eq!(roles_from("source", "dfp"), Role::Source);
+        assert_eq!(roles_from("source", "none"), Role::Source);
+        assert_eq!(roles_from("source", "ufp"), Role::SourceUfp);
+        assert_eq!(roles_from("sink", "ufp"), Role::Sink);
+        assert_eq!(roles_from("sink", "dfp"), Role::SinkDfp);
+        assert_eq!(roles_from("none", "none"), Role::Empty);
+        assert_eq!(roles_from("", ""), Role::Other);
+    }
+
+    #[test]
+    fn sink_dfp_requests_three_dr_swaps_then_pd_hard_reset_and_settles() {
+        let mut recovery = Recovery::default();
+        let sink_dfp = Cable {
+            role: Role::SinkDfp,
+            parked: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        for t in [0., 2.5, 3., 4., 5., 7., 9., 11., 15., 20.] {
+            recovery.step(t, sink_dfp, |a| {
+                actions.push((t, a));
+                false
+            });
+        }
+        assert_eq!(
+            actions,
+            [
+                (3., Action::Device),
+                (5., Action::Device),
+                (7., Action::Device),
+                (9., Action::Reset),
+            ]
+        );
+        // Unplugging for >= 1.5 s resets asks so the next plug can try again.
+        let empty = Cable {
+            role: Role::Empty,
+            parked: true,
+            ..Default::default()
+        };
+        recovery.step(21., empty, |_| panic!("unexpected action"));
+        recovery.step(23., empty, |_| panic!("unexpected action"));
+        recovery.step(24., sink_dfp, |_| panic!("too early"));
+        recovery.step(27., sink_dfp, |a| {
+            actions.push((27., a));
+            true
+        });
+        assert_eq!(actions.last(), Some(&(27., Action::Device)));
+    }
+
+    #[test]
+    fn sink_dfp_ignores_egpu_and_unparked_states() {
+        let mut recovery = Recovery::default();
+        for t in [0., 3., 5., 10.] {
+            recovery.step(
+                t,
+                Cable {
+                    role: Role::SinkDfp,
+                    parked: false,
+                    ..Default::default()
+                },
+                |_| panic!("must not swap while unparked"),
+            );
+        }
+        let mut recovery_egpu = Recovery::default();
+        for t in [0., 3., 5., 10.] {
+            recovery_egpu.step(
+                t,
+                Cable {
+                    role: Role::SinkDfp,
+                    parked: true,
+                    egpu: true,
+                    ..Default::default()
+                },
+                |_| panic!("must not swap with eGPU present"),
+            );
+        }
+    }
+
+    #[test]
+    fn empty_port_stops_peripheral_mode_once_after_unplug_delay() {
+        let mut recovery = Recovery::default();
+        let mut actions = Vec::new();
+        let empty_on = Cable {
+            role: Role::Empty,
+            parked: true,
+            peripheral_on: true,
+            ..Default::default()
+        };
+        recovery.step(0., empty_on, |a| {
+            actions.push((0., a));
+            true
+        });
+        recovery.step(1.0, empty_on, |a| {
+            actions.push((1.0, a));
+            true
+        });
+        assert!(actions.is_empty());
+        // At >= 1.5 s empty without role hold, stop peripheral once.
+        recovery.step(1.5, empty_on, |a| {
+            actions.push((1.5, a));
+            true
+        });
+        recovery.step(5.0, empty_on, |a| {
+            actions.push((5.0, a));
+            true
+        });
+        assert_eq!(actions, [(1.5, Action::Stop)]);
+        // After a new attach and unplug, stop can fire again.
+        recovery.step(
+            6.0,
+            Cable {
+                role: Role::Sink,
+                parked: true,
+                ..Default::default()
+            },
+            |_| true,
+        );
+        recovery.step(7.0, empty_on, |a| {
+            actions.push((7.0, a));
+            true
+        });
+        recovery.step(8.6, empty_on, |a| {
+            actions.push((8.6, a));
+            true
+        });
+        assert_eq!(actions, [(1.5, Action::Stop), (8.6, Action::Stop)]);
+    }
+
+    #[test]
+    fn release_voter_and_restore_usb_draw_zero_force_val_only_when_port_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let voter = dir.path().join("voter");
+        fs::create_dir_all(&voter).unwrap();
+        fs::write(voter.join("force_active"), "1\n").unwrap();
+        fs::write(voter.join("force_val"), "1\n").unwrap();
+        let role = dir.path().join("current_pr");
+        fs::write(&role, "sink\n").unwrap();
+
+        // Host still attached: do NOT restore draw.
+        assert!(!restore_usb_draw(&role, &voter).unwrap());
+        assert_eq!(fs::read_to_string(voter.join("force_active")).unwrap(), "1\n");
+        assert_eq!(fs::read_to_string(voter.join("force_val")).unwrap(), "1\n");
+
+        // Port empty: restore both force_active and force_val to 0.
+        fs::write(&role, "none\n").unwrap();
+        assert!(restore_usb_draw(&role, &voter).unwrap());
+        assert_eq!(fs::read_to_string(voter.join("force_active")).unwrap(), "0\n");
+        assert_eq!(fs::read_to_string(voter.join("force_val")).unwrap(), "0\n");
+    }
+
+    #[test]
+    fn iphone_pd_charging_respects_thermal_guard_and_hands_back_source_on_drop() {
+        let mut recovery = Recovery::default();
+        let mut actions = Vec::new();
+        let base = Cable {
+            role: Role::Sink,
+            busy: true,
+            configured: true,
+            charge_phone: true,
+            pd_explicit: true,
+            ..Default::default()
+        };
+        // Hot comma (>= 90 C) waits before requesting PR_Swap.
+        recovery.step(0., Cable { temp_c: Some(95.0), ..base }, |a| {
+            actions.push(a);
+            true
+        });
+        recovery.step(3.5, Cable { temp_c: Some(95.0), ..base }, |a| {
+            actions.push(a);
+            true
+        });
+        assert!(actions.is_empty());
+        assert!(!recovery.charging());
+
+        // Cool readings pull smoothed temp below 90 C and trigger PR_Swap.
+        for t in [4.0, 4.5, 5.0, 5.5, 6.0, 6.5] {
+            recovery.step(t, Cable { temp_c: Some(70.0), ..base }, |a| {
+                actions.push(a);
+                true
+            });
+        }
+        assert_eq!(actions, [Action::PowerSource]);
+        assert!(recovery.charging());
+
+        // While charging as SourceUfp and configured, leave port alone.
+        recovery.step(
+            7.0,
+            Cable {
+                role: Role::SourceUfp,
+                busy: true,
+                configured: true,
+                charge_phone: true,
+                ..Default::default()
+            },
+            |a| {
+                actions.push(a);
+                true
+            },
+        );
+        assert_eq!(actions, [Action::PowerSource]);
+
+        // Link drops while charging -> hand source role back via PowerSink.
+        recovery.step(
+            8.0,
+            Cable {
+                role: Role::SourceUfp,
+                configured: false,
+                charge_phone: true,
+                ..Default::default()
+            },
+            |a| {
+                actions.push(a);
+                true
+            },
+        );
+        assert_eq!(actions, [Action::PowerSource, Action::PowerSink]);
+        assert!(!recovery.charging());
+    }
+
+    #[test]
+    fn hottest_temp_c_reads_only_monitored_thermal_zones() {
+        let dir = tempfile::tempdir().unwrap();
+        let z0 = dir.path().join("thermal_zone0");
+        let z1 = dir.path().join("thermal_zone1");
+        let z2 = dir.path().join("thermal_zone2");
+        fs::create_dir_all(&z0).unwrap();
+        fs::create_dir_all(&z1).unwrap();
+        fs::create_dir_all(&z2).unwrap();
+        fs::write(z0.join("type"), "gpu0-usr\n").unwrap();
+        fs::write(z0.join("temp"), "78500\n").unwrap();
+        fs::write(z1.join("type"), "cpu3-gold-usr\n").unwrap();
+        fs::write(z1.join("temp"), "84200\n").unwrap();
+        // Unmonitored zone with higher reading must be ignored.
+        fs::write(z2.join("type"), "battery\n").unwrap();
+        fs::write(z2.join("temp"), "120000\n").unwrap();
+        assert_eq!(hottest_temp_c(dir.path()), Some(84.2));
     }
 }

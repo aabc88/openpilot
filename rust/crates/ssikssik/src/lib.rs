@@ -7,6 +7,7 @@ use std::{
     sync::LazyLock,
     time::{Duration, Instant},
 };
+pub mod catalog;
 #[cfg(feature = "peripheral-input")]
 pub mod lane_input;
 pub mod obd;
@@ -56,6 +57,10 @@ fn identity(v: &Value) -> Option<Model> {
     let sha = v["sha256"].as_str()?;
     model(sha).filter(|m| m.0 == sha)
 }
+fn identity_entry(v: &Value, storage: Option<&Path>) -> Option<catalog::ModelEntry> {
+    let sha = v["sha256"].as_str()?;
+    catalog::model_with_additions(storage, sha).filter(|entry| entry.sha == sha)
+}
 pub fn selected(p: &Params) -> Result<Option<Model>, Error> {
     let current = slot(p, ACTIVE)?;
     Ok(if current.is_null() {
@@ -65,7 +70,7 @@ pub fn selected(p: &Params) -> Result<Option<Model>, Error> {
     })
 }
 pub fn schedule(p: &Params, key: &str) -> Result<bool, Error> {
-    let Some((sha, _, _)) = model(key) else {
+    let Some(entry) = catalog::model_with_additions(None, key) else {
         return Ok(false);
     };
     if !p.get_bool(USB)? || !(p.get_bool("IsOffroad")? || p.get_bool("IsOnroad")?) {
@@ -73,19 +78,24 @@ pub fn schedule(p: &Params, key: &str) -> Result<bool, Error> {
     }
     p.put(
         NEXT,
-        &serde_json::to_vec(&json!({"sha256":sha,"boot":boot_id()})).unwrap(),
+        &serde_json::to_vec(&json!({"sha256":entry.sha,"boot":boot_id()})).unwrap(),
     )?;
     Ok(true)
 }
 pub fn library(p: &Params, value: &mut Value, parked: bool) -> Result<(), Error> {
-    let active = selected(p)?.map(|m| m.0);
-    let next = identity(&slot(p, NEXT)?)
-        .map(|m| m.0)
-        .filter(|s| Some(*s) != active);
+    let active = catalog::selected_with_additions(p, None)?.map(|m| m.sha);
+    let next = identity_entry(&slot(p, NEXT)?, None)
+        .map(|m| m.sha)
+        .filter(|s| active.as_deref() != Some(s.as_str()));
     let editable = (p.get_bool("IsOffroad")? && !p.get_bool("IsOnroad")?) || parked;
     value["orin_model"] = json!(active);
     value["orin_next_model"] = json!(next);
-    value["orin_models"] = Value::Array(MODELS.iter().map(|m| json!([m.0, m.1, m.0])).collect());
+    value["orin_models"] = Value::Array(
+        catalog::all_models(None)
+            .into_iter()
+            .map(|m| json!([m.sha, m.name, m.sha]))
+            .collect(),
+    );
     let enabled = p.get_bool(USB)?;
     value["orin_enabled"] = json!(enabled);
     if let Some(fields) = value.as_object_mut() {
@@ -131,7 +141,7 @@ impl DriveSelection {
             return Ok(false);
         }
         let pending = slot(p, NEXT)?;
-        let Some((sha, name, _)) = identity(&pending) else {
+        let Some(entry) = identity_entry(&pending, None) else {
             return Ok(false);
         };
         if started && old.is_none() && !parked_window {
@@ -145,7 +155,9 @@ impl DriveSelection {
                 return Ok(false);
             }
         }
-        if selected(p)?.is_some_and(|m| m.0 == sha) {
+        if catalog::selected_with_additions(p, None)?
+            .is_some_and(|m| m.sha == entry.sha)
+        {
             return Ok(false);
         }
         if slot(p, NEXT)? != pending {
@@ -153,7 +165,7 @@ impl DriveSelection {
         }
         p.put(
             ACTIVE,
-            &serde_json::to_vec(&json!({"sha256":sha,"displayName":name})).unwrap(),
+            &serde_json::to_vec(&json!({"sha256":entry.sha,"displayName":entry.name})).unwrap(),
         )?;
         Ok(true)
     }

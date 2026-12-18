@@ -7,6 +7,7 @@ pub mod contract;
 pub mod fault;
 pub mod ffs;
 pub mod gadget;
+pub mod host_release;
 pub mod hud;
 pub mod jetson_pick;
 pub mod lifecycle;

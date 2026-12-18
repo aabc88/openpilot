@@ -9,6 +9,133 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
 };
 const ADDRESS: &str = "192.168.60.1/24";
+/// Core 6 mask for NCM receive packet steering (`jetlink-root.sh: RPS_CPUS=40`).
+const RPS_CPUS: &str = "40";
+const RPS_MASK: u64 = 0x40;
+const TRACK_TAG: &str = "jetlink";
+
+/// Steers the NCM interface's receive queue onto core 6 (`RPS_CPUS=40`).
+/// Returns `Ok(true)` only when the kernel reads back `0x40` (core 6 online).
+pub(crate) fn steer_rps(paths: &Paths, interface: &str) -> Result<bool, Error> {
+    if !valid_interface(interface) {
+        return Err(Error::Contract("invalid owned NCM interface"));
+    }
+    let mask = paths.net.join(interface).join("queues/rx-0/rps_cpus");
+    if !mask.exists() {
+        return Ok(false);
+    }
+    if fs::write(&mask, format!("{RPS_CPUS}\n")).is_err() {
+        return Ok(false);
+    }
+    let Ok(got) = text(&mask) else {
+        return Ok(false);
+    };
+    Ok(u64::from_str_radix(got.trim(), 16) == Ok(RPS_MASK))
+}
+
+pub(crate) fn rps(paths: &Paths) -> Result<(), Error> {
+    let (interface, _) = paths.interface()?;
+    if !steer_rps(paths, &interface)? {
+        return Err(Error::Contract(
+            "could not steer NCM receive queue to core 6",
+        ));
+    }
+    Ok(())
+}
+
+/// Removes any raw-table `CT --notrack` rules tagged with `--comment jetlink`.
+/// Best-effort: returns `false` only if the backend/raw table is unavailable.
+fn retrack(os: &impl Commands, backend: &str) -> bool {
+    let Ok(output) = platform::run(os, backend, &["-w", "2", "-t", "raw", "-S"]) else {
+        return false;
+    };
+    if output.code != 0 {
+        return false;
+    }
+    let marker = format!("--comment {TRACK_TAG} ");
+    let quoted_marker = format!("--comment \"{TRACK_TAG}\" ");
+    for line in output.stdout.lines() {
+        let Some(rest) = line.strip_prefix("-A ") else {
+            continue;
+        };
+        if !rest.contains(&marker) && !rest.contains(&quoted_marker) {
+            continue;
+        }
+        let mut args: Vec<String> = vec!["-w".into(), "2".into(), "-t".into(), "raw".into(), "-D".into()];
+        args.extend(
+            rest.split_whitespace()
+                .map(|tok| tok.trim_matches('"').to_owned()),
+        );
+        let _ = os.run(backend, &args);
+    }
+    true
+}
+
+/// Exempts NCM cable traffic from conntrack in both directions (`raw` table).
+fn untrack(paths: &Paths, os: &impl Commands, backend: &str, interface: &str) {
+    if !valid_interface(interface) || !retrack(os, backend) {
+        return;
+    }
+    let pre = platform::run(
+        os,
+        backend,
+        &[
+            "-w",
+            "2",
+            "-t",
+            "raw",
+            "-I",
+            "PREROUTING",
+            "-i",
+            interface,
+            "-m",
+            "comment",
+            "--comment",
+            TRACK_TAG,
+            "-j",
+            "CT",
+            "--notrack",
+        ],
+    )
+    .is_ok_and(|out| out.code == 0);
+    let out = platform::run(
+        os,
+        backend,
+        &[
+            "-w",
+            "2",
+            "-t",
+            "raw",
+            "-I",
+            "OUTPUT",
+            "-o",
+            interface,
+            "-m",
+            "comment",
+            "--comment",
+            TRACK_TAG,
+            "-j",
+            "CT",
+            "--notrack",
+        ],
+    )
+    .is_ok_and(|out| out.code == 0);
+    if pre || out {
+        let _ = fs::write(paths.state.join("raw-tracked"), format!("{backend}\n"));
+    }
+}
+
+fn untrack_down(paths: &Paths, os: &impl Commands) -> Result<(), Error> {
+    let saved = paths.state.join("raw-tracked");
+    if saved.try_exists()? {
+        let name = text(&saved)?;
+        if matches!(name.as_str(), "iptables" | "iptables-legacy") {
+            let _ = retrack(os, &name);
+        }
+        remove(&saved)?;
+    }
+    Ok(())
+}
 fn backend(paths: &Paths, os: &impl Commands) -> Result<String, Error> {
     let saved = paths.state.join("firewall-backend");
     if saved.try_exists()? {
@@ -154,6 +281,7 @@ fn leases(paths: &Paths, os: &impl Commands) -> Result<String, Error> {
 }
 pub(crate) fn down(paths: &Paths, os: &impl Commands) -> Result<(), Error> {
     process::stop(paths)?;
+    untrack_down(paths, os)?;
     firewall_down(paths, os)?;
     let saved = paths.state.join("interface");
     if saved.try_exists()? {
@@ -217,6 +345,10 @@ pub(crate) fn up(paths: &Paths, os: &impl Commands) -> Result<(), Error> {
     )?;
     platform::checked(os, "ip", &["link", "set", &interface, "up"])?;
     firewall_up(paths, os, &interface)?;
+    if let Ok(name) = text(&paths.state.join("firewall-backend")) {
+        untrack(paths, os, &name, &interface);
+    }
+    let _ = steer_rps(paths, &interface);
     if paths.state.join("dnsmasq.pid").try_exists()? {
         if !process::alive(paths)? {
             return Err(Error::Contract("existing DHCP state not live and owned"));
@@ -392,5 +524,80 @@ mod tests {
         assert!(firewall_down(&paths, &os).is_err());
         assert!(paths.state.join("firewall-interface").exists());
         assert!(!os.calls.borrow().iter().any(|v| v.contains(&"-D".into())));
+    }
+
+    #[test]
+    fn steer_rps_writes_core_6_mask_and_verifies_hex_readback() {
+        let (_dir, paths) = fixture();
+        // Missing queues/rx-0/rps_cpus returns Ok(false) cleanly.
+        assert!(!steer_rps(&paths, "usb1").unwrap());
+        let mask = paths.net.join("usb1/queues/rx-0/rps_cpus");
+        fs::create_dir_all(mask.parent().unwrap()).unwrap();
+        fs::write(&mask, "00\n").unwrap();
+        assert!(steer_rps(&paths, "usb1").unwrap());
+        assert_eq!(fs::read_to_string(&mask).unwrap(), "40\n");
+    }
+
+    #[test]
+    fn untrack_installs_raw_notrack_rules_and_retrack_removes_tagged_rules_only() {
+        let (_dir, paths) = fixture();
+        struct RawOs {
+            calls: RefCell<Vec<Vec<String>>>,
+            raw_list: String,
+        }
+        impl Commands for RawOs {
+            fn run(&self, program: &str, args: &[String]) -> Result<Output, Error> {
+                self.calls.borrow_mut().push(
+                    std::iter::once(program.to_owned())
+                        .chain(args.iter().cloned())
+                        .collect(),
+                );
+                Ok(Output {
+                    code: 0,
+                    stdout: if args.windows(2).any(|w| w == ["raw", "-S"]) {
+                        self.raw_list.clone()
+                    } else {
+                        String::new()
+                    },
+                })
+            }
+        }
+        let os = RawOs {
+            calls: RefCell::new(Vec::new()),
+            raw_list: [
+                "-P PREROUTING ACCEPT",
+                "-A PREROUTING -i usb0 -m comment --comment jetlink -j CT --notrack",
+                "-A OUTPUT -o usb0 -m comment --comment other -j CT --notrack",
+            ]
+            .join("\n"),
+        };
+        untrack(&paths, &os, "iptables-legacy", "usb1");
+        assert_eq!(
+            text(&paths.state.join("raw-tracked")).unwrap(),
+            "iptables-legacy"
+        );
+        let calls = os.calls.borrow();
+        // Old jetlink rule deleted, unrelated rule untouched.
+        assert!(calls.iter().any(|c| {
+            c.windows(2).any(|w| w == ["-t", "raw"])
+                && c.windows(2).any(|w| w == ["-D", "PREROUTING"])
+                && c.contains(&"usb0".to_owned())
+        }));
+        assert!(!calls.iter().any(|c| c.contains(&"other".to_owned())));
+        // New PREROUTING and OUTPUT CT --notrack rules inserted for usb1.
+        assert!(calls.iter().any(|c| {
+            c.windows(2).any(|w| w == ["-I", "PREROUTING"])
+                && c.windows(2).any(|w| w == ["-i", "usb1"])
+                && c.windows(2).any(|w| w == ["CT", "--notrack"])
+        }));
+        assert!(calls.iter().any(|c| {
+            c.windows(2).any(|w| w == ["-I", "OUTPUT"])
+                && c.windows(2).any(|w| w == ["-o", "usb1"])
+                && c.windows(2).any(|w| w == ["CT", "--notrack"])
+        }));
+        drop(calls);
+
+        untrack_down(&paths, &os).unwrap();
+        assert!(!paths.state.join("raw-tracked").exists());
     }
 }

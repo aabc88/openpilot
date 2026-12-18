@@ -50,6 +50,9 @@ type HelloCheck = Box<dyn Fn(&Value) -> Result<(), Error> + Send>;
 /// INFER_REQ flag: a uint8 256x256 route map follows the packed floats
 /// (the modified Jetlink app; the server keeps it until the next one).
 pub const NAV_MAP_FLAG: u32 = 1 << 3;
+/// Graceful Jetson power-off RPC (`jetlink/protocol.py`: `SHUTDOWN_REQ = 17`, `SHUTDOWN_RESP = 18`).
+pub const SHUTDOWN_REQ: u16 = 17;
+pub const SHUTDOWN_RESP: u16 = 18;
 pub struct Client<T: Transport> {
     transport: T,
     sequence: u32,
@@ -421,8 +424,8 @@ impl<T: Transport> Client<T> {
         let (Some(app), Some(session)) = (&self.app, &self.session) else {
             return false;
         };
-        match crate::jetson_pick::requested(&app.cache) {
-            Ok(Some((sha, _, _))) => sha != session.spec.sha256,
+        match crate::jetson_pick::requested_entry(&app.cache) {
+            Ok(Some(entry)) => entry.sha != session.spec.sha256,
             Ok(None) | Err(_) => false,
         }
     }
@@ -836,17 +839,17 @@ impl<T: Transport> Client<T> {
                 .app
                 .as_ref()
                 .ok_or(Error::Contract("missing Orin selection"))?;
-            crate::jetson_pick::requested(&app.cache)?
+            crate::jetson_pick::requested_entry(&app.cache)?
         } else {
             None
         };
-        let orin = match orin_id {
-            Some((sha, _, _)) => crate::jetson_pick::navigation_pick(sha)?,
+        let orin = match &orin_id {
+            Some(entry) => crate::jetson_pick::navigation_pick(&entry.sha)?,
             None => None,
         };
         self.last_n16_map = None;
         self.ssikssik_n16 = n16_v3 && orin.is_some();
-        if let Some((sha, _, _)) = orin_id {
+        if let Some(entry) = &orin_id {
             if orin.is_some()
                 && self.transport.version() == wire::Version::V3
                 && !n16_v3
@@ -860,7 +863,7 @@ impl<T: Transport> Client<T> {
                 return Err(Error::Contract("Orin host lacks v2 navigation support"));
             }
             let app = self.app.as_ref().ok_or(Error::Closed)?;
-            if hello["loaded"] != sha && !(app.parked)() && !(app.in_park)() {
+            if hello["loaded"] != entry.sha && !(app.parked)() && !(app.in_park)() {
                 return Err(Error::Contract("park before preparing the Orin model"));
             }
         }
@@ -895,8 +898,8 @@ impl<T: Transport> Client<T> {
         crate::selection::approved(&app.cache)?;
         let fallback =
             crate::model_spec::ModelSpec::parse(crate::model_spec::LEGACY_JSON.as_bytes())?;
-        let selected = if let Some((sha, _, _)) = orin_id {
-            sha.to_owned()
+        let selected = if let Some(entry) = &orin_id {
+            entry.sha.clone()
         } else if let Some(pick) = &ours {
             pick.spec.sha256.clone()
         } else if follows_app {
@@ -925,8 +928,8 @@ impl<T: Transport> Client<T> {
                 return Err(Error::Contract("App engine changed before approval"));
             }
         }
-        let bytes = if let Some((_, _, size)) = orin_id {
-            size
+        let bytes = if let Some(entry) = &orin_id {
+            entry.size
         } else if let Some(pick) = &ours {
             pick.spec.nbytes
         } else if selected == fallback.sha256 {
@@ -944,23 +947,19 @@ impl<T: Transport> Client<T> {
         let mut state: Value =
             serde_json::from_slice(&self.expect_setup(4, seq, deadline)?.payload)?;
         if state["state"] == "need_upload" {
-            let cached = if let Some((sha, _, size)) = orin_id {
+            let orin_cache = if std::path::Path::new("/TICI").is_file() {
+                std::path::PathBuf::from("/data/media/0/models/jetlink")
+            } else {
+                self.app.as_ref().ok_or(Error::Closed)?.cache.clone()
+            };
+            let cached = if let Some(entry) = &orin_id {
                 self.require_parked_setup()?;
-                let cache = if std::path::Path::new("/TICI").is_file() {
-                    std::path::PathBuf::from("/data/media/0/models/jetlink")
-                } else {
-                    self.app.as_ref().ok_or(Error::Closed)?.cache.clone()
-                };
-                self.upload_cached_orin(&cache, sha, size, &state)?
+                self.upload_cached_orin(&orin_cache, &entry.sha, entry.size, &state)?
             } else {
                 None
             };
             if let Some(reply) = cached {
                 state = reply;
-            } else if orin_id.is_some() && orin.as_ref().is_none_or(|pick| pick.url.is_empty()) {
-                return Err(Error::Contract(
-                    "selected Orin engine or verified model cache required",
-                ));
             } else if let Some(pick) = &ours {
                 state = match self.upload_picked_model(pick, orin_id.is_some()) {
                     // A cable pulled mid-way is not the pick's fault.
@@ -973,6 +972,8 @@ impl<T: Transport> Client<T> {
                     }
                     Ok(state) => state,
                 };
+            } else if let Some(entry) = &orin_id {
+                state = self.upload_orin_entry(&orin_cache, entry)?;
             } else if !follows_app {
                 state = self.prepare_legacy_model(&fallback)?;
             }
@@ -1371,6 +1372,41 @@ impl<T: Transport> Client<T> {
         self.last_frame = Some(frame);
         Ok(output)
     }
+
+    /// Graceful Jetson power-off RPC (`provision.py:shutdown_jetson`, `client.py:shutdown`).
+    /// Starts with a fresh HELLO so the peer resets sequence replay tracking, then sends
+    /// `SHUTDOWN_REQ (17)` with `{"reason": reason}` and waits for `SHUTDOWN_RESP (18)`.
+    pub fn shutdown_jetson(&mut self, reason: &str, timeout: Duration) -> Result<Value, Error> {
+        let deadline = Deadline::after(timeout)?;
+        let mut nonce = [0; 4];
+        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let nonce: String = nonce.iter().map(|v| format!("{v:02x}")).collect();
+        let hello_seq = self.send(
+            1,
+            &serde_json::to_vec(&json!({"client":{"name":"jetlinkd-rs","nonce":nonce}}))?,
+            deadline,
+        )?;
+        let _hello = self.expect(2, hello_seq, deadline)?;
+        let shutdown_seq = self.send(
+            SHUTDOWN_REQ,
+            &serde_json::to_vec(&json!({"reason": reason}))?,
+            deadline,
+        )?;
+        let reply = self.expect(SHUTDOWN_RESP, shutdown_seq, deadline)?;
+        serde_json::from_slice(&reply.payload).map_err(Error::from)
+    }
+}
+
+/// Send a one-shot graceful Jetson shutdown RPC over a fresh transport.
+pub fn shutdown_over_transport<T: Transport>(
+    transport: T,
+    reason: &str,
+    timeout: Duration,
+) -> Result<Value, Error> {
+    let mut client = Client::new(transport);
+    let result = client.shutdown_jetson(reason, timeout);
+    client.close();
+    result
 }
 impl<T: Transport> Backend for Client<T> {
     fn after_reply(&mut self) -> Result<(), Error> {
@@ -3215,5 +3251,44 @@ mod tests {
             after_idle["telemetry_updated"].as_f64().unwrap(),
             first_updated
         );
+    }
+
+    #[test]
+    fn shutdown_jetson_sends_fresh_hello_then_shutdown_req_17_and_reads_resp_18() {
+        let replies: VecDeque<Message> = vec![
+            json_reply(2, 1, json!({"protocol": 3, "backend": "trt", "device": "NVIDIA Orin"})),
+            json_reply(SHUTDOWN_RESP, 2, json!({"ok": true, "detail": "powering off"})),
+        ]
+        .into();
+        let mut client = Client::new(AppWire {
+            version: wire::Version::V3,
+            replies,
+            sent: Vec::new(),
+            closed: false,
+        });
+        let resp = client
+            .shutdown_jetson("low-battery", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(resp, json!({"ok": true, "detail": "powering off"}));
+        assert_eq!(client.transport.sent.len(), 2);
+
+        let h1 = Header::decode_version(
+            client.transport.sent[0][..32].try_into().unwrap(),
+            wire::Version::V3,
+        )
+        .unwrap();
+        assert_eq!((h1.kind, h1.sequence), (1, 1));
+
+        let h2 = Header::decode_version(
+            client.transport.sent[1][..32].try_into().unwrap(),
+            wire::Version::V3,
+        )
+        .unwrap();
+        assert_eq!((h2.kind, h2.sequence), (SHUTDOWN_REQ, 2));
+        let p2: Value = serde_json::from_slice(
+            &client.transport.sent[1][32..32 + h2.length as usize],
+        )
+        .unwrap();
+        assert_eq!(p2, json!({"reason": "low-battery"}));
     }
 }

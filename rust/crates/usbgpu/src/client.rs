@@ -21,10 +21,36 @@ pub struct Frame<'a> {
     pub transforms: [[f32; 9]; 2],
     pub inputs: &'a [f32],
 }
+enum ProgressFile {
+    Temp(tempfile::NamedTempFile),
+    Sidecar(PathBuf),
+}
+impl ProgressFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temp(file) => file.path(),
+            Self::Sidecar(path) => path,
+        }
+    }
+}
+impl Drop for ProgressFile {
+    fn drop(&mut self) {
+        if let Self::Sidecar(path) = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn python_progress_path(shared: &Path) -> PathBuf {
+    let mut path = shared.as_os_str().to_os_string();
+    path.push(".progress");
+    PathBuf::from(path)
+}
+
 pub struct Client {
     child: Child,
     shared: tempfile::NamedTempFile,
-    progress: Option<tempfile::NamedTempFile>,
+    progress: Option<ProgressFile>,
     pub info: Info,
     // Transforms, controls and optional navigation up to the first camera plane.
     input_prefix: Vec<u8>,
@@ -34,20 +60,34 @@ pub struct Client {
     failed: bool,
     cancelled: Arc<AtomicBool>,
     /// carrot's own precompiled_worker.py (pinned tinygrad USB+AMD runtime)
-    /// instead of the Rust native worker: only 'r' commands, and '0' means the
-    /// worker held the previous output for this cycle.
+    /// instead of the Rust native worker: only 'r' commands, '0' means the
+    /// worker held the previous output for this cycle, and 'z' returns 'Z\n'.
     python: bool,
 }
 
-/// The original carrot eGPU worker for an artifact installed from carrot's
-/// precompiled catalog (model.pkl + installed.json + runtime-<sha>). The Rust
-/// native runtime never ran on a real eGPU (IONIQ 9 / comma four failed in it
-/// while the same user's eGPU worked on carrot-wip), so the original path is
-/// used unless USBGPU_NATIVE_WORKER=1.
-fn python_worker(worker: &Path, model: &Path) -> Option<(PathBuf, PathBuf)> {
-    if std::env::var_os("USBGPU_NATIVE_WORKER").is_some_and(|value| value == "1") {
-        return None;
-    }
+fn native_worker_forced() -> bool {
+    std::env::var_os("USBGPU_NATIVE_WORKER").is_some_and(|value| value == "1")
+}
+
+fn installed_requires_python(model: &Path) -> bool {
+    let Some(directory) = model.parent() else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(directory.join("installed.json")) else {
+        return false;
+    };
+    let Ok(installed) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    installed["serialization"].as_str() == Some("persistent-buffer-v1")
+        || installed["format"].as_str() == Some("comma-run-model")
+        || installed["pickle"]["sha256"]
+            .as_str()
+            .and_then(crate::model_delivery::assets::pending_native_hcq_model)
+            .is_some()
+}
+
+fn python_worker_script(worker: &Path, model: &Path) -> Option<(PathBuf, PathBuf)> {
     let directory = model.parent()?;
     let installed: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.join("installed.json")).ok()?).ok()?;
@@ -61,33 +101,60 @@ fn python_worker(worker: &Path, model: &Path) -> Option<(PathBuf, PathBuf)> {
     script.is_file().then_some((script, repository))
 }
 
-fn worker_command(worker: &Path, model: &Path) -> (Command, bool) {
-    match python_worker(worker, model) {
-        Some((script, repository)) => {
-            // Loaded in the background while driving (carrot loads it before
-            // modeld runs): on the 3.5 GiB comma four the kernel must kill this
-            // worker first, never a driving process, if memory runs out.
-            let mut command = Command::new("sh");
-            command.args([
-                "-c",
-                "echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec \"$0\" \"$@\"",
-                "python3",
-            ]);
-            let mut path = std::ffi::OsString::from(repository.join("pydeps"));
-            path.push(":");
-            path.push(&repository);
-            if let Some(existing) = std::env::var_os("PYTHONPATH").filter(|v| !v.is_empty()) {
-                path.push(":");
-                path.push(existing);
-            }
-            command
-                .arg(script)
-                .env("PYTHONPATH", path)
-                .current_dir(&repository);
-            (command, true)
-        }
-        None => (Command::new(worker), false),
+#[must_use]
+pub fn python_worker_available(worker: &Path, model: &Path) -> bool {
+    python_worker_script(worker, model).is_some()
+}
+
+#[cfg(test)]
+fn python_worker(worker: &Path, model: &Path) -> Option<(PathBuf, PathBuf)> {
+    if native_worker_forced() && !installed_requires_python(model) {
+        return None;
     }
+    python_worker_script(worker, model)
+}
+
+fn build_python_command(script: PathBuf, repository: PathBuf) -> Command {
+    // Loaded in the background while driving (carrot loads it before
+    // modeld runs): on the 3.5 GiB comma four the kernel must kill this
+    // worker first, never a driving process, if memory runs out.
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec \"$0\" \"$@\"",
+        "python3",
+    ]);
+    let mut path = std::ffi::OsString::from(repository.join("pydeps"));
+    path.push(":");
+    path.push(&repository);
+    if let Some(existing) = std::env::var_os("PYTHONPATH").filter(|v| !v.is_empty()) {
+        path.push(":");
+        path.push(existing);
+    }
+    command
+        .arg(script)
+        .env("PYTHONPATH", path)
+        .current_dir(&repository);
+    command
+}
+
+fn worker_command_with_fallback(
+    worker: &Path,
+    model: &Path,
+    force_python: bool,
+    native_forced: bool,
+) -> Result<(Command, bool), Error> {
+    if force_python || installed_requires_python(model) {
+        let (script, repository) = python_worker_script(worker, model)
+            .ok_or(Error::Contract("precompiled Python eGPU worker unavailable"))?;
+        return Ok((build_python_command(script, repository), true));
+    }
+    if !native_forced {
+        if let Some((script, repository)) = python_worker_script(worker, model) {
+            return Ok((build_python_command(script, repository), true));
+        }
+    }
+    Ok((Command::new(worker), false))
 }
 
 pub const LOAD_INACTIVITY: Duration = Duration::from_secs(110);
@@ -154,17 +221,25 @@ impl Client {
         })
     }
     pub fn launch(launch: Launch<'_>) -> Result<Self, Error> {
-        let (command, python) = worker_command(launch.worker, launch.model);
+        let (command, python) =
+            worker_command_with_fallback(launch.worker, launch.model, false, native_worker_forced())?;
         Self::from_command(command, launch, python, false)
     }
     pub fn launch_with_assets(
         launch: Launch<'_>,
         binding: &crate::worker_artifact::Binding,
     ) -> Result<Self, Error> {
-        let (mut command, python) = worker_command(launch.worker, launch.model);
-        command
-            .env("USBGPU_ASSETS_ROOT", binding.root())
-            .env("USBGPU_ASSETS_MANIFEST_SHA256", binding.manifest_sha256());
+        let (mut command, python) = worker_command_with_fallback(
+            launch.worker,
+            launch.model,
+            binding.is_python_fallback(),
+            native_worker_forced(),
+        )?;
+        if !binding.is_python_fallback() {
+            command
+                .env("USBGPU_ASSETS_ROOT", binding.root())
+                .env("USBGPU_ASSETS_MANIFEST_SHA256", binding.manifest_sha256());
+        }
         Self::from_command(command, launch, python, false)
     }
     /// Background recovery must never allocate or probe the internal QCOM GPU.
@@ -172,11 +247,18 @@ impl Client {
         launch: Launch<'_>,
         binding: &crate::worker_artifact::Binding,
     ) -> Result<Self, Error> {
-        let (mut command, python) = worker_command(launch.worker, launch.model);
-        command
-            .env("USBGPU_ASSETS_ROOT", binding.root())
-            .env("USBGPU_ASSETS_MANIFEST_SHA256", binding.manifest_sha256())
-            .env("USBGPU_AMD_ONLY", "1");
+        let (mut command, python) = worker_command_with_fallback(
+            launch.worker,
+            launch.model,
+            binding.is_python_fallback(),
+            native_worker_forced(),
+        )?;
+        if !binding.is_python_fallback() {
+            command
+                .env("USBGPU_ASSETS_ROOT", binding.root())
+                .env("USBGPU_ASSETS_MANIFEST_SHA256", binding.manifest_sha256());
+        }
+        command.env("USBGPU_AMD_ONLY", "1");
         // carrot's worker takes '--recovery' after the positional arguments:
         // AMD-only warp and the 'z' reset used after the probe.
         Self::from_command(command, launch, python, python)
@@ -196,7 +278,8 @@ impl Client {
                 .stdout
                 .as_mut()
                 .ok_or(Error::Contract("missing worker output"))?;
-            if receive(stdout, Duration::from_secs(5), &self.cancelled)? != b"1\n" {
+            let expected: &[u8] = if self.python { b"Z\n" } else { b"1\n" };
+            if receive(stdout, Duration::from_secs(5), &self.cancelled)? != expected {
                 return Err(Error::Contract("invalid worker reset response"));
             }
             self.input_prefix.fill(0);
@@ -239,12 +322,18 @@ impl Client {
             ..
         } = launch;
         let shared = tempfile::NamedTempFile::new()?;
-        let progress = tempfile::NamedTempFile::new().ok();
-        if let Some(progress) = &progress {
-            command.env("USBGPU_PROGRESS_PATH", progress.path());
-        } else {
+        let progress = if python {
             command.env_remove("USBGPU_PROGRESS_PATH");
-        }
+            Some(ProgressFile::Sidecar(python_progress_path(shared.path())))
+        } else {
+            let file = tempfile::NamedTempFile::new().ok();
+            if let Some(file) = &file {
+                command.env("USBGPU_PROGRESS_PATH", file.path());
+            } else {
+                command.env_remove("USBGPU_PROGRESS_PATH");
+            }
+            file.map(ProgressFile::Temp)
+        };
         command
             .arg(model)
             .arg(shared.path())
@@ -407,5 +496,174 @@ mod worker_choice_tests {
         // Rust worker stays in use.
         fs::remove_dir(installed.join("runtime-0123456789abcdef")).unwrap();
         assert!(python_worker(&worker, &model).is_none());
+    }
+
+    #[test]
+    fn python_fallback_overrides_native_worker_forced_for_springbock_while_keeping_native_for_oob() {
+        use super::worker_command_with_fallback;
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("openpilot");
+        let worker = repository.join("rust/bin/openpilot-usbgpu-worker");
+        let script = repository.join("openpilot/selfdrive/modeld/precompiled_worker.py");
+        fs::create_dir_all(worker.parent().unwrap()).unwrap();
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+
+        let oob = root.path().join("models/precompiled/oob");
+        fs::create_dir_all(oob.join("runtime-0123456789abcdef")).unwrap();
+        fs::write(
+            oob.join("installed.json"),
+            r#"{"format":"comma-generic-onnx","serialization":"oob-v1","runtime_directory":"runtime-0123456789abcdef"}"#,
+        )
+        .unwrap();
+        let oob_model = oob.join("model.pkl");
+
+        // Standard oob-v1 with valid native companions keeps native Rust worker when USBGPU_NATIVE_WORKER=1.
+        let (_, is_python) = worker_command_with_fallback(&worker, &oob_model, false, true).unwrap();
+        assert!(!is_python);
+        // When native companions are missing (force_python = true), falls back to Python even with USBGPU_NATIVE_WORKER=1.
+        let (_, is_python) = worker_command_with_fallback(&worker, &oob_model, true, true).unwrap();
+        assert!(is_python);
+
+        // Springbock / persistent-buffer-v1 always uses Python worker even with USBGPU_NATIVE_WORKER=1.
+        let springbock = root.path().join("models/precompiled/springbock");
+        fs::create_dir_all(springbock.join("runtime-0123456789abcdef")).unwrap();
+        fs::write(
+            springbock.join("installed.json"),
+            r#"{"format":"comma-generic-onnx","serialization":"persistent-buffer-v1","runtime_directory":"runtime-0123456789abcdef"}"#,
+        )
+        .unwrap();
+        let springbock_model = springbock.join("model.pkl");
+        let (_, is_python) =
+            worker_command_with_fallback(&worker, &springbock_model, false, true).unwrap();
+        assert!(is_python);
+
+        // Missing precompiled_worker.py fails cleanly instead of silently launching native worker.
+        fs::remove_file(&script).unwrap();
+        assert!(worker_command_with_fallback(&worker, &springbock_model, true, true).is_err());
+    }
+
+    #[test]
+    fn python_progress_path_appends_dot_progress_verbatim() {
+        use super::python_progress_path;
+        use std::path::Path;
+        assert_eq!(
+            python_progress_path(Path::new("/tmp/carrot-model-abc")),
+            Path::new("/tmp/carrot-model-abc.progress")
+        );
+        assert_eq!(
+            python_progress_path(Path::new("/tmp/shared.bin")),
+            Path::new("/tmp/shared.bin.progress")
+        );
+    }
+
+    #[test]
+    fn reset_matches_python_z_ack_and_native_1_ack_and_reads_sidecar_progress() {
+        use super::{Client, Launch};
+        use crate::worker::{Info, Input, Metadata};
+        use std::{
+            collections::BTreeMap,
+            path::Path,
+            process::Command,
+            sync::{atomic::AtomicBool, Arc},
+            time::Duration,
+        };
+
+        let camera = [1344, 760];
+        let info = Info::new(
+            Metadata {
+                model_sha256: String::new(),
+                checkpoint: "test-ckpt".into(),
+                inputs: vec![
+                    Input {
+                        name: "desire".into(),
+                        shape: vec![8],
+                    },
+                    Input {
+                        name: "traffic_convention".into(),
+                        shape: vec![1, 2],
+                    },
+                    Input {
+                        name: "action_t".into(),
+                        shape: vec![1, 2],
+                    },
+                ],
+                output_count: 4,
+                output_slices: BTreeMap::from([(
+                    "outputs".into(),
+                    [Some(0), Some(4), None],
+                )]),
+            },
+            camera,
+        )
+        .unwrap();
+        let info_json = serde_json::to_string(&info).unwrap();
+
+        let spawn_mock = |python: bool, reset_reply: &str, write_progress: bool| {
+            let script = r#"
+import mmap, os, struct, sys, threading, time
+from pathlib import Path
+shared = Path(sys.argv[2])
+if os.environ.get('MOCK_PROGRESS') == '1':
+    p = Path(str(shared) + '.progress')
+    with p.open('w+b') as f:
+        f.truncate(48)
+        m = mmap.mmap(f.fileno(), 48)
+        struct.pack_into('<QQQddQ', m, 0, 2, 2, 7, time.monotonic(), time.thread_time(), threading.get_native_id())
+        m.close()
+with shared.open('r+b') as f:
+    f.truncate(int(os.environ['MOCK_SIZE']))
+sys.stdout.buffer.write(os.environ['MOCK_INFO'].encode() + b'\n')
+sys.stdout.buffer.flush()
+while True:
+    cmd = sys.stdin.buffer.read(1)
+    if not cmd or cmd == b'q':
+        break
+    if cmd == b'z':
+        sys.stdout.buffer.write(os.environ['MOCK_REPLY'].encode())
+        sys.stdout.buffer.flush()
+"#;
+            let mut cmd = Command::new("python3");
+            cmd.arg("-c")
+                .arg(script)
+                .env("MOCK_PROGRESS", if write_progress { "1" } else { "0" })
+                .env("MOCK_SIZE", info.size.to_string())
+                .env("MOCK_INFO", &info_json)
+                .env("MOCK_REPLY", reset_reply);
+            Client::from_command(
+                cmd,
+                Launch {
+                    worker: Path::new(""),
+                    model: Path::new("model.pkl"),
+                    camera,
+                    timeout: Duration::from_secs(5),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+                python,
+                python,
+            )
+        };
+
+        // Python worker: 'Z\n' succeeds, '1\n' fails with sidecar progress captured and cleaned up.
+        let mut py_ok = spawn_mock(true, "Z\n", true).unwrap();
+        let sidecar = py_ok.progress.as_ref().unwrap().path().to_path_buf();
+        assert!(sidecar.to_string_lossy().ends_with(".progress"));
+        assert!(sidecar.exists());
+        py_ok.reset().unwrap();
+        drop(py_ok);
+        assert!(!sidecar.exists(), "sidecar .progress must be cleaned up on drop");
+
+        let mut py_bad = spawn_mock(true, "1\n", true).unwrap();
+        let err = py_bad.reset().unwrap_err();
+        let snap = err.worker_snapshot().expect("worker progress snapshot");
+        assert_eq!(snap["stage"], "load_model");
+        assert_eq!(snap["frame"], 7);
+
+        // Native worker: '1\n' succeeds, 'Z\n' fails.
+        let mut native_ok = spawn_mock(false, "1\n", false).unwrap();
+        native_ok.reset().unwrap();
+
+        let mut native_bad = spawn_mock(false, "Z\n", false).unwrap();
+        assert!(native_bad.reset().is_err());
     }
 }

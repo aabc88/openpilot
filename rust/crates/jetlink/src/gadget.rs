@@ -152,7 +152,9 @@ fn setup(paths: &Paths, platform: &impl Platform) -> Result<(), Error> {
         ("idProduct", "0x0001"),
         ("bcdUSB", "0x0320"),
         ("bcdDevice", "0x0100"),
-        ("bDeviceClass", "0"),
+        ("bDeviceClass", "0x00"),
+        ("bDeviceSubClass", "0x00"),
+        ("bDeviceProtocol", "0x00"),
     ] {
         fs::write(gadget.join(name), format!("{value}\n"))?;
     }
@@ -334,6 +336,9 @@ mod tests {
         setup(&paths, &os).unwrap();
         let gadget = paths.config.join("usb_gadget/jetlink");
         assert_eq!(fs::read(gadget.join("idVendor")).unwrap(), b"0x1209\n");
+        assert_eq!(fs::read(gadget.join("bDeviceClass")).unwrap(), b"0x00\n");
+        assert_eq!(fs::read(gadget.join("bDeviceSubClass")).unwrap(), b"0x00\n");
+        assert_eq!(fs::read(gadget.join("bDeviceProtocol")).unwrap(), b"0x00\n");
         assert_eq!(
             fs::read(gadget.join("strings/0x409/manufacturer")).unwrap(),
             b"zoompilot\n"

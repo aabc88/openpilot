@@ -18,7 +18,7 @@ pub fn helper(action: &str) -> Result<(), crate::Error> {
             "mobile helper requires explicit ios transport",
         ));
     }
-    if !matches!(action, "gadget" | "net" | "net-down" | "--teardown") {
+    if !matches!(action, "gadget" | "net" | "net-down" | "rps" | "--teardown") {
         return Err(Error::Contract("unknown mobile helper action"));
     }
     let paths = platform::Paths::device();
@@ -31,6 +31,7 @@ pub fn helper(action: &str) -> Result<(), crate::Error> {
         }
         "net" => network::up(&paths, &platform::Linux),
         "net-down" => network::down(&paths, &platform::Linux),
+        "rps" => network::rps(&paths),
         "--teardown" => {
             paths.detached()?;
             network::down(&paths, &platform::Linux)?;

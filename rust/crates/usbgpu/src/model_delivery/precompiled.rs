@@ -148,6 +148,34 @@ fn package(catalog: &Catalog, assets: &Path) -> Result<assets::Package, Error> {
     Ok(package)
 }
 
+/// Models without shipped native AMD HCQ companions (such as Springbock /
+/// `persistent-buffer-v1` or `comma-run-model`) fall back to carrot's
+/// `precompiled_worker.py` instead of failing closed. Shipped-but-corrupt
+/// native manifests for standard `oob-v1` models remain fail-closed.
+pub(crate) fn allows_python_fallback(catalog: &Catalog, assets: &Path) -> bool {
+    if !catalog.generic {
+        return true;
+    }
+    if catalog.value["serialization"].as_str() == Some("persistent-buffer-v1") {
+        return true;
+    }
+    if assets::pending_native_hcq_model(&catalog.pickle.sha256).is_some() {
+        return true;
+    }
+    !assets::has_manifest_for(assets, &catalog.pickle.sha256)
+}
+
+fn ensure_package_or_python_fallback(
+    catalog: &Catalog,
+    assets: &Path,
+) -> Result<Option<assets::Package>, Error> {
+    match package(catalog, assets) {
+        Ok(pkg) => Ok(Some(pkg)),
+        Err(_) if allows_python_fallback(catalog, assets) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn catalog_url(model: &Manifest) -> Result<String, Error> {
     crate::model::resolve(&model.url, "precompiled.json")
         .map_err(|error| Error::Invalid(error.to_string()))
@@ -175,7 +203,7 @@ pub fn installed(model: &Manifest, cache: &Path, assets: &Path) -> Result<Option
     if catalog.value["runtime_directory"] != directory || !root.join(&directory).is_dir() {
         return Ok(None);
     }
-    package(&catalog, assets)?;
+    ensure_package_or_python_fallback(&catalog, assets)?;
     Ok(Some(path))
 }
 
@@ -300,7 +328,7 @@ fn ensure_original(
     }
     let directory = format!("runtime-{}", &catalog.runtime.sha256[..16]);
     archive::install(&root.join("runtime.tar.gz"), &root.join(&directory))?;
-    package(&catalog, assets)?;
+    ensure_package_or_python_fallback(&catalog, assets)?;
     let mut value = catalog.value;
     value["runtime_directory"] = serde_json::json!(directory);
     value["catalog_url"] = serde_json::json!(url.as_str());
@@ -539,5 +567,120 @@ mod tests {
 
         // A second attempt on boot-2 (if the first failed before clearing rejected) is blocked again.
         assert!(!check_quarantine(root, &catalog, "boot-2").unwrap());
+    }
+
+    #[test]
+    fn springbock_persistent_buffer_installs_and_is_ready_without_native_hcq_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let assets = dir.path().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let springbock_sha = assets::NATIVE_HCQ_PENDING_MODELS[0].1;
+        let runtime_sha = "c".repeat(64);
+        let runtime_dir = format!("runtime-{}", &runtime_sha[..16]);
+        let model = Manifest {
+            model_id: "comma-springbock-83fa09bf-165e00a3".into(),
+            filename: "big_driving_tinygrad.pkl".into(),
+            size: 128,
+            sha256: springbock_sha.into(),
+            url: "https://upload.shind0.synology.me/models/comma4-big-springbock-165e00a3/big_driving_tinygrad.pkl".into(),
+        };
+        let root = cache.join("precompiled").join(&model.sha256);
+        fs::create_dir_all(root.join(&runtime_dir)).unwrap();
+        fs::write(root.join("model.pkl"), vec![0u8; 128]).unwrap();
+        fs::write(
+            root.join("installed.json"),
+            json!({
+                "protocol": 1,
+                "format": "comma-generic-onnx",
+                "serialization": "persistent-buffer-v1",
+                "model_sha256": springbock_sha,
+                "model_checkpoint": "83fa09bf",
+                "gpu_arch": "gfx1200",
+                "frame_skip": 4,
+                "camera_resolutions": [[1928, 1208], [1344, 760]],
+                "pickle": {"url": "https://upload.shind0.synology.me/models/comma4-big-springbock-165e00a3/big_driving_tinygrad.pkl", "size": 128, "sha256": springbock_sha},
+                "runtime": {"url": "https://upload.shind0.synology.me/models/comma4-big-springbock-165e00a3/runtime.tar.gz", "size": 256, "sha256": runtime_sha},
+                "runtime_directory": runtime_dir,
+                "catalog_url": "https://upload.shind0.synology.me/models/comma4-big-springbock-165e00a3/precompiled.json",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Empty assets dir (no HCQ companions) -> ready via Python worker fallback.
+        assert_eq!(
+            installed(&model, &cache, &assets).unwrap(),
+            Some(root.join("model.pkl"))
+        );
+
+        // Even when assets has another model's root manifest.json, Springbock stays ready.
+        let other_sha = "d".repeat(64);
+        fs::write(
+            assets.join("manifest.json"),
+            format!(r#"{{"version":1,"model_sha256":"{other_sha}","files":[]}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            installed(&model, &cache, &assets).unwrap(),
+            Some(root.join("model.pkl"))
+        );
+    }
+
+    #[test]
+    fn corrupt_shipped_native_manifest_for_oob_model_stays_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let assets = dir.path().join("assets");
+        let oob_sha = "e".repeat(64);
+        let runtime_sha = "f".repeat(64);
+        let runtime_dir = format!("runtime-{}", &runtime_sha[..16]);
+        let model = Manifest {
+            model_id: "comma-test-oob".into(),
+            filename: "big_driving_tinygrad.pkl".into(),
+            size: 128,
+            sha256: oob_sha.clone(),
+            url: "https://nas.example/models/big_driving_tinygrad.pkl".into(),
+        };
+        let root = cache.join("precompiled").join(&model.sha256);
+        fs::create_dir_all(root.join(&runtime_dir)).unwrap();
+        fs::write(root.join("model.pkl"), vec![0u8; 128]).unwrap();
+        fs::write(
+            root.join("installed.json"),
+            json!({
+                "protocol": 1,
+                "format": "comma-generic-onnx",
+                "serialization": "oob-v1",
+                "model_sha256": oob_sha,
+                "model_checkpoint": "11111111",
+                "gpu_arch": "gfx1200",
+                "frame_skip": 4,
+                "camera_resolutions": [[1928, 1208], [1344, 760]],
+                "pickle": {"url": "https://nas.example/models/model.pkl", "size": 128, "sha256": oob_sha},
+                "runtime": {"url": "https://nas.example/models/runtime.tar.gz", "size": 256, "sha256": runtime_sha},
+                "runtime_directory": runtime_dir,
+                "catalog_url": "https://nas.example/models/precompiled.json",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Missing companions completely -> allowed to fall back to precompiled_worker.py.
+        fs::create_dir_all(&assets).unwrap();
+        assert_eq!(
+            installed(&model, &cache, &assets).unwrap(),
+            Some(root.join("model.pkl"))
+        );
+
+        // Once a native manifest is shipped for this digest, a corrupt/incomplete one fails closed.
+        let model_assets = assets.join("models").join(&oob_sha);
+        fs::create_dir_all(&model_assets).unwrap();
+        fs::write(
+            model_assets.join("manifest.json"),
+            format!(r#"{{"version":1,"model_sha256":"{oob_sha}","files":[]}}"#),
+        )
+        .unwrap();
+        assert!(installed(&model, &cache, &assets).is_err());
     }
 }

@@ -171,9 +171,9 @@ pub fn model_name(sha256: &str) -> String {
     match sha256 {
         "09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec" => "Cinque v2".into(),
         crate::contract::SHA256 => "Native Cinque v3".into(),
-        _ => openpilot_ssikssik::model(sha256)
-            .filter(|model| model.0 == sha256)
-            .map(|(_, name, _)| name.to_owned())
+        _ => openpilot_ssikssik::catalog::model_with_additions(None, sha256)
+            .filter(|entry| entry.sha == sha256)
+            .map(|entry| entry.name)
             .unwrap_or_else(|| {
                 format!("App model {}", sha256.chars().take(12).collect::<String>())
             }),
@@ -394,8 +394,11 @@ pub fn badge(saved: &Value, link: &Value, model: &Value, now: f64) -> Option<Bad
     }
     if let Some(health) = diagnostics(saved, link, model, now) {
         label = health.label;
+        if link["state"] == "retrying" {
+            return Some(Badge::new(format!("{label} RETRY"), "error"));
+        }
         if health.state == "waiting" && health.severity == "unknown" {
-            return None;
+            return Some(Badge::new(format!("{label} READY"), "ready"));
         }
         if health.severity == "error" {
             return Some(Badge::new(format!("{label} ERROR"), "error"));
@@ -414,7 +417,7 @@ pub fn badge(saved: &Value, link: &Value, model: &Value, now: f64) -> Option<Bad
         return Some(Badge::new(label, "active"));
     }
     Some(match link["state"].as_str()? {
-        "ready" => Badge::new(format!("{label} READY"), "ready"),
+        "ready" | "waiting" => Badge::new(format!("{label} READY"), "ready"),
         "connecting" | "loading" => Badge::new(format!("{label} WAIT"), "loading"),
         "retrying" => Badge::new(format!("{label} RETRY"), "error"),
         _ => return None,
@@ -539,5 +542,57 @@ mod freshness_tests {
         negative_age["telemetry"]["carrot_health"]["age_s"] = json!(-0.1);
         let diag_neg = diagnostics(&negative_age, &negative_age, &json!({"active": true}), 100.5).unwrap();
         assert!(!diag_neg.fresh);
+    }
+
+    #[test]
+    fn badge_reports_retry_before_generic_error_and_waiting_as_ready() {
+        use super::{badge, Badge};
+        let saved_orin = json!({
+            "state": "ready",
+            "transport": "usb",
+            "peer": {"protocol": 3, "backend": "trt", "device": "NVIDIA Orin"},
+        });
+
+        // Retrying returns "<label> RETRY" with style "error" (orange in C4 HUD)
+        // BEFORE the generic health.severity == "error" check.
+        let retrying = json!({
+            "state": "retrying",
+            "transport": "usb",
+            "error": "link lost",
+        });
+        assert_eq!(
+            badge(&saved_orin, &retrying, &json!({"active": false}), 100.0),
+            Some(Badge::new("jetSON RETRY", "error"))
+        );
+
+        // Waiting with no active error returns white "<label> READY" (style "ready").
+        let waiting = json!({
+            "state": "waiting",
+            "transport": "usb",
+        });
+        assert_eq!(
+            badge(&saved_orin, &waiting, &json!({"active": false}), 100.0),
+            Some(Badge::new("jetSON READY", "ready"))
+        );
+
+        // Waiting with an active model error still shows "<label> ERROR".
+        assert_eq!(
+            badge(
+                &saved_orin,
+                &waiting,
+                &json!({"active": false, "error": "timeout"}),
+                100.0
+            ),
+            Some(Badge::new("jetSON ERROR", "error"))
+        );
+
+        // Waiting without saved peer still shows ready badge while daemon is fresh.
+        assert_eq!(
+            badge(&json!({}), &waiting, &json!({}), 100.0),
+            Some(Badge::new("Jetlink READY", "ready"))
+        );
+
+        // Empty/stale link with no saved peer produces None.
+        assert_eq!(badge(&json!({}), &json!({}), &json!({}), 100.0), None);
     }
 }

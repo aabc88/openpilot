@@ -1,6 +1,6 @@
 use openpilot_jetlink::{
-    ffs::Session,
-    lifecycle::{self, Dormancy, DormancyAction, DormancyInput, PresenceHold},
+    ffs::{self, FfsTransport, Session},
+    lifecycle::{self, Dormancy, DormancyAction, DormancyInput, PresenceHold, RpsSteerer},
     mobile::{
         self,
         backend::{Cancel, MobileBackend, Options as BackendOptions},
@@ -8,7 +8,7 @@ use openpilot_jetlink::{
         config::Mode as TransportMode,
     },
     owner::{GadgetOwner, Server},
-    recovery::{self, Recovery},
+    recovery::{self, Action, Recovery},
     Error,
 };
 use openpilot_params::Params;
@@ -17,6 +17,7 @@ use std::{
     env,
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -45,6 +46,11 @@ enum EntryError {
 /// Runs the root cut helper; Ok(true) when the zero-current vote was applied.
 fn cut_input() -> std::io::Result<bool> {
     usb_helper(&["--usb-power"])
+}
+
+/// Runs the root draw-restore helper; Ok(true) when USB_ICL was released on an empty port.
+fn restore_input() -> std::io::Result<bool> {
+    usb_helper(&["--usb-power-restore"])
 }
 
 fn parked(params: &Params) -> bool {
@@ -83,8 +89,14 @@ fn usb_helper(args: &[&str]) -> std::io::Result<bool> {
     }
 }
 
+const EP0_BUSY_RETRY: Duration = Duration::from_secs(1);
 const GADGET_HELD_RETRY: Duration = Duration::from_secs(2);
 const GADGET_SETUP_BACKOFF: Duration = Duration::from_secs(60);
+const SHUTDOWN_HOST_WAIT: Duration = Duration::from_secs(15);
+
+fn is_ep0_busy_detail(detail: &str) -> bool {
+    detail.contains(ffs::EP0_BUSY) || detail.contains("Device or resource busy")
+}
 
 fn is_controller_held(detail: &str) -> bool {
     detail.contains("already owns the controller")
@@ -93,7 +105,9 @@ fn is_controller_held(detail: &str) -> bool {
 }
 
 fn setup_backoff(detail: &str) -> Duration {
-    if is_controller_held(detail) {
+    if is_ep0_busy_detail(detail) {
+        EP0_BUSY_RETRY
+    } else if is_controller_held(detail) {
         GADGET_HELD_RETRY
     } else {
         GADGET_SETUP_BACKOFF
@@ -110,6 +124,29 @@ fn should_fallback_to_usb(
         && effective_transport.composite()
         && !has_link
         && !is_controller_held(detail)
+        && !is_ep0_busy_detail(detail)
+}
+
+fn link_disabled(params: &Params, usb_devices: &Path) -> bool {
+    openpilot_jetlink::gadget::egpu_present(usb_devices).unwrap_or(false)
+        || params
+            .get(openpilot_ssikssik::USB)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(b"0")
+}
+
+fn gadget_ready(gadget: &Path, mount: &Path, composite: bool) -> bool {
+    if !mount.join("ep0").exists() || !gadget.join("configs/c.1/ffs.jetlink").is_symlink() {
+        return false;
+    }
+    if gadget.join("configs/c.1/ncm.jetlink").is_symlink() != composite {
+        return false;
+    }
+    let euid = rustix::process::geteuid();
+    fs::metadata(gadget.join("UDC"))
+        .is_ok_and(|meta| euid.is_root() || meta.uid() == euid.as_raw())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -170,16 +207,84 @@ fn setup_plain_gadget() -> Result<(), Error> {
 }
 
 fn setup_gadget(mode: TransportMode) -> Result<(), Error> {
+    let gadget = Path::new(openpilot_jetlink::gadget::GADGET);
+    let mount = Path::new(openpilot_jetlink::gadget::FFS_MOUNT);
+    if gadget_ready(gadget, mount, mode.composite()) {
+        return Ok(());
+    }
     if mode.composite() {
         return mobile::root("gadget");
     }
-    let gadget = Path::new(openpilot_jetlink::gadget::GADGET);
     if gadget.join("functions/ncm.jetlink").exists()
         || gadget.join("configs/c.1/ncm.jetlink").is_symlink()
     {
         mobile::root("--teardown")?;
     }
     setup_plain_gadget()
+}
+
+/// Sends a one-shot graceful Jetson shutdown RPC over USB FunctionFS when
+/// `/dev/shm/jetlink-shutdown` is queued (`owner.py:781-797`, `provision.py:shutdown_jetson`).
+fn handle_jetson_shutdown(
+    reason: &str,
+    mode: TransportMode,
+    version: openpilot_jetlink::wire::Version,
+    stop: &AtomicBool,
+) {
+    eprintln!("jetlink: graceful Jetson shutdown requested ({reason})");
+    if mode == TransportMode::Ios
+        || openpilot_jetlink::gadget::egpu_present(Path::new("/sys/bus/usb/devices"))
+            .unwrap_or(false)
+    {
+        return;
+    }
+    if let Err(error) = setup_gadget(mode) {
+        eprintln!("jetlink shutdown gadget setup: {error}");
+        return;
+    }
+    let session = match Session::open(
+        Path::new(openpilot_jetlink::gadget::FFS_MOUNT),
+        Path::new(openpilot_jetlink::gadget::GADGET),
+        Path::new("/sys/class/udc"),
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("jetlink shutdown session open: {error}");
+            return;
+        }
+    };
+    let deadline = Instant::now() + SHUTDOWN_HOST_WAIT;
+    let mut configured = false;
+    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+        match session.configured() {
+            Ok(true) => {
+                configured = true;
+                break;
+            }
+            Ok(false) => {
+                let _ = session.check_stalled_enumeration();
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                eprintln!("jetlink shutdown state check: {error}");
+                break;
+            }
+        }
+    }
+    if configured {
+        let transport = FfsTransport::with_version(Arc::clone(&session), version);
+        match openpilot_jetlink::client::shutdown_over_transport(
+            transport,
+            reason,
+            Duration::from_secs(5),
+        ) {
+            Ok(reply) => eprintln!("jetlink: Jetson shutdown acknowledged: {reply}"),
+            Err(error) => eprintln!("jetlink: Jetson shutdown RPC failed: {error}"),
+        }
+    } else {
+        eprintln!("jetlink: Jetson did not enumerate for shutdown request ({reason})");
+    }
+    let _ = session.teardown();
 }
 struct Link {
     wifi: Option<openpilot_jetlink::wifi::Service>,
@@ -345,6 +450,18 @@ fn run() -> Result<(), EntryError> {
             3
         });
     }
+    if helper_args == ["--usb-power-restore"] {
+        if !rustix::process::geteuid().is_root() {
+            return Err(EntryError::Arguments(
+                "USB input-current restore helper requires root",
+            ));
+        }
+        let restored = recovery::restore_usb_draw(
+            Path::new(jetlink_power::POWER_ROLE),
+            Path::new(jetlink_power::VOTER),
+        )?;
+        std::process::exit(if restored { 0 } else { 3 });
+    }
     if helper_args == ["--wifi-publisher"] {
         return Err(EntryError::Arguments("legacy Wi-Fi provisioning disabled"));
     }
@@ -458,12 +575,43 @@ fn run() -> Result<(), EntryError> {
     let mut input_power = InputPower::default();
     let clock = Instant::now();
     let mut recovery = Recovery::default();
+    let mut rps = RpsSteerer::default();
+    let shutdown_path = Path::new(lifecycle::SHUTDOWN_REQUEST_PATH);
+    let starts_path = Path::new(lifecycle::STARTS_PATH);
+    // Never replay a stale power-off queued by a previous run (`jetlink_adapter.py:145`).
+    lifecycle::finish_shutdown(shutdown_path);
     lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), false);
+    let mut born = if iterations.is_none() {
+        let started = openpilot_jetlink::now_ns() as f64 / 1e9;
+        let (wait, died) = lifecycle::note_start(starts_path, started);
+        if wait > 0.0 {
+            let detail = format!(
+                "Backing off after crash loop ({died} times in {:.0} min), waiting {wait:.0} s",
+                lifecycle::CRASH_WINDOW_S / 60.0
+            );
+            eprintln!("jetlink: {detail}");
+            let until = Instant::now() + Duration::from_secs_f64(wait);
+            let _ = publish_link(&socket, None, transport_mode, "blocked", &detail);
+            while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                if lifecycle::pending_shutdown(shutdown_path).is_some() {
+                    eprintln!("jetlink: power-off request ends crash-loop backoff");
+                    break;
+                }
+                let remaining = until.saturating_duration_since(Instant::now());
+                thread::sleep(Duration::from_millis(500).min(remaining));
+            }
+        }
+        Some(started)
+    } else {
+        None
+    };
     let mut presence = PresenceHold::default();
     let mut dormancy = Dormancy::default();
     let mut server_sleeps = true;
     let agnos = Path::new("/AGNOS").is_file();
     let mut tuned = false;
+    let mut draw_restored = false;
+    let mut tuning_restored = false;
     let mut link: Option<Link> = None;
     let mut usb_probes = 0usize;
     let mut grace = Duration::from_secs(5);
@@ -472,6 +620,54 @@ fn run() -> Result<(), EntryError> {
     let mut count = 0;
     while !stop.load(Ordering::Acquire) {
         let now = clock.elapsed().as_secs_f64();
+        let usb_devices = Path::new("/sys/bus/usb/devices");
+        if link_disabled(&params, usb_devices) {
+            if owner.enabled() {
+                if let Some(current) = link.as_mut() {
+                    owner.disable(|| current.teardown())?;
+                }
+                link = None;
+                rps.reset();
+                presence.clear();
+            }
+            lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), false);
+            if agnos {
+                recovery.release_on_shutdown(|action| {
+                    let stamp = openpilot_jetlink::now_ns();
+                    usb_helper(&["--recover-cable", action.name(), &stamp.to_string()])
+                        .unwrap_or_else(|err| {
+                            eprintln!("Jetlink USB {action:?}: {err}");
+                            false
+                        })
+                });
+                if !draw_restored && restore_input().unwrap_or(false) {
+                    draw_restored = true;
+                    input_power = InputPower::default();
+                }
+                if tuned || !tuning_restored {
+                    match usb_helper(&["--tune-restore"]) {
+                        Ok(_) => {
+                            tuned = false;
+                            tuning_restored = true;
+                        }
+                        Err(err) => eprintln!("Jetlink kernel tuning restore: {err}"),
+                    }
+                }
+            }
+            params.put(
+                "JetlinkStatus",
+                &serde_json::to_vec(&serde_json::json!({"phase":"OFF","detail":"","generation":""}))?,
+            )?;
+            publish_link(&socket, None, transport_mode, "waiting", "")?;
+            count += 1;
+            if iterations == Some(count) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        draw_restored = false;
+        tuning_restored = false;
         // Carrot: no setting gates the link; a USB host attaching starts it.
         if agnos {
             input_power.step(
@@ -499,10 +695,10 @@ fn run() -> Result<(), EntryError> {
             .as_ref()
             .and_then(|peer| peer.server.as_ref())
             .is_some_and(Server::has_client);
-        let selected_model = openpilot_ssikssik::selected(&params)
+        let selected_model = openpilot_ssikssik::catalog::selected_with_additions(&params, None)
             .ok()
             .flatten()
-            .map(|m| m.0);
+            .map(|entry| entry.sha);
         let ios_composite = transport_mode == TransportMode::Ios
             || (effective_transport.composite()
                 && link
@@ -516,10 +712,8 @@ fn run() -> Result<(), EntryError> {
                 ios_composite,
                 server_sleeps,
                 active_client,
-                shutdown_requested: lifecycle::shutdown_requested(Path::new(
-                    lifecycle::SHUTDOWN_REQUEST_PATH,
-                )),
-                model_selection: selected_model,
+                shutdown_requested: lifecycle::shutdown_requested(shutdown_path),
+                model_selection: selected_model.as_deref(),
             },
         ) {
             DormancyAction::GoDormant => {
@@ -529,6 +723,7 @@ fn run() -> Result<(), EntryError> {
                         owner.disable(|| current.teardown())?;
                     }
                     link = None;
+                    rps.reset();
                 }
                 presence.clear();
             }
@@ -539,12 +734,29 @@ fn run() -> Result<(), EntryError> {
             }
             DormancyAction::None => {}
         }
-        if agnos && matches!(transport_mode, TransportMode::Auto | TransportMode::Usb) {
+        if !active_client {
+            if let Some(reason) = lifecycle::pending_shutdown(shutdown_path) {
+                if owner.enabled() {
+                    if let Some(current) = link.as_mut() {
+                        owner.disable(|| current.teardown())?;
+                    }
+                    link = None;
+                    rps.reset();
+                }
+                lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), false);
+                handle_jetson_shutdown(&reason, effective_transport, protocol.version, &stop);
+                lifecycle::finish_shutdown(shutdown_path);
+                reconnect_at = Instant::now() + Duration::from_secs(5);
+            }
+        }
+        if agnos {
             let connected = link.as_ref().is_some_and(|peer| {
                 peer.hello.load(Ordering::Acquire)
                     || peer.tcp.load(Ordering::Acquire)
                     || peer.session.configured().unwrap_or(true)
             });
+            let charge_phone = ios_composite
+                && params.get_bool("JetlinkChargePhone").unwrap_or(false);
             recovery.clear_stale_hold(connected || recovery::host_attached(), |action| {
                 let stamp = openpilot_jetlink::now_ns();
                 usb_helper(&["--recover-cable", action.name(), &stamp.to_string()]).unwrap_or_else(
@@ -555,12 +767,23 @@ fn run() -> Result<(), EntryError> {
                 )
             });
             if !dormancy.is_dormant()
-                && (recovery.held() || params.get_bool(openpilot_ssikssik::USB).unwrap_or(false))
+                && (recovery.held()
+                    || recovery.charging()
+                    || charge_phone
+                    || params.get_bool(openpilot_ssikssik::USB).unwrap_or(false))
             {
-                let cable = recovery::observe(!connected && parked(&params), connected);
+                let cable = recovery::observe_with_charging(
+                    !connected && parked(&params),
+                    connected,
+                    charge_phone,
+                );
                 recovery.step(now, cable, |action| {
                     let stamp = openpilot_jetlink::now_ns();
-                    if !parked(&params) {
+                    let allow_unparked = matches!(
+                        action,
+                        Action::PowerSource | Action::PowerSink | Action::Off
+                    );
+                    if !allow_unparked && !parked(&params) {
                         return false;
                     }
                     usb_helper(&["--recover-cable", action.name(), &stamp.to_string()])
@@ -569,6 +792,19 @@ fn run() -> Result<(), EntryError> {
                             false
                         })
                 });
+            }
+        }
+        if agnos {
+            let net_ready = link.as_ref().is_some_and(|current| current.cable.is_some());
+            rps.step(now, offroad, net_ready, || mobile::root("rps").is_ok());
+        }
+        if owner.enabled() {
+            if let Some(current) = &link {
+                if !current.tcp.load(Ordering::Acquire)
+                    && !current.session.configured().unwrap_or(true)
+                {
+                    let _ = current.session.check_stalled_enumeration();
+                }
             }
         }
         if failed && Instant::now() >= reconnect_at {
@@ -581,12 +817,12 @@ fn run() -> Result<(), EntryError> {
             .and_then(|link| link.server.as_ref())
             .is_some_and(|server| server.error.lock().is_ok_and(|error| !error.is_empty()));
         let requested_orin = if Path::new("/TICI").is_file() {
-            selected_model
+            selected_model.clone()
         } else {
-            openpilot_jetlink::jetson_pick::requested(&cache)
+            openpilot_jetlink::jetson_pick::requested_entry(&cache)
                 .ok()
                 .flatten()
-                .map(|m| m.0)
+                .map(|entry| entry.sha)
         };
         let model_switch = link.as_ref().is_some_and(|current| {
             let ready = current
@@ -608,7 +844,7 @@ fn run() -> Result<(), EntryError> {
                 ready,
                 peer,
                 loaded_sha,
-                requested_orin,
+                requested_orin.as_deref(),
                 openpilot_jetlink::park::servicing(),
             )
         });
@@ -625,6 +861,7 @@ fn run() -> Result<(), EntryError> {
             } else {
                 owner.disable(|| current.teardown())?;
                 link = None;
+                rps.reset();
                 if !raw_attached {
                     presence.clear();
                 }
@@ -734,6 +971,7 @@ fn run() -> Result<(), EntryError> {
                         }
                         return Err(error);
                     }
+                    rps.reset();
                     link = Some(candidate);
                     Ok(())
                 })
@@ -744,17 +982,9 @@ fn run() -> Result<(), EntryError> {
         let attempt_error = result.is_err();
         if agnos && owner.enabled() && !tuned {
             tuned = true;
+            tuning_restored = false;
             if let Err(err) = usb_helper(&["--tune-apply"]) {
                 eprintln!("Jetlink kernel tuning apply: {err}");
-            }
-        } else if agnos
-            && tuned
-            && openpilot_jetlink::gadget::egpu_present(Path::new("/sys/bus/usb/devices"))
-                .unwrap_or(false)
-        {
-            match usb_helper(&["--tune-restore"]) {
-                Ok(_) => tuned = false,
-                Err(err) => eprintln!("Jetlink kernel tuning restore: {err}"),
             }
         }
         if let Err(error) = result {
@@ -839,17 +1069,29 @@ fn run() -> Result<(), EntryError> {
                 &failure_detail,
             )?;
         }
+        if stop.load(Ordering::Acquire) {
+            if let Some(started) = born.take() {
+                lifecycle::forget_start(starts_path, started);
+            }
+            break;
+        }
         count += 1;
         if iterations == Some(count) {
             break;
         }
         thread::sleep(Duration::from_millis(500));
     }
+    if let Some(started) = born.take() {
+        lifecycle::forget_start(starts_path, started);
+    }
     if let Some(link) = &mut link {
         link.teardown()?;
     }
     lifecycle::set_dormant_marker(Path::new(lifecycle::DORMANT_PATH), false);
     if agnos {
+        // Draw first while any role hold still keeps the far end attached (`owner.py:685`);
+        // the helper itself refuses unless the port is empty.
+        let _ = restore_input();
         recovery.release_on_shutdown(|action| {
             let stamp = openpilot_jetlink::now_ns();
             usb_helper(&["--recover-cable", action.name(), &stamp.to_string()]).unwrap_or_else(
@@ -859,10 +1101,7 @@ fn run() -> Result<(), EntryError> {
                 },
             )
         });
-        if tuned
-            && openpilot_jetlink::gadget::egpu_present(Path::new("/sys/bus/usb/devices"))
-                .unwrap_or(false)
-        {
+        if tuned || link_disabled(&params, Path::new("/sys/bus/usb/devices")) {
             if let Err(err) = usb_helper(&["--tune-restore"]) {
                 eprintln!("Jetlink kernel tuning restore: {err}");
             }
@@ -1014,5 +1253,72 @@ mod tests {
         assert!(!should_switch_orin_model(
             true, false, false, true, &orin, sha_a, None, false
         ));
+    }
+
+    #[test]
+    fn ep0_busy_retries_in_one_second_without_falling_back_from_ncm() {
+        for detail in [
+            "Jetlink contract: FunctionFS ep0 busy",
+            "Device or resource busy (os error 16)",
+        ] {
+            assert_eq!(setup_backoff(detail), Duration::from_secs(1), "{detail}");
+            assert!(
+                !should_fallback_to_usb(TransportMode::Auto, TransportMode::Auto, false, detail),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn gadget_ready_requires_ep0_matching_mode_symlinks_and_owned_udc() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let gadget = dir.path().join("gadget");
+        let mount = dir.path().join("ffs");
+        fs::create_dir_all(gadget.join("configs/c.1")).unwrap();
+        fs::create_dir_all(gadget.join("functions/ffs.jetlink")).unwrap();
+        fs::create_dir_all(gadget.join("functions/ncm.jetlink")).unwrap();
+        fs::create_dir_all(&mount).unwrap();
+        assert!(!gadget_ready(&gadget, &mount, false));
+
+        fs::write(mount.join("ep0"), b"").unwrap();
+        fs::write(gadget.join("UDC"), b"\n").unwrap();
+        symlink(
+            gadget.join("functions/ffs.jetlink"),
+            gadget.join("configs/c.1/ffs.jetlink"),
+        )
+        .unwrap();
+        assert!(gadget_ready(&gadget, &mount, false));
+        assert!(!gadget_ready(&gadget, &mount, true));
+
+        symlink(
+            gadget.join("functions/ncm.jetlink"),
+            gadget.join("configs/c.1/ncm.jetlink"),
+        )
+        .unwrap();
+        assert!(gadget_ready(&gadget, &mount, true));
+        assert!(!gadget_ready(&gadget, &mount, false));
+    }
+
+    #[test]
+    fn link_disabled_detects_explicit_usb_off_and_egpu_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Params::open(dir.path(), "d").unwrap();
+        let usb = dir.path().join("usb");
+        fs::create_dir_all(&usb).unwrap();
+        // Missing param and no eGPU -> enabled.
+        assert!(!link_disabled(&params, &usb));
+        params.put_bool(openpilot_ssikssik::USB, true).unwrap();
+        assert!(!link_disabled(&params, &usb));
+        // Explicit USB off -> disabled even without eGPU.
+        params.put_bool(openpilot_ssikssik::USB, false).unwrap();
+        assert!(link_disabled(&params, &usb));
+        // USB on + eGPU present -> disabled.
+        params.put_bool(openpilot_ssikssik::USB, true).unwrap();
+        let dev = usb.join("1-1");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("idVendor"), "174c\n").unwrap();
+        fs::write(dev.join("idProduct"), "2464\n").unwrap();
+        assert!(link_disabled(&params, &usb));
     }
 }

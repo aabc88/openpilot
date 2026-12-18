@@ -40,7 +40,11 @@ pub fn read(cache: &Path) -> std::io::Result<String> {
 }
 
 pub fn save(cache: &Path, key: &str) -> std::io::Result<()> {
-    if openpilot_ssikssik::model(key).is_none() {
+    save_with_storage(cache, None, key)
+}
+
+pub fn save_with_storage(cache: &Path, storage: Option<&Path>, key: &str) -> std::io::Result<()> {
+    if openpilot_ssikssik::catalog::model_with_additions(storage, key).is_none() {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
             "unknown Orin model",
@@ -74,11 +78,40 @@ pub fn requested(cache: &Path) -> Result<Option<openpilot_ssikssik::Model>, Erro
         .ok_or(Error::Contract("unknown Orin model preference"))
 }
 
+/// Like `requested()`, but also resolves validated dynamic `standard-v1` additions
+/// from `ssikssik-jetlink-v1.json` and returns the model's export metadata.
+pub fn requested_entry(
+    cache: &Path,
+) -> Result<Option<openpilot_ssikssik::catalog::ModelEntry>, Error> {
+    requested_entry_with_storage(cache, None)
+}
+
+pub fn requested_entry_with_storage(
+    cache: &Path,
+    storage: Option<&Path>,
+) -> Result<Option<openpilot_ssikssik::catalog::ModelEntry>, Error> {
+    if Path::new("/TICI").is_file() {
+        let p = openpilot_params::Params::for_runtime()
+            .map_err(|_| Error::Contract("Orin params unavailable"))?;
+        return openpilot_ssikssik::catalog::selected_with_additions(&p, storage)
+            .map_err(|_| Error::Contract("Orin selection unavailable"))?
+            .map(Some)
+            .ok_or(Error::Contract("unknown Orin selection"));
+    }
+    let key = read(cache)?;
+    if key == "default" {
+        return Ok(None);
+    }
+    openpilot_ssikssik::catalog::model_with_additions(storage, &key)
+        .map(Some)
+        .ok_or(Error::Contract("unknown Orin model preference"))
+}
+
 pub fn resolve(cache: &Path) -> Result<Option<AppPick>, Error> {
-    let Some((sha, _, _)) = requested(cache)? else {
+    let Some(entry) = requested_entry(cache)? else {
         return Ok(None);
     };
-    navigation_pick(sha)
+    navigation_pick(&entry.sha)
 }
 pub fn navigation_pick(sha: &str) -> Result<Option<AppPick>, Error> {
     let key = match sha {
@@ -162,5 +195,50 @@ mod tests {
         assert_eq!(urls.len(), 4);
         save(cache, "default").unwrap();
         assert!(resolve(cache).unwrap().is_none());
+    }
+
+    #[test]
+    fn dynamic_standard_v1_catalog_additions_resolve_and_require_comma_upload() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let storage = dir.path().join("storage");
+        fs::create_dir_all(&storage).unwrap();
+
+        let dynamic_sha = "7".repeat(64);
+        let mut rows: Vec<serde_json::Value> = openpilot_ssikssik::MODELS
+            .iter()
+            .map(|&(sha, name, size)| json!({"sha": sha, "name": name, "size": size}))
+            .collect();
+        rows.push(json!({
+            "sha": dynamic_sha,
+            "name": "Dynamic Spring Model",
+            "size": 766_137_036,
+            "jetlink": "standard-v1",
+            "export": "11111111-2222-3333-4444-555555555555/32768",
+        }));
+        fs::write(
+            openpilot_ssikssik::catalog::cache_path(&storage),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+
+        save_with_storage(&cache, Some(&storage), &dynamic_sha).unwrap();
+        let entry = requested_entry_with_storage(&cache, Some(&storage))
+            .unwrap()
+            .expect("dynamic entry");
+        assert_eq!(entry.sha, dynamic_sha);
+        assert_eq!(entry.name, "Dynamic Spring Model");
+        assert_eq!(entry.size, 766_137_036);
+        assert_eq!(
+            entry.export.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555/32768")
+        );
+        // Dynamic additions are comma-uploaded (server_fetch == false) because Jetson may lack the new catalog.
+        assert!(!server_fetch(&dynamic_sha));
+        assert!(server_fetch("833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432"));
+        assert!(!server_fetch(openpilot_ssikssik::catalog::ETCW_SHA));
+        assert!(!server_fetch(openpilot_ssikssik::catalog::BEHAVIOR_SHA));
+        assert!(!server_fetch(T6W5_SHA));
     }
 }

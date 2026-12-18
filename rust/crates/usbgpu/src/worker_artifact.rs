@@ -1,7 +1,8 @@
 use crate::{
-    model_delivery::{assets, catalog::Catalog, known_manifest, packaged, sha256, Error},
+    model_delivery::{assets, catalog::Catalog, known_manifest, packaged, precompiled, sha256, Error},
     worker::{Info, Metadata},
 };
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -18,6 +19,7 @@ pub struct Artifact {
 pub struct Binding {
     root: PathBuf,
     manifest_sha256: String,
+    python_fallback: bool,
 }
 impl Binding {
     #[must_use]
@@ -27,6 +29,10 @@ impl Binding {
     #[must_use]
     pub fn manifest_sha256(&self) -> &str {
         &self.manifest_sha256
+    }
+    #[must_use]
+    pub fn is_python_fallback(&self) -> bool {
+        self.python_fallback
     }
 }
 
@@ -83,19 +89,65 @@ fn package(model: &Path, root: &Path) -> Result<Identity, Error> {
     })
 }
 
+fn bind_python_fallback(model: &Path, root: &Path) -> Result<Option<Binding>, Error> {
+    let directory = model
+        .parent()
+        .ok_or_else(|| Error::Invalid("installed model has no directory".into()))?;
+    let bytes = match fs::read(directory.join("installed.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let digest = value["pickle"]["sha256"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("installed model hash missing".into()))?;
+    let url = value["catalog_url"]
+        .as_str()
+        .ok_or_else(|| Error::Invalid("installed catalog URL missing".into()))?;
+    let catalog = Catalog::parse(&bytes, digest, url)?;
+    if !precompiled::allows_python_fallback(&catalog, root) {
+        return Ok(None);
+    }
+    let runtime_dir = format!("runtime-{}", &catalog.runtime.sha256[..16]);
+    if catalog.value["runtime_directory"] != runtime_dir || !directory.join(&runtime_dir).is_dir() {
+        return Err(Error::Invalid(
+            "installed precompiled runtime directory missing".into(),
+        ));
+    }
+    if !model.is_file() || model.metadata()?.len() != catalog.pickle.size {
+        return Err(Error::Invalid(
+            "installed precompiled model file missing or truncated".into(),
+        ));
+    }
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    Ok(Some(Binding {
+        root,
+        manifest_sha256: format!("python-precompiled:{:x}", Sha256::digest(&bytes)),
+        python_fallback: true,
+    }))
+}
+
 pub fn bind(model: &Path, root: &Path) -> Result<Binding, Error> {
     if crate::local_artifact::is_local(model) {
         let package = crate::local_artifact::Package::open(model, root, None)?;
         return Ok(Binding {
             root: package.assets,
             manifest_sha256: package.manifest_sha256,
+            python_fallback: false,
         });
     }
-    let Identity { package, .. } = package(model, root)?;
-    Ok(Binding {
-        root: package.root,
-        manifest_sha256: package.manifest_sha256,
-    })
+    match package(model, root) {
+        Ok(Identity { package, .. }) => Ok(Binding {
+            root: package.root,
+            manifest_sha256: package.manifest_sha256,
+            python_fallback: false,
+        }),
+        Err(error) => match bind_python_fallback(model, root)? {
+            Some(binding) => Ok(binding),
+            None => Err(error),
+        },
+    }
 }
 
 /// Hash the selected PKL and verify all native companions before opening a GPU.
@@ -135,4 +187,69 @@ pub fn prepare(
         info,
         manifest_sha256: package.manifest_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn write_springbock(root: &Path, checkpoint: &str) -> PathBuf {
+        let sha = assets::NATIVE_HCQ_PENDING_MODELS[0].1;
+        let runtime_sha = "b".repeat(64);
+        let runtime_dir = format!("runtime-{}", &runtime_sha[..16]);
+        fs::create_dir_all(root.join(&runtime_dir)).unwrap();
+        let model = root.join("model.pkl");
+        fs::write(&model, vec![0u8; 64]).unwrap();
+        fs::write(
+            root.join("installed.json"),
+            json!({
+                "protocol": 1,
+                "format": "comma-generic-onnx",
+                "serialization": "persistent-buffer-v1",
+                "model_sha256": sha,
+                "model_checkpoint": checkpoint,
+                "gpu_arch": "gfx1200",
+                "frame_skip": 4,
+                "camera_resolutions": [[1928, 1208], [1344, 760]],
+                "pickle": {"url": "https://nas.example/models/model.pkl", "size": 64, "sha256": sha},
+                "runtime": {"url": "https://nas.example/models/runtime.tar.gz", "size": 128, "sha256": runtime_sha},
+                "runtime_directory": runtime_dir,
+                "catalog_url": "https://nas.example/models/precompiled.json",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        model
+    }
+
+    #[test]
+    fn springbock_binds_for_python_fallback_and_prepare_stays_native_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("precompiled/springbock");
+        let assets_dir = dir.path().join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+        let model = write_springbock(&model_dir, "83fa09bf");
+
+        let binding = bind(&model, &assets_dir).unwrap();
+        assert!(binding.is_python_fallback());
+        assert!(binding
+            .manifest_sha256()
+            .starts_with("python-precompiled:"));
+        // Idempotent across --smoke re-binding with binding.root().
+        let rebound = bind(&model, binding.root()).unwrap();
+        assert_eq!(rebound.manifest_sha256(), binding.manifest_sha256());
+
+        // Mutating installed.json changes the fallback binding identity.
+        write_springbock(&model_dir, "deadbeef");
+        let changed = bind(&model, &assets_dir).unwrap();
+        assert_ne!(changed.manifest_sha256(), binding.manifest_sha256());
+
+        // Native worker prepare() still refuses without native HCQ companions.
+        assert!(prepare(&model, &assets_dir, [1344, 760], None).is_err());
+
+        // Missing extracted runtime directory rejects fallback binding.
+        fs::remove_dir(model_dir.join(format!("runtime-{}", &"b".repeat(16)))).unwrap();
+        assert!(bind(&model, &assets_dir).is_err());
+    }
 }

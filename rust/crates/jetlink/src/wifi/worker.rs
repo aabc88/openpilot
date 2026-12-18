@@ -54,8 +54,8 @@ pub fn run() -> Result<(), Error> {
     let params = openpilot_params::Params::for_runtime()
         .map_err(|_| Error::Contract("private Params unavailable"))?;
     let owner = format!("{:x}", Sha256::digest(std::fs::read("/etc/machine-id")?));
-    let release: serde_json::Value =
-        serde_json::from_slice(include_bytes!("../../data/host_release.json"))?;
+    let release = crate::host_release::selected_value()
+        .ok_or(Error::Contract("host release manifest unavailable"))?;
     let channel = std::io::stdin();
     let mut profiles = None;
     let mut refresh = 0;
