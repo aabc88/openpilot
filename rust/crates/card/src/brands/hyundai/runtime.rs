@@ -487,6 +487,8 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 /// Port of `openpilot.selfdrive.ssikssik.bluetooth.model.CommandReader('blinker')`.
 struct RemoteBlinkerReader {
     path: PathBuf,
+    learning_path: PathBuf,
+    cancelled_path: PathBuf,
     started: f64,
     seen: VecDeque<String>,
     last_check: Option<f64>,
@@ -497,6 +499,8 @@ impl RemoteBlinkerReader {
     fn new(root: &Path, started: f64) -> Self {
         Self {
             path: root.join("blinker.json"),
+            learning_path: root.join("learn.json"),
+            cancelled_path: root.join("cancelled.json"),
             started,
             seen: VecDeque::with_capacity(128),
             last_check: None,
@@ -505,6 +509,14 @@ impl RemoteBlinkerReader {
     }
 
     fn read(&mut self, now: f64) -> Option<RemoteBlinkerAction> {
+        self.read_with(now, read_json)
+    }
+
+    fn read_with(
+        &mut self,
+        now: f64,
+        mut load: impl FnMut(&Path) -> Option<serde_json::Value>,
+    ) -> Option<RemoteBlinkerAction> {
         if !now.is_finite() {
             return None;
         }
@@ -517,7 +529,7 @@ impl RemoteBlinkerReader {
             return None;
         }
         self.stamp = None;
-        let payload = read_json(&self.path)?;
+        let payload = load(&self.path)?;
         if !payload.is_object() {
             return None;
         }
@@ -526,13 +538,9 @@ impl RemoteBlinkerReader {
             Some(_) => return None,
             None => std::slice::from_ref(&payload),
         };
-        let root = self.path.parent()?;
-        let learning = read_json(&root.join("learn.json"));
-        let cancelled = read_json(&root.join("cancelled.json"));
+        let mut auxiliary: Option<(Option<serde_json::Value>, Option<serde_json::Value>)> = None;
         for message in messages.iter().skip(messages.len().saturating_sub(64)) {
-            if let Some(action) =
-                self.consume(message, now, learning.as_ref(), cancelled.as_ref())
-            {
+            if let Some(action) = self.consume(message, now, &mut auxiliary, &mut load) {
                 return Some(action);
             }
         }
@@ -544,8 +552,8 @@ impl RemoteBlinkerReader {
         &mut self,
         message: &serde_json::Value,
         now: f64,
-        learning: Option<&serde_json::Value>,
-        cancelled: Option<&serde_json::Value>,
+        auxiliary: &mut Option<(Option<serde_json::Value>, Option<serde_json::Value>)>,
+        load: &mut impl FnMut(&Path) -> Option<serde_json::Value>,
     ) -> Option<RemoteBlinkerAction> {
         let object = message.as_object()?;
         let id = object.get("id")?.as_str()?;
@@ -563,8 +571,13 @@ impl RemoteBlinkerReader {
         if !(self.started <= created && created <= now) || now - created > 0.4 {
             return None;
         }
+        // Most polls are empty or already consumed. Never reuse permission
+        // information across polls, even for repeated presses from one device.
+        let (learning, cancelled) = auxiliary
+            .get_or_insert_with(|| (load(&self.learning_path), load(&self.cancelled_path)));
         let address = object.get("address");
         let cutoff = cancelled
+            .as_ref()
             .and_then(serde_json::Value::as_object)
             .and_then(|map| {
                 address
@@ -576,7 +589,7 @@ impl RemoteBlinkerReader {
         if created <= cutoff {
             return None;
         }
-        if learning.is_some_and(|learning| {
+        if learning.as_ref().is_some_and(|learning| {
             learning.is_object()
                 && same_address(learning.get("address"), address)
                 && learning
@@ -878,6 +891,87 @@ mod tests {
         assert_eq!(reader.read(10.23), Some(RemoteBlinkerAction::HazardFast));
         // Exhausted: duplicate IDs never fire again.
         assert_eq!(reader.read(10.26), None);
+    }
+
+    #[test]
+    fn remote_blinker_reader_skips_auxiliary_reads_when_idle_or_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reader = RemoteBlinkerReader::new(dir.path(), 10.0);
+        let mut reads = Vec::new();
+        let poll = |reader: &mut RemoteBlinkerReader, now: f64, reads: &mut Vec<String>| {
+            reader.read_with(now, |path| {
+                reads.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                read_json(path)
+            })
+        };
+
+        // Empty journal: only blinker.json is read.
+        write_blinker_json(dir.path(), 1, r#"{"events": []}"#);
+        assert_eq!(poll(&mut reader, 10.0, &mut reads), None);
+        assert_eq!(reads, vec!["blinker.json"]);
+
+        // Expired command: still skips learn.json and cancelled.json.
+        write_blinker_json(
+            dir.path(),
+            2,
+            r#"{"events": [{"id": "old", "time": 10.0, "address": "pad", "action": "blinkerLeft"}]}"#,
+        );
+        assert_eq!(poll(&mut reader, 10.5, &mut reads), None);
+        assert_eq!(reads, vec!["blinker.json", "blinker.json"]);
+
+        // Fresh command: loads learn.json and cancelled.json lazily once for this poll.
+        write_blinker_json(
+            dir.path(),
+            3,
+            r#"{"events": [{"id": "fresh1", "time": 11.0, "address": "pad", "action": "blinkerLeft"}]}"#,
+        );
+        assert_eq!(
+            poll(&mut reader, 11.1, &mut reads),
+            Some(RemoteBlinkerAction::Left)
+        );
+        assert_eq!(
+            &reads[reads.len() - 3..],
+            &["blinker.json", "learn.json", "cancelled.json"]
+        );
+
+        // Next poll sees only already-consumed IDs -> skips auxiliary reads.
+        reads.clear();
+        assert_eq!(poll(&mut reader, 11.15, &mut reads), None);
+        assert_eq!(reads, vec!["blinker.json"]);
+
+        // New fresh command rechecks cancelled.json/learn.json (never cached across polls).
+        write_blinker_json(
+            dir.path(),
+            4,
+            r#"{"events": [{"id": "fresh2", "time": 11.2, "address": "pad", "action": "blinkerRight"}]}"#,
+        );
+        fs::write(dir.path().join("cancelled.json"), r#"{"pad": 11.21}"#).unwrap();
+        assert_eq!(poll(&mut reader, 11.25, &mut reads), None);
+        assert_eq!(
+            &reads[reads.len() - 3..],
+            &["blinker.json", "learn.json", "cancelled.json"]
+        );
+
+        // Clearing cancelled.json cannot replay the consumed command, and skips auxiliary reads.
+        reads.clear();
+        fs::write(dir.path().join("cancelled.json"), "{}").unwrap();
+        assert_eq!(poll(&mut reader, 11.30, &mut reads), None);
+        assert!(reads.is_empty());
+
+        // Multiple fresh unseen events in one poll load auxiliary files at most once.
+        write_blinker_json(
+            dir.path(),
+            5,
+            r#"{"events": [
+                {"id": "bad_action", "time": 11.35, "address": "pad", "action": "unknown"},
+                {"id": "fresh3", "time": 11.35, "address": "pad", "action": "blinkerRight"}
+            ]}"#,
+        );
+        assert_eq!(
+            poll(&mut reader, 11.40, &mut reads),
+            Some(RemoteBlinkerAction::Right)
+        );
+        assert_eq!(reads, vec!["blinker.json", "learn.json", "cancelled.json"]);
     }
 
     #[test]

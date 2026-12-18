@@ -1,0 +1,198 @@
+//! Use a fresh optional Carrot Cruise candidate only inside normal control permissions.
+//! Port of `openpilot/selfdrive/controls/lib/carrot_cruise.py`.
+use crate::{inputs::Inputs, parameters::Parameters, Error};
+use openpilot_control_policy::math::{maximum, minimum};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ParallaxAction {
+    pub mode: u8,
+    pub acceleration: f64,
+    pub curvature: f64,
+    pub should_stop: bool,
+}
+
+pub fn candidate(
+    input: &Inputs,
+    enabled: bool,
+    params: &mut impl Parameters,
+) -> Result<Option<ParallaxAction>, Error> {
+    let cs = &input.car;
+    let action = input.model.parallax;
+    if !enabled
+        || !cs.carrot_cruise
+        || !matches!(action.mode, 1 | 2)
+        || cs.brake
+        || cs.gas
+        || cs.soft_hold
+        || !input.parallax_fresh
+        || !(-3.5..=2.).contains(&action.acceleration)
+        || !action.curvature.is_finite()
+    {
+        return Ok(None);
+    }
+    if params.integer("CarrotCruiseMode")? != i32::from(action.mode) {
+        return Ok(None);
+    }
+    Ok(Some(action))
+}
+
+pub fn longitudinal_targets(
+    action: Option<ParallaxAction>,
+    speed: f64,
+    accel: f64,
+    velocity: f64,
+    stop: bool,
+) -> (f64, f64, bool) {
+    // Keep stronger braking, speed constraints, stop requests and existing jerk controls.
+    let Some(action) = action else {
+        return (accel, velocity, stop);
+    };
+    let target = minimum(accel, action.acceleration);
+    let velocity = if target < accel {
+        minimum(velocity, maximum(0., speed + 0.05 * target))
+    } else {
+        velocity
+    };
+    (target, velocity, stop || action.should_stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ModeParams {
+        mode: i32,
+        reads: usize,
+    }
+
+    impl Parameters for ModeParams {
+        fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+            assert_eq!(key, "CarrotCruiseMode");
+            self.reads += 1;
+            Ok(self.mode)
+        }
+        fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+            Ok(0.)
+        }
+        fn boolean(&mut self, _: &'static str) -> Result<bool, Error> {
+            Ok(false)
+        }
+        fn string(&mut self, _: &'static str) -> Result<Option<String>, Error> {
+            Ok(None)
+        }
+        fn put_integer(&mut self, _: &'static str, _: i32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn put_boolean(&mut self, _: &'static str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn ready_input() -> Inputs {
+        let mut input = Inputs::default();
+        input.car.carrot_cruise = true;
+        input.parallax_fresh = true;
+        input.model.parallax = ParallaxAction {
+            mode: 2,
+            acceleration: -0.6,
+            curvature: 0.002,
+            should_stop: false,
+        };
+        input
+    }
+
+    #[test]
+    fn controls_gate_matches_carrot_parallax_conditions() {
+        for condition in [
+            "off",
+            "mode0",
+            "mode3",
+            "brake",
+            "gas",
+            "hold",
+            "stale",
+            "accel_low",
+            "accel_high",
+            "accel_nan",
+            "curv_nan",
+            "curv_inf",
+            "no_long",
+            "changed",
+            "good_mode1",
+            "good_mode2",
+        ] {
+            let mut input = ready_input();
+            let mut enabled = true;
+            let mut mode_param = 2;
+            match condition {
+                "off" => input.car.carrot_cruise = false,
+                "mode0" => input.model.parallax.mode = 0,
+                "mode3" => input.model.parallax.mode = 3,
+                "brake" => input.car.brake = true,
+                "gas" => input.car.gas = true,
+                "hold" => input.car.soft_hold = true,
+                "stale" => input.parallax_fresh = false,
+                "accel_low" => input.model.parallax.acceleration = -3.51,
+                "accel_high" => input.model.parallax.acceleration = 2.01,
+                "accel_nan" => input.model.parallax.acceleration = f64::NAN,
+                "curv_nan" => input.model.parallax.curvature = f64::NAN,
+                "curv_inf" => input.model.parallax.curvature = f64::INFINITY,
+                "no_long" => enabled = false,
+                "changed" => mode_param = 0,
+                "good_mode1" => {
+                    input.model.parallax.mode = 1;
+                    mode_param = 1;
+                }
+                "good_mode2" => {}
+                _ => unreachable!(),
+            }
+            let mut params = ModeParams {
+                mode: mode_param,
+                reads: 0,
+            };
+            let result = candidate(&input, enabled, &mut params).unwrap();
+            let expected = matches!(condition, "good_mode1" | "good_mode2");
+            assert_eq!(result.is_some(), expected, "condition={condition}");
+            if !expected && condition != "changed" {
+                assert_eq!(
+                    params.reads, 0,
+                    "condition={condition} must short-circuit before reading CarrotCruiseMode"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn longitudinal_limits_and_nan_accel_semantics() {
+        let mut action = ParallaxAction {
+            mode: 2,
+            acceleration: -1.,
+            curvature: 0.,
+            should_stop: false,
+        };
+        assert_eq!(
+            longitudinal_targets(None, 10., 0.4, 11., false),
+            (0.4, 11., false)
+        );
+        assert_eq!(
+            longitudinal_targets(Some(action), 10., 0.4, 11., false),
+            (-1., 9.95, false)
+        );
+        assert_eq!(
+            longitudinal_targets(Some(action), 10., -2., 8., true),
+            (-2., 8., true)
+        );
+        action.should_stop = true;
+        assert_eq!(
+            longitudinal_targets(Some(action), 0., 0.1, 0.01, false),
+            (-1., 0., true)
+        );
+
+        // NaN planner accel must be preserved (matches Python min(nan, px) -> nan).
+        let (target, velocity, stop) =
+            longitudinal_targets(Some(action), 10., f64::NAN, 11., false);
+        assert!(target.is_nan());
+        assert_eq!(velocity, 11.);
+        assert!(stop);
+    }
+}

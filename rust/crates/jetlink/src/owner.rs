@@ -372,6 +372,11 @@ fn serve(
                 protocol: backend.session_contract().version as u16,
                 identity: identity.clone(),
                 shared_input: true,
+                parallax: backend
+                    .session_contract()
+                    .spec
+                    .is_parallax()
+                    .then(|| crate::parallax::PARALLAX_SPEC_SHA.to_owned()),
             };
             let mut reply = vec![b'J'];
             reply.extend(serde_json::to_vec(&info)?);

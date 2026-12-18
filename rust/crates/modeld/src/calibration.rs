@@ -88,6 +88,9 @@ impl DrivingCalibration {
     pub fn seen(&self) -> bool {
         self.seen
     }
+    pub fn calibrated(&self) -> bool {
+        self.calibrated
+    }
 
     pub fn set_wide_fov_selection(&mut self, selection: i32) -> bool {
         if selection == self.wide_fov_selection {

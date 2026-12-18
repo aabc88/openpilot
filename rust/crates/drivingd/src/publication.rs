@@ -48,6 +48,8 @@ pub struct Sources<'a> {
     pub live_lateral_delay: f64,
     /// Freshness-only observer inputs; `valid` is joined with modelV2 here.
     pub indicator: Indicator,
+    /// Per-frame Parallax eligibility/budget context when the active Jetlink model is Parallax.
+    pub parallax: Option<crate::parallax::PublishContext<'a>>,
 }
 
 pub struct Output<'a> {
@@ -75,7 +77,7 @@ impl Publication {
     ) -> Result<Messages, Error> {
         let (lat_action_t, long_action_t) = state.action_times();
         let velocity = f64::from(sources.car.get_v_ego());
-        let action = action::from_plan(
+        let mut action = action::from_plan(
             PlanActionInput {
                 plan: &output.prediction.plan,
                 direct_action: output.prediction.direct_action,
@@ -93,6 +95,14 @@ impl Publication {
             },
         );
         let action_valid = state.complete_action(action, sources.live_lateral_delay);
+        if let Some(parallax) = &sources.parallax {
+            crate::parallax::publish(
+                output.prediction.parallax,
+                &mut action,
+                parallax,
+                crate::clock::monotonic(),
+            );
+        }
         let mut model = model_wire::build(
             ModelFrame {
                 prediction: output.prediction,

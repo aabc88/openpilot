@@ -50,6 +50,19 @@ pub trait SignalSource {
     fn record_prepare(&mut self, _decision: &prepare::Decision) -> Result<(), crate::Error> {
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
+    fn course_limit(
+        &mut self,
+        _session: &mut crate::signal::course::CourseSession,
+        _input: &Input<'_>,
+        _carrot: &CarrotPlanner,
+        target: f64,
+        _previous: f64,
+        _now: f64,
+        _blocked: bool,
+    ) -> f64 {
+        target
+    }
 }
 impl SignalSource for Signals<'_> {
     fn policy(&mut self) -> Result<bool, crate::Error> {

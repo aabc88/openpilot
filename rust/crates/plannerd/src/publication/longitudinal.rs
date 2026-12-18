@@ -89,6 +89,7 @@ pub fn longitudinal(
         carrot.start_decision.as_ref().is_some_and(|d| d.hold),
         carrot.prepare_decision.as_ref().is_some_and(|d| d.active),
         carrot.prepare_control_active,
+        owner.model_course_active,
         carrot.signal_green_active,
     ));
     plan.set_x_state(match carrot.x_state {

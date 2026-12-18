@@ -131,6 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     serde_json::from_value(v[2].clone())?,
                     serde_json::from_value(v[3].clone())?,
                     navigation.as_slice().try_into()?,
+                    None,
                     59,
                 )?;
                 let map = v[5].as_u64().map(|b| vec![b as u8; 65536]);

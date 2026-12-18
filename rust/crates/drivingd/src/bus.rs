@@ -17,6 +17,7 @@ pub const TOPICS: &[&str] = &[
     "liveCalibration",
     "driverMonitoringState",
     "carControl",
+    "controlsState",
     "selfdriveState",
     "liveDelay",
     "carrotMan",
@@ -136,6 +137,15 @@ impl<'a> Inputs<'a> {
         })?;
         Ok(())
     }
+}
+
+/// Current vehicle path curvature from `controlsState`, when received.
+pub fn controls_curvature(state: &State) -> Option<f32> {
+    let topic = state.topic("controlsState").ok()?;
+    let event::ControlsState(value) = topic.event().ok()?.which().ok()? else {
+        return None;
+    };
+    Some(value.ok()?.get_curvature())
 }
 
 /// The road camera's height above the road (openpilot's model assumption).

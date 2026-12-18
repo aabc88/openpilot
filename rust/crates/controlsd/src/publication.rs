@@ -40,18 +40,12 @@ pub fn publish(
         cc.set_left_blinker(command.left);
         cc.set_right_blinker(command.right);
         cc.set_assistant_lane_signal_id(command.assistant_id.as_str());
-        {
-            let mut actuators = cc.reborrow().init_actuators();
-            actuators.set_long_control_state(state(controls.longitudinal.state));
-            actuators
-                .set_smooth_lead_stop(controls.longitudinal.smooth_lead && command.longitudinal);
-            actuators.set_accel(command.accel);
-            actuators.set_a_target(command.target);
-            actuators.set_jerk(command.jerk);
-            actuators.set_curvature(command.curvature);
-            actuators.set_torque(command.torque);
-            actuators.set_steering_angle_deg(command.angle);
-        }
+        write_actuators(
+            controls.longitudinal.state,
+            controls.longitudinal.smooth_lead,
+            command,
+            cc.reborrow().init_actuators(),
+        );
         cc.set_current_curvature(controls.curvature as f32);
         if let Some(pose) = &controls.pose {
             let mut orientation = cc.reborrow().init_orientation_n_e_d(3);
@@ -104,12 +98,13 @@ pub fn publish(
         event.set_valid(input.car.can_valid);
         event.set_log_mono_time(clock());
         let mut cs = event.init_controls_state();
-        cs.set_clamp_steer_active(
-            controls.ev4_path.alert
-                && command.lateral
-                && !controls.config.meb()
-                && !controls.lane_lines,
-        );
+        cs.set_clamp_steer_active(clamp_steer_active(
+            controls.ev4_path.alert,
+            command.lateral,
+            controls.config.meb(),
+            controls.lane_lines,
+            controls.parallax_lat_active,
+        ));
         cs.set_curvature(controls.curvature as f32);
         write_input_times(
             cs.reborrow(),
@@ -137,6 +132,31 @@ pub fn publish(
         serialize::write_message_to_words(&message),
         serialize::write_message_to_words(&car),
     ])
+}
+fn write_actuators(
+    long_state: State,
+    smooth_lead: bool,
+    command: &Command,
+    mut actuators: openpilot_cereal::car_capnp::car_control::actuators::Builder<'_>,
+) {
+    actuators.set_long_control_state(state(long_state));
+    actuators.set_smooth_lead_stop(smooth_lead && command.longitudinal);
+    actuators.set_parallax_active(command.parallax_active);
+    actuators.set_accel(command.accel);
+    actuators.set_a_target(command.target);
+    actuators.set_jerk(command.jerk);
+    actuators.set_curvature(command.curvature);
+    actuators.set_torque(command.torque);
+    actuators.set_steering_angle_deg(command.angle);
+}
+fn clamp_steer_active(
+    alert: bool,
+    lateral: bool,
+    meb: bool,
+    lane_lines: bool,
+    parallax_lat_active: bool,
+) -> bool {
+    alert && lateral && !meb && !lane_lines && !parallax_lat_active
 }
 fn write_input_times(
     mut cs: controls_state::Builder<'_>,
@@ -298,5 +318,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn actuators_publish_parallax_active_and_clamp_alert_yields_to_mode2() {
+        for active in [false, true] {
+            let command = Command {
+                enabled: true,
+                lateral: true,
+                longitudinal: true,
+                parallax_active: active,
+                left: false,
+                right: false,
+                assistant_id: String::new(),
+                accel: -0.5,
+                target: -0.6,
+                jerk: 0.1,
+                curvature: 0.002,
+                torque: 0.1,
+                angle: 1.5,
+                log: Log::default(),
+                errors: Vec::new(),
+            };
+            let mut message = Builder::new_default();
+            let event = message.init_root::<event::Builder>();
+            let mut cc = event.init_car_control();
+            write_actuators(State::Pid, false, &command, cc.reborrow().init_actuators());
+            let bytes = serialize::write_message_to_words(&message);
+            let reader = serialize::read_message(bytes.as_slice(), Default::default()).unwrap();
+            let event::CarControl(cc) = reader.get_root::<event::Reader>().unwrap().which().unwrap()
+            else {
+                panic!("wrong event")
+            };
+            let actuators = cc.unwrap().get_actuators().unwrap();
+            assert_eq!(actuators.get_parallax_active(), active);
+        }
+        assert!(clamp_steer_active(true, true, false, false, false));
+        assert!(!clamp_steer_active(true, true, false, false, true));
+        assert!(!clamp_steer_active(true, true, true, false, false));
+        assert!(!clamp_steer_active(true, false, false, false, false));
     }
 }

@@ -17,6 +17,14 @@ pub const MAX_ROWS: usize = 512;
 pub const MAX_SIZE: u64 = 4 << 30;
 
 pub const FAIRY_SHA: &str = "be6030a8b0c6a5a0d8b77675c6f1bd652ccfc32c818fbb914b2bc4a8799345b7";
+pub const SPRINGBOCK_SHA: &str =
+    "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432";
+pub const PARALLAX_SHA: &str =
+    "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
+pub const PARALLAX_NAME: &str = "Springbok + Parallax Personal v3.5";
+pub const PARALLAX_SIZE: u64 = 766_236_295;
+pub const PARALLAX_URL: &str =
+    "https://upload.shind0.synology.me/models/carrot-parallax-v35-74830595ed4276e9/big_driving_supercombo.onnx";
 pub const ETCW_SHA: &str = "613f7910e59f3053c98a8656da8fe65b0a82d203f744e9926f2033b31c662d4a";
 pub const ETCW_URL: &str = "https://huggingface.co/datasets/sunnypilot/sunnypilot_models_v1/resolve/main/models/onnx/ETCW%20Driving%20%28November%2021%2C%202026%29/big_driving_supercombo.onnx";
 pub const BEHAVIOR_SOURCE: &str =
@@ -30,6 +38,46 @@ pub struct ModelEntry {
     pub name: String,
     pub size: u64,
     pub export: Option<String>,
+}
+
+#[must_use]
+pub fn parallax_entry() -> ModelEntry {
+    ModelEntry {
+        sha: PARALLAX_SHA.to_owned(),
+        name: PARALLAX_NAME.to_owned(),
+        size: PARALLAX_SIZE,
+        export: Some(PARALLAX_URL.to_owned()),
+    }
+}
+
+#[must_use]
+pub fn parallax_requested(p: &Params) -> bool {
+    let Ok(Some(bytes)) = p.get("CarrotCruiseMode") else {
+        return false;
+    };
+    std::str::from_utf8(bytes.trim_ascii())
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .is_some_and(|mode| matches!(mode, 1 | 2))
+}
+
+#[must_use]
+pub fn base_sha(sha: &str) -> &str {
+    if sha == PARALLAX_SHA {
+        SPRINGBOCK_SHA
+    } else {
+        sha
+    }
+}
+
+#[must_use]
+pub fn effective_sha<'a>(p: &Params, sha: &'a str) -> &'a str {
+    let base = base_sha(sha);
+    if base == SPRINGBOCK_SHA && parallax_requested(p) {
+        PARALLAX_SHA
+    } else {
+        base
+    }
 }
 
 /// Built-in export path or direct HTTPS URL from `openpilot/jetlink_models.py`.
@@ -47,9 +95,10 @@ pub fn builtin_export(sha: &str) -> Option<&'static str> {
         "4372a461bf5f28e4b85d9e9c9606f7c4d20430e195e4bba87b3db7d76c1f776d" => {
             Some("c5a2b4de-7dd6-407d-bb01-051c67e1716e/24576")
         }
-        "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432" => {
+        SPRINGBOCK_SHA => {
             Some("96459b27-133d-440c-9c50-3eb0f95bcb58/32768")
         }
+        PARALLAX_SHA => Some(PARALLAX_URL),
         "4eca9a8288968bf0a7d2e0d783b2d4cf02438ed189b06d25380872f06ec7c772" => {
             Some("f835f455-7196-4230-b07e-b2108db6ffb5/24576")
         }
@@ -168,10 +217,12 @@ pub fn parse(data: &[u8]) -> Result<Vec<ModelEntry>, &'static str> {
         .map(|&(sha, _, _)| sha[..16].to_owned())
         .collect();
     prefixes.insert(BEHAVIOR_SOURCE[..16].to_owned());
+    prefixes.insert(PARALLAX_SHA[..16].to_owned());
     let mut names: HashSet<String> = MODELS
         .iter()
         .map(|&(_, name, _)| name.to_lowercase())
         .collect();
+    names.insert(PARALLAX_NAME.to_lowercase());
     let mut seen: HashSet<String> = HashSet::with_capacity(rows.len());
     let mut extra = Vec::new();
 
@@ -188,6 +239,12 @@ pub fn parse(data: &[u8]) -> Result<Vec<ModelEntry>, &'static str> {
         let size = obj.get("size").and_then(exact_u64);
         if let Some(&(_, builtin_size)) = builtins.get(sha) {
             if size != Some(builtin_size) {
+                return Err("built-in model size changed");
+            }
+            continue;
+        }
+        if sha == PARALLAX_SHA {
+            if size != Some(PARALLAX_SIZE) {
                 return Err("built-in model size changed");
             }
             continue;
@@ -261,6 +318,9 @@ fn resolve_storage(storage: Option<&Path>) -> Option<PathBuf> {
 /// dynamic `standard-v1` addition in `storage` (defaulting to `internal_model_store()`).
 #[must_use]
 pub fn model_with_additions(storage: Option<&Path>, key: &str) -> Option<ModelEntry> {
+    if key == PARALLAX_SHA {
+        return Some(parallax_entry());
+    }
     if let Some((sha, name, size)) = builtin_model(key) {
         return Some(ModelEntry {
             sha: sha.to_owned(),
@@ -547,6 +607,95 @@ mod tests {
         assert_eq!(
             selected_with_additions(&params, Some(&storage)).unwrap(),
             Some(fairy)
+        );
+    }
+
+    #[test]
+    fn parallax_catalog_entry_export_feed_reservation_and_effective_sha() {
+        // PARALLAX_SHA is NOT in MODELS (models.json) so remote feeds lacking it stay valid.
+        assert!(!MODELS.iter().any(|&(sha, _, _)| sha == PARALLAX_SHA));
+        assert_eq!(builtin_export(PARALLAX_SHA), Some(PARALLAX_URL));
+        let entry = model_with_additions(None, PARALLAX_SHA).expect("parallax entry");
+        assert_eq!(entry, parallax_entry());
+
+        // Remote feed containing matching PARALLAX_SHA row is accepted without adding to extras.
+        let mut with_px = base_rows();
+        with_px.push(json!({
+            "sha": PARALLAX_SHA,
+            "name": PARALLAX_NAME,
+            "size": PARALLAX_SIZE,
+            "jetlink": "standard-v1",
+        }));
+        assert!(parse(&serde_json::to_vec(&with_px).unwrap())
+            .unwrap()
+            .is_empty());
+
+        // Remote feed altering PARALLAX_SHA size is rejected.
+        let mut bad_size = base_rows();
+        bad_size.push(json!({
+            "sha": PARALLAX_SHA,
+            "name": PARALLAX_NAME,
+            "size": PARALLAX_SIZE - 1,
+        }));
+        assert_eq!(
+            parse(&serde_json::to_vec(&bad_size).unwrap()),
+            Err("built-in model size changed")
+        );
+
+        // Prefix and case-insensitive name collisions with PARALLAX are rejected.
+        for bad in [
+            json!({
+                "sha": format!("{}{}", &PARALLAX_SHA[..16], "0".repeat(48)),
+                "name": "Fake Parallax Prefix",
+                "size": 100,
+                "jetlink": "standard-v1",
+            }),
+            json!({
+                "sha": "5".repeat(64),
+                "name": PARALLAX_NAME.to_lowercase(),
+                "size": 100,
+                "jetlink": "standard-v1",
+            }),
+        ] {
+            let mut rows = base_rows();
+            rows.push(bad);
+            assert_eq!(
+                parse(&serde_json::to_vec(&rows).unwrap()),
+                Err("invalid Jetlink entry")
+            );
+        }
+
+        // parallax_requested / effective_sha / selected_with_additions behavior.
+        let dir = tempfile::tempdir().unwrap();
+        let p = Params::open(dir.path(), "d").unwrap();
+        assert!(!parallax_requested(&p));
+        assert_eq!(effective_sha(&p, SPRINGBOCK_SHA), SPRINGBOCK_SHA);
+        assert_eq!(effective_sha(&p, PARALLAX_SHA), SPRINGBOCK_SHA);
+        assert_eq!(effective_sha(&p, FAIRY_SHA), FAIRY_SHA);
+
+        for mode in [b"1".as_slice(), b"2"] {
+            p.put("CarrotCruiseMode", mode).unwrap();
+            assert!(parallax_requested(&p));
+            assert_eq!(effective_sha(&p, SPRINGBOCK_SHA), PARALLAX_SHA);
+            assert_eq!(effective_sha(&p, PARALLAX_SHA), PARALLAX_SHA);
+            assert_eq!(effective_sha(&p, FAIRY_SHA), FAIRY_SHA);
+        }
+        for mode in [b"0".as_slice(), b"3", b"bad"] {
+            p.put("CarrotCruiseMode", mode).unwrap();
+            assert!(!parallax_requested(&p));
+            assert_eq!(effective_sha(&p, SPRINGBOCK_SHA), SPRINGBOCK_SHA);
+        }
+
+        p.put(
+            ACTIVE,
+            serde_json::to_vec(&json!({"sha256": PARALLAX_SHA, "displayName": PARALLAX_NAME}))
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(
+            selected_with_additions(&p, None).unwrap(),
+            Some(parallax_entry())
         );
     }
 }

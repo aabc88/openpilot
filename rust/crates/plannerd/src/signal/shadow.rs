@@ -1,33 +1,19 @@
 //! Read-only model-speed comparison, run after publishing the longitudinal plan.
-use super::{prepare_lead_blocked, transport::Mode, PrepareAccel};
+use super::{
+    evidence::{evaluate, EvidenceInput, CONFIRM_S},
+    transport::Mode,
+    PrepareAccel,
+};
+pub use super::evidence::TopicStatus;
 use crate::{
     car_state::CarState,
-    carrot::{CarrotPlanner, TrafficState, XState},
-    driving_mode::DrivingMode,
+    carrot::{CarrotPlanner, XState},
     model::Model,
     radar::Radar,
-    types::PlannerMode,
 };
-use openpilot_cereal::log_capnp::LaneChangeState;
-use openpilot_control_policy::math::interp;
 use serde_json::{json, Value};
 
-const CONFIRM_S: f64 = 0.5;
-const MAX_GAP_S: f64 = 0.16;
 const REPORT_S: f64 = 0.5;
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TopicStatus {
-    pub valid: bool,
-    pub alive: bool,
-    pub receive_time: f64,
-}
-
-impl TopicStatus {
-    fn fresh(self, received: f64) -> bool {
-        self.valid && self.alive && (0. ..=MAX_GAP_S).contains(&(received - self.receive_time))
-    }
-}
 
 pub struct Input<'a> {
     pub model_mono_ns: u64,
@@ -172,6 +158,9 @@ impl Trial {
 #[derive(Debug)]
 pub struct SignalModelShadow {
     trials: [Trial; 2],
+    grace: Trial,
+    last_match: Option<f64>,
+    grace_frames: u64,
     last_ns: u64,
     previous: f64,
     failed: bool,
@@ -187,10 +176,22 @@ impl SignalModelShadow {
     pub fn new() -> Self {
         Self {
             trials: [Trial::new("all_red"), Trial::new("bend")],
+            grace: Trial::new("bend_grace"),
+            last_match: None,
+            grace_frames: 0,
             last_ns: 0,
             previous: 0.,
             failed: false,
         }
+    }
+
+    fn reset(&mut self) {
+        self.trials = [Trial::new("all_red"), Trial::new("bend")];
+        self.grace = Trial::new("bend_grace");
+        self.last_match = None;
+        self.grace_frames = 0;
+        self.last_ns = 0;
+        self.previous = 0.;
     }
 
     pub fn failed(&self) -> bool {
@@ -223,8 +224,7 @@ impl SignalModelShadow {
 
     fn handle_failure<E>(&mut self, emit: &mut impl FnMut(&str, Value) -> Result<(), E>) {
         // A malformed optional input or a failed diagnostic must not interrupt planning.
-        self.trials = [Trial::new("all_red"), Trial::new("bend")];
-        self.last_ns = 0;
+        self.reset();
         if !self.failed {
             self.failed = true;
             let _ = emit(
@@ -256,7 +256,10 @@ impl SignalModelShadow {
             0.
         };
         let color = input.carrot.signal_observation_color;
-        if color != 1 && self.trials.iter().all(|trial| trial.since.is_none()) {
+        if color != 1
+            && self.grace.since.is_none()
+            && self.trials.iter().all(|trial| trial.since.is_none())
+        {
             return Ok(());
         }
 
@@ -264,128 +267,92 @@ impl SignalModelShadow {
         let model = input.model;
         let carrot = input.carrot;
         let state = x_state_name(carrot.x_state);
-        let mut reason = "";
-        let received = input.received;
-        if !(dt > 0. && dt <= MAX_GAP_S) {
-            reason = "model_gap";
+        let evidence = evaluate(&EvidenceInput {
+            now,
+            dt,
+            received: input.received,
+            services: input.services,
+            can_valid: input.can_valid,
+            long_active: input.long_active,
+            car: cs,
+            model,
+            radar: input.radar,
+            carrot,
+            prepare_mode: input.prepare_mode,
+            yaw_deg_s: input.yaw_deg_s,
+            target: input.target,
+            should_stop: input.should_stop,
+        });
+        if evidence.reason == "model_gap" {
             dt = 0.;
-        } else if input.prepare_mode != Some(Mode::Prepare)
-            || carrot.config.traffic_light_mode == 0
-            || carrot.signal_detection_suspended
-            || carrot.driving_mode == DrivingMode::High
+        }
+        // Independent comparison only. A mismatch cannot start or confirm a
+        // trial. Both the model and the measured speed must still imply slowing.
+        let mut grace_reason = evidence.reason;
+        if evidence.reason.is_empty() {
+            self.last_match = Some(now);
+        } else if self.grace.start.is_some()
+            && evidence.brief_mismatch(now, self.last_match, cs.v_ego * 3.6)
         {
-            reason = "disabled";
-        } else if !input.can_valid
-            || !input.target.is_finite()
-            || !(0. ..=MAX_GAP_S).contains(&(received - now))
-            || !input.services.iter().all(|service| service.fresh(received))
-        {
-            reason = "invalid_input";
-        } else if cs.brake_pressed || cs.gas_pressed {
-            reason = if cs.brake_pressed { "brake" } else { "gas" };
-        } else if !input.long_active || carrot.mode != PlannerMode::Acc || cs.soft_hold_active != 0
-        {
-            reason = "control_inactive";
-        } else if cs.left_blinker
-            || cs.right_blinker
-            || model.meta.lane_change_state != LaneChangeState::Off
-        {
-            reason = "lane_change";
-        } else if input.should_stop
-            || carrot.traffic_state == TrafficState::Red
-            || !matches!(carrot.x_state, XState::E2eCruise | XState::E2eStopPrepare)
-        {
-            reason = "planner_handover";
-        } else if prepare_lead_blocked(input.radar) {
-            reason = "lead";
-        } else if !(25. ..82.).contains(&(cs.v_ego * 3.6)) {
-            reason = "speed";
-        } else if color != 1 {
-            reason = match color {
-                2 => "green",
-                3 => "mixed",
-                _ => "lost_red",
-            };
+            grace_reason = "";
+            self.grace_frames += 1;
         }
 
-        let (mut v0, mut v3, mut v5, mut y) = (None, None, None, None);
-        let yaw = input.yaw_deg_s.filter(|v| v.is_finite());
-        if reason.is_empty() {
-            let ts = &model.velocity.t;
-            let vs = &model.velocity.x;
-            let ys = &model.position.y;
-            if ts.len() != 33
-                || vs.len() != ts.len()
-                || ys.len() != ts.len()
-                || ts[0] != 0.
-                || ts[32] < 5.
-                || !ts.iter().all(|v| v.is_finite())
-                || !vs.iter().all(|v| v.is_finite())
-                || !ys[32].is_finite()
-                || ts.windows(2).any(|pair| pair[0] >= pair[1])
-            {
-                reason = "invalid_trajectory";
-            } else {
-                let v0_val = interp(0., ts, vs).map_err(|_| ())? * 3.6;
-                let v3_val = interp(3., ts, vs).map_err(|_| ())? * 3.6;
-                let v5_val = interp(5., ts, vs).map_err(|_| ())? * 3.6;
-                if ![v0_val, v3_val, v5_val].iter().all(|v| v.is_finite()) {
-                    reason = "invalid_trajectory";
-                } else {
-                    let y_val = ys[32];
-                    v0 = Some(v0_val);
-                    v3 = Some(v3_val);
-                    v5 = Some(v5_val);
-                    y = Some(y_val);
-                    if (v0_val - cs.v_ego * 3.6).abs() > 5. {
-                        reason = "speed_mismatch";
-                    } else if v0_val - v3_val < 2. || v0_val - v5_val < 4. {
-                        reason = "model_recovered";
-                    }
-                }
-            }
-        }
-
-        let enter = reason.is_empty()
-            && carrot.x_state == XState::E2eCruise
-            && !carrot.prepare_control_active
-            && matches!((v0, v3, v5), (Some(v0), Some(v3), Some(v5)) if v0 - v3 >= 4. && v0 - v5 >= 8.);
-        let bend = y.is_some_and(|v| v.abs() >= 5.) || yaw.is_some_and(|v| v.abs() > 1.5);
         let ego_kph = cs.v_ego * 3.6;
         let ego_kph = (cs.v_ego.is_finite() && ego_kph.is_finite()).then_some(ego_kph);
         let target_a = input.target.is_finite().then_some(input.target);
         let prepare_reason = carrot.prepare_decision.as_ref().map(|d| d.reason.as_str());
         let current_target = self.previous;
-        for trial in &mut self.trials {
-            let trial_enter = enter && (trial.name == "all_red" || bend);
+        let grace_frames = self.grace_frames;
+        let [all_red, bend_trial] = &mut self.trials;
+        let grace = &mut self.grace;
+        for (comparison, trial) in [(false, all_red), (false, bend_trial), (true, grace)] {
+            let trial_enter = evidence.enter && (trial.name == "all_red" || evidence.bend);
+            let trial_reason = if comparison {
+                grace_reason
+            } else {
+                evidence.reason
+            };
             if let Some(report) =
-                trial.step(now, dt, previous, current_target, trial_enter, reason)
+                trial.step(now, dt, previous, current_target, trial_enter, trial_reason)
             {
+                let mut payload = json!({
+                    "rule": report.rule,
+                    "phase": report.phase,
+                    "reason": report.reason,
+                    "elapsed_s": report.elapsed_s,
+                    "shadow_a": report.shadow_a,
+                    "target_delta_kph": report.target_delta_kph,
+                    "model_mono_ns": ns,
+                    "frame_id": model.frame_id,
+                    "color": color,
+                    "v0_kph": evidence.v0,
+                    "v3_kph": evidence.v3,
+                    "v5_kph": evidence.v5,
+                    "y_end_m": evidence.y,
+                    "yaw_deg_s": evidence.yaw,
+                    "x_state": state,
+                    "ego_kph": ego_kph,
+                    "target_a": target_a,
+                    "prepare_reason": prepare_reason,
+                });
+                if comparison {
+                    payload["mismatch_frames"] = json!(grace_frames);
+                }
                 emit(
-                    "signalModelShadow",
-                    json!({
-                        "rule": report.rule,
-                        "phase": report.phase,
-                        "reason": report.reason,
-                        "elapsed_s": report.elapsed_s,
-                        "shadow_a": report.shadow_a,
-                        "target_delta_kph": report.target_delta_kph,
-                        "model_mono_ns": ns,
-                        "frame_id": model.frame_id,
-                        "color": color,
-                        "v0_kph": v0,
-                        "v3_kph": v3,
-                        "v5_kph": v5,
-                        "y_end_m": y,
-                        "yaw_deg_s": yaw,
-                        "x_state": state,
-                        "ego_kph": ego_kph,
-                        "target_a": target_a,
-                        "prepare_reason": prepare_reason,
-                    }),
+                    if comparison {
+                        "signalModelShadowGrace"
+                    } else {
+                        "signalModelShadow"
+                    },
+                    payload,
                 )
                 .map_err(|_| ())?;
             }
+        }
+        if !grace_reason.is_empty() {
+            self.grace_frames = 0;
+            self.last_match = None;
         }
         Ok(())
     }
@@ -394,7 +361,11 @@ impl SignalModelShadow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parameters::Parameters, signal::prepare::Decision as PrepareDecision, Error};
+    use crate::{
+        carrot::TrafficState, parameters::Parameters,
+        signal::prepare::Decision as PrepareDecision, Error,
+    };
+    use openpilot_cereal::log_capnp::LaneChangeState;
 
     struct Settings;
     impl Parameters for Settings {
@@ -439,6 +410,7 @@ mod tests {
         yaw_deg_s: Option<f64>,
         observer: SignalModelShadow,
         events: Vec<Value>,
+        grace_events: Vec<Value>,
         clock: f64,
         model_mono_ns: u64,
     }
@@ -475,11 +447,22 @@ mod tests {
                 yaw_deg_s: Some(0.),
                 observer: SignalModelShadow::new(),
                 events: Vec::new(),
+                grace_events: Vec::new(),
                 clock: 100.,
                 model_mono_ns: 0,
             };
             harness.run(1, 0., 0.05); // establish the previous plan
             harness
+        }
+
+        fn mismatch(&mut self, offset: f64, slope: f64) {
+            self.model.velocity.x = self
+                .model
+                .velocity
+                .t
+                .iter()
+                .map(|t| 20. + offset / 3.6 - slope * t)
+                .collect();
         }
 
         fn record_current(&mut self, target: f64, should_stop: bool) {
@@ -504,10 +487,16 @@ mod tests {
                 should_stop,
             };
             let events = &mut self.events;
+            let grace_events = &mut self.grace_events;
             self.observer.record(&input, |name, event| -> Result<(), ()> {
-                assert_eq!(name, "signalModelShadow");
                 let encoded = serde_json::to_string(&event).unwrap();
                 assert!(!encoded.contains("NaN"));
+                if name == "signalModelShadowGrace" {
+                    assert_eq!(event["rule"], "bend_grace");
+                    grace_events.push(event);
+                    return Ok(());
+                }
+                assert_eq!(name, "signalModelShadow");
                 events.push(event);
                 Ok(())
             });
@@ -741,5 +730,115 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0]["phase"], "error");
         assert_eq!(errors[0]["reason"], "observation_failed");
+    }
+
+    #[test]
+    fn comparison_never_arms_during_mismatch() {
+        let mut h = Harness::new();
+        h.model.position.y[32] = -12.;
+        h.run(9, 0., 0.05);
+        h.mismatch(6., 1.5);
+        h.run(30, 0., 0.05);
+        h.mismatch(0., 1.5);
+        h.run(10, 0., 0.05);
+        assert!(h.grace_events.is_empty() && h.events.is_empty());
+        h.run(1, 0., 0.05);
+        assert_eq!(
+            h.grace_events[0]["frame_id"],
+            h.events.last().unwrap()["frame_id"]
+        );
+    }
+
+    #[test]
+    fn short_offset_only_extends_the_active_bend_comparison() {
+        let mut h = Harness::new();
+        h.yaw_deg_s = Some(2.);
+        h.run(15, 0., 0.05);
+        h.mismatch(6., 1.5);
+        h.run(5, 0., 0.05);
+        let last_two: Vec<_> = h.events[h.events.len() - 2..]
+            .iter()
+            .map(|e| e["reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(last_two, vec!["speed_mismatch", "speed_mismatch"]);
+        assert_eq!(h.grace_events.len(), 1);
+        h.mismatch(0., 1.5);
+        h.run(3, 0., 0.05);
+        h.carrot.signal_observation_color = 2;
+        h.run(1, 0., 0.05);
+        let end = h.grace_events.last().unwrap();
+        assert_eq!(end["phase"], "end");
+        assert_eq!(end["reason"], "green");
+        assert_eq!(end["mismatch_frames"].as_u64(), Some(5));
+        assert!(
+            end["target_delta_kph"].as_f64().unwrap()
+                > h.events.last().unwrap()["target_delta_kph"].as_f64().unwrap()
+        );
+        h.carrot.signal_observation_color = 1;
+        h.run(11, 0., 0.05);
+        assert_eq!(
+            h.grace_events.last().unwrap()["mismatch_frames"].as_u64(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn comparison_rejects_prolonged_large_or_recovered_offsets() {
+        for (offset, slope, frames) in [
+            (6., 1.5, 6),
+            (-6., 1.5, 6),
+            (8.1, 1.5, 1),
+            (6., 0.5, 1),
+            (-6., 0.1, 1),
+        ] {
+            let mut h = Harness::new();
+            h.model.position.y[32] = 8.;
+            h.run(11, 0., 0.05);
+            h.mismatch(offset, slope);
+            h.run(frames, 0., 0.05);
+            let last = h.grace_events.last().unwrap();
+            assert_eq!(last["reason"], "speed_mismatch", "offset={offset} slope={slope}");
+            assert_eq!(
+                last["mismatch_frames"].as_u64(),
+                Some((frames - 1) as u64),
+                "offset={offset} slope={slope}"
+            );
+        }
+    }
+
+    #[test]
+    fn mismatch_never_delays_other_exits() {
+        for reason in [
+            "lost_red",
+            "brake",
+            "lead",
+            "model_gap",
+            "planner_handover",
+            "lane_change",
+            "invalid_input",
+        ] {
+            let mut h = Harness::new();
+            h.model.position.y[32] = 8.;
+            h.run(11, 0., 0.05);
+            h.mismatch(6., 1.5);
+            h.run(1, 0., 0.05);
+            match reason {
+                "lost_red" => h.carrot.signal_observation_color = 0,
+                "brake" => h.car.brake_pressed = true,
+                "lead" => {
+                    h.radar.lead_one.status = true;
+                    h.radar.lead_one.d_rel = 20.;
+                }
+                "planner_handover" => h.carrot.x_state = XState::E2eStop,
+                "lane_change" => h.car.right_blinker = true,
+                "invalid_input" => h.valid[3] = false,
+                "model_gap" => {}
+                _ => unreachable!(),
+            }
+            let step = if reason == "model_gap" { 0.2 } else { 0.05 };
+            h.run(1, 0., step);
+            assert_eq!(h.grace_events.last().unwrap()["reason"], reason, "{reason}");
+            assert!(h.observer.grace.since.is_none(), "{reason}");
+        }
     }
 }

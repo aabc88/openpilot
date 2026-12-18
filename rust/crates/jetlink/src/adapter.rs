@@ -12,6 +12,9 @@ pub struct Adapter {
     previous_features: Vec<f32>,
     /// A navigation graph (N16): `navigation` follows the 12 scalars.
     navigation: bool,
+    /// Pinned Parallax Personal v3.5 graph: 10 motion floats follow the 12 scalars
+    /// and 4 forecast floats follow the 2,066 driving outputs.
+    parallax: bool,
 }
 impl Adapter {
     pub fn new() -> Result<Self, Error> {
@@ -30,6 +33,11 @@ impl Adapter {
         if let Some(section) = slices.get_mut("action") {
             section[1] = section[0] + 2;
         }
+        let parallax = spec.is_parallax();
+        if parallax {
+            slices.remove("hidden_state");
+            slices.remove("pad");
+        }
         Ok(Self {
             hidden: if spec.stateful() {
                 None
@@ -43,10 +51,11 @@ impl Adapter {
             },
             previous_desire: [0.0; 8],
             navigation: spec.navigation(),
+            parallax,
             reset_next: true,
             plan: slices["plan"],
             slices,
-            output_count: spec.output_count()?,
+            output_count: spec.local_output_count()?,
         })
     }
     pub fn reset(&mut self) {
@@ -91,6 +100,7 @@ impl Adapter {
         self.previous_desire = desire;
         Ok(Some(packed))
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_session(
         &mut self,
         warped: &[u8],
@@ -98,19 +108,26 @@ impl Adapter {
         traffic: [f32; 2],
         action: [f32; 2],
         navigation: &[f32; crate::model_spec::NAVIGATION_FLOATS],
+        parallax_motion: Option<[f32; crate::parallax::MOTION_FLOATS]>,
         packed_count: usize,
     ) -> Result<Vec<f32>, Error> {
         let extra = if self.navigation {
             crate::model_spec::NAVIGATION_FLOATS
+        } else if self.parallax {
+            crate::parallax::MOTION_FLOATS
         } else {
             self.previous_features.len()
         };
-        // Only a graph without navigation can send the scalars alone.
-        if packed_count != 12 + extra && (self.navigation || packed_count != 12) {
+        // Only a graph without navigation/Parallax can send the scalars alone.
+        if packed_count != 12 + extra && (self.navigation || self.parallax || packed_count != 12) {
             return Err(Error::Contract("session recurrent packed size"));
         }
         if self.navigation && !navigation.iter().all(|v| v.is_finite()) {
             return Err(Error::Contract("navigation input finite"));
+        }
+        let motion = parallax_motion.unwrap_or([0.0; crate::parallax::MOTION_FLOATS]);
+        if self.parallax && !motion.iter().all(|v| v.is_finite()) {
+            return Err(Error::Contract("parallax input finite"));
         }
         let controls = self
             .prepare(warped, desire, traffic, action, false)?
@@ -120,6 +137,8 @@ impl Adapter {
         if packed_count > 12 {
             if self.navigation {
                 packed.extend_from_slice(navigation);
+            } else if self.parallax {
+                packed.extend_from_slice(&motion);
             } else {
                 packed.extend_from_slice(&self.previous_features);
             }
@@ -144,7 +163,11 @@ impl Adapter {
             plan[1] = plan[0] + 990;
         }
         *self.slices.get_mut("plan").expect("validated plan") = plan;
-        let parsed = DrivingPrediction::parse(&RawOutputs::new(output, &self.slices)?)?;
+        let mut parsed = DrivingPrediction::parse(&RawOutputs::new(output, &self.slices)?)?;
+        if self.parallax {
+            let tail = &output[crate::parallax::PREFIX_FLOATS..crate::parallax::REPLY_FLOATS];
+            parsed.parallax = Some([tail[0], tail[1], tail[2], tail[3]]);
+        }
         if let Some([start, stop]) = self.hidden {
             self.previous_features.copy_from_slice(&output[start..stop]);
         }
@@ -205,7 +228,8 @@ mod n16_tests {
         let nav = [0.; crate::model_spec::NAVIGATION_FLOATS];
         let mut right = [0.; 8];
         right[4] = 1.;
-        let mut pack = |n| adapter.prepare_session(&warped, right, [1., 0.], [0.; 2], &nav, n);
+        let mut pack =
+            |n| adapter.prepare_session(&warped, right, [1., 0.], [0.; 2], &nav, None, n);
         assert!(pack(12).is_err());
         let full = pack(12 + nav.len()).unwrap();
         assert_eq!(full[4], 1.);
@@ -226,6 +250,7 @@ mod n16_tests {
                 [1., 0.],
                 [0.2, 0.],
                 &navigation,
+                None,
                 12 + crate::model_spec::NAVIGATION_FLOATS,
             )
             .unwrap();
@@ -234,5 +259,42 @@ mod n16_tests {
         let output = vec![0.01f32; spec.output_count().unwrap()];
         let deadline = crate::Deadline(crate::now_ns() + 1_000_000_000);
         adapter.parse(&output, deadline).expect("N16 output parses");
+    }
+
+    #[test]
+    fn parallax_adapter_packs_22_floats_and_parses_2070_outputs() {
+        let spec = crate::model_spec::ModelSpec::parse(crate::parallax::PARALLAX_SPEC_JSON).unwrap();
+        let mut adapter = Adapter::for_spec(&spec).unwrap();
+        let warped = vec![0u8; contract::WARPED_BYTES];
+        let nav = [0.0_f32; crate::model_spec::NAVIGATION_FLOATS];
+        let motion = crate::parallax::encode_motion(2, 13.0, 0.001, true, false, 42, 20_000_000_000);
+
+        // 12 floats without Parallax motion must be rejected.
+        assert!(adapter
+            .prepare_session(&warped, [0.; 8], [1., 0.], [0.2, 0.3], &nav, Some(motion), 12)
+            .is_err());
+
+        let packed = adapter
+            .prepare_session(&warped, [0.; 8], [1., 0.], [0.2, 0.3], &nav, Some(motion), 22)
+            .unwrap();
+        assert_eq!(packed.len(), 22);
+        assert_eq!(&packed[12..22], &motion);
+
+        // Absent motion packs 10 zeros.
+        let zero_packed = adapter
+            .prepare_session(&warped, [0.; 8], [1., 0.], [0.2, 0.3], &nav, None, 22)
+            .unwrap();
+        assert_eq!(&zero_packed[12..22], &[0.0; 10]);
+
+        let deadline = crate::Deadline(crate::now_ns() + 1_000_000_000);
+        for bad_len in [2066_usize, 22040, 2069, 2071] {
+            let bad = vec![0.0_f32; bad_len];
+            assert!(adapter.parse(&bad, deadline).is_err(), "len={bad_len}");
+        }
+
+        let mut output = vec![0.01_f32; crate::parallax::REPLY_FLOATS];
+        output[crate::parallax::PREFIX_FLOATS..].copy_from_slice(&[2.0, -0.45, 0.002, 0.0]);
+        let parsed = adapter.parse(&output, deadline).unwrap();
+        assert_eq!(parsed.parallax, Some([2.0, -0.45, 0.002, 0.0]));
     }
 }

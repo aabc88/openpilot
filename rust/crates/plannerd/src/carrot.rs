@@ -101,7 +101,7 @@ pub struct CarrotPlanner {
     pub x_stop: f64,
     pub actual_stop_distance: f64,
     stopping_count: u32,
-    traffic_starting_count: u32,
+    pub traffic_starting_count: u32,
     pub user_stop_distance: f64,
     start_sign_count: u64,
     stop_sign_count: u64,

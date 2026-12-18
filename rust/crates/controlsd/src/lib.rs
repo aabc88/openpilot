@@ -1,4 +1,5 @@
 pub mod camera_offset;
+pub mod carrot_cruise;
 pub mod centering;
 pub mod config;
 pub mod controller;

@@ -42,6 +42,7 @@ pub struct RuntimeSignals {
     prepare_mode: Option<Mode>,
     mode_since: f64,
     yaw_deg_s: Option<f64>,
+    course_observation: Option<serde_json::Value>,
     extra: Option<SubMaster>,
     last_start: Option<serde_json::Value>,
     last_start_log: f64,
@@ -59,6 +60,7 @@ impl RuntimeSignals {
             prepare_mode: None,
             mode_since: f64::NEG_INFINITY,
             yaw_deg_s: None,
+            course_observation: None,
             extra: None,
             last_start: None,
             last_start_log: -1.,
@@ -77,6 +79,10 @@ impl RuntimeSignals {
     }
     pub fn yaw_deg_s(&self) -> Option<f64> {
         self.yaw_deg_s
+    }
+    #[cfg(test)]
+    pub fn course_observation(&self) -> Option<&serde_json::Value> {
+        self.course_observation.as_ref()
     }
     fn mode(&mut self, now: f64) -> Result<Mode, Error> {
         self.ensure_params()?;
@@ -307,6 +313,7 @@ impl<C: Clock, O: Output> SignalSource for Source<'_, '_, C, O> {
     }
     fn prepare(&mut self) -> Result<PrepareRead<'_>, Error> {
         self.runtime.yaw_deg_s = None;
+        self.runtime.course_observation = None;
         let now = self.clock.monotonic();
         self.runtime.ensure_params()?;
         let params = self
@@ -368,6 +375,15 @@ impl<C: Clock, O: Output> SignalSource for Source<'_, '_, C, O> {
                     lane_probs: self.model.lane_line_probs.clone(),
                     lane_stds: self.model.lane_line_stds.clone(),
                 });
+                if mode == Mode::Prepare
+                    && context.enabled
+                    && context.valid
+                    && context.drive
+                    && g.yaw_deg_s.is_some()
+                    && !g.rate_uncertain
+                {
+                    self.runtime.course_observation = observation.clone();
+                }
             } else {
                 context.valid = false;
             }
@@ -446,6 +462,82 @@ impl<C: Clock, O: Output> SignalSource for Source<'_, '_, C, O> {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
+    fn course_limit(
+        &mut self,
+        session: &mut crate::signal::course::CourseSession,
+        input: &crate::carrot::Input<'_>,
+        carrot: &crate::carrot::CarrotPlanner,
+        target: f64,
+        previous: f64,
+        now: f64,
+        blocked: bool,
+    ) -> f64 {
+        if session.poll_throttled(now) {
+            return target;
+        }
+        let output = &mut *self.output;
+        let mut emit = |name: &str, fields: serde_json::Value| output.event(name, fields);
+        if self.runtime.ensure_params().is_err() {
+            session.fail(now, &mut emit);
+            return target;
+        }
+        let Some(params) = self.runtime.params.as_ref() else {
+            session.fail(now, &mut emit);
+            return target;
+        };
+        let state = self.views.0;
+        let status = |name: &str| -> Result<crate::signal::evidence::TopicStatus, Error> {
+            let topic = state.topic(name)?;
+            Ok(crate::signal::evidence::TopicStatus {
+                valid: topic.valid,
+                alive: topic.alive,
+                receive_time: topic.receive_time,
+            })
+        };
+        let built: Result<crate::signal::course::CourseInput<'_>, Error> = (|| {
+            let car = self.views.car()?;
+            let selfdrive = self.views.selfdrive()?;
+            Ok(crate::signal::course::CourseInput {
+                model_mono_ns: state.topic("modelV2")?.log_mono_time,
+                services: [
+                    status("carState")?,
+                    status("carControl")?,
+                    status("radarState")?,
+                    status("modelV2")?,
+                ],
+                state_services: [status("selfdriveState")?, status("controlsState")?],
+                can_valid: car.get_can_valid(),
+                long_active: self.views.control()?.get_long_active(),
+                drive: car.get_gear_shifter() == Ok(GearShifter::Drive),
+                enabled: selfdrive.get_enabled(),
+                experimental: selfdrive.get_experimental_mode(),
+                force_decel: self.views.controls()?.get_force_decel(),
+                car: input.car,
+                model: input.model,
+                radar: input.radar,
+                carrot,
+                prepare_mode: self.runtime.prepare_mode,
+                yaw_deg_s: self.runtime.yaw_deg_s,
+                course_observation: self.runtime.course_observation.as_ref(),
+            })
+        })();
+        match built {
+            Ok(course_input) => session.limit(
+                &course_input,
+                target,
+                previous,
+                now,
+                blocked,
+                || params.get_bool("ModelVSignalDecel"),
+                &mut emit,
+            ),
+            Err(_) => {
+                session.fail(now, &mut emit);
+                target
+            }
+        }
+    }
 }
 
 // This observation-only trace is compiled for isolated validation, never for
@@ -501,6 +593,7 @@ mod constructor_tests {
         assert!(runtime.prepare.enabled());
         assert_eq!(runtime.prepare_mode(), None);
         assert_eq!(runtime.yaw_deg_s(), None);
+        assert_eq!(runtime.course_observation(), None);
     }
 
     #[test]

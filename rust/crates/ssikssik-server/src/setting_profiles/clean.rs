@@ -26,7 +26,24 @@ pub(super) fn values(raw: &Value, catalog: &Catalog) -> Value {
     let Value::Object(fields) = raw else {
         return Value::Object(Vec::new());
     };
-    Value::Object(fields.iter().filter(|(key,_)|matches!(&catalog.by_name,Value::Object(allowed) if allowed.iter().any(|(name, definition)|name==key && !definition.get("search_only").truth()))).cloned().collect())
+    Value::Object(
+        fields
+            .iter()
+            .filter(|(key, _)| {
+                !Value::Text(key.clone())
+                    .string()
+                    .is_ok_and(|name| crate::params::backup_excluded(&name))
+                    && matches!(
+                        &catalog.by_name,
+                        Value::Object(allowed)
+                            if allowed.iter().any(|(name, definition)| {
+                                name == key && !definition.get("search_only").truth()
+                            })
+                    )
+            })
+            .cloned()
+            .collect(),
+    )
 }
 pub(super) fn profile(raw: &Value, catalog: &Catalog) -> Result<Option<Value>, Error> {
     if !matches!(raw, Value::Object(_)) {

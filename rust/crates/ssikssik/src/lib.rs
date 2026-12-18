@@ -45,6 +45,13 @@ pub static MODELS: LazyLock<Vec<Model>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("models.json")).expect("validated built-in model list")
 });
 pub fn model(key: &str) -> Option<Model> {
+    if key == catalog::PARALLAX_SHA {
+        return Some((
+            catalog::PARALLAX_SHA,
+            catalog::PARALLAX_NAME,
+            catalog::PARALLAX_SIZE,
+        ));
+    }
     let name = match key {
         "default" => return MODELS.first().copied(),
         "n16" => "N16 Nav",
@@ -100,18 +107,37 @@ fn library_with_storage(
     storage: Option<&Path>,
 ) -> Result<(), Error> {
     let active = catalog::selected_with_additions(p, storage)?.map(|m| m.sha);
-    let next = identity_entry(&slot(p, NEXT)?, storage)
-        .map(|m| m.sha)
-        .filter(|s| active.as_deref() != Some(s.as_str()));
+    let requested = identity_entry(&slot(p, NEXT)?, storage).map(|m| m.sha);
+    let parallax_on = catalog::parallax_requested(p);
+    let next = if let Some(req) = requested {
+        let effective = catalog::effective_sha(p, &req);
+        (active.as_deref() != Some(effective)).then(|| effective.to_owned())
+    } else if active.as_deref() == Some(catalog::SPRINGBOCK_SHA) && parallax_on {
+        Some(catalog::PARALLAX_SHA.to_owned())
+    } else if active.as_deref() == Some(catalog::PARALLAX_SHA) && !parallax_on {
+        Some(catalog::SPRINGBOCK_SHA.to_owned())
+    } else {
+        None
+    };
+    let include_parallax = active.as_deref() == Some(catalog::PARALLAX_SHA)
+        || next.as_deref() == Some(catalog::PARALLAX_SHA)
+        || (active.as_deref() == Some(catalog::SPRINGBOCK_SHA) && parallax_on);
+    let mut orin_models = Vec::new();
+    for m in catalog::all_models(storage) {
+        let is_springbok = m.sha == catalog::SPRINGBOCK_SHA;
+        orin_models.push(json!([m.sha, m.name, m.sha]));
+        if include_parallax && is_springbok {
+            orin_models.push(json!([
+                catalog::PARALLAX_SHA,
+                catalog::PARALLAX_NAME,
+                catalog::PARALLAX_SHA
+            ]));
+        }
+    }
     let editable = (p.get_bool("IsOffroad")? && !p.get_bool("IsOnroad")?) || parked;
     value["orin_model"] = json!(active);
     value["orin_next_model"] = json!(next);
-    value["orin_models"] = Value::Array(
-        catalog::all_models(storage)
-            .into_iter()
-            .map(|m| json!([m.sha, m.name, m.sha]))
-            .collect(),
-    );
+    value["orin_models"] = Value::Array(orin_models);
     let enabled = p.get_bool(USB)?;
     value["orin_enabled"] = json!(enabled);
     if let Some(fields) = value.as_object_mut() {
@@ -156,34 +182,63 @@ impl DriveSelection {
         if (started && old == Some(true) && !parked_window) || !p.get_bool(USB)? {
             return Ok(false);
         }
+        let cold_boot = started && old.is_none() && !parked_window;
         let pending = slot(p, NEXT)?;
-        let Some(entry) = identity_entry(&pending, None) else {
-            return Ok(false);
-        };
-        if started && old.is_none() && !parked_window {
-            let origin = pending["boot"].as_str().unwrap_or_default();
-            if origin.is_empty()
-                || origin == current_boot
-                || current_boot.is_empty()
-                || current_boot == "desktop"
-                || origin == "desktop"
-            {
-                return Ok(false);
+        if let Some(requested) = identity_entry(&pending, None) {
+            let allow_request = if cold_boot {
+                let origin = pending["boot"].as_str().unwrap_or_default();
+                !origin.is_empty()
+                    && origin != current_boot
+                    && !current_boot.is_empty()
+                    && current_boot != "desktop"
+                    && origin != "desktop"
+            } else {
+                true
+            };
+            if allow_request {
+                let target_sha = catalog::effective_sha(p, &requested.sha);
+                let target_entry = if target_sha == requested.sha {
+                    Some(requested)
+                } else {
+                    catalog::model_with_additions(None, target_sha)
+                };
+                if let Some(entry) = target_entry {
+                    if !catalog::selected_with_additions(p, None)?
+                        .is_some_and(|m| m.sha == entry.sha)
+                    {
+                        if slot(p, NEXT)? != pending {
+                            return Ok(false);
+                        }
+                        p.put(
+                            ACTIVE,
+                            &serde_json::to_vec(
+                                &json!({"sha256":entry.sha,"displayName":entry.name}),
+                            )
+                            .unwrap(),
+                        )?;
+                        return Ok(true);
+                    }
+                }
             }
         }
-        if catalog::selected_with_additions(p, None)?
-            .is_some_and(|m| m.sha == entry.sha)
-        {
-            return Ok(false);
+        if !cold_boot {
+            if let Some(current) = catalog::selected_with_additions(p, None)? {
+                let target_sha = catalog::effective_sha(p, &current.sha);
+                if target_sha != current.sha {
+                    if let Some(entry) = catalog::model_with_additions(None, target_sha) {
+                        p.put(
+                            ACTIVE,
+                            &serde_json::to_vec(
+                                &json!({"sha256":entry.sha,"displayName":entry.name}),
+                            )
+                            .unwrap(),
+                        )?;
+                        return Ok(true);
+                    }
+                }
+            }
         }
-        if slot(p, NEXT)? != pending {
-            return Ok(false);
-        }
-        p.put(
-            ACTIVE,
-            &serde_json::to_vec(&json!({"sha256":entry.sha,"displayName":entry.name})).unwrap(),
-        )?;
-        Ok(true)
+        Ok(false)
     }
 }
 
@@ -467,6 +522,142 @@ mod tests {
             listed[MODELS.len() + 1],
             json!([second_extra, "Extra Beta", second_extra])
         );
+    }
+
+    #[test]
+    fn drive_selection_and_library_promote_and_demote_parallax_safely() {
+        use catalog::{FAIRY_SHA, PARALLAX_NAME, PARALLAX_SHA, PARALLAX_SIZE, SPRINGBOCK_SHA};
+        let directory = tempfile::tempdir().unwrap();
+        let p = Params::open(directory.path(), "d").unwrap();
+        p.put_bool(USB, true).unwrap();
+        p.put_bool("IsOffroad", true).unwrap();
+        p.put("CarrotCruiseMode", b"0").unwrap();
+        assert_eq!(
+            model(PARALLAX_SHA),
+            Some((PARALLAX_SHA, PARALLAX_NAME, PARALLAX_SIZE))
+        );
+
+        let mut selection = DriveSelection::default();
+
+        // Offroad: selecting Springbok with mode 0 stays Springbok; parallax hidden in orin_models.
+        p.put(
+            NEXT,
+            &serde_json::to_vec(&json!({"sha256": SPRINGBOCK_SHA, "boot": "boot-1"})).unwrap(),
+        )
+        .unwrap();
+        assert!(selection
+            .update_with_boot_and_parked(&p, false, "boot-1", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, SPRINGBOCK_SHA);
+        let mut web = json!({});
+        library(&p, &mut web, false).unwrap();
+        assert_eq!(web["orin_model"], SPRINGBOCK_SHA);
+        assert_eq!(web["orin_next_model"], Value::Null);
+        assert_eq!(web["orin_models"].as_array().unwrap().len(), MODELS.len());
+
+        // Offroad: enabling CarrotCruiseMode=1 shows PARALLAX_SHA as next and right after Springbok,
+        // and promotes ACTIVE on update even without re-choosing model.
+        p.put("CarrotCruiseMode", b"1").unwrap();
+        let mut web = json!({});
+        library(&p, &mut web, false).unwrap();
+        assert_eq!(web["orin_next_model"], PARALLAX_SHA);
+        let listed = web["orin_models"].as_array().unwrap();
+        let sb_idx = listed
+            .iter()
+            .position(|row| row[0] == SPRINGBOCK_SHA)
+            .unwrap();
+        assert_eq!(
+            listed[sb_idx + 1],
+            json!([PARALLAX_SHA, PARALLAX_NAME, PARALLAX_SHA])
+        );
+
+        assert!(selection
+            .update_with_boot_and_parked(&p, false, "boot-1", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, PARALLAX_SHA);
+        let mut web = json!({});
+        library(&p, &mut web, false).unwrap();
+        assert_eq!(web["orin_model"], PARALLAX_SHA);
+        assert_eq!(web["orin_next_model"], Value::Null);
+        assert_eq!(
+            web["orin_models"].as_array().unwrap().len(),
+            MODELS.len() + 1
+        );
+
+        // Offroad without NEXT: toggling mode 1 -> 0 -> 2 demotes and promotes cleanly.
+        p.remove(NEXT).unwrap();
+        p.put("CarrotCruiseMode", b"0").unwrap();
+        let mut web = json!({});
+        library(&p, &mut web, false).unwrap();
+        assert_eq!(web["orin_next_model"], SPRINGBOCK_SHA);
+        assert!(selection
+            .update_with_boot_and_parked(&p, false, "boot-1", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, SPRINGBOCK_SHA);
+
+        p.put("CarrotCruiseMode", b"2").unwrap();
+        assert!(selection
+            .update_with_boot_and_parked(&p, false, "boot-1", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, PARALLAX_SHA);
+
+        // Mid-drive (started=true, previous=true, not parked): NEVER swaps on mode toggle or NEXT.
+        p.put_bool("IsOffroad", false).unwrap();
+        p.put_bool("IsOnroad", true).unwrap();
+        assert!(!selection
+            .update_with_boot_and_parked(&p, true, "boot-1", false)
+            .unwrap());
+        p.put("CarrotCruiseMode", b"0").unwrap();
+        p.put(
+            NEXT,
+            &serde_json::to_vec(&json!({"sha256": SPRINGBOCK_SHA, "boot": "boot-1"})).unwrap(),
+        )
+        .unwrap();
+        assert!(!selection
+            .update_with_boot_and_parked(&p, true, "boot-1", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, PARALLAX_SHA);
+
+        // Same-boot manager restart mid-drive: NEVER swaps even when mode changed.
+        assert!(!DriveSelection::default()
+            .update_with_boot_and_parked(&p, true, "boot-1", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, PARALLAX_SHA);
+
+        // Cold boot on a new boot with previous-boot NEXT: demotes to Springbok since mode == 0.
+        assert!(DriveSelection::default()
+            .update_with_boot_and_parked(&p, true, "boot-2", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, SPRINGBOCK_SHA);
+
+        // P-gear park window while started promotes/demotes even without NEXT.
+        p.remove(NEXT).unwrap();
+        p.put("CarrotCruiseMode", b"2").unwrap();
+        assert!(selection
+            .update_with_boot_and_parked(&p, true, "boot-2", true)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, PARALLAX_SHA);
+        p.put("CarrotCruiseMode", b"0").unwrap();
+        assert!(selection
+            .update_with_boot_and_parked(&p, true, "boot-2", true)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, SPRINGBOCK_SHA);
+
+        // Non-Springbok models are completely unaffected by CarrotCruiseMode.
+        p.put("CarrotCruiseMode", b"2").unwrap();
+        p.put(
+            NEXT,
+            &serde_json::to_vec(&json!({"sha256": FAIRY_SHA, "boot": "boot-2"})).unwrap(),
+        )
+        .unwrap();
+        assert!(selection
+            .update_with_boot_and_parked(&p, false, "boot-2", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, FAIRY_SHA);
+        assert!(!selection
+            .update_with_boot_and_parked(&p, false, "boot-2", false)
+            .unwrap());
+        assert_eq!(selected(&p).unwrap().unwrap().0, FAIRY_SHA);
     }
 }
 

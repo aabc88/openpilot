@@ -239,22 +239,43 @@ fn merge_orin_additions(
     catalog_path: &Path,
 ) {
     let additions = jetlink_catalog::additions_from(catalog_path);
+    let parallax_on = openpilot_ssikssik::catalog::parallax_requested(params);
+    let active = selected_sha_with_additions(params, &additions).ok();
+    let requested = requested_sha_with_additions(params, &additions).ok().flatten();
+    let next_model = if let Some(req) = requested {
+        let effective = openpilot_ssikssik::catalog::effective_sha(params, &req);
+        (active.as_deref() != Some(effective)).then(|| effective.to_owned())
+    } else if active.as_deref() == Some(openpilot_ssikssik::catalog::SPRINGBOCK_SHA) && parallax_on
+    {
+        Some(openpilot_ssikssik::catalog::PARALLAX_SHA.to_owned())
+    } else if active.as_deref() == Some(openpilot_ssikssik::catalog::PARALLAX_SHA) && !parallax_on {
+        Some(openpilot_ssikssik::catalog::SPRINGBOCK_SHA.to_owned())
+    } else {
+        None
+    };
+    let include_parallax = active.as_deref() == Some(openpilot_ssikssik::catalog::PARALLAX_SHA)
+        || next_model.as_deref() == Some(openpilot_ssikssik::catalog::PARALLAX_SHA)
+        || (active.as_deref() == Some(openpilot_ssikssik::catalog::SPRINGBOCK_SHA) && parallax_on);
     // Match `openpilot/jetlink_models.py:available_models()` (`{**MODELS, **additions()}`)
     // in exact built-in + feed order so cached additions are never SHA-sorted by `BTreeMap`.
-    let mut models: Vec<serde_json::Value> = openpilot_ssikssik::MODELS
-        .iter()
-        .map(|&(sha, name, _)| serde_json::json!([sha, name, sha]))
-        .collect();
+    let mut models = Vec::new();
+    for &(sha, name, _) in openpilot_ssikssik::MODELS.iter() {
+        models.push(serde_json::json!([sha, name, sha]));
+        if include_parallax && sha == openpilot_ssikssik::catalog::SPRINGBOCK_SHA {
+            models.push(serde_json::json!([
+                openpilot_ssikssik::catalog::PARALLAX_SHA,
+                openpilot_ssikssik::catalog::PARALLAX_NAME,
+                openpilot_ssikssik::catalog::PARALLAX_SHA
+            ]));
+        }
+    }
     for row in &additions {
         models.push(serde_json::json!([row.sha, row.name, row.sha]));
     }
     value["orin_models"] = serde_json::Value::Array(models);
-    if let Ok(active) = selected_sha_with_additions(params, &additions) {
+    if let Some(active) = active {
         value["orin_model"] = serde_json::json!(active);
-        if let Ok(next) = requested_sha_with_additions(params, &additions) {
-            let pending = next.filter(|sha| active != *sha);
-            value["orin_next_model"] = serde_json::json!(pending);
-        }
+        value["orin_next_model"] = serde_json::json!(next_model);
     }
 }
 
@@ -394,7 +415,7 @@ fn handle_action_with(
             } else {
                 return Err("enable Jetlink USB and select a listed model".into());
             };
-            if current == target_sha {
+            if current == openpilot_ssikssik::catalog::effective_sha(p, &target_sha) {
                 // Re-selecting the active model must wake the parked worker even without a slot change.
                 request_park_service(parked, park_request_path);
             }
@@ -1016,5 +1037,75 @@ mod tests {
         assert_eq!(reply["library"]["orin_model"], fairy);
         assert_eq!(reply["library"]["orin_next_model"], serde_json::Value::Null);
         assert!(request_path.exists());
+    }
+
+    #[test]
+    fn orin_library_normalizes_parallax_entry_next_model_and_park_wakeup() {
+        use openpilot_ssikssik::catalog::{PARALLAX_NAME, PARALLAX_SHA, SPRINGBOCK_SHA};
+        let (dir, library, repo) = test_library();
+        let params = openpilot_params::Params::open(&dir.path().join("params"), "d").unwrap();
+        let request_path = dir.path().join("ssikssik-jetlink-request");
+        params.put_bool("IsOnroad", true).unwrap();
+        params.put_bool(openpilot_ssikssik::USB, true).unwrap();
+        params
+            .put(
+                openpilot_ssikssik::ACTIVE,
+                serde_json::json!({"sha256": SPRINGBOCK_SHA, "displayName": "Springbok"})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+
+        // Mode 0: Parallax is hidden from orin_models and orin_next_model is null.
+        params.put("CarrotCruiseMode", b"0").unwrap();
+        let status = status_with_parked(&library, &repo, Some(&params), false);
+        assert_eq!(status["orin_model"], SPRINGBOCK_SHA);
+        assert_eq!(status["orin_next_model"], serde_json::Value::Null);
+        assert_eq!(
+            status["orin_models"].as_array().unwrap().len(),
+            openpilot_ssikssik::MODELS.len()
+        );
+
+        // Mode 1 while on Springbok: orin_next_model shows PARALLAX_SHA and inserts Parallax right after Springbok.
+        params.put("CarrotCruiseMode", b"1").unwrap();
+        let status = status_with_parked(&library, &repo, Some(&params), false);
+        assert_eq!(status["orin_model"], SPRINGBOCK_SHA);
+        assert_eq!(status["orin_next_model"], PARALLAX_SHA);
+        let models = status["orin_models"].as_array().unwrap();
+        let sb_idx = models.iter().position(|row| row[0] == SPRINGBOCK_SHA).unwrap();
+        assert_eq!(
+            models[sb_idx + 1],
+            serde_json::json!([PARALLAX_SHA, PARALLAX_NAME, PARALLAX_SHA])
+        );
+
+        // Once active on PARALLAX_SHA with mode 1, re-selecting SPRINGBOCK_SHA while parked wakes park.
+        params
+            .put(
+                openpilot_ssikssik::ACTIVE,
+                serde_json::json!({"sha256": PARALLAX_SHA, "displayName": PARALLAX_NAME})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let pick_sb = serde_json::json!({"action": "orin", "model": SPRINGBOCK_SHA}).to_string();
+        let reply = handle_action_with(
+            &library,
+            &repo,
+            Ok(&params),
+            pick_sb.as_bytes(),
+            true,
+            &request_path,
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["library"]["orin_model"], PARALLAX_SHA);
+        assert_eq!(reply["library"]["orin_next_model"], serde_json::Value::Null);
+        assert!(request_path.exists());
+
+        // Switching mode back to 0 while active on Parallax shows SPRINGBOCK_SHA as orin_next_model.
+        params.put("CarrotCruiseMode", b"0").unwrap();
+        let status = status_with_parked(&library, &repo, Some(&params), false);
+        assert_eq!(status["orin_model"], PARALLAX_SHA);
+        assert_eq!(status["orin_next_model"], SPRINGBOCK_SHA);
     }
 }

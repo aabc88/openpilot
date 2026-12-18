@@ -71,7 +71,7 @@ impl Default for Guard {
         }
     }
 }
-fn front(b: [f64; 4]) -> bool {
+pub(crate) fn front(b: [f64; 4]) -> bool {
     b.iter().all(|v| v.is_finite())
         && 0. <= b[0]
         && b[0] < b[2]

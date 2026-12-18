@@ -1,7 +1,7 @@
 //! Driver-initiated boundary approach indication, with lamp-feedback
 //! isolation. Observes a manual maneuver; never supplies a lane-change
 //! desire. Port of carrot's `desire_lib/boundary_indicator.py`.
-use super::lane::{finite, manual_boundary};
+use super::lane::{adjacent_lane, finite, manual_boundary};
 use crate::types::{Car, Model};
 
 /// Brief confidence loss during a continuous driver crossing.
@@ -377,6 +377,10 @@ impl BoundaryIndicator {
             && self.rates[1 - i] < -0.4
             && (self.rates[0] + self.rates[1]).abs() < 0.35
         {
+            // Check space at the actual request, not during earlier steering or an active hold.
+            if direction == 2 && !adjacent_lane(car, model, direction, now) {
+                return Some(());
+            }
             self.request_direction = direction;
             self.request_time = now;
             self.own(now, direction);

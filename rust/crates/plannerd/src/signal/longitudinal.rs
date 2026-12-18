@@ -41,12 +41,24 @@ pub struct Constraints {
 }
 impl Constraints {
     pub fn apply(&mut self, input: &Input, output: &mut Output) {
+        self.apply_with_course(input, output, |target, _, _, _| target);
+    }
+
+    /// Apply preparation, optional closed-course model speed cap, and stopped
+    /// start-guard constraints. Returns whether the closed-course cap reduced
+    /// the target acceleration (`model_course_active`).
+    pub fn apply_with_course(
+        &mut self,
+        input: &Input,
+        output: &mut Output,
+        course: impl FnOnce(f64, f64, f64, bool) -> f64,
+    ) -> bool {
         let elapsed = self.time.map_or_else(
             || input.now - (input.now - input.dt),
             |last| input.now - last,
         );
         self.time = Some(input.now);
-        let active = input.prepare_active
+        let prepare_active = input.prepare_active
             && input.control_active
             && !input.reset
             && !input.gas
@@ -73,7 +85,12 @@ impl Constraints {
             });
         let previous = self.previous.unwrap_or(input.ego_accel);
         let uncapped = output.accel;
-        output.accel = self.accel.apply(output.accel, previous, elapsed, active);
+        output.accel = self
+            .accel
+            .apply(output.accel, previous, elapsed, prepare_active);
+        output.accel = course(output.accel, previous, elapsed, prepare_active);
+        let model_course_active = !prepare_active && output.accel < uncapped;
+        let active = prepare_active || model_course_active;
         self.previous = Some(output.accel);
         if active {
             output.coasting = 0.;
@@ -91,15 +108,22 @@ impl Constraints {
             output.speed = 0.;
             output.accel = minimum(output.accel, 0.);
         }
+        model_course_active
     }
     pub fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({"time":self.time,"previous":self.previous,"cap":self.accel.cap})
     }
 }
-pub fn action(hold: bool, prepare: bool, control_active: bool, green: bool) -> u8 {
+pub fn action(
+    hold: bool,
+    prepare: bool,
+    control_active: bool,
+    model_course_active: bool,
+    green: bool,
+) -> u8 {
     if hold {
         1
-    } else if prepare && control_active {
+    } else if (prepare && control_active) || model_course_active {
         2
     } else if green {
         3
@@ -150,7 +174,51 @@ mod tests {
         assert_eq!(output.accel, -2.);
         assert_eq!(output.speed, 0.);
         assert!(output.should_stop);
-        assert_eq!(action(true, true, true, true), 1);
-        assert_eq!(action(false, true, true, true), 2);
+        assert_eq!(action(true, true, true, true, true), 1);
+        assert_eq!(action(false, true, true, false, true), 2);
+        assert_eq!(action(false, false, false, true, true), 2);
+        assert_eq!(action(false, false, false, false, true), 3);
+        assert_eq!(action(false, false, false, false, false), 0);
+    }
+
+    #[test]
+    fn course_cap_updates_downstream_speed_jerk_and_coasting_only_when_reducing() {
+        let mut constraints = Constraints::default();
+        let input = Input {
+            now: 10.,
+            dt: 0.05,
+            prepare_active: false,
+            control_active: false,
+            hold: false,
+            reset: false,
+            gas: false,
+            brake: false,
+            acc: true,
+            lead_one: false,
+            lead_two: false,
+            lead_one_distance: 0.,
+            lead_two_distance: 0.,
+            soft_hold_active: 0,
+            ego_speed: 20.,
+            ego_accel: 0.,
+        };
+        let mut output = Output {
+            should_stop: false,
+            speed: 20.,
+            accel: 0.,
+            jerk: 0.,
+            a_desired: 0.,
+            coasting: 5.,
+        };
+        let active = constraints.apply_with_course(&input, &mut output, |target, _, _, prepare| {
+            assert!(!prepare);
+            target - 0.0125
+        });
+        assert!(active);
+        assert!((output.accel - (-0.0125)).abs() < 1e-12);
+        assert_eq!(output.coasting, 0.);
+        assert!(output.speed < 20.);
+        assert!(output.jerk < 0.);
+        assert_eq!(output.a_desired, output.accel);
     }
 }

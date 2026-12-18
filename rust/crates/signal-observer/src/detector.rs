@@ -99,15 +99,22 @@ pub fn housing_proposals(
     let pixels = roi(gray, width as usize, height as usize, [ox, oy, ex, ey])
         .ok_or(cv::Error::Contract("housing proposal region is empty"))?;
     let dims = cv::Dimensions::new((ex - ox) as u32, (ey - oy) as u32)?;
+    let layout = cv::ImageLayout::new(dims, cv::Format::Gray)?;
+    // A strict dark threshold reverses min and max. Closing grayscale once
+    // gives the same masks as opening each binary image with this kernel.
+    let closed = cv::morphology_close(
+        cv::ImageView::new(&pixels, layout)?,
+        cv::Dimensions::new(3, 2)?,
+    )?
+    .into_data();
     let mut candidates = Vec::new();
     for threshold in [45, 70, 100, 130] {
-        let mask: Vec<_> = pixels
+        let mask: Vec<_> = closed
             .iter()
             .map(|v| if *v < threshold { 255 } else { 0 })
             .collect();
-        let input = cv::ImageView::new(&mask, cv::ImageLayout::new(dims, cv::Format::Gray)?)?;
-        let dark = cv::morphology_open(input, cv::Dimensions::new(3, 2)?)?;
-        for contour in cv::external_contours(dark.view())? {
+        let dark = cv::ImageView::new(&mask, layout)?;
+        for contour in cv::external_contours(dark)? {
             let (x, y, w, h) = (
                 contour.bounds.x + ox,
                 contour.bounds.y + oy,

@@ -112,6 +112,8 @@ pub struct FrameInput {
     pub action: [f32; 2],
     /// N16 `navigation` (zeros without a route); ignored by other graphs.
     pub navigation: [f32; crate::model_spec::NAVIGATION_FLOATS],
+    /// Parallax per-frame motion sample (zeros when ineligible); ignored by other graphs.
+    pub parallax_motion: Option<[f32; crate::parallax::MOTION_FLOATS]>,
 }
 /// How long modeld waits for the peer's answer to one frame: carrot's local
 /// client timeout (link.py `timeout=.15`). A frame slower than 50 ms is late,
@@ -228,6 +230,8 @@ pub struct Runtime {
     shadow_streak: u32,
     /// The connected graph takes N16 navigation inputs.
     navigation_model: bool,
+    /// The connected graph is the pinned Parallax Personal v3.5 export.
+    parallax_model: bool,
     speed: SpeedGate,
     /// Stage times of the peer frame collected since the last `begin`.
     last_stages: Option<Stages>,
@@ -284,6 +288,7 @@ impl Runtime {
             probe_passed: false,
             shadow_streak: 0,
             navigation_model: false,
+            parallax_model: false,
             speed: SpeedGate::default(),
             last_stages: None,
             frame: 0,
@@ -357,6 +362,7 @@ impl Runtime {
         // Readiness and navigation inputs belong only to a connected graph.
         self.status.validated = false;
         self.navigation_model = false;
+        self.parallax_model = false;
         self.status.decision = self.transition.update(false, self.controls, Outcome::Lost);
         self.cancel();
         self.model = None;
@@ -384,6 +390,7 @@ impl Runtime {
                 self.identity = Some(model.client.identity.clone());
                 self.selected_sha = model.client.session.spec.sha256.clone();
                 self.navigation_model = model.client.session.spec.navigation();
+                self.parallax_model = model.client.session.spec.is_parallax();
                 self.speed.clear();
                 match model.client.cancel_handle() {
                     Ok(handle) => self.cancel = Some(handle),
@@ -458,6 +465,12 @@ impl Runtime {
     pub fn navigation_model(&self) -> bool {
         self.navigation_model
     }
+    /// Whether the pinned or connected Jetlink model is Parallax Personal v3.5.
+    pub fn parallax_selected(&self) -> bool {
+        self.parallax_model
+            || self.selected_sha == crate::parallax::PARALLAX_SHA
+            || matches!(&self.peer, Peer::Selected(sha) if sha == crate::parallax::PARALLAX_SHA)
+    }
     pub fn selected_sha(&self) -> &str {
         &self.selected_sha
     }
@@ -474,6 +487,7 @@ impl Runtime {
             traffic,
             action,
             navigation,
+            parallax_motion,
         } = input;
         self.started = Instant::now();
         self.last_stages = None;
@@ -564,6 +578,7 @@ impl Runtime {
                 traffic,
                 action,
                 &navigation,
+                parallax_motion,
                 model.client.session.packed_count(),
             )
         });
@@ -869,6 +884,7 @@ mod tests {
             traffic: [1.0, 0.0],
             action: [0.0; 2],
             navigation: [0.0; crate::model_spec::NAVIGATION_FLOATS],
+            parallax_motion: None,
         }
     }
 

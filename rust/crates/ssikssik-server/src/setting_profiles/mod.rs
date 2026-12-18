@@ -80,6 +80,9 @@ impl<'a> ProfileStore<'a> {
                 continue;
             }
             let name = Value::Text(key.clone()).string()?;
+            if crate::params::backup_excluded(&name) {
+                continue;
+            }
             let default = if definition.has("default") {
                 definition.get("default").clone()
             } else {
@@ -211,5 +214,72 @@ impl<'a> ProfileStore<'a> {
             clean::values(values, self.catalog)
         };
         Ok(restore.apply(&values, &Value::Null, &Value::text("profile"))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_catalog() -> Catalog {
+        Catalog::from_data(
+            Value::parse(
+                r#"{"params":[
+                    {"name":"CruiseSpeed1","default":30,"min":0,"max":160},
+                    {"name":"DriverMonitoringEnabled","default":1,"search_only":true},
+                    {"name":"ModelVSignalDecel","default":0}
+                ]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn model_v_signal_decel_is_excluded_from_profile_snapshots_and_cleaning() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let catalog = test_catalog();
+        let store = ProfileStore::new(&dir.path().join("profiles.json"), &catalog);
+        let mut backend = Backend::memory(dir.path().to_path_buf());
+        backend.put("CruiseSpeed1", &Value::text("45"), None)?;
+        backend.put("ModelVSignalDecel", &Value::text("1"), None)?;
+
+        let snapshot = store.snapshot(&backend)?;
+        assert!(snapshot.has("CruiseSpeed1"));
+        assert!(!snapshot.has("DriverMonitoringEnabled"));
+        assert!(!snapshot.has("ModelVSignalDecel"));
+
+        let cleaned = clean::values(
+            &Value::parse(
+                r#"{"CruiseSpeed1":45,"DriverMonitoringEnabled":0,"ModelVSignalDecel":1}"#,
+            )?,
+            &catalog,
+        );
+        assert!(cleaned.has("CruiseSpeed1"));
+        assert!(!cleaned.has("DriverMonitoringEnabled"));
+        assert!(!cleaned.has("ModelVSignalDecel"));
+
+        let creation = Creation {
+            id: "p1".into(),
+            now: "2026-12-18T00:00:00Z".into(),
+            meta: Value::object([]),
+        };
+        let created = store
+            .create(&Value::text("Course"), &creation, &backend)
+            .map_err(|error| Error::Source(error.to_string()))?;
+        let created_values = created.get("values");
+        assert!(created_values.has("CruiseSpeed1"));
+        assert!(!created_values.has("DriverMonitoringEnabled"));
+        assert!(!created_values.has("ModelVSignalDecel"));
+
+        // Legacy profiles on disk containing ModelVSignalDecel are also stripped on read.
+        let legacy = Value::parse(
+            r#"{"profiles":[{"id":"p2","name":"Legacy","created_at":"2026-12-18T00:00:00Z","values":{"CruiseSpeed1":50,"ModelVSignalDecel":1}}]}"#,
+        )?;
+        crate::state::write(&dir.path().join("profiles.json"), &legacy)?;
+        let loaded = store.get(&Value::text("p2"))?.expect("profile p2");
+        assert!(loaded.get("values").has("CruiseSpeed1"));
+        assert!(!loaded.get("values").has("ModelVSignalDecel"));
+        Ok(())
     }
 }

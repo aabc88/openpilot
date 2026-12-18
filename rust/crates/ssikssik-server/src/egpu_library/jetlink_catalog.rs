@@ -102,10 +102,12 @@ pub(super) fn parse(data: &[u8]) -> Result<Vec<Addition>, &'static str> {
         .map(|m| m.0[..16].to_owned())
         .collect();
     prefixes.insert(BEHAVIOR_SOURCE[..16].to_owned());
+    prefixes.insert(openpilot_ssikssik::catalog::PARALLAX_SHA[..16].to_owned());
     let mut names: HashSet<String> = openpilot_ssikssik::MODELS
         .iter()
         .map(|m| m.1.to_lowercase())
         .collect();
+    names.insert(openpilot_ssikssik::catalog::PARALLAX_NAME.to_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
     let mut extra: Vec<Addition> = Vec::new();
 
@@ -122,6 +124,13 @@ pub(super) fn parse(data: &[u8]) -> Result<Vec<Addition>, &'static str> {
         let size_val = map.get("size");
         if let Some(&builtin_size) = builtins.get(sha) {
             if size_val.and_then(Value::as_u64) != Some(builtin_size) {
+                return Err("built-in model size changed");
+            }
+            continue;
+        }
+        if sha == openpilot_ssikssik::catalog::PARALLAX_SHA {
+            if size_val.and_then(Value::as_u64) != Some(openpilot_ssikssik::catalog::PARALLAX_SIZE)
+            {
                 return Err("built-in model size changed");
             }
             continue;
@@ -598,5 +607,53 @@ pub(super) mod tests {
         assert_eq!(saved.len(), 2);
         assert_eq!(saved[0].sha, sha1);
         assert_eq!(saved[1].sha, sha2);
+    }
+
+    #[test]
+    fn parse_reserves_parallax_and_ignores_matching_parallax_row() {
+        use openpilot_ssikssik::catalog::{PARALLAX_NAME, PARALLAX_SHA, PARALLAX_SIZE};
+        let mut with_px = builtin_rows();
+        with_px.push(json!({
+            "sha": PARALLAX_SHA,
+            "name": PARALLAX_NAME,
+            "size": PARALLAX_SIZE,
+            "jetlink": "standard-v1",
+        }));
+        assert!(parse(&serde_json::to_vec(&with_px).unwrap())
+            .unwrap()
+            .is_empty());
+
+        let mut wrong_size = builtin_rows();
+        wrong_size.push(json!({
+            "sha": PARALLAX_SHA,
+            "name": PARALLAX_NAME,
+            "size": PARALLAX_SIZE + 1,
+        }));
+        assert_eq!(
+            parse(&serde_json::to_vec(&wrong_size).unwrap()),
+            Err("built-in model size changed")
+        );
+
+        let mut prefix_hit = builtin_rows();
+        prefix_hit.push(valid_addition_row(
+            &format!("{}{}", &PARALLAX_SHA[..16], "0".repeat(48)),
+            "Parallax Prefix Clone",
+            None,
+        ));
+        assert_eq!(
+            parse(&serde_json::to_vec(&prefix_hit).unwrap()),
+            Err("invalid Jetlink entry")
+        );
+
+        let mut name_hit = builtin_rows();
+        name_hit.push(valid_addition_row(
+            &"99".repeat(32),
+            &PARALLAX_NAME.to_lowercase(),
+            None,
+        ));
+        assert_eq!(
+            parse(&serde_json::to_vec(&name_hit).unwrap()),
+            Err("invalid Jetlink entry")
+        );
     }
 }

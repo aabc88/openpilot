@@ -41,6 +41,7 @@ fn gap_action(action: &str) -> bool {
 
 pub(super) struct AssistantSpeed {
     root: PathBuf,
+    request_path: PathBuf,
     started: f64,
     seen: VecDeque<String>,
     active: Option<Active>,
@@ -48,8 +49,14 @@ pub(super) struct AssistantSpeed {
 
 impl AssistantSpeed {
     pub fn new(started: f64) -> Self {
+        Self::with_root(PathBuf::from(ROOT), started)
+    }
+
+    pub fn with_root(root: PathBuf, started: f64) -> Self {
+        let request_path = root.join("request.json");
         Self {
-            root: ROOT.into(),
+            root,
+            request_path,
             started,
             seen: VecDeque::with_capacity(128),
             active: None,
@@ -93,7 +100,7 @@ impl AssistantSpeed {
         if self.active.is_some() {
             return None;
         }
-        let command = read_json(&self.root.join("request.json"));
+        let command = read_json(&self.request_path);
         let id = command
             .get("id")
             .and_then(Value::as_str)
@@ -243,12 +250,7 @@ mod tests {
             std::env::temp_dir().join(format!("assistant-gap-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        AssistantSpeed {
-            root,
-            started: 0.,
-            seen: VecDeque::new(),
-            active: None,
-        }
+        AssistantSpeed::with_root(root, 0.)
     }
 
     fn request(s: &AssistantSpeed, id: char, action: &str, value: Option<i64>) {

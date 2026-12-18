@@ -302,10 +302,9 @@ impl LongitudinalPlanner {
         parameters: &mut impl Parameters,
         wall_clock: &mut impl FnMut() -> f64,
         mono_clock: &mut impl FnMut() -> f64,
-        signals: Option<&mut dyn crate::carrot::SignalSource>,
+        mut signals: Option<&mut (dyn crate::carrot::SignalSource + '_)>,
     ) -> Result<Option<i32>, Error> {
         let previous_a_target = self.target_acceleration;
-        let signal_owner = signals.is_some();
         if self.slow_params.refresh_if_due(self.dt, parameters)? {
             self.coasting_percent = self.slow_params.coasting_percent;
         }
@@ -324,7 +323,7 @@ impl LongitudinalPlanner {
             parameters,
             wall_clock,
             mono_clock,
-            signals,
+            signals.as_deref_mut(),
         )?;
         self.mpc.mode = carrot.mode;
         let mut cruise = self.cruise_kph * (1. / 3.6);
@@ -586,9 +585,21 @@ impl LongitudinalPlanner {
                 self.desired_acceleration = minimum(self.desired_acceleration, 0.);
             }
         }
-        if signal_owner {
-            self.apply_signal_constraints(&crate::signal::longitudinal::Input {
-                now: mono_clock(),
+        if let Some(source) = signals {
+            let now = mono_clock();
+            let stop_line_blocks = self
+                .stop_line_decision
+                .as_ref()
+                .is_some_and(|d| d.active || d.warn || d.fault);
+            let mpc_blocked = reset
+                || self.fcw
+                || self.mpc.mode != PlannerMode::Acc
+                || stop_line_blocks
+                || self.mpc.solution_status != 0
+                || self.mpc.source != MpcSource::Cruise
+                || self.coasting_target > 0.;
+            let signal_input = crate::signal::longitudinal::Input {
+                now,
                 dt: self.dt,
                 prepare_active: carrot.prepare_decision.as_ref().is_some_and(|d| d.active),
                 control_active: carrot.prepare_control_active,
@@ -605,7 +616,48 @@ impl LongitudinalPlanner {
                 soft_hold_active: car.soft_hold_active,
                 ego_speed: car.v_ego,
                 ego_accel: car.a_ego,
-            });
+            };
+            let mut output = crate::signal::longitudinal::Output {
+                should_stop: self.should_stop,
+                speed: self.target_speed,
+                accel: self.target_acceleration,
+                jerk: self.target_jerk,
+                a_desired: self.desired_acceleration,
+                coasting: self.coasting_target,
+            };
+            let should_stop = output.should_stop;
+            let model_course = &mut self.model_course;
+            let course_active = self.signal_constraints.apply_with_course(
+                &signal_input,
+                &mut output,
+                |target, previous, elapsed, prepare_active| {
+                    let Some(session) = model_course.as_mut() else {
+                        return target;
+                    };
+                    let blocked = prepare_active
+                        || mpc_blocked
+                        || should_stop
+                        || !(0. < elapsed && elapsed <= crate::signal::evidence::MAX_GAP_S);
+                    source.course_limit(
+                        session,
+                        &input.carrot,
+                        carrot,
+                        target,
+                        previous,
+                        now,
+                        blocked,
+                    )
+                },
+            );
+            self.model_course_active = course_active;
+            self.should_stop = output.should_stop;
+            self.target_speed = output.speed;
+            self.target_acceleration = output.accel;
+            self.target_jerk = output.jerk;
+            self.desired_acceleration = output.a_desired;
+            self.coasting_target = output.coasting;
+        } else {
+            self.model_course_active = false;
         }
         self.limit_lane_change_acceleration(input, carrot, previous_a_target, reset);
         self.apply_closing_merge_coast(input, carrot, previous_a_target, reset);

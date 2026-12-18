@@ -39,6 +39,7 @@ rust::Vec<std::uint8_t> rgb_gray(rust::Slice<const std::uint8_t>, Dimensions);
 rust::Vec<std::uint8_t> rgb_hsv(rust::Slice<const std::uint8_t>, Dimensions);
 Components components(rust::Slice<const std::uint8_t>, Dimensions);
 rust::Vec<std::uint8_t> morphology_open(rust::Slice<const std::uint8_t>, Dimensions, Dimensions);
+rust::Vec<std::uint8_t> morphology_close(rust::Slice<const std::uint8_t>, Dimensions, Dimensions);
 rust::Vec<std::uint8_t> morphology_tophat(rust::Slice<const std::uint8_t>, Dimensions, Dimensions);
 rust::Vec<float> distance_transform(rust::Slice<const std::uint8_t>, Dimensions);
 rust::Vec<Contour> external_contours(rust::Slice<const std::uint8_t>, Dimensions);

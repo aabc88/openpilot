@@ -10,8 +10,7 @@ pub fn finite(values: &[f64]) -> bool {
     values.iter().all(|v| v.is_finite())
 }
 
-/// carrot 8300c95f8: manual lamp observation does not classify centre lines
-/// or road edges.
+/// Track intent on either side. Right road-edge clearance is checked at emission.
 pub fn manual_boundary(_car: &Car, _model: &Model, direction: u8, _now: f64) -> bool {
     matches!(direction, 1 | 2)
 }

@@ -58,6 +58,13 @@ pub fn morphology_open(input: ImageView<'_>, kernel: Dimensions) -> Result<Image
         .map_err(|e| native_error("morphologyEx OPEN", e))?;
     Image::from_parts(ImageLayout::new(dims, Format::Gray)?, data)
 }
+pub fn morphology_close(input: ImageView<'_>, kernel: Dimensions) -> Result<Image, Error> {
+    format(input, Format::Gray)?;
+    let dims = input.layout().dimensions();
+    let data = ffi::morphology_close(input.data(), size(dims), size(kernel))
+        .map_err(|e| native_error("morphologyEx CLOSE", e))?;
+    Image::from_parts(ImageLayout::new(dims, Format::Gray)?, data)
+}
 pub fn external_contours(input: ImageView<'_>) -> Result<Vec<Contour>, Error> {
     format(input, Format::Gray)?;
     let out = ffi::external_contours(input.data(), size(input.layout().dimensions()))
@@ -135,4 +142,51 @@ pub fn distance_transform(input: ImageView<'_>) -> Result<Vec<f32>, Error> {
     format(input, Format::Gray)?;
     ffi::distance_transform(input.data(), size(input.layout().dimensions()))
         .map_err(|e| native_error("distanceTransform L2 mask5", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn morphology_close_matches_thresholded_open_across_boundaries() {
+        match crate::initialize(2) {
+            Ok(()) | Err(Error::ThreadCount { .. }) => {}
+            Err(error) => panic!("initialize OpenCV failed: {error}"),
+        }
+        let palette = [0_u8, 44, 45, 69, 70, 99, 100, 129, 130, 255];
+        let kernel = Dimensions::new(3, 2).unwrap();
+        let mut state = 186_u64;
+        for (width, height) in [(125_u32, 54_u32), (69, 40)] {
+            let dims = Dimensions::new(width, height).unwrap();
+            let layout = ImageLayout::new(dims, Format::Gray).unwrap();
+            let gray: Vec<u8> = (0..(width as usize * height as usize))
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    palette[((state >> 32) as usize) % palette.len()]
+                })
+                .collect();
+            let closed = morphology_close(ImageView::new(&gray, layout).unwrap(), kernel).unwrap();
+            for threshold in [45_u8, 70, 100, 130] {
+                let from_close: Vec<u8> = closed
+                    .view()
+                    .data()
+                    .iter()
+                    .map(|v| if *v < threshold { 255 } else { 0 })
+                    .collect();
+                let binary: Vec<u8> = gray
+                    .iter()
+                    .map(|v| if *v < threshold { 255 } else { 0 })
+                    .collect();
+                let from_open =
+                    morphology_open(ImageView::new(&binary, layout).unwrap(), kernel).unwrap();
+                assert_ne!(from_close, binary);
+                assert_eq!(
+                    from_close.as_slice(),
+                    from_open.view().data(),
+                    "size {width}x{height} threshold {threshold}"
+                );
+            }
+        }
+    }
 }

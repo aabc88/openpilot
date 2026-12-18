@@ -27,6 +27,12 @@ rust::Vec<std::uint8_t> morphology_open(rust::Slice<const std::uint8_t> data, Di
   const auto element=cv::Mat::ones(static_cast<int>(kernel.height),static_cast<int>(kernel.width),CV_8UC1);
   cv::Mat result; cv::morphologyEx(input,result,cv::MORPH_OPEN,element); return owned_bytes(result);
 }
+rust::Vec<std::uint8_t> morphology_close(rust::Slice<const std::uint8_t> data, Dimensions size, Dimensions kernel) {
+  const auto input = borrowed_image(data, Layout{size, 1});
+  checked_size(kernel,1);
+  const auto element=cv::Mat::ones(static_cast<int>(kernel.height),static_cast<int>(kernel.width),CV_8UC1);
+  cv::Mat result; cv::morphologyEx(input,result,cv::MORPH_CLOSE,element); return owned_bytes(result);
+}
 rust::Vec<std::uint8_t> morphology_tophat(rust::Slice<const std::uint8_t> data, Dimensions size, Dimensions kernel) {
   const auto input=borrowed_image(data,Layout{size,1}); checked_size(kernel,1);
   const auto element=cv::Mat::ones(static_cast<int>(kernel.height),static_cast<int>(kernel.width),CV_8UC1);

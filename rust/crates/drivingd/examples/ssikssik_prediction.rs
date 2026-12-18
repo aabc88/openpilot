@@ -82,6 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             desired_acceleration: f64::from(action.desired_acceleration as f32),
             desired_velocity: f64::from(action.desired_velocity as f32),
             should_stop: action.should_stop,
+            ..Action::default()
         };
     }
     Ok(())

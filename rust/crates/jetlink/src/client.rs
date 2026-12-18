@@ -98,6 +98,10 @@ pub struct Client<T: Transport> {
     ncm_active: bool,
     /// Injectable base directory for `server-version.json` (defaults to AGNOS model root or cache).
     server_version_dir: Option<std::path::PathBuf>,
+    /// V2 peer negotiated `carrot_parallax_v1` and runs Parallax server-side (22->2070).
+    parallax_v2: bool,
+    /// V3 Swift peer returns raw 22,040 floats and this client runs Parallax host-side (12->22040->2070).
+    parallax_host: Option<crate::parallax::HostPolicy>,
     pub status: std::sync::Arc<std::sync::Mutex<Value>>,
     pub hello_complete: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub hello_attempted: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -137,7 +141,9 @@ impl<T: Transport> Client<T> {
     /// though nothing on the comma reads a stateful graph's hidden state.
     fn omitted_hidden(&self) -> Option<[usize; 2]> {
         let contract = self.session_contract();
-        (contract.version == wire::Version::V3 && contract.spec.stateful())
+        (contract.version == wire::Version::V3
+            && contract.spec.stateful()
+            && !contract.spec.is_parallax())
             .then(|| contract.spec.range("hidden_state").ok())
             .flatten()
     }
@@ -148,6 +154,10 @@ impl<T: Transport> Client<T> {
         nonce: &str,
     ) -> Result<(Vec<u8>, Option<crate::app_pick::AppPick>), Error> {
         let mut hello = json!({"client":{"name":"jetlinkd-rs","nonce":nonce}});
+        if self.transport.version() == wire::Version::V2 {
+            hello["client"][crate::parallax::CAPABILITY] =
+                json!(crate::parallax::PARALLAX_SPEC_SHA);
+        }
         if self.transport.gadget() && self.transport.version() == wire::Version::V3 {
             hello["client"]["ssikssik_n16"] = json!(1);
             hello["client"]["ssik_n16"] = json!(1);
@@ -210,6 +220,8 @@ impl<T: Transport> Client<T> {
             server_version_observed: false,
             ncm_active: false,
             server_version_dir: None,
+            parallax_v2: false,
+            parallax_host: None,
             status: std::sync::Arc::new(std::sync::Mutex::new(json!({}))),
             hello_complete: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hello_attempted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -534,6 +546,9 @@ impl<T: Transport> Client<T> {
     /// while parked (daemon.py `if not requested: ... ensure_engine`). Runs
     /// outside every frame deadline.
     pub fn session_start(&mut self) -> Result<(), Error> {
+        if let Some(host) = &mut self.parallax_host {
+            host.reset();
+        }
         if let Some(session) = &mut self.wifi {
             session.pause();
         }
@@ -770,6 +785,8 @@ impl<T: Transport> Client<T> {
         if self.dead {
             return Err(Error::Closed);
         }
+        self.parallax_v2 = false;
+        self.parallax_host = None;
         let deadline = Deadline::after(self.hello_timeout)?;
         let mut nonce = [0; 4];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
@@ -829,6 +846,10 @@ impl<T: Transport> Client<T> {
         // follow the App's own choice.
         // ssikssik Jetsons advertise navigation in HELLO without carrot_host.
         let n16_v3 = self.transport.version() == wire::Version::V3 && supports_n16(&hello);
+        let parallax_v2 = self.transport.version() == wire::Version::V2
+            && hello["stateful_v2"] == true
+            && hello[crate::parallax::CAPABILITY].as_str()
+                == Some(crate::parallax::PARALLAX_SPEC_SHA);
         let orin_peer = path == "usb"
             && hello["backend"] == "trt"
             && crate::physical::legacy_usb_peer(&hello);
@@ -918,6 +939,12 @@ impl<T: Transport> Client<T> {
         };
         if !valid_sha(&selected) {
             return Err(Error::Contract("App loaded model identity"));
+        }
+        if selected == crate::parallax::PARALLAX_SHA
+            && self.transport.version() == wire::Version::V2
+            && !parallax_v2
+        {
+            return Err(Error::Contract("Jetson Parallax v1 unavailable"));
         }
         let preloaded = hello["loaded"] == selected;
         if !preloaded {
@@ -1013,11 +1040,27 @@ impl<T: Transport> Client<T> {
         )?;
         if self.transport.version() == wire::Version::V2
             && crate::jetson_pick::supports_v2(&session.spec)
+            && session.spec.navigation()
             && orin.is_none()
         {
             return Err(Error::Contract(
                 "v2 navigation requires an Orin model selection",
             ));
+        }
+        if session.spec.is_parallax() {
+            if self.transport.version() == wire::Version::V2 {
+                if !parallax_v2 {
+                    return Err(Error::Contract("Jetson Parallax v1 unavailable"));
+                }
+                self.parallax_v2 = true;
+                self.parallax_host = None;
+            } else {
+                self.parallax_v2 = false;
+                self.parallax_host = Some(crate::parallax::HostPolicy::new()?);
+            }
+        } else {
+            self.parallax_v2 = false;
+            self.parallax_host = None;
         }
         if orin_id.is_some() && orin.is_none() && session.spec.navigation() {
             return Err(Error::Contract("unknown navigation model"));
@@ -1232,6 +1275,11 @@ impl<T: Transport> Client<T> {
             return Err(Error::Contract("frame order"));
         }
         self.session_contract().check_input(warped, packed)?;
+        if reset {
+            if let Some(host) = &mut self.parallax_host {
+                host.reset();
+            }
+        }
         if self.sequence >= 0xffff_fffe {
             return Err(Error::Contract("sequence exhausted; reconnect"));
         }
@@ -1276,13 +1324,15 @@ impl<T: Transport> Client<T> {
             | map_flags;
         let map_sent = map_flags & (NAV_MAP_FLAG | route_map::SEND) != 0;
         let image = map.as_deref().filter(|_| map_sent).unwrap_or_default();
+        let wire_packed_len = self.session_contract().wire_packed_count()?;
+        let wire_packed = &packed[..wire_packed_len];
         // The v2 codec expects compact map pixels before the navigation vector.
         let (controls, navigation) = if v2_map && map_sent {
-            packed.split_at(12)
+            wire_packed.split_at(12)
         } else {
-            (packed, &packed[..0])
+            (wire_packed, &wire_packed[..0])
         };
-        let size = 8 + warped.len() + std::mem::size_of_val(packed) + image.len();
+        let size = 8 + warped.len() + std::mem::size_of_val(wire_packed) + image.len();
         let seq = self.send_with(8, size, deadline, |bytes| {
             bytes.extend(frame.to_le_bytes());
             bytes.extend(flags.to_le_bytes());
@@ -1311,9 +1361,14 @@ impl<T: Transport> Client<T> {
             }
         }
         let response = self.expect(9, seq, deadline)?;
-        let full = self.session_contract().spec.output_count()?;
+        let is_v3_parallax = self.session_contract().spec.is_parallax() && !self.parallax_v2;
+        let wire_output_count = if self.parallax_v2 {
+            crate::parallax::REPLY_FLOATS
+        } else {
+            self.session_contract().spec.output_count()?
+        };
         let omitted_len = omitted.map_or(0, |[start, stop]| stop - start);
-        let end = 20 + (full - omitted_len) * 4;
+        let end = 20 + (wire_output_count - omitted_len) * 4;
         if response.payload.len() < 20 {
             return Err(Error::Contract("inference response is missing its header"));
         }
@@ -1324,6 +1379,9 @@ impl<T: Transport> Client<T> {
             wire::word(&response.payload, 4),
         );
         if status != 0 {
+            if let Some(host) = &mut self.parallax_host {
+                host.reset();
+            }
             let name = match status {
                 1 => "NOT_READY",
                 2 => "BAD_SHAPE",
@@ -1366,14 +1424,33 @@ impl<T: Transport> Client<T> {
             self.report("ready", "ready", None, Some(&state));
         }
         // Decode into the final model layout, including the omitted state span.
-        let mut values = rpc::float_values(&response.payload[20..end])?;
-        let mut output = Vec::with_capacity(full);
-        if let Some([start, stop]) = omitted {
-            output.extend(values.by_ref().take(start));
-            output.resize(stop, 0.);
-        }
-        output.extend(values);
-        self.session_contract().check_output(&output)?;
+        let output = if is_v3_parallax {
+            let raw_row = rpc::decode_floats(&response.payload[20..end])?;
+            if let Err(err) = self.session_contract().check_full_output(&raw_row) {
+                if let Some(host) = &mut self.parallax_host {
+                    host.reset();
+                }
+                return Err(err);
+            }
+            let host = self
+                .parallax_host
+                .as_mut()
+                .ok_or(Error::Contract("Parallax host missing"))?;
+            let reply = host.reply(&raw_row, &packed[12..22], &packed[8..10]);
+            let output = reply.to_vec();
+            self.session_contract().check_output(&output)?;
+            output
+        } else {
+            let mut values = rpc::float_values(&response.payload[20..end])?;
+            let mut output = Vec::with_capacity(wire_output_count);
+            if let Some([start, stop]) = omitted {
+                output.extend(values.by_ref().take(start));
+                output.resize(stop, 0.);
+            }
+            output.extend(values);
+            self.session_contract().check_output(&output)?;
+            output
+        };
         deadline.remaining()?;
         self.last_frame = Some(frame);
         Ok(output)
@@ -1482,6 +1559,9 @@ impl<T: Transport> Backend for Client<T> {
         self.dead
     }
     fn close(&mut self) {
+        if let Some(host) = &mut self.parallax_host {
+            host.reset();
+        }
         self.wifi = None;
         if self.aux_live {
             self.aux_live = false;
@@ -3296,5 +3376,442 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p2, json!({"reason": "low-battery"}));
+    }
+
+    #[test]
+    fn v3_swift_parallax_sets_want_hidden_sends_12_floats_and_runs_host_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        crate::jetson_pick::save(&cache, crate::parallax::PARALLAX_SHA).unwrap();
+        let spec_val: Value = serde_json::from_slice(crate::parallax::PARALLAX_SPEC_JSON).unwrap();
+
+        let mut replies = VecDeque::new();
+        replies.push_back(json_reply(
+            2,
+            1,
+            json!({
+                "protocol": 3,
+                "backend": "trt",
+                "device": "NVIDIA Orin",
+                "loaded": crate::parallax::PARALLAX_SHA,
+            }),
+        ));
+        replies.push_back(json_reply(
+            4,
+            2,
+            json!({
+                "state": "ready",
+                "sha256": crate::parallax::PARALLAX_SHA,
+                "spec": spec_val,
+            }),
+        ));
+        // 10 warmup replies (frames 0..10, seq 3..13) returning full 22,040 floats.
+        let warmup_row = vec![0.0_f32; crate::parallax::FULL_OUTPUTS];
+        for i in 0..10_u32 {
+            replies.push_back(reply(3 + i, i, 0, &warmup_row));
+        }
+
+        let mut client = Client::app(
+            AppWire {
+                version: wire::Version::V3,
+                replies,
+                sent: Vec::new(),
+                closed: false,
+            },
+            cache,
+        );
+        if let Some(app) = &mut client.app {
+            app.parked = std::sync::Arc::new(|| true);
+        }
+        client.connect().unwrap();
+        assert!(!client.parallax_v2);
+        assert!(client.parallax_host.is_some());
+        assert!(client.omitted_hidden().is_none());
+        assert_eq!(client.session_contract().packed_count(), 22);
+        assert_eq!(client.session_contract().wire_packed_count().unwrap(), 12);
+        assert_eq!(client.session_contract().local_output_count().unwrap(), 2070);
+
+        // V3 HELLO must NOT advertise carrot_parallax_v1.
+        let h_hello = Header::decode_version(
+            client.transport.sent[0][..32].try_into().unwrap(),
+            wire::Version::V3,
+        )
+        .unwrap();
+        let hello_json: Value = serde_json::from_slice(
+            &client.transport.sent[0][32..32 + h_hello.length as usize],
+        )
+        .unwrap();
+        assert!(hello_json["client"].get(crate::parallax::CAPABILITY).is_none());
+
+        // Check first warmup INFER_REQ: WANT_HIDDEN (4) set and wire payload has 12 floats (48 B), not 22.
+        let h_inf = Header::decode_version(
+            client.transport.sent[2][..32].try_into().unwrap(),
+            wire::Version::V3,
+        )
+        .unwrap();
+        assert_eq!(h_inf.kind, 8);
+        assert_eq!(h_inf.length as usize, 8 + contract::WARPED_BYTES + 12 * 4);
+        let flags = wire::word(&client.transport.sent[2], 32 + 4);
+        assert_ne!(flags & 4, 0, "V3 Parallax must request WANT_HIDDEN");
+
+        // Feed 31 consecutive frames (0..31) through V3 Swift wire -> local HostPolicy produces forecast at frame 30.
+        let warped = vec![0_u8; contract::WARPED_BYTES];
+        let mut raw_row = vec![0.02_f32; crate::parallax::FULL_OUTPUTS];
+        raw_row[66] = -1.8;
+        raw_row[132] = 1.8;
+        for i in 0..31_u32 {
+            let seq = client.sequence + 1;
+            client
+                .transport
+                .replies
+                .push_back(reply(seq, i, 0, &raw_row));
+            let ts = 20_000_000_000_u64 + u64::from(i) * 50_000_000;
+            let motion = crate::parallax::encode_motion(2, 13.0, 0.0, false, false, i, ts);
+            let mut packed = [0.0_f32; 22];
+            packed[8] = 1.0; // LHD
+            packed[12..22].copy_from_slice(&motion);
+            let out = client
+                .infer_inner(
+                    i,
+                    &warped,
+                    &packed,
+                    Deadline::after(Duration::from_secs(2)).unwrap(),
+                    i == 0,
+                )
+                .unwrap();
+            assert_eq!(out.len(), crate::parallax::REPLY_FLOATS);
+            assert_eq!(&out[..crate::parallax::PREFIX_FLOATS], &raw_row[..crate::parallax::PREFIX_FLOATS]);
+            if i < 30 {
+                assert_eq!(&out[crate::parallax::PREFIX_FLOATS..], &[0.0; 4]);
+            } else {
+                assert_eq!(out[crate::parallax::PREFIX_FLOATS], 2.0);
+                assert!(out[crate::parallax::PREFIX_FLOATS + 1].is_finite());
+                assert!(out[crate::parallax::PREFIX_FLOATS + 2].is_finite());
+            }
+        }
+        assert_eq!(
+            client
+                .parallax_host
+                .as_ref()
+                .unwrap()
+                .runner
+                .context
+                .last_frame_id,
+            Some(30)
+        );
+
+        // session_start() resets parallax_host.
+        client.session_start().unwrap();
+        assert!(client
+            .parallax_host
+            .as_ref()
+            .unwrap()
+            .runner
+            .context
+            .last_frame_id
+            .is_none());
+
+        // Non-finite V3 reply fails and resets parallax_host.
+        let mut packed = [0.0_f32; 22];
+        packed[8] = 1.0;
+        packed[12..22].copy_from_slice(&crate::parallax::encode_motion(
+            2,
+            13.0,
+            0.0,
+            false,
+            false,
+            50,
+            25_000_000_000,
+        ));
+        let seq = client.sequence + 1;
+        client
+            .transport
+            .replies
+            .push_back(reply(seq, 50, 0, &raw_row));
+        client
+            .infer_inner(
+                50,
+                &warped,
+                &packed,
+                Deadline::after(Duration::from_secs(2)).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .parallax_host
+                .as_ref()
+                .unwrap()
+                .runner
+                .context
+                .last_frame_id,
+            Some(50)
+        );
+        let mut nan_row = raw_row.clone();
+        nan_row[20000] = f32::NAN;
+        let seq = client.sequence + 1;
+        client
+            .transport
+            .replies
+            .push_back(reply(seq, 51, 0, &nan_row));
+        assert!(client
+            .infer_inner(
+                51,
+                &warped,
+                &packed,
+                Deadline::after(Duration::from_secs(2)).unwrap(),
+                false,
+            )
+            .is_err());
+        assert!(client
+            .parallax_host
+            .as_ref()
+            .unwrap()
+            .runner
+            .context
+            .last_frame_id
+            .is_none());
+    }
+
+    #[test]
+    fn v2_carrot_parallax_negotiates_capability_sends_22_and_decodes_2070() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        crate::jetson_pick::save(&cache, crate::parallax::PARALLAX_SHA).unwrap();
+        let spec_val: Value = serde_json::from_slice(crate::parallax::PARALLAX_SPEC_JSON).unwrap();
+
+        // 1. V2 server WITHOUT carrot_parallax_v1 must be rejected.
+        let mut bad_replies = VecDeque::new();
+        bad_replies.push_back(json_reply(
+            2,
+            1,
+            json!({
+                "protocol": 2,
+                "backend": "trt",
+                "device": "NVIDIA Orin",
+                "carrot_host": "jetson",
+                "stateful_v2": true,
+                "loaded": crate::parallax::PARALLAX_SHA,
+            }),
+        ));
+        let mut bad_client = Client::app(
+            AppWire {
+                version: wire::Version::V2,
+                replies: bad_replies,
+                sent: Vec::new(),
+                closed: false,
+            },
+            cache.clone(),
+        );
+        if let Some(app) = &mut bad_client.app {
+            app.parked = std::sync::Arc::new(|| true);
+        }
+        assert!(bad_client.connect().is_err());
+
+        // 2. V2 server WITH carrot_parallax_v1 connects, sends 22 floats, and decodes 2070 directly.
+        let mut replies = VecDeque::new();
+        replies.push_back(json_reply(
+            2,
+            1,
+            json!({
+                "protocol": 2,
+                "backend": "trt",
+                "device": "NVIDIA Orin",
+                "carrot_host": "jetson",
+                "stateful_v2": true,
+                crate::parallax::CAPABILITY: crate::parallax::PARALLAX_SPEC_SHA,
+                "loaded": crate::parallax::PARALLAX_SHA,
+            }),
+        ));
+        replies.push_back(json_reply(
+            4,
+            2,
+            json!({
+                "state": "ready",
+                "sha256": crate::parallax::PARALLAX_SHA,
+                "spec": spec_val,
+            }),
+        ));
+        let warmup_reply = vec![0.0_f32; crate::parallax::REPLY_FLOATS];
+        for i in 0..10_u32 {
+            replies.push_back(reply(3 + i, i, 0, &warmup_reply));
+        }
+
+        let mut client = Client::app(
+            AppWire {
+                version: wire::Version::V2,
+                replies,
+                sent: Vec::new(),
+                closed: false,
+            },
+            cache,
+        );
+        if let Some(app) = &mut client.app {
+            app.parked = std::sync::Arc::new(|| true);
+        }
+        client.connect().unwrap();
+        assert!(client.parallax_v2);
+        assert!(client.parallax_host.is_none());
+        assert_eq!(client.session_contract().packed_count(), 22);
+        assert_eq!(client.session_contract().wire_packed_count().unwrap(), 22);
+        assert_eq!(client.session_contract().local_output_count().unwrap(), 2070);
+
+        // V2 HELLO advertised carrot_parallax_v1 == PARALLAX_SPEC_SHA.
+        let h_hello = Header::decode_version(
+            client.transport.sent[0][..32].try_into().unwrap(),
+            wire::Version::V2,
+        )
+        .unwrap();
+        let hello_json: Value = serde_json::from_slice(
+            &client.transport.sent[0][32..32 + h_hello.length as usize],
+        )
+        .unwrap();
+        assert_eq!(
+            hello_json["client"][crate::parallax::CAPABILITY],
+            crate::parallax::PARALLAX_SPEC_SHA
+        );
+
+        // Real V2 frame sends all 22 floats (88 B) and receives 2,070 floats directly.
+        let mut expected = vec![0.05_f32; crate::parallax::REPLY_FLOATS];
+        expected[crate::parallax::PREFIX_FLOATS..].copy_from_slice(&[2.0, -0.35, 0.004, 0.0]);
+        let seq = client.sequence + 1;
+        client
+            .transport
+            .replies
+            .push_back(reply(seq, 100, 0, &expected));
+        let warped = vec![0_u8; contract::WARPED_BYTES];
+        let mut packed = [0.0_f32; 22];
+        packed[8] = 1.0;
+        packed[12..22].copy_from_slice(&crate::parallax::encode_motion(
+            2,
+            15.0,
+            0.002,
+            false,
+            true,
+            100,
+            30_000_000_000,
+        ));
+        let sent_idx = client.transport.sent.len();
+        let out = client
+            .infer_inner(
+                100,
+                &warped,
+                &packed,
+                Deadline::after(Duration::from_secs(2)).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(out, expected);
+        let h_inf = Header::decode_version(
+            client.transport.sent[sent_idx][..32].try_into().unwrap(),
+            wire::Version::V2,
+        )
+        .unwrap();
+        assert_eq!(h_inf.length as usize, 8 + contract::WARPED_BYTES + 22 * 4);
+    }
+
+    #[test]
+    fn owner_rpc_shared_input_parallax_roundtrip_and_hello_validation() {
+        struct MockParallaxBackend {
+            contract: crate::session_contract::SessionContract,
+        }
+        impl Backend for MockParallaxBackend {
+            fn session_contract(&self) -> &crate::session_contract::SessionContract {
+                &self.contract
+            }
+            fn connect(&mut self) -> Result<Identity, Error> {
+                Ok(Identity::new())
+            }
+            fn infer(
+                &mut self,
+                _frame: u32,
+                _warped: &[u8],
+                packed: &[f32],
+                _deadline: Deadline,
+                _reset: bool,
+            ) -> Result<Vec<f32>, Error> {
+                assert_eq!(packed.len(), 22);
+                let mut out = vec![0.0_f32; crate::parallax::REPLY_FLOATS];
+                out[crate::parallax::PREFIX_FLOATS] = packed[12];
+                out[crate::parallax::PREFIX_FLOATS + 1] = -0.25;
+                out[crate::parallax::PREFIX_FLOATS + 2] = 0.003;
+                out[crate::parallax::PREFIX_FLOATS + 3] = 0.0;
+                Ok(out)
+            }
+            fn dead(&self) -> bool {
+                false
+            }
+            fn close(&mut self) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("parallax.sock");
+        let spec_val: Value = serde_json::from_slice(crate::parallax::PARALLAX_SPEC_JSON).unwrap();
+        let contract =
+            crate::session_contract::SessionContract::parse(spec_val.clone(), wire::Version::V3)
+                .unwrap();
+        let mut server =
+            crate::owner::Server::spawn(MockParallaxBackend { contract }, &sock).unwrap();
+        for _ in 0..100 {
+            if server.ready.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(server.ready.load(std::sync::atomic::Ordering::Acquire));
+
+        let mut proxy = rpc::ProxyClient::connect(&sock).unwrap();
+        assert!(proxy.session.spec.is_parallax());
+        assert_eq!(proxy.session.packed_count(), 22);
+        let warped = vec![1_u8; contract::WARPED_BYTES];
+        let mut packed = [0.0_f32; 22];
+        packed[8] = 1.0;
+        packed[12..22].copy_from_slice(&crate::parallax::encode_motion(
+            2,
+            12.0,
+            0.0,
+            false,
+            false,
+            7,
+            21_000_000_000,
+        ));
+        let out = proxy
+            .infer(
+                7,
+                &warped,
+                &packed,
+                Deadline::after(Duration::from_millis(120)).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(out.len(), crate::parallax::REPLY_FLOATS);
+        assert_eq!(
+            &out[crate::parallax::PREFIX_FLOATS..],
+            &[2.0, -0.25, 0.003, 0.0]
+        );
+        proxy.close();
+        server.stop(Duration::from_secs(2)).unwrap();
+
+        // ProxyClient rejects a Parallax Hello that lacks `carrot_parallax_v1`.
+        let (mut server_stream, client_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let handle = std::thread::spawn(move || {
+            let dl = Deadline::after(Duration::from_secs(2)).unwrap();
+            let req = rpc::recv_packet(&mut server_stream, dl).unwrap();
+            assert_eq!(req, b"H");
+            let bad_hello = rpc::Hello {
+                ready: true,
+                generation: rpc::encode_generation([0xaa; 16]),
+                spec: spec_val,
+                identity: Identity::new(),
+                protocol: 3,
+                shared_input: false,
+                parallax: None,
+            };
+            let mut reply = vec![b'J'];
+            reply.extend(serde_json::to_vec(&bad_hello).unwrap());
+            rpc::send_packet(&mut server_stream, &reply, dl).unwrap();
+        });
+        assert!(rpc::ProxyClient::from_stream(client_stream).is_err());
+        handle.join().unwrap();
     }
 }

@@ -4,7 +4,7 @@ use openpilot_desire::{command::CommandReader, helper::DesireHelper};
 use openpilot_driving_modeld::{
     bus::{self, Inputs},
     diagnostics::{thread_cpu, FrameTiming},
-    indicator, internal_model, jetlink, noo, noo_aux, parameters,
+    indicator, internal_model, jetlink, noo, noo_aux, parallax, parameters,
     publication::{Output, Publication, Sources},
     ssikssik,
     state::State,
@@ -413,6 +413,31 @@ pub fn run(
         if let Some(model) = usb_navigation {
             model.set_navigation(&usb_nav)?;
         }
+        let px_selected = external.parallax_selected();
+        let px_mode = if px_selected {
+            parameters::integer(&params, "CarrotCruiseMode").unwrap_or(0)
+        } else {
+            0
+        };
+        let px_calibrated = extra.is_some() && calibration.calibrated() && !dropped.prepare_only;
+        let px_frame = parallax::FrameMeta {
+            frame_id: frame.metadata.frame_id,
+            timestamp_eof: frame.metadata.timestamp_eof,
+            main_sof: frame.metadata.timestamp_sof,
+            extra_sof: extra_frame.metadata.timestamp_sof,
+        };
+        let parallax_motion = if px_selected {
+            parallax::request(
+                px_mode,
+                &subscribers.state,
+                sources.car,
+                px_frame,
+                px_calibrated,
+                inference_started,
+            )
+        } else {
+            None
+        };
         external.begin(
             openpilot_jetlink::runtime::FrameInput {
                 drop_ratio: dropped.ratio,
@@ -430,6 +455,7 @@ pub fn run(
                     external.selected_sha(),
                     navigation,
                 ),
+                parallax_motion,
             },
             |warped| {
                 runtime
@@ -615,6 +641,17 @@ pub fn run(
                         support.kick_no_lever,
                         desire_now,
                     )?,
+                    parallax: (external.status.decision.source
+                        == openpilot_jetlink::transition::Source::Jetlink
+                        && external.parallax_selected())
+                    .then_some(parallax::PublishContext {
+                        mode: px_mode,
+                        state: &subscribers.state,
+                        car: sources.car,
+                        frame: px_frame,
+                        calibrated: px_calibrated,
+                        started: inference_started,
+                    }),
                 },
                 || config.clone().unwrap_or_default(),
                 |allowed| commands.read(allowed, process::monotonic()),

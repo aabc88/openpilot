@@ -154,22 +154,66 @@ fn effective_catalog_entry<'a>(
     catalog.get(key)
 }
 
-fn resolve_spec_and_path(
+fn signed_parallax_in(catalog_dir: &Path) -> Option<Value> {
+    let release = read_json_object(&catalog_dir.join("parallax-release.json"))?;
+    let spec = read_json_object(&catalog_dir.join("parallax.json"))?;
+    let sig = release.get("signature").and_then(Value::as_str)?;
+    if sig.is_empty() || release.get("delivery").is_some() {
+        return None;
+    }
+    let model = release.get("model")?;
+    (model.is_object() && model_matches_spec(model, &spec)).then_some(release)
+}
+
+fn parallax_profile_in(catalog_dir: &Path, storage: Option<&Path>, boot_id: &str) -> Option<Value> {
+    let boot = read_json_object(&storage?.join("boot-selection.json"))?;
+    if boot.get("boot").and_then(Value::as_str) != Some(boot_id)
+        || boot.get("selected").and_then(Value::as_str) != Some("springbock")
+    {
+        return None;
+    }
+    let profile = boot.get("parallax")?;
+    if !profile.as_object().is_some_and(|obj| !obj.is_empty()) {
+        return None;
+    }
+    let local = read_json_object(&catalog_dir.join("parallax-local.json"));
+    if local.as_ref() == Some(profile) || signed_parallax_in(catalog_dir).as_ref() == Some(profile)
+    {
+        Some(profile.clone())
+    } else {
+        None
+    }
+}
+
+enum SelectedRelease {
+    Path(PathBuf),
+    Inline(Value),
+}
+
+fn resolve_spec_and_release(
     repo: &Path,
     storage: Option<&Path>,
     boot_id: &str,
     tici: bool,
-) -> Option<(Value, PathBuf)> {
+) -> Option<(Value, SelectedRelease)> {
     let base_release = repo.join(JETLINK_DIR).join("host_release.json");
     if tici {
         let catalog_dir = repo.join(CATALOG_DIR);
+        if let Some(profile) = parallax_profile_in(&catalog_dir, storage, boot_id) {
+            let spec = read_json_object(&catalog_dir.join("parallax.json"))?;
+            let model = profile.get("model")?;
+            if !model_matches_spec(model, &spec) {
+                return None;
+            }
+            return Some((spec, SelectedRelease::Inline(profile)));
+        }
         let catalog = read_json_object(&catalog_dir.join("catalog.json"))?;
         let map = catalog.as_object()?;
         let entry = effective_catalog_entry(map, storage, boot_id)?;
         let spec_rel = entry.get("jetson_spec").and_then(Value::as_str)?;
         let release_rel = entry.get("jetson_release").and_then(Value::as_str)?;
         let spec = read_json_object(&catalog_dir.join(spec_rel))?;
-        return Some((spec, catalog_dir.join(release_rel)));
+        return Some((spec, SelectedRelease::Path(catalog_dir.join(release_rel))));
     }
     let jetlink_dir = repo.join(JETLINK_DIR);
     let pin = jetlink_dir.join("jetson_model.json");
@@ -179,7 +223,7 @@ fn resolve_spec_and_path(
         jetlink_dir.join("cinque_v2.json")
     };
     let spec = read_json_object(&spec_path)?;
-    Some((spec, base_release))
+    Some((spec, SelectedRelease::Path(base_release)))
 }
 
 /// Resolve the selected Jetson release bytes from `repo`, matching `jetson_model.selected_release`.
@@ -190,7 +234,7 @@ pub fn find_selected_bytes_in(
     boot_id: &str,
     tici: bool,
 ) -> Option<Vec<u8>> {
-    let (spec, release_path) = resolve_spec_and_path(repo, storage, boot_id, tici)?;
+    let (spec, release) = resolve_spec_and_release(repo, storage, boot_id, tici)?;
     let default_dir = repo.join(JETLINK_DIR);
     let usb_path = default_dir.join("usb_host_sha256_release.json");
     let local_path = default_dir.join("local_host_release.json");
@@ -207,12 +251,17 @@ pub fn find_selected_bytes_in(
         let value: Value = serde_json::from_slice(&bytes).ok()?;
         return valid_local_release(&value, &spec).then_some(bytes);
     }
-    let bytes = fs::read(&release_path).ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    value
-        .get("model")
-        .is_some_and(|model| model_matches_spec(model, &spec))
-        .then_some(bytes)
+    match release {
+        SelectedRelease::Inline(profile) => serde_json::to_vec(&profile).ok(),
+        SelectedRelease::Path(release_path) => {
+            let bytes = fs::read(&release_path).ok()?;
+            let value: Value = serde_json::from_slice(&bytes).ok()?;
+            value
+                .get("model")
+                .is_some_and(|model| model_matches_spec(model, &spec))
+                .then_some(bytes)
+        }
+    }
 }
 
 /// Resolve the selected Jetson release JSON bytes, falling back to the embedded N16
@@ -384,5 +433,55 @@ mod tests {
         )
         .unwrap();
         assert!(find_selected_bytes_in(dir.path(), None, "boot-1", false).is_none());
+    }
+
+    #[test]
+    fn boot_selection_parallax_profile_resolves_local_and_signed_releases() {
+        let repo = repo_root();
+        let storage = tempfile::tempdir().unwrap();
+        let catalog_dir = repo.join(CATALOG_DIR);
+
+        let local: Value =
+            serde_json::from_slice(&fs::read(catalog_dir.join("parallax-local.json")).unwrap())
+                .unwrap();
+        fs::write(
+            storage.path().join("boot-selection.json"),
+            json!({"boot": "boot-px", "selected": "springbock", "parallax": local}).to_string(),
+        )
+        .unwrap();
+        let resolved: Value =
+            serde_json::from_slice(&find_selected_bytes_in(&repo, Some(storage.path()), "boot-px", true).unwrap())
+                .unwrap();
+        assert_eq!(resolved, local);
+
+        // Signed release profile in boot-selection.json resolves identically.
+        let signed: Value =
+            serde_json::from_slice(&fs::read(catalog_dir.join("parallax-release.json")).unwrap())
+                .unwrap();
+        fs::write(
+            storage.path().join("boot-selection.json"),
+            json!({"boot": "boot-px", "selected": "springbock", "parallax": signed}).to_string(),
+        )
+        .unwrap();
+        let resolved: Value =
+            serde_json::from_slice(&find_selected_bytes_in(&repo, Some(storage.path()), "boot-px", true).unwrap())
+                .unwrap();
+        assert_eq!(resolved, signed);
+
+        // Untrusted/tampered parallax object falls back to regular springbock-release.json.
+        let mut tampered = local;
+        tampered["profile"] = json!("evil-profile");
+        fs::write(
+            storage.path().join("boot-selection.json"),
+            json!({"boot": "boot-px", "selected": "springbock", "parallax": tampered}).to_string(),
+        )
+        .unwrap();
+        let fallback: Value =
+            serde_json::from_slice(&find_selected_bytes_in(&repo, Some(storage.path()), "boot-px", true).unwrap())
+                .unwrap();
+        assert_eq!(
+            fallback["model"]["sha256"],
+            openpilot_ssikssik::catalog::SPRINGBOCK_SHA
+        );
     }
 }

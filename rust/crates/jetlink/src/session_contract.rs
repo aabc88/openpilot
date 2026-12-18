@@ -21,11 +21,11 @@ impl SessionContract {
     pub fn parse(raw: Value, version: Version) -> Result<Self, Error> {
         let spec = ModelSpec::parse(&serde_json::to_vec(&raw)?)?;
         // The native contract keeps its historic v2 layout. Approved Orin
-        // navigation models use the same local scalar layout as v3.
+        // navigation models and Parallax use their local scalar+extension layout.
         let packed = if version == Version::V2 && raw == contract::contract()? {
             contract::PACKED_FLOATS
         } else {
-            spec.packed_count(version)?
+            spec.local_packed_count(version)?
         };
         Ok(Self {
             spec,
@@ -40,6 +40,16 @@ impl SessionContract {
     pub fn packed_count(&self) -> usize {
         self.packed
     }
+    pub fn wire_packed_count(&self) -> Result<usize, Error> {
+        if self.version == Version::V2 && self.raw == contract::contract()? {
+            Ok(contract::PACKED_FLOATS)
+        } else {
+            self.spec.wire_packed_count(self.version)
+        }
+    }
+    pub fn local_output_count(&self) -> Result<usize, Error> {
+        self.spec.local_output_count()
+    }
     pub fn check_input(&self, warped: &[u8], packed: &[f32]) -> Result<(), Error> {
         if warped.len() != contract::WARPED_BYTES
             || packed.len() != self.packed
@@ -50,6 +60,12 @@ impl SessionContract {
         Ok(())
     }
     pub fn check_output(&self, output: &[f32]) -> Result<(), Error> {
+        if output.len() != self.local_output_count()? || !output.iter().all(|v| v.is_finite()) {
+            return Err(Error::Contract("session output shape/finite"));
+        }
+        Ok(())
+    }
+    pub fn check_full_output(&self, output: &[f32]) -> Result<(), Error> {
         if output.len() != self.spec.output_count()? || !output.iter().all(|v| v.is_finite()) {
             return Err(Error::Contract("session output shape/finite"));
         }

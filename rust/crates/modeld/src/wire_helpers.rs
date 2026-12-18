@@ -11,6 +11,10 @@ pub(crate) fn action(mut target: model_data_v2::action::Builder<'_>, value: Acti
     target.set_desired_acceleration(float(value.desired_acceleration));
     target.set_desired_velocity(float(value.desired_velocity));
     target.set_should_stop(value.should_stop);
+    target.set_parallax_mode(value.parallax_mode);
+    target.set_parallax_acceleration(float(value.parallax_acceleration));
+    target.set_parallax_curvature(float(value.parallax_curvature));
+    target.set_parallax_should_stop(value.parallax_should_stop);
 }
 
 pub(crate) fn xyzt(
@@ -31,4 +35,40 @@ pub(crate) fn xyz_std(
     target.set_x_std(&points.map(|point| point[0])[..])?;
     target.set_y_std(&points.map(|point| point[1])[..])?;
     target.set_z_std(&points.map(|point| point[2])[..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_cereal::log_capnp::model_data_v2;
+
+    #[test]
+    fn action_serializes_stock_and_parallax_fields() {
+        let mut msg = capnp::message::Builder::new_default();
+        let builder = msg.init_root::<model_data_v2::action::Builder<'_>>();
+        action(
+            builder,
+            Action {
+                desired_curvature: 0.001,
+                desired_acceleration: 0.5,
+                should_stop: false,
+                desired_velocity: 12.0,
+                parallax_mode: 2,
+                parallax_acceleration: -0.75,
+                parallax_curvature: 0.0025,
+                parallax_should_stop: true,
+            },
+        );
+        let reader = msg
+            .get_root_as_reader::<model_data_v2::action::Reader<'_>>()
+            .unwrap();
+        assert!((reader.get_desired_curvature() - 0.001).abs() < 1e-6);
+        assert!((reader.get_desired_acceleration() - 0.5).abs() < 1e-6);
+        assert!(!reader.get_should_stop());
+        assert!((reader.get_desired_velocity() - 12.0).abs() < 1e-6);
+        assert_eq!(reader.get_parallax_mode(), 2);
+        assert!((reader.get_parallax_acceleration() - (-0.75)).abs() < 1e-6);
+        assert!((reader.get_parallax_curvature() - 0.0025).abs() < 1e-6);
+        assert!(reader.get_parallax_should_stop());
+    }
 }

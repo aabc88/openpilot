@@ -87,6 +87,7 @@ impl State {
             desired_acceleration: f64::from(action.desired_acceleration as f32),
             should_stop: action.should_stop,
             desired_velocity: f64::from(action.desired_velocity as f32),
+            ..Action::default()
         };
         if !rounded.desired_acceleration.is_finite()
             || !rounded.desired_velocity.is_finite()

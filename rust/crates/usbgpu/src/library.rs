@@ -193,8 +193,74 @@ impl Library {
         )
     }
 
+    /// Sample `CarrotCruiseMode` only on device (`/TICI`), matching `big_model_catalog.py`.
+    pub fn parallax_requested(&self) -> bool {
+        if !Path::new("/TICI").is_file() {
+            return false;
+        }
+        let Ok(params) = openpilot_params::Params::for_runtime() else {
+            return false;
+        };
+        let Ok(Some(bytes)) = params.get("CarrotCruiseMode") else {
+            return false;
+        };
+        std::str::from_utf8(bytes.trim_ascii())
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .is_some_and(|mode| matches!(mode, 1 | 2))
+    }
+
+    /// Match a committed signed Parallax release pin in `model_catalog/`.
+    pub fn signed_parallax(&self) -> Option<Value> {
+        let release = read_json(&self.directory.join("parallax-release.json"));
+        let spec = read_json(&self.directory.join("parallax.json"));
+        let sig = release.get("signature").and_then(Value::as_str)?;
+        if sig.is_empty() || release.contains_key("delivery") {
+            return None;
+        }
+        let model = release.get("model")?.as_object()?;
+        let sha = spec
+            .get("sha256")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        let nbytes = spec.get("nbytes").and_then(Value::as_u64).filter(|&n| n > 0)?;
+        if model.get("sha256").and_then(Value::as_str) == Some(sha)
+            && model.get("size").and_then(Value::as_u64) == Some(nbytes)
+        {
+            Some(Value::Object(release))
+        } else {
+            None
+        }
+    }
+
+    /// Return the validated Parallax profile frozen into `boot-selection.json` for this boot.
+    pub fn parallax_profile(&self) -> Option<Value> {
+        let boot = read_json(&self.storage.join("boot-selection.json"));
+        if boot.get("boot").and_then(Value::as_str) != Some(self.boot_id().as_str())
+            || boot.get("selected").and_then(Value::as_str) != Some("springbock")
+        {
+            return None;
+        }
+        let profile = boot.get("parallax")?;
+        if !profile.as_object().is_some_and(|obj| !obj.is_empty()) {
+            return None;
+        }
+        let expected_local = read_json(&self.directory.join("parallax-local.json"));
+        if (!expected_local.is_empty() && profile == &Value::Object(expected_local))
+            || self.signed_parallax().as_ref() == Some(profile)
+        {
+            Some(profile.clone())
+        } else {
+            None
+        }
+    }
+
     /// Accept the pending preference once per real boot, before any backend.
     pub fn freeze_boot(&self) -> Result<String, Error> {
+        self.freeze_boot_with_parallax(self.parallax_requested())
+    }
+
+    fn freeze_boot_with_parallax(&self, parallax_on: bool) -> Result<String, Error> {
         self.locked(|| {
             let path = self.storage.join("boot-selection.json");
             let value = read_json(&path);
@@ -208,10 +274,19 @@ impl Library {
                 }
             }
             let selected = self.preferred()?;
-            atomic_json(
-                &path,
-                &json!({"boot": self.boot_id(), "selected": selected}),
-            )?;
+            let mut record = json!({"boot": self.boot_id(), "selected": selected});
+            if selected == "springbock" {
+                let local = read_json(&self.storage.join("parallax-jetson.json"));
+                let expected_local = read_json(&self.directory.join("parallax-local.json"));
+                if !local.is_empty() && local == expected_local {
+                    record["parallax"] = Value::Object(local);
+                } else if local.is_empty() && parallax_on {
+                    if let Some(release) = self.signed_parallax() {
+                        record["parallax"] = release;
+                    }
+                }
+            }
+            atomic_json(&path, &record)?;
             Ok(selected)
         })
     }
@@ -786,5 +861,45 @@ mod tests {
         lib.select_internal("springbock").unwrap();
         let saved = read_json(&lib.storage.join("internal-selection.json"));
         assert_eq!(saved["selected"], "scarab");
+    }
+
+    #[test]
+    fn parallax_boot_pin_supports_local_and_signed_release_for_springbock_only() {
+        let lib = library();
+        let signed = lib
+            .signed_parallax()
+            .expect("committed parallax-release.json must validate");
+        assert_eq!(
+            signed["model"]["sha256"],
+            "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9"
+        );
+        assert_eq!(signed["model"]["size"], 766_236_295);
+
+        // Select springbock and freeze with parallax_on = false, no local override -> no profile.
+        lib.select("springbock").unwrap();
+        assert_eq!(lib.freeze_boot_with_parallax(false).unwrap(), "springbock");
+        assert!(lib.parallax_profile().is_none());
+
+        // Dropping parallax-jetson.json mid-boot does not change the frozen boot profile.
+        let local = Value::Object(read_json(&lib.directory.join("parallax-local.json")));
+        atomic_json(&lib.storage.join("parallax-jetson.json"), &local).unwrap();
+        assert!(lib.parallax_profile().is_none());
+
+        // On next boot, local parallax-jetson.json takes precedence.
+        fs::write(&lib.boot_id_path, "boot-b\n").unwrap();
+        assert_eq!(lib.freeze_boot_with_parallax(false).unwrap(), "springbock");
+        assert_eq!(lib.parallax_profile(), Some(local));
+
+        // Removing local override and enabling parallax_on freezes signed release on next boot.
+        fs::remove_file(lib.storage.join("parallax-jetson.json")).unwrap();
+        fs::write(&lib.boot_id_path, "boot-c\n").unwrap();
+        assert_eq!(lib.freeze_boot_with_parallax(true).unwrap(), "springbock");
+        assert_eq!(lib.parallax_profile(), Some(signed));
+
+        // Selecting n16 ignores parallax even when parallax_on = true.
+        lib.select("n16").unwrap();
+        fs::write(&lib.boot_id_path, "boot-d\n").unwrap();
+        assert_eq!(lib.freeze_boot_with_parallax(true).unwrap(), "n16");
+        assert!(lib.parallax_profile().is_none());
     }
 }

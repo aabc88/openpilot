@@ -175,7 +175,7 @@ impl CgwKick {
     pub fn new(configured: bool) -> Self {
         Self {
             configured,
-            owner: Owner::new("Classic CGW1"),
+            owner: Owner::nonblocking("Classic CGW1"),
             stock: None,
             stock_at: f64::NEG_INFINITY,
             lamp_stock: None,

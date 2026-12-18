@@ -48,6 +48,8 @@ pub struct CruiseInput {
     pub atc_distance: f64,
     pub carrot_cruise: i32,
     pub override_active: bool,
+    pub long_active: bool,
+    pub parallax_active: bool,
     pub soft_hold: bool,
     pub stopping: bool,
     pub speed: f64,
@@ -124,6 +126,7 @@ impl HyundaiJerk {
         self.carrot_cruise = 0;
         if i.carrot_cruise > 0
             && !i.override_active
+            && !(i.long_active && i.parallax_active)
             && !i.soft_hold
             && !i.stopping
             && i.speed > 10. / 3.6
@@ -160,5 +163,38 @@ pub fn source_float_sum(values: &[f64]) -> f64 {
         total + correction
     } else {
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carrot_cruise_fixed_decel_only_yields_to_active_parallax() {
+        let mut jerk = HyundaiJerk::default();
+        for (parallax_active, long_active, expected) in [
+            (false, true, 2),
+            (true, true, 0),
+            (true, false, 2),
+            (false, true, 2),
+        ] {
+            jerk.check_cruise(CruiseInput {
+                decel: 50.,
+                atc_decel: 50.,
+                atc_distance: 0.,
+                carrot_cruise: 1,
+                override_active: false,
+                long_active,
+                parallax_active,
+                soft_hold: false,
+                stopping: false,
+                speed: 15.,
+                target_accel: 0.3,
+                accel: 0.3,
+                measured_accel: 0.,
+            });
+            assert_eq!(jerk.carrot_cruise, expected);
+        }
     }
 }

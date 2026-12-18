@@ -169,9 +169,14 @@ fn step_lateral_path(
     lateral: bool,
     lane_ready: bool,
     requested: bool,
+    parallax: Option<crate::carrot_cruise::ParallaxAction>,
 ) -> Result<(f64, bool, f64), Error> {
     let cs = &input.car;
-    let finite_target = input.model.desired_curvature.is_finite();
+    let parallax_lat = parallax.filter(|action| action.mode == 2);
+    let finite_target = parallax_lat
+        .map(|action| action.curvature)
+        .unwrap_or(input.model.desired_curvature)
+        .is_finite();
     let model_current = current_model(input);
     let meb = config.meb();
     let ev4 = config.fingerprint == "KIA_EV4";
@@ -188,7 +193,8 @@ fn step_lateral_path(
         state.ev4_path.narrow.reset();
     }
     state.ev4_path.clear_cycle_clamp();
-    let laneless_active = lateral && !meb && !requested && model_current && finite_target;
+    let laneless_active =
+        lateral && parallax_lat.is_none() && !meb && !requested && model_current && finite_target;
     let boundary = if laneless_active {
         state.ev4_path.update(input, params)?
     } else {
@@ -198,6 +204,8 @@ fn step_lateral_path(
     let mut curve_eligible = false;
     let (aim, filter) = if !lateral || !finite_target {
         (measured_curvature, None)
+    } else if let Some(action) = parallax_lat {
+        (action.curvature, None)
     } else if lane_ready && (meb || requested) {
         let (delay, tau) = lane_timing(
             params.float("LatSmoothSec")?,
@@ -316,7 +324,7 @@ fn step_lateral_path(
         Some(tau) => smooth(aim, *state.desired, tau),
         None => aim,
     };
-    if !lateral || requested || meb || !model_current {
+    if !lateral || parallax_lat.is_some() || requested || meb || !model_current {
         *state.centering = Centering::default();
         *state.lane_change_boost = crate::lane_change_boost::LaneChangeBoost::default();
         *state.pocket_hold = crate::pocket_hold::PocketHold::default();
@@ -326,7 +334,7 @@ fn step_lateral_path(
         drive::clip_curvature_with_limits(cs.speed, *state.desired, new, live_roll, lat_limits)?;
     *state.desired = desired;
     let lead_time = state.ev4_path.refresh_entry_lead(params)?;
-    let mut lead = if lateral && !meb {
+    let mut lead = if lateral && !meb && parallax_lat.is_none() {
         state.ev4_path.entry_lead(input, desired, lead_time)
     } else {
         state.ev4_path.reset_entry();
@@ -349,6 +357,7 @@ pub struct Command {
     pub enabled: bool,
     pub lateral: bool,
     pub longitudinal: bool,
+    pub parallax_active: bool,
     pub left: bool,
     pub right: bool,
     /// `carControl.assistantLaneSignalId` for a native voice indicator.
@@ -381,6 +390,7 @@ pub struct Controls {
     pub lateral_startup: openpilot_control_policy::lateral_readiness::Gate,
     pub lateral_started: bool,
     lat_active_last: bool,
+    pub parallax_lat_active: bool,
     pub lane_lines: bool,
     /// carrot PR580 `lat_err_frames`: angle error above 3 deg in a row.
     pub lat_err_frames: u32,
@@ -451,6 +461,7 @@ impl Controls {
             lateral_startup: Default::default(),
             lateral_started: false,
             lat_active_last: false,
+            parallax_lat_active: false,
             lane_lines: false,
             lat_err_frames: 0,
             centering: Centering::default(),
@@ -530,13 +541,14 @@ impl Controls {
             self.suspend.update(cs, lateral, params)? && lateral_ready && controls_allowed;
         self.lat_active_last = lateral;
         let longitudinal = enabled && !input.override_long && self.config.openpilot_long;
+        let long_active = longitudinal && !cs.paddle_pause;
         if !lateral {
             self.lateral.reset();
         }
         let starting = lateral && !self.lateral_started;
         self.desired = curvature_seed(self.desired, self.curvature, starting);
         self.lateral_started |= lateral;
-        if !longitudinal {
+        if !long_active {
             self.longitudinal.reset();
         }
         let limits = self.interface.identity.accel_limits(
@@ -544,9 +556,16 @@ impl Controls {
             cs.speed,
             cs.cruise * (1. / 3.6),
         )?;
-        let [accel, target, jerk] =
-            self.longitudinal
-                .update(&self.config, params, longitudinal, input, limits)?;
+        let parallax = crate::carrot_cruise::candidate(input, long_active, params)?;
+        let [accel, target, jerk] = self.longitudinal.update_with_parallax(
+            &self.config,
+            params,
+            long_active,
+            input,
+            limits,
+            parallax,
+        )?;
+        self.parallax_lat_active = parallax.is_some_and(|action| action.mode == 2);
         let model_current = current_model(input);
         let service = input.startup.services.lane;
         let lane_ready = lane.use_lane_lines && model_current && lane.ready(service);
@@ -573,6 +592,7 @@ impl Controls {
             lateral,
             lane_ready,
             requested,
+            parallax,
         )?;
         let mut curvature = desired;
         if let Some(pid) = &mut self.meb {
@@ -616,6 +636,7 @@ impl Controls {
             enabled,
             lateral,
             longitudinal,
+            parallax_active: parallax.is_some(),
             left,
             right,
             assistant_id: assistant_id.to_owned(),
@@ -925,6 +946,16 @@ mod tests {
             params: &mut TestParams,
             lateral: bool,
         ) -> (f64, bool, f64) {
+            self.step_with_parallax(input, params, lateral, None)
+        }
+
+        fn step_with_parallax(
+            &mut self,
+            input: &Inputs,
+            params: &mut TestParams,
+            lateral: bool,
+            parallax: Option<crate::carrot_cruise::ParallaxAction>,
+        ) -> (f64, bool, f64) {
             super::step_lateral_path(
                 &self.config,
                 super::PathState {
@@ -945,6 +976,7 @@ mod tests {
                 lateral,
                 false,
                 false,
+                parallax,
             )
             .unwrap()
         }
@@ -1308,5 +1340,73 @@ mod tests {
         assert!(with_offset.camera_offset.last_correction > 0.);
         assert_eq!(with_offset.ev4_path.narrow.scale(0.001, 9.), 0.001);
         assert!(without_offset.ev4_path.narrow.scale(0.001, 9.) < 0.001);
+    }
+
+    #[test]
+    fn parallax_mode2_overrides_curvature_without_smoothing_and_keeps_clip_limits() {
+        let mut h = Harness::new("KIA_EV4", "hyundai", 0);
+        let mut params = TestParams::default();
+        params.0.insert("LatEntryLead", "25".into());
+        params.0.insert("LatAccelMaxLow", "20".into()); // 2.0 m/s^2 cap
+        params.0.insert("LanelessCentering", "100".into());
+
+        let mut s = Inputs::default();
+        s.model_checks = true;
+        s.car.can_valid = true;
+        s.car.drive = true;
+        s.car.speed = 15.;
+        s.model.desired_curvature = 0.001;
+        s.model.path_x = vec![0., 30.];
+        s.model.path_y = vec![0.; 2];
+        s.model.lane_x = s.model.path_x.clone();
+        s.model.left_y = vec![-1.; 2];
+        s.model.left_prob = 0.6;
+        s.now = 10.0;
+        h.step(&s, &mut params, true);
+
+        // Mode 1 leaves the normal laneless path, clamp, and entry lead intact.
+        s.now = 10.10;
+        s.model.desired_curvature = 0.002;
+        let mode1 = crate::carrot_cruise::ParallaxAction {
+            mode: 1,
+            acceleration: -0.5,
+            curvature: 0.005,
+            should_stop: false,
+        };
+        let (_, _, lead_m1) = h.step_with_parallax(&s, &mut params, true, Some(mode1));
+        assert!(h.target > 0.002, "mode 1 keeps clamp correction");
+        assert!(lead_m1 > 0., "mode 1 keeps entry lead");
+
+        // Mode 2 switches directly to parallax curvature without smoothing, clears
+        // cycle_clamp and entry lead, and still passes through clip_curvature_with_limits.
+        s.now = 10.11;
+        let mode2 = crate::carrot_cruise::ParallaxAction {
+            mode: 2,
+            acceleration: -0.5,
+            curvature: 0.05,
+            should_stop: false,
+        };
+        h.desired = 0.02;
+        let (desired, limited, lead_m2) = h.step_with_parallax(&s, &mut params, true, Some(mode2));
+        let cap = 2.0 / (15. * 15.);
+        assert_eq!(h.target, 0.05);
+        assert!(limited && (desired - cap).abs() < 1e-12);
+        assert_eq!(lead_m2, 0.);
+        assert_eq!(h.ev4_path.cycle_clamp, None);
+
+        // Small Mode 2 curvature below limits is applied directly with no laneless smoothing.
+        h.desired = 0.002;
+        let mode2_small = crate::carrot_cruise::ParallaxAction {
+            mode: 2,
+            acceleration: -0.5,
+            curvature: 0.0021,
+            should_stop: false,
+        };
+        let (desired_small, limited_small, lead_small) =
+            h.step_with_parallax(&s, &mut params, true, Some(mode2_small));
+        assert!(!limited_small);
+        assert_eq!(h.target, 0.0021);
+        assert!((desired_small - 0.0021).abs() < 1e-12);
+        assert_eq!(lead_small, 0.);
     }
 }

@@ -9,6 +9,14 @@ pub struct Action {
     pub desired_acceleration: f64,
     pub should_stop: bool,
     pub desired_velocity: f64,
+    #[serde(default)]
+    pub parallax_mode: u8,
+    #[serde(default)]
+    pub parallax_acceleration: f64,
+    #[serde(default)]
+    pub parallax_curvature: f64,
+    #[serde(default)]
+    pub parallax_should_stop: bool,
 }
 
 /// Timing, speed and configured thresholds for the current model action.
@@ -102,6 +110,10 @@ pub fn from_plan(output: PlanActionInput<'_>, previous: Action, inputs: ActionIn
         desired_acceleration: smooth(acceleration, previous.desired_acceleration, 0.3),
         should_stop,
         desired_velocity: smooth(f64::from(max_speed), previous.desired_velocity, 0.3),
+        parallax_mode: 0,
+        parallax_acceleration: 0.0,
+        parallax_curvature: 0.0,
+        parallax_should_stop: false,
     }
 }
 

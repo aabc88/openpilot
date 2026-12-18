@@ -1,0 +1,339 @@
+//! Per-frame Parallax selection matching `openpilot/selfdrive/modeld/parallax/policy.py`.
+//! Missing, late, or ineligible predictions always leave the stock action intact.
+use crate::bus;
+use openpilot_cereal::car_capnp::car_state;
+use openpilot_jetlink::parallax::{encode_motion, MOTION_FLOATS};
+use openpilot_messaging::state::State;
+use openpilot_modeld::action::Action;
+
+pub const FRAME_BUDGET: f64 = 0.050;
+pub const FRESHNESS_LIMIT: f64 = 0.15;
+pub const SOF_SKEW_LIMIT_NS: u64 = 10_000_000;
+
+#[derive(Clone, Copy, Debug)]
+pub struct FrameMeta {
+    pub frame_id: u32,
+    pub timestamp_eof: u64,
+    pub main_sof: u64,
+    pub extra_sof: u64,
+}
+
+pub struct PublishContext<'a> {
+    pub mode: i32,
+    pub state: &'a State,
+    pub car: car_state::Reader<'a>,
+    pub frame: FrameMeta,
+    pub calibrated: bool,
+    pub started: f64,
+}
+
+#[must_use]
+pub fn eligible(
+    mode: i32,
+    state: &State,
+    car: car_state::Reader<'_>,
+    frame: FrameMeta,
+    calibrated: bool,
+    now: f64,
+) -> bool {
+    if !matches!(mode, 1 | 2)
+        || car.get_carrot_cruise() <= 0
+        || !calibrated
+        || car.get_gas_pressed()
+        || car.get_brake_pressed()
+        || car.get_soft_hold_active() != 0
+    {
+        return false;
+    }
+    if !state
+        .topic("liveCalibration")
+        .is_ok_and(|t| t.valid && t.alive)
+    {
+        return false;
+    }
+    for key in ["carState", "controlsState"] {
+        let fresh = state.topic(key).is_ok_and(|t| {
+            t.valid
+                && t.alive
+                && (0.0..FRESHNESS_LIMIT).contains(&(now - t.receive_time))
+        });
+        if !fresh {
+            return false;
+        }
+    }
+    let camera_age = now - (frame.timestamp_eof as f64) * 1e-9;
+    if !(0.0..FRESHNESS_LIMIT).contains(&camera_age)
+        || frame.main_sof.abs_diff(frame.extra_sof) > SOF_SKEW_LIMIT_NS
+    {
+        return false;
+    }
+    let v_ego = car.get_v_ego();
+    if !v_ego.is_finite() || v_ego < 0.0 {
+        return false;
+    }
+    bus::controls_curvature(state).is_some_and(f32::is_finite)
+}
+
+#[must_use]
+pub fn request(
+    mode: i32,
+    state: &State,
+    car: car_state::Reader<'_>,
+    frame: FrameMeta,
+    calibrated: bool,
+    now: f64,
+) -> Option<[f32; MOTION_FLOATS]> {
+    if !eligible(mode, state, car, frame, calibrated, now) {
+        return None;
+    }
+    let curvature = bus::controls_curvature(state)?;
+    Some(encode_motion(
+        mode as u8,
+        car.get_v_ego(),
+        curvature,
+        car.get_left_blinker(),
+        car.get_right_blinker(),
+        frame.frame_id,
+        frame.timestamp_eof,
+    ))
+}
+
+pub fn publish(result: Option<[f32; 4]>, action: &mut Action, ctx: &PublishContext<'_>, now: f64) {
+    let Some([actual, accel, curvature, stop]) = result else {
+        return;
+    };
+    let elapsed = now - ctx.started;
+    if !(0.0..FRAME_BUDGET).contains(&elapsed)
+        || !eligible(
+            ctx.mode,
+            ctx.state,
+            ctx.car,
+            ctx.frame,
+            ctx.calibrated,
+            now,
+        )
+    {
+        return;
+    }
+    if actual != ctx.mode as f32
+        || !(-3.5..=2.0).contains(&accel)
+        || !curvature.is_finite()
+        || (stop != 0.0 && stop != 1.0)
+        || (ctx.mode == 1 && curvature != 0.0)
+    {
+        return;
+    }
+    action.parallax_acceleration = f64::from(accel);
+    action.parallax_should_stop = stop != 0.0;
+    if ctx.mode == 2 {
+        action.parallax_curvature = f64::from(curvature);
+    }
+    action.parallax_mode = ctx.mode as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openpilot_cereal::log_capnp::event;
+    use openpilot_messaging::state::Options;
+
+    fn make_car_state(
+        carrot_cruise: i16,
+        v_ego: f32,
+        gas: bool,
+        brake: bool,
+        soft_hold: i16,
+        left: bool,
+        right: bool,
+    ) -> capnp::message::Builder<capnp::message::HeapAllocator> {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut ev = msg.init_root::<event::Builder<'_>>();
+        ev.set_valid(true);
+        ev.set_log_mono_time(20_000_000_000);
+        let mut cs = ev.init_car_state();
+        cs.set_carrot_cruise(carrot_cruise);
+        cs.set_v_ego(v_ego);
+        cs.set_gas_pressed(gas);
+        cs.set_brake_pressed(brake);
+        cs.set_soft_hold_active(soft_hold);
+        cs.set_left_blinker(left);
+        cs.set_right_blinker(right);
+        msg
+    }
+
+    fn make_controls_state(curvature: f32) -> Vec<u8> {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut ev = msg.init_root::<event::Builder<'_>>();
+        ev.set_valid(true);
+        ev.set_log_mono_time(20_000_000_000);
+        ev.init_controls_state().set_curvature(curvature);
+        capnp::serialize::write_message_to_words(&msg)
+    }
+
+    fn make_live_calib(valid: bool) -> Vec<u8> {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut ev = msg.init_root::<event::Builder<'_>>();
+        ev.set_valid(valid);
+        ev.set_log_mono_time(20_000_000_000);
+        let _ = ev.init_live_calibration();
+        capnp::serialize::write_message_to_words(&msg)
+    }
+
+    fn make_state(now: f64, cs_bytes: Vec<u8>, curvature: f32, calib_valid: bool) -> State {
+        let mut state =
+            State::new(&["carState", "controlsState", "liveCalibration"], Options::default())
+                .unwrap();
+        state
+            .update(
+                now,
+                &[
+                    cs_bytes,
+                    make_controls_state(curvature),
+                    make_live_calib(calib_valid),
+                ],
+            )
+            .unwrap();
+        state
+    }
+
+    #[test]
+    fn modes_and_stock_action_preservation() {
+        let now = 20.0;
+        let car_msg = make_car_state(1, 13.0, false, false, 0, true, false);
+        let car_bytes = capnp::serialize::write_message_to_words(&car_msg);
+        let state = make_state(now, car_bytes, 0.002, true);
+        let event::CarState(car_res) = car_msg
+            .get_root_as_reader::<event::Reader<'_>>()
+            .unwrap()
+            .which()
+            .unwrap()
+        else {
+            panic!("carState");
+        };
+        let car = car_res.unwrap();
+        let frame = FrameMeta {
+            frame_id: 31,
+            timestamp_eof: 19_950_000_000,
+            main_sof: 19_930_000_000,
+            extra_sof: 19_930_000_000,
+        };
+
+        assert!(request(0, &state, car, frame, true, now).is_none());
+        assert!(request(3, &state, car, frame, true, now).is_none());
+        let req2 = request(2, &state, car, frame, true, now).unwrap();
+        assert_eq!(req2[0], 2.0);
+        assert_eq!(req2[1], 13.0);
+        assert_eq!(req2[2], 0.002);
+        assert_eq!(req2[3], 1.0); // left blinker
+
+        // Mode 2 publishes accel, curvature, stop while leaving stock fields untouched.
+        let mut action = Action {
+            desired_curvature: 0.001,
+            desired_acceleration: 0.5,
+            should_stop: false,
+            desired_velocity: 14.0,
+            ..Action::default()
+        };
+        let ctx2 = PublishContext {
+            mode: 2,
+            state: &state,
+            car,
+            frame,
+            calibrated: true,
+            started: 19.965,
+        };
+        publish(Some([2.0, -0.4, 0.003, 0.0]), &mut action, &ctx2, now);
+        assert_eq!(action.desired_acceleration, 0.5);
+        assert_eq!(action.desired_curvature, 0.001);
+        assert_eq!(action.desired_velocity, 14.0);
+        assert_eq!(action.parallax_mode, 2);
+        assert!((action.parallax_acceleration - (-0.4)).abs() < 1e-6);
+        assert!((action.parallax_curvature - 0.003).abs() < 1e-6);
+        assert!(!action.parallax_should_stop);
+
+        // Mode 1 rejects non-zero curvature and accepts zero curvature.
+        let mut a1_bad = Action::default();
+        let ctx1 = PublishContext { mode: 1, ..ctx2 };
+        publish(Some([1.0, -0.4, 0.001, 0.0]), &mut a1_bad, &ctx1, now);
+        assert_eq!(a1_bad.parallax_mode, 0);
+
+        let mut a1_ok = Action::default();
+        publish(Some([1.0, -0.4, 0.0, 1.0]), &mut a1_ok, &ctx1, now);
+        assert_eq!(a1_ok.parallax_mode, 1);
+        assert!((a1_ok.parallax_acceleration - (-0.4)).abs() < 1e-6);
+        assert_eq!(a1_ok.parallax_curvature, 0.0);
+        assert!(a1_ok.parallax_should_stop);
+    }
+
+    #[test]
+    fn all_eight_fault_gates_block_stale_or_invalid_commands() {
+        for fault in [
+            "skew",
+            "calibration",
+            "budget",
+            "deadline",
+            "pedal",
+            "lost",
+            "cruise_off",
+            "bad_row",
+            "soft_hold",
+            "nan_curv",
+        ] {
+            let tick_now = 20.0;
+            let publish_now = if fault == "deadline" { 20.16 } else { 20.0 };
+            let car_msg = make_car_state(
+                if fault == "cruise_off" { 0 } else { 1 },
+                13.0,
+                false,
+                fault == "pedal",
+                if fault == "soft_hold" { 1 } else { 0 },
+                false,
+                false,
+            );
+            let car_bytes = capnp::serialize::write_message_to_words(&car_msg);
+            let state = make_state(
+                tick_now,
+                car_bytes,
+                if fault == "nan_curv" { f32::NAN } else { 0.0 },
+                true,
+            );
+            let event::CarState(car_res) = car_msg
+                .get_root_as_reader::<event::Reader<'_>>()
+                .unwrap()
+                .which()
+                .unwrap()
+            else {
+                panic!("carState");
+            };
+            let car = car_res.unwrap();
+            let main_sof = 19_930_000_000_u64;
+            let frame = FrameMeta {
+                frame_id: 31,
+                timestamp_eof: 19_950_000_000,
+                main_sof,
+                extra_sof: main_sof + if fault == "skew" { 11_000_000 } else { 0 },
+            };
+            let result = if fault == "lost" {
+                None
+            } else {
+                Some([
+                    2.0,
+                    0.25,
+                    if fault == "bad_row" { f32::NAN } else { 0.001 },
+                    0.0,
+                ])
+            };
+            let ctx = PublishContext {
+                mode: 2,
+                state: &state,
+                car,
+                frame,
+                calibrated: fault != "calibration",
+                started: if fault == "budget" { 19.949 } else { 19.965 },
+            };
+            let mut action = Action::default();
+            publish(result, &mut action, &ctx, publish_now);
+            assert_eq!(action.parallax_mode, 0, "fault={fault} must block publish");
+        }
+    }
+}

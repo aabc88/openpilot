@@ -27,6 +27,10 @@ pub struct Vehicle {
     pub is_ev4: bool,
     #[serde(default)]
     pub smooth_lead_stop_car: bool,
+    #[serde(default)]
+    pub passive: bool,
+    #[serde(default)]
+    pub not_car: bool,
 }
 
 pub struct Input<'a> {
@@ -185,6 +189,8 @@ pub struct LongitudinalPlanner {
     pub lead2_predecel_decision: crate::lead2_predecel::Lead2PreDecelDecision,
     since_standstill: f64,
     signal_constraints: crate::signal::longitudinal::Constraints,
+    pub model_course_active: bool,
+    model_course: Option<crate::signal::course::CourseSession>,
     tesla_stop: Option<crate::tesla_traffic_stop::TeslaTrafficStop>,
     /// The stop-line decision the MPC and the stop hold follow: Tesla CAN, or
     /// the NOO model on other cars with NooSignalStop 1.
@@ -209,6 +215,11 @@ impl LongitudinalPlanner {
         let tesla_stop = vehicle
             .tesla_traffic_stop
             .then(crate::tesla_traffic_stop::TeslaTrafficStop::default);
+        let model_course = crate::signal::course::CourseSession::for_vehicle(
+            vehicle.longitudinal_control,
+            vehicle.passive,
+            vehicle.not_car,
+        );
         Ok(Self {
             tesla_stop,
             stop_line_decision: None,
@@ -253,6 +264,8 @@ impl LongitudinalPlanner {
             // No standstill seen yet: StopGo departure assist needs a real stop first.
             since_standstill: f64::INFINITY,
             signal_constraints: crate::signal::longitudinal::Constraints::default(),
+            model_course_active: false,
+            model_course,
         })
     }
 
@@ -268,6 +281,7 @@ impl LongitudinalPlanner {
             coasting: self.coasting_target,
         };
         self.signal_constraints.apply(input, &mut output);
+        self.model_course_active = false;
         self.should_stop = output.should_stop;
         self.target_speed = output.speed;
         self.target_acceleration = output.accel;

@@ -39,6 +39,8 @@ impl Config {
                 tesla_traffic_stop,
                 is_ev4,
                 smooth_lead_stop_car,
+                passive: cp.get_passive(),
+                not_car: cp.get_not_car(),
             },
             lateral: lateral_planner::Vehicle {
                 wheelbase: f64::from(cp.get_wheelbase()),
@@ -92,6 +94,49 @@ mod tests {
         assert!(!other.is_ev4);
         assert!(!other.longitudinal.is_ev4);
         assert!(!other.longitudinal.smooth_lead_stop_car);
+        assert!(!other.longitudinal.passive);
+        assert!(!other.longitudinal.not_car);
+        Ok(())
+    }
+
+    #[test]
+    fn course_session_capability_decodes_independent_of_fingerprint() -> Result<(), Error> {
+        use crate::signal::course::CourseSession;
+
+        for fingerprint in [
+            "HYUNDAI_IONIQ_5_PE",
+            "TOYOTA_RAV4",
+            "TESLA_MODEL_3",
+            "OTHER",
+        ] {
+            for (long_ctrl, passive, not_car, expected) in [
+                (true, false, false, true),
+                (false, false, false, false),
+                (true, true, false, false),
+                (true, false, true, false),
+            ] {
+                let mut message = capnp::message::Builder::new_default();
+                let mut cp = message.init_root::<car_params::Builder<'_>>();
+                cp.set_car_fingerprint(fingerprint);
+                cp.set_openpilot_longitudinal_control(long_ctrl);
+                cp.set_passive(passive);
+                cp.set_not_car(not_car);
+                let bytes = serialize::write_message_to_words(&message);
+                let cfg = Config::decode(&bytes)?;
+                assert_eq!(cfg.longitudinal.longitudinal_control, long_ctrl);
+                assert_eq!(cfg.longitudinal.passive, passive);
+                assert_eq!(cfg.longitudinal.not_car, not_car);
+                assert_eq!(
+                    CourseSession::for_vehicle(
+                        cfg.longitudinal.longitudinal_control,
+                        cfg.longitudinal.passive,
+                        cfg.longitudinal.not_car,
+                    )
+                    .is_some(),
+                    expected
+                );
+            }
+        }
         Ok(())
     }
 }

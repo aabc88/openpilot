@@ -51,6 +51,34 @@ impl ModelSpec {
     pub fn navigation(&self) -> bool {
         self.input_shapes.contains_key("nav_map") || self.input_shapes.contains_key("navigation")
     }
+    /// The pinned Big + Parallax Personal v3.5 camera graph.
+    pub fn is_parallax(&self) -> bool {
+        self.sha256 == crate::parallax::PARALLAX_SHA
+    }
+    /// Number of packed floats carried over the USB/TCP wire to the remote peer.
+    pub fn wire_packed_count(&self, version: Version) -> Result<usize, Error> {
+        if self.is_parallax() {
+            return match version {
+                Version::V3 => Ok(12),
+                Version::V2 => Ok(12 + crate::parallax::MOTION_FLOATS),
+            };
+        }
+        self.packed_count(version)
+    }
+    /// Number of packed floats carried over local IPC between modeld and jetlinkd.
+    pub fn local_packed_count(&self, version: Version) -> Result<usize, Error> {
+        if self.is_parallax() {
+            return Ok(self.packed_count(version)? + crate::parallax::MOTION_FLOATS);
+        }
+        self.packed_count(version)
+    }
+    /// Number of output floats carried over local IPC between jetlinkd and modeld.
+    pub fn local_output_count(&self) -> Result<usize, Error> {
+        if self.is_parallax() {
+            return Ok(crate::parallax::REPLY_FLOATS);
+        }
+        self.output_count()
+    }
     pub fn output_count(&self) -> Result<usize, Error> {
         count(
             self.output_shapes
@@ -259,6 +287,9 @@ impl ModelSpec {
                 }
             }
         }
+        if self.is_parallax() {
+            crate::parallax::validate_spec(self)?;
+        }
         let legacy: Self = serde_json::from_str(LEGACY_JSON)?;
         if self.sha256 == legacy.sha256 {
             let mut canonical = self.clone();
@@ -313,5 +344,40 @@ mod navigation_tests {
         assert!(wrong.validate().is_err());
         let legacy = ModelSpec::parse(LEGACY_JSON.as_bytes()).unwrap();
         assert!(!legacy.navigation());
+    }
+
+    #[test]
+    fn parallax_spec_validates_contract_sizes_and_rejects_tampering() {
+        let spec = ModelSpec::parse(crate::parallax::PARALLAX_SPEC_JSON).unwrap();
+        assert!(spec.is_parallax());
+        assert!(spec.stateful());
+        assert!(!spec.navigation());
+        assert_eq!(spec.output_count().unwrap(), crate::parallax::FULL_OUTPUTS);
+        assert_eq!(spec.local_output_count().unwrap(), crate::parallax::REPLY_FLOATS);
+        assert_eq!(spec.wire_packed_count(Version::V3).unwrap(), 12);
+        assert_eq!(spec.wire_packed_count(Version::V2).unwrap(), 22);
+        assert_eq!(spec.local_packed_count(Version::V3).unwrap(), 22);
+        assert_eq!(spec.local_packed_count(Version::V2).unwrap(), 22);
+        assert!(!crate::jetson_pick::server_fetch(&spec.sha256));
+
+        // Modifying a slice (e.g. pad) or size must fail pinned spec validation.
+        let mut bad_pad = spec.clone();
+        bad_pad
+            .output_slices
+            .insert("pad".into(), vec![Some(18450), Some(18453)]);
+        assert!(bad_pad.validate().is_err());
+
+        let mut bad_size = spec.clone();
+        bad_size.nbytes -= 1;
+        assert!(bad_size.validate().is_err());
+
+        let mut bad_nav = spec.clone();
+        bad_nav
+            .input_shapes
+            .insert("nav_map".into(), vec![1, 1, 256, 256]);
+        bad_nav
+            .input_shapes
+            .insert("navigation".into(), vec![1, 47]);
+        assert!(bad_nav.validate().is_err());
     }
 }

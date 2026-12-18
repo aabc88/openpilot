@@ -20,7 +20,7 @@ pub fn internal_session(name: &str) -> bool {
 }
 
 pub fn backup_excluded(name: &str) -> bool {
-    internal_session(name) || name == "DriverMonitoringEnabled"
+    internal_session(name) || matches!(name, "DriverMonitoringEnabled" | "ModelVSignalDecel")
 }
 
 pub(crate) const LEGACY_USB: &str = "SsikJetlinkUSB";

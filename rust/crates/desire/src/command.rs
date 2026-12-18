@@ -25,6 +25,8 @@ const ACTIONS: &[&str] = &[
 
 pub struct CommandReader {
     path: PathBuf,
+    learning_path: PathBuf,
+    cancelled_path: PathBuf,
     started: f64,
     pub last_id: Option<JsonValue>,
     seen: VecDeque<Vec<u32>>,
@@ -40,6 +42,8 @@ impl CommandReader {
     pub fn new(root: &Path, channel: &str, started: f64) -> Self {
         Self {
             path: root.join(format!("{channel}.json")),
+            learning_path: root.join("learn.json"),
+            cancelled_path: root.join("cancelled.json"),
             started,
             last_id: None,
             seen: VecDeque::with_capacity(128),
@@ -50,6 +54,15 @@ impl CommandReader {
     }
 
     pub fn read(&mut self, allowed: bool, now: f64) -> Option<String> {
+        self.read_with(allowed, now, read_json)
+    }
+
+    fn read_with(
+        &mut self,
+        allowed: bool,
+        now: f64,
+        mut load: impl FnMut(&Path) -> Option<JsonValue>,
+    ) -> Option<String> {
         self.is_repeat = false;
         if now - self.last_check < 0.02 {
             return None;
@@ -65,7 +78,7 @@ impl CommandReader {
             return None;
         }
         self.stamp = None;
-        let payload = read_json(&self.path)?;
+        let payload = load(&self.path)?;
         if !payload.is_object() {
             return None;
         }
@@ -76,13 +89,19 @@ impl CommandReader {
             },
             None => vec![payload],
         };
-        let root = self.path.parent()?;
-        let learning = read_json(&root.join("learn.json"));
-        let cancelled = read_json(&root.join("cancelled.json"));
+        let mut checked = false;
+        let mut learning = None;
+        let mut cancelled = None;
         for message in messages.iter().skip(messages.len().saturating_sub(64)) {
-            if let Some(action) =
-                self.consume(message, allowed, now, learning.as_ref(), cancelled.as_ref())
-            {
+            if let Some(action) = self.consume(
+                message,
+                allowed,
+                now,
+                &mut checked,
+                &mut learning,
+                &mut cancelled,
+                &mut load,
+            ) {
                 // carrot reads the file again 20 ms later and takes the next
                 // unseen message. Remembering the stamp here would skip every
                 // message after this one until the file is written again.
@@ -93,13 +112,16 @@ impl CommandReader {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn consume(
         &mut self,
         message: &JsonValue,
         allowed: bool,
         now: f64,
-        learning: Option<&JsonValue>,
-        cancelled: Option<&JsonValue>,
+        checked: &mut bool,
+        learning: &mut Option<JsonValue>,
+        cancelled: &mut Option<JsonValue>,
+        load: &mut impl FnMut(&Path) -> Option<JsonValue>,
     ) -> Option<String> {
         let id = message.get("id")?;
         let JsonView::Text(points) = id.view() else {
@@ -119,8 +141,16 @@ impl CommandReader {
         if !(self.started <= created && created <= now) || now - created > 0.4 {
             return None;
         }
+        // Most polls are empty or already consumed. Never reuse permission
+        // information across polls, even for repeated presses from one device.
+        if !*checked {
+            *learning = load(&self.learning_path);
+            *cancelled = load(&self.cancelled_path);
+            *checked = true;
+        }
         let address = message.get("address");
         let cutoff = cancelled
+            .as_ref()
             .and_then(|value| lookup(value, address.as_ref()))
             .as_ref()
             .and_then(number)
@@ -128,7 +158,7 @@ impl CommandReader {
         if created <= cutoff {
             return None;
         }
-        if learning.is_some_and(|learning| {
+        if learning.as_ref().is_some_and(|learning| {
             learning.is_object()
                 && same_address(learning.get("address").as_ref(), address.as_ref())
                 && learning
@@ -260,5 +290,92 @@ mod tests {
         let mut reader = CommandReader::new(&scratch.0, "remote", 8.0);
         assert_eq!(reader.read(false, 10.1), None);
         assert_eq!(reader.read(true, 10.2), None);
+    }
+
+    #[test]
+    fn idle_polls_skip_auxiliary_reads_but_fresh_commands_recheck() {
+        fn poll(reader: &mut CommandReader, now: f64, reads: &mut Vec<String>) -> Option<String> {
+            reader.read_with(true, now, |path: &Path| {
+                reads.push(path.file_name().unwrap().to_str().unwrap().to_owned());
+                read_json(path)
+            })
+        }
+
+        let scratch = Scratch::new("lazy-aux");
+        let cruise = scratch.0.join("cruise.json");
+        let cancelled = scratch.0.join("cancelled.json");
+        let mut reader = CommandReader::new(&scratch.0, "cruise", 10.0);
+        let mut reads = Vec::new();
+
+        fs::write(&cruise, r#"{"events": []}"#).unwrap();
+        assert_eq!(poll(&mut reader, 10.0, &mut reads), None);
+        fs::write(
+            &cruise,
+            r#"{"events": [{"id": "s:1", "time": 10.0, "action": "accelCruise", "address": "pad"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(poll(&mut reader, 10.5, &mut reads), None);
+        assert_eq!(reads, ["cruise.json", "cruise.json"]);
+
+        fs::write(
+            &cruise,
+            r#"{"events": [{"id": "s:1", "time": 10.0, "action": "accelCruise", "address": "pad"}, {"id": "s:2", "time": 11.0, "action": "accelCruise", "address": "pad"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            poll(&mut reader, 11.1, &mut reads).as_deref(),
+            Some("accelCruise")
+        );
+        assert_eq!(
+            &reads[reads.len() - 3..],
+            ["cruise.json", "learn.json", "cancelled.json"]
+        );
+
+        reads.clear();
+        assert_eq!(poll(&mut reader, 11.15, &mut reads), None);
+        assert_eq!(reads, ["cruise.json"]);
+        // An unchanged file skips even cruise.json on subsequent idle polls.
+        reads.clear();
+        assert_eq!(poll(&mut reader, 11.18, &mut reads), None);
+        assert!(reads.is_empty());
+
+        fs::write(
+            &cruise,
+            r#"{"events": [{"id": "s:3", "time": 11.2, "action": "decelCruise", "address": "pad"}]}"#,
+        )
+        .unwrap();
+        fs::write(&cancelled, r#"{"pad": 11.21}"#).unwrap();
+        assert_eq!(poll(&mut reader, 11.25, &mut reads), None);
+        assert_eq!(
+            &reads[reads.len() - 3..],
+            ["cruise.json", "learn.json", "cancelled.json"]
+        );
+
+        fs::write(&cancelled, "{}").unwrap();
+        reads.clear();
+        assert_eq!(poll(&mut reader, 11.3, &mut reads), None);
+        assert!(reads.is_empty());
+
+        // Multiple fresh unseen events in one poll load auxiliary files at most
+        // once, and updated learn.json/cancelled.json are rechecked next poll.
+        fs::write(
+            scratch.0.join("learn.json"),
+            r#"{"address": "pad", "until": 12.0}"#,
+        )
+        .unwrap();
+        fs::write(
+            &cruise,
+            r#"{"events": [
+                {"id": "s:4", "time": 11.35, "action": "accelCruise", "address": "pad"},
+                {"id": "s:5", "time": 11.35, "action": "decelCruise", "address": "other"}
+            ]}"#,
+        )
+        .unwrap();
+        reads.clear();
+        assert_eq!(
+            poll(&mut reader, 11.4, &mut reads).as_deref(),
+            Some("decelCruise")
+        );
+        assert_eq!(reads, ["cruise.json", "learn.json", "cancelled.json"]);
     }
 }

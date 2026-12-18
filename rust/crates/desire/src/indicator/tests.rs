@@ -410,3 +410,117 @@ fn moderate_turn_and_low_speed_relabel() {
     // at any speed (its Python test flipped the same assertion).
     assert!(!manual_turn(1, "fast_relabel").is_empty());
 }
+
+fn maneuver(
+    direction: u8,
+    mut gate: impl FnMut(&mut Car, &mut Model, f64, i32),
+) -> Vec<(f64, u8, f64, bool)> {
+    let (mut car, mut model) = scene(direction);
+    let mut detector = BoundaryIndicator::default();
+    let mut requests = Vec::new();
+    for frame in 0..90 {
+        let now = 10. + f64::from(frame) * 0.05;
+        let progress = f64::from((frame - 30).max(0)) * 0.04;
+        let distance = (1.8 - progress).max(0.3);
+        model.frame_id = frame as u32;
+        let (left, right) = if direction == 1 {
+            (-distance, 3.6 - distance)
+        } else {
+            (-(3.6 - distance), distance)
+        };
+        prepare(&mut car, &mut model, now, left, right);
+        car.steering_pressed = frame < 44;
+        car.steering_torque = if car.steering_pressed {
+            if direction == 1 {
+                300.
+            } else {
+                -300.
+            }
+        } else {
+            0.
+        };
+        gate(&mut car, &mut model, now, frame);
+        detector.update(now, &car, &model, true, true, false);
+        if detector.request_direction != 0 {
+            requests.push((
+                now,
+                detector.request_direction,
+                detector.request_time,
+                car.steering_pressed,
+            ));
+        }
+    }
+    requests
+}
+
+#[test]
+fn manual_right_requires_usable_clearance_at_all_three_points() {
+    for failure in ["edge", "edge_ahead", "nan", "truncated"] {
+        let requests = maneuver(2, |_, model, _, _| match failure {
+            "edge" => {
+                model.road_edges[1] = model.lane_lines[2].iter().map(|v| v + 1.5).collect();
+            }
+            "edge_ahead" => {
+                model.road_edges[1][8] = model.lane_lines[2][8] + 2.;
+            }
+            "nan" => {
+                model.road_edges[1][4] = f64::NAN;
+            }
+            "truncated" => {
+                model.road_edges[1] = vec![5.4];
+            }
+            _ => unreachable!(),
+        });
+        assert!(requests.is_empty(), "failure {failure}");
+    }
+}
+
+#[test]
+fn manual_right_close_edge_blocks_approach_after_driver_releases_torque() {
+    let requests = maneuver(2, |_, model, _, frame| {
+        if frame >= 44 {
+            for (index, gap) in [(0, 0.636), (4, 0.621), (8, 0.652)] {
+                model.road_edges[1][index] = model.lane_lines[2][index] + gap;
+            }
+        }
+    });
+    assert!(requests.is_empty());
+}
+
+#[test]
+fn right_indication_waits_for_clearance_without_losing_recent_steering() {
+    let requests = maneuver(2, |_, model, _, frame| {
+        let gap = if frame < 52 { 2.499 } else { 2.51 };
+        model.road_edges[1] = model.lane_lines[2].iter().map(|v| v + gap).collect();
+    });
+    assert!(!requests.is_empty());
+    assert_eq!(requests[0].0, 10. + 52. * 0.05);
+    assert!(!requests[0].3);
+}
+
+#[test]
+fn left_does_not_use_road_edge_geometry_and_right_ignores_oem_marking() {
+    let left_requests = maneuver(1, |car, model, _, _| {
+        model.road_edges = [Vec::new(), Vec::new()];
+        car.left_lane_line = 21;
+    });
+    assert!(!left_requests.is_empty());
+
+    let right_no_oem = maneuver(2, |car, _, _, _| {
+        car.left_lane_line = 21;
+        car.right_lane_line = 21;
+        car.lane_line_info_mono_time = 0;
+    });
+    assert!(!right_no_oem.is_empty());
+
+    for (clearance, expected) in [(2.499, false), (2.5, true), (3., true)] {
+        let (mut car, mut model) = scene(2);
+        prepare(&mut car, &mut model, 10., -1.8, 1.8);
+        model.road_edges[1] = model.lane_lines[2].iter().map(|v| v + clearance).collect();
+        assert_eq!(
+            super::lane::adjacent_lane(&car, &model, 2, 10.),
+            expected,
+            "clearance {clearance}"
+        );
+    }
+}

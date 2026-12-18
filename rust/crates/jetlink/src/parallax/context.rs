@@ -1,0 +1,693 @@
+//! Port of `openpilot/selfdrive/modeld/parallax/context/runtime.py` (`History` + `Context`).
+use super::{
+    bank::{PoseBank, SLOTS},
+    f16::{f16_to_f32, f32_to_f16},
+    geometry::{cells_from_slots, from_grid, prepare_slot, PreparedSlot},
+    npz::{load_npz, NpyArray, NpyData},
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::OnceLock,
+};
+
+pub const STATS_BYTES: &[u8] =
+    include_bytes!("../../../../../openpilot/selfdrive/modeld/parallax/context/stats.npz");
+pub const STATS_SHA256: &str = "1d70c01377a22657d298de797e896dfe4a0bb83884e36ab5c2b2ba2fc4d7da9c";
+
+const SLOTS_S: [f64; 3] = [3.0, 8.0, 20.0];
+const SLOTS_M: [f64; 3] = [15.0, 40.0, 80.0];
+const TTL: f64 = 300.0;
+const RATE: f64 = 20.0;
+const PATH_TIMES: [f64; 4] = [1.0, 2.0, 3.0, 5.0];
+
+struct Stats {
+    center: [f64; 24],
+    scale: [f64; 24],
+    diffmean: [[f64; 24]; 4],
+    diffstd: [[f64; 24]; 4],
+    mean: [f64; 512],
+    std: [f64; 512],
+    proj: Vec<f64>, // [512, 64]
+    grid_mean: [f32; 512],
+    grid_std: [f32; 512],
+}
+
+fn take_f64(
+    map: &HashMap<String, NpyArray>,
+    name: &str,
+    shape: &[usize],
+) -> Result<Vec<f64>, String> {
+    let arr = map
+        .get(name)
+        .ok_or_else(|| format!("missing stats tensor {name}"))?;
+    if arr.shape != shape {
+        return Err(format!("unexpected shape for stats {name}"));
+    }
+    match &arr.data {
+        NpyData::F64(v) if v.iter().all(|x| x.is_finite()) => Ok(v.clone()),
+        _ => Err(format!("invalid float64 stats tensor {name}")),
+    }
+}
+
+fn take_f32(
+    map: &HashMap<String, NpyArray>,
+    name: &str,
+    shape: &[usize],
+) -> Result<Vec<f32>, String> {
+    let arr = map
+        .get(name)
+        .ok_or_else(|| format!("missing stats tensor {name}"))?;
+    if arr.shape != shape {
+        return Err(format!("unexpected shape for stats {name}"));
+    }
+    match &arr.data {
+        NpyData::F32(v) if v.iter().all(|x| x.is_finite()) => Ok(v.clone()),
+        _ => Err(format!("invalid float32 stats tensor {name}")),
+    }
+}
+
+fn load_stats_from(bytes: &[u8]) -> Result<Stats, String> {
+    let map = load_npz(bytes, STATS_SHA256)?;
+    let center: [f64; 24] = take_f64(&map, "center", &[24])?
+        .try_into()
+        .map_err(|_| "stats center len".to_owned())?;
+    let scale: [f64; 24] = take_f64(&map, "scale", &[24])?
+        .try_into()
+        .map_err(|_| "stats scale len".to_owned())?;
+    let dm = take_f64(&map, "diffmean", &[4, 24])?;
+    let ds = take_f64(&map, "diffstd", &[4, 24])?;
+    let mut diffmean = [[0.0_f64; 24]; 4];
+    let mut diffstd = [[0.0_f64; 24]; 4];
+    for r in 0..4 {
+        diffmean[r].copy_from_slice(&dm[r * 24..(r + 1) * 24]);
+        diffstd[r].copy_from_slice(&ds[r * 24..(r + 1) * 24]);
+    }
+    let mean: [f64; 512] = take_f64(&map, "mean", &[512])?
+        .try_into()
+        .map_err(|_| "stats mean len".to_owned())?;
+    let std: [f64; 512] = take_f64(&map, "std", &[512])?
+        .try_into()
+        .map_err(|_| "stats std len".to_owned())?;
+    let proj = take_f64(&map, "proj", &[512, 64])?;
+    let grid_mean: [f32; 512] = take_f32(&map, "grid_mean", &[512])?
+        .try_into()
+        .map_err(|_| "stats grid_mean len".to_owned())?;
+    let grid_std: [f32; 512] = take_f32(&map, "grid_std", &[512])?
+        .try_into()
+        .map_err(|_| "stats grid_std len".to_owned())?;
+    Ok(Stats {
+        center,
+        scale,
+        diffmean,
+        diffstd,
+        mean,
+        std,
+        proj,
+        grid_mean,
+        grid_std,
+    })
+}
+
+fn statistics() -> Result<&'static Stats, String> {
+    static STATS: OnceLock<Result<Stats, String>> = OnceLock::new();
+    STATS
+        .get_or_init(|| load_stats_from(STATS_BYTES))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn project(stats: &Stats, summary: &[f32; 512]) -> [f32; 64] {
+    let mut row = [0.0_f64; 512];
+    for i in 0..512 {
+        row[i] = ((f64::from(summary[i]) - stats.mean[i]) / stats.std[i]).clamp(-6.0, 6.0);
+    }
+    let mut out = [0.0_f32; 64];
+    for j in 0..64 {
+        let mut acc = 0.0_f64;
+        for i in 0..512 {
+            acc += row[i] * stats.proj[i * 64 + j];
+        }
+        out[j] = acc.clamp(-6.0, 6.0) as f32;
+    }
+    out
+}
+
+fn bisect_right_deque(values: &VecDeque<f64>, target: f64) -> usize {
+    let mut lo = 0;
+    let mut hi = values.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if values[mid] <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub struct History {
+    times: VecDeque<f64>,
+    stations: VecDeque<f64>,
+    memory: VecDeque<[f32; 64]>,
+    distance: f64,
+    pub tick: i64,
+    now: f64,
+    station: f64,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl History {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            times: VecDeque::new(),
+            stations: VecDeque::new(),
+            memory: VecDeque::new(),
+            distance: 0.0,
+            tick: -1,
+            now: 0.0,
+            station: 0.0,
+        }
+    }
+
+    fn update(&mut self, stats: &Stats, speed: f64, summary: &[f32; 512]) {
+        self.tick += 1;
+        self.now = self.tick as f64 / RATE;
+        self.station = self.distance;
+        if self.tick % 4 == 0 {
+            self.times.push_back(self.now);
+            self.stations.push_back(self.station);
+            self.memory.push_back(project(stats, summary));
+        }
+        while let (Some(&first_t), Some(&first_s)) = (self.times.front(), self.stations.front()) {
+            if self.now - first_t > 20.215
+                && (self.now - first_t > TTL || self.station - first_s > 88.0)
+            {
+                self.times.pop_front();
+                self.stations.pop_front();
+                self.memory.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.distance += speed.clamp(0.0, 45.0) * 0.05;
+    }
+
+    fn context(&self) -> ([[f32; 72]; 6], [bool; 6]) {
+        let mut older = [[0.0_f32; 72]; 6];
+        let mut valid = [false; 6];
+        if let Some(&last_t) = self.times.back() {
+            if self.now - last_t <= 0.215 {
+                for i in 0..6 {
+                    let pos = if i < 3 {
+                        bisect_right_deque(&self.times, self.now - SLOTS_S[i])
+                    } else {
+                        bisect_right_deque(&self.stations, self.station - SLOTS_M[i - 3])
+                    };
+                    if pos == 0 {
+                        continue;
+                    }
+                    let j = pos - 1;
+                    if self.times[j] * RATE + 1.0 < 136.0 {
+                        continue;
+                    }
+                    let age = self.now - self.times[j];
+                    let distance = self.station - self.stations[j];
+                    let expired = if i < 3 {
+                        age > SLOTS_S[i] + 0.215
+                    } else {
+                        age > TTL || distance > SLOTS_M[i - 3] + 8.0
+                    };
+                    if age < 2.0 || expired {
+                        continue;
+                    }
+                    valid[i] = true;
+                    older[i][..64].copy_from_slice(&self.memory[j]);
+                    older[i][64 + i] = 1.0;
+                    older[i][70] = (age.ln_1p() / 3.0) as f32;
+                    older[i][71] = (distance.ln_1p() / 5.0) as f32;
+                }
+            }
+        }
+        (older, valid)
+    }
+}
+
+pub struct ContextOutput {
+    pub x: [[f32; 40]; 4],
+    pub valid: [bool; 4],
+    pub sig: [[f32; 5]; 4],
+    pub summary: [f32; 64],
+    pub grid: Box<[[f32; 512]; 32]>,
+    pub older: [[f32; 72]; 6],
+    pub available: [bool; 6],
+    pub cells: Box<[[[f32; 36]; 128]; 8]>,
+    pub history: [bool; 8],
+}
+
+struct View {
+    frame_id: u64,
+    timestamp_ns: u64,
+    grid: Box<[[f32; 512]; 32]>,
+    summary: [f32; 512],
+    indices: [i32; SLOTS],
+    mask: [bool; SLOTS],
+    delta: [[f32; 4]; SLOTS],
+}
+
+#[derive(Clone)]
+struct LastInputs {
+    v: f64,
+    k: f64,
+    left: bool,
+    right: bool,
+    lanes: [f64; 4],
+    poly: [[f64; 5]; 2],
+    grid: Box<[[f32; 512]; 32]>,
+    summary: [f32; 512],
+    stage: Box<[[f32; 24]; 128]>,
+}
+
+pub struct Context {
+    stats: &'static Stats,
+    max_bridge: u64,
+    pub rhd: bool,
+    pub last_frame_id: Option<u64>,
+    pub timestamp_ns: Option<u64>,
+    history: History,
+    snap: PoseBank,
+    frames: HashMap<i64, PreparedSlot>,
+    views: VecDeque<View>,
+    motion: VecDeque<[f64; 2]>,
+    tokens: VecDeque<[f64; 24]>,
+    side: i32,
+    lamp_ticks: i64,
+    lamp_distance: f64,
+    previous_speed: f64,
+    pub source_frame: Option<u64>,
+    pub source_timestamp_ns: Option<u64>,
+    last_inputs: Option<LastInputs>,
+}
+
+impl Context {
+    pub fn new(max_bridge: u64) -> Result<Self, String> {
+        let stats = statistics()?;
+        Ok(Self {
+            stats,
+            max_bridge,
+            rhd: false,
+            last_frame_id: None,
+            timestamp_ns: None,
+            history: History::new(),
+            snap: PoseBank::new(TTL, super::bank::MAX_GAP),
+            frames: HashMap::new(),
+            views: VecDeque::with_capacity(4),
+            motion: VecDeque::with_capacity(27),
+            tokens: VecDeque::with_capacity(31),
+            side: 0,
+            lamp_ticks: 0,
+            lamp_distance: 0.0,
+            previous_speed: 0.0,
+            source_frame: None,
+            source_timestamp_ns: None,
+            last_inputs: None,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.last_frame_id = None;
+        self.timestamp_ns = None;
+        self.history = History::new();
+        self.snap = PoseBank::new(TTL, super::bank::MAX_GAP);
+        self.frames.clear();
+        self.views.clear();
+        self.motion.clear();
+        self.tokens.clear();
+        self.side = 0;
+        self.lamp_ticks = 0;
+        self.lamp_distance = 0.0;
+        self.previous_speed = 0.0;
+        self.source_frame = None;
+        self.source_timestamp_ns = None;
+        self.last_inputs = None;
+    }
+
+    pub fn discontinuous(&self, frame_id: u64, timestamp_ns: u64) -> Result<bool, String> {
+        let (Some(last_id), Some(last_ts)) = (self.last_frame_id, self.timestamp_ns) else {
+            return Ok(false);
+        };
+        if frame_id <= last_id || timestamp_ns <= last_ts {
+            return Err("Duplicate or out-of-order camera sample".to_owned());
+        }
+        let step = frame_id - last_id;
+        let bridge = if self.last_inputs.is_some() {
+            self.max_bridge
+        } else {
+            0
+        };
+        let dt = u128::from(timestamp_ns - last_ts);
+        let step128 = u128::from(step);
+        let continuous =
+            step <= bridge + 1 && 35_000_000 * step128 <= dt && dt <= 65_000_000 * step128;
+        Ok(!continuous)
+    }
+
+    fn observe(
+        &mut self,
+        v: f64,
+        k: f64,
+        left: bool,
+        right: bool,
+        lanes: [f64; 4],
+        poly: [[f64; 5]; 2],
+    ) {
+        let side = i32::from(right) - i32::from(left);
+        if side != 0 && side == self.side {
+            self.lamp_ticks += 1;
+            self.lamp_distance += (self.previous_speed + v.max(0.0)) / (2.0 * RATE);
+        } else {
+            self.lamp_ticks = 0;
+            self.lamp_distance = 0.0;
+        }
+        self.side = side;
+        self.previous_speed = v.max(0.0);
+
+        let lamps = [
+            f64::from(side),
+            if side != 0 { 1.0 } else { 0.0 },
+            (self.lamp_ticks as f64 / RATE).ln_1p(),
+            self.lamp_distance.ln_1p(),
+        ];
+
+        if self.motion.len() == 27 {
+            self.motion.pop_front();
+        }
+        self.motion.push_back([v, k * v]);
+
+        let velocity_change = if self.motion.len() > 20 {
+            v - self.motion[self.motion.len() - 21][0]
+        } else {
+            0.0
+        };
+        let dh = if self.motion.len() == 27 {
+            let mut sum = 0.0_f64;
+            for m in 0..20 {
+                sum += (1.0 / RATE) * (self.motion[m + 1][1] + self.motion[m][1]) / 2.0;
+            }
+            sum
+        } else {
+            0.0
+        };
+
+        let mut token = [0.0_f64; 24];
+        token[0] = v;
+        token[1] = velocity_change;
+        token[2] = dh.to_degrees();
+        token[3..7].copy_from_slice(&lanes);
+
+        for (ti, &t) in PATH_TIMES.iter().enumerate() {
+            let mut t_pow = t;
+            let mut y_pos = 0.0_f64;
+            let mut vx = 0.0_f64;
+            let mut vy = 0.0_f64;
+            let mut deriv_pow = 1.0_f64;
+            for deg in 1..=4 {
+                let d_mult = (deg as f64) * deriv_pow;
+                y_pos += t_pow * poly[1][deg];
+                vx += d_mult * poly[0][deg];
+                vy += d_mult * poly[1][deg];
+                deriv_pow = t_pow;
+                t_pow *= t;
+            }
+            let base = 7 + ti * 3;
+            token[base] = y_pos;
+            token[base + 1] = vx.hypot(vy) - v;
+            token[base + 2] = vy.atan2(vx.max(1.0)).to_degrees();
+        }
+        token[19..23].copy_from_slice(&lamps);
+        token[23] = v * dh;
+
+        if self.tokens.len() == 31 {
+            self.tokens.pop_front();
+        }
+        self.tokens.push_back(token);
+    }
+
+    fn build_inputs(&mut self) -> Result<ContextOutput, String> {
+        let states = [
+            self.tokens[30],
+            self.tokens[20],
+            self.tokens[10],
+            self.tokens[0],
+        ];
+        let s = self.stats;
+        let mut x = [[0.0_f32; 40]; 4];
+        let mut sig = [[0.0_f32; 5]; 4];
+        let rhd_f = if self.rhd { 1.0_f32 } else { 0.0_f32 };
+        for r in 0..4 {
+            let mut col = 0;
+            for c in 0..24 {
+                if (19..=22).contains(&c) {
+                    continue;
+                }
+                x[r][col] = ((states[r][c] - s.center[c]) / s.scale[c]).clamp(-6.0, 6.0) as f32;
+                col += 1;
+            }
+            for c in 0..24 {
+                if (19..=22).contains(&c) {
+                    continue;
+                }
+                x[r][col] = ((states[0][c] - states[r][c] - s.diffmean[r][c]) / s.diffstd[r][c])
+                    .clamp(-6.0, 6.0) as f32;
+                col += 1;
+            }
+            sig[r] = [
+                if states[r][19] < 0.0 { 1.0 } else { 0.0 },
+                if states[r][19] > 0.0 { 1.0 } else { 0.0 },
+                (states[r][21] / 3.0) as f32,
+                (states[r][22] / 5.0) as f32,
+                rhd_f,
+            ];
+        }
+
+        let view = self
+            .views
+            .front()
+            .ok_or_else(|| "missing delayed Parallax view".to_owned())?;
+        self.source_frame = Some(view.frame_id);
+        self.source_timestamp_ns = Some(view.timestamp_ns);
+        let summary = project(s, &view.summary);
+        let mut visual = Box::new([[0.0_f32; 512]; 32]);
+        for r in 0..32 {
+            for c in 0..512 {
+                visual[r][c] = (view.grid[r][c] - s.grid_mean[c]) / s.grid_std[c];
+            }
+        }
+        let (older, available) = self.history.context();
+        let mut slot_refs = Vec::with_capacity(SLOTS);
+        for &idx in &view.indices {
+            let slot = self
+                .frames
+                .get(&i64::from(idx))
+                .ok_or_else(|| format!("missing Parallax frame slot {idx}"))?;
+            slot_refs.push(slot);
+        }
+        let slots: [&PreparedSlot; 8] = [
+            slot_refs[0],
+            slot_refs[1],
+            slot_refs[2],
+            slot_refs[3],
+            slot_refs[4],
+            slot_refs[5],
+            slot_refs[6],
+            slot_refs[7],
+        ];
+        let cells = cells_from_slots(slots, &view.delta)?;
+        let history = view.mask;
+        Ok(ContextOutput {
+            x,
+            valid: [true; 4],
+            sig,
+            summary,
+            grid: visual,
+            older,
+            available,
+            cells,
+            history,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance(
+        &mut self,
+        frame_id: u64,
+        timestamp_ns: u64,
+        v: f64,
+        k: f64,
+        left: bool,
+        right: bool,
+        lanes: Option<[f64; 4]>,
+        poly: Option<[[f64; 5]; 2]>,
+        grid: Box<[[f32; 512]; 32]>,
+        summary: [f32; 512],
+        stage: Box<[[f32; 24]; 128]>,
+        prefix: bool,
+    ) -> Result<Option<ContextOutput>, String> {
+        self.last_frame_id = Some(frame_id);
+        self.timestamp_ns = Some(timestamp_ns);
+        self.history.update(self.stats, v, &summary);
+        let i = self.history.tick;
+        let idx = i32::try_from(i).map_err(|_| "Parallax tick overflow".to_owned())?;
+        let (indices, mask, delta) = self.snap.step(
+            idx,
+            i as f64 / RATE,
+            v.max(0.0),
+            v * k,
+            Some((i + 3) as f64 / RATE),
+        )?;
+        let occ = from_grid(&grid)?;
+        let slot = prepare_slot(&stage, &occ)?;
+        self.frames.insert(i, slot);
+        self.frames.remove(&(i - (TTL * RATE) as i64 - 6));
+
+        let view_grid = grid.clone();
+        if self.views.len() == 4 {
+            self.views.pop_front();
+        }
+        self.views.push_back(View {
+            frame_id,
+            timestamp_ns,
+            grid: view_grid,
+            summary,
+            indices,
+            mask,
+            delta,
+        });
+        if prefix {
+            return Ok(None);
+        }
+        let lanes = lanes.ok_or_else(|| "missing lanes".to_owned())?;
+        let poly = poly.ok_or_else(|| "missing poly".to_owned())?;
+        self.last_inputs = Some(LastInputs {
+            v,
+            k,
+            left,
+            right,
+            lanes,
+            poly,
+            grid,
+            summary,
+            stage,
+        });
+        self.observe(v, k, left, right, lanes, poly);
+        if self.tokens.len() == 31 {
+            Ok(Some(self.build_inputs()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        frame_id: u64,
+        timestamp_ns: u64,
+        speed: f64,
+        curvature: f64,
+        left: bool,
+        right: bool,
+        lanes: Option<[f64; 4]>,
+        path: Option<[[f64; 5]; 2]>,
+        visual: Box<[[f32; 512]; 32]>,
+        early: &[[f32; 24]; 128],
+        off_summary: [f32; 512],
+        prefix: bool,
+    ) -> Result<Option<ContextOutput>, String> {
+        match self.discontinuous(frame_id, timestamp_ns) {
+            Ok(true) => self.reset(),
+            Ok(false) => {}
+            Err(e) => {
+                self.reset();
+                return Err(e);
+            }
+        }
+        if prefix && !self.tokens.is_empty() {
+            return Err("Extra prefix must precede the main sequence".to_owned());
+        }
+        let mut stage = Box::new([[0.0_f32; 24]; 128]);
+        for c in 0..128 {
+            for k in 0..24 {
+                stage[c][k] = f16_to_f32(f32_to_f16(early[c][k]));
+            }
+        }
+        if !speed.is_finite()
+            || !curvature.is_finite()
+            || !stage.iter().flatten().all(|v| v.is_finite())
+            || !visual.iter().flatten().all(|v| v.is_finite())
+            || !off_summary.iter().all(|v| v.is_finite())
+        {
+            self.reset();
+            return Err("Nonfinite motion or image taps".to_owned());
+        }
+        if !prefix {
+            let (Some(lines), Some(poly)) = (lanes, path) else {
+                self.reset();
+                return Err("Invalid lane, path or signal data".to_owned());
+            };
+            if !lines.iter().all(|v| v.is_finite())
+                || !poly.iter().flatten().all(|v| v.is_finite())
+            {
+                self.reset();
+                return Err("Invalid lane, path or signal data".to_owned());
+            }
+        }
+        if let (Some(first_id), Some(first_ts)) = (self.last_frame_id, self.timestamp_ns) {
+            if frame_id > first_id + 1 {
+                let missing = frame_id - first_id;
+                let last = self
+                    .last_inputs
+                    .clone()
+                    .ok_or_else(|| "missing previous Parallax inputs for bridge".to_owned())?;
+                for j in 1..missing {
+                    let ts_j = first_ts
+                        + ((u128::from(timestamp_ns - first_ts) * u128::from(j))
+                            / u128::from(missing)) as u64;
+                    self.advance(
+                        first_id + j,
+                        ts_j,
+                        last.v,
+                        last.k,
+                        last.left,
+                        last.right,
+                        Some(last.lanes),
+                        Some(last.poly),
+                        last.grid.clone(),
+                        last.summary,
+                        last.stage.clone(),
+                        false,
+                    )?;
+                }
+            }
+        }
+        self.advance(
+            frame_id,
+            timestamp_ns,
+            speed,
+            curvature,
+            left,
+            right,
+            lanes,
+            path,
+            visual,
+            off_summary,
+            stage,
+            prefix,
+        )
+    }
+}

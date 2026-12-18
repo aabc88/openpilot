@@ -20,6 +20,13 @@ pub struct Hello {
     /// The daemon offers a RAM input slot (`ram_input_v1`).
     #[serde(default)]
     pub shared_input: bool,
+    /// Negotiated Parallax Personal v3.5 spec SHA (`carrot_parallax_v1`).
+    #[serde(
+        default,
+        rename = "carrot_parallax_v1",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parallax: Option<String>,
 }
 /// Cleared after a slot could not be set up, so later connections in this
 /// process copy frames over the socket instead of failing again.
@@ -146,6 +153,11 @@ impl ProxyClient {
             hello.spec,
             crate::wire::Version::from_u16(hello.protocol)?,
         )?;
+        if session.spec.is_parallax()
+            && hello.parallax.as_deref() != Some(crate::parallax::PARALLAX_SPEC_SHA)
+        {
+            return Err(Error::Contract("Jetlink daemon lacks Parallax support"));
+        }
         let shared =
             if hello.shared_input && SHARED_INPUT.load(std::sync::atomic::Ordering::Relaxed) {
                 match crate::shared_input::Writer::request(
@@ -220,7 +232,7 @@ impl ProxyClient {
         };
         send_packet(stream, &request, deadline)?;
         let reply = recv_packet(stream, deadline)?;
-        if reply.len() != 21 + self.session.spec.output_count()? * 4
+        if reply.len() != 21 + self.session.local_output_count()? * 4
             || reply[0] != b'R'
             || reply[1..17] != self.generation
             || reply[17..21] != frame.to_le_bytes()

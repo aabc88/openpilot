@@ -48,8 +48,15 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         .and(route)
         .and_then(|_| meta.get_lane_change_direction().ok());
     let eof_ns = model.get_timestamp_eof();
+    let action = model.get_action()?;
     let mut value = Model {
-        desired_curvature: f64::from(model.get_action()?.get_desired_curvature()),
+        desired_curvature: f64::from(action.get_desired_curvature()),
+        parallax: crate::carrot_cruise::ParallaxAction {
+            mode: action.get_parallax_mode(),
+            acceleration: f64::from(action.get_parallax_acceleration()),
+            curvature: f64::from(action.get_parallax_curvature()),
+            should_stop: action.get_parallax_should_stop(),
+        },
         jetlink_latched: jetlink.get_loss_latched(),
         jetlink: jetlink.get_source() == Ok(log_capnp::jetlink_frame_status::Source::Jetlink),
         // An unknown phase inhibits centering but cannot request a lamp.
@@ -168,6 +175,22 @@ fn recent_valid(state: &State, names: &[&str], now: f64) -> bool {
     })
 }
 
+// Match carrot_cruise.py: modelV2/longitudinalPlan/carState valid+alive with
+// logMonoTime age in [0, 0.15) s and model.timestampEof age in [0, 0.20) s.
+fn parallax_fresh(state: &State, now: f64, eof_ns: u64) -> bool {
+    ["modelV2", "longitudinalPlan", "carState"]
+        .into_iter()
+        .all(|name| {
+            state.topic(name).is_ok_and(|t| {
+                t.seen
+                    && t.valid
+                    && t.alive
+                    && (0.0..0.15).contains(&(now - t.log_mono_time as f64 * 1e-9))
+            })
+        })
+        && (0.0..0.20).contains(&(now - eof_ns as f64 * 1e-9))
+}
+
 pub fn decode(state: &State, now: f64) -> Result<Inputs, Error> {
     decode_with_model(state, now, decode_model(state, true)?)
 }
@@ -217,7 +240,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         regen_braking: car.get_regen_braking(),
         gas: car.get_gas_pressed(),
         soft_hold: car.get_soft_hold_active() > 0,
-        carrot_cruise: car.get_carrot_cruise() != 0,
+        carrot_cruise: car.get_carrot_cruise() > 0,
         cruise_enabled: cruise.get_enabled(),
         cruise_standstill: cruise.get_standstill(),
         cruise: f64::from(car.get_v_cruise()),
@@ -396,6 +419,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         Carrot::default()
     };
     let carrot_fresh = carrot.desired > 0. && carrot.desired <= 250.;
+    let parallax_fresh = parallax_fresh(state, now, model.eof_ns);
     let plan_topic = state.topic("longitudinalPlan")?;
     let radar_topic = state.topic("radarState")?;
     let assistance = state.topic("driverAssistance")?;
@@ -463,6 +487,7 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         torque_checks: state.all_checks(&["liveTorqueParameters"])?,
         model_checks: startup.services.model.checks,
         carrot_fresh,
+        parallax_fresh,
         // Only export a current, enabled DM warning (including AlwaysOnDM).
         driver_monitoring_alert: {
             let dm = service!(state, "driverMonitoringState", DriverMonitoringState);
@@ -868,5 +893,92 @@ mod tests {
         let invalid = decode(&state, 1.75).unwrap();
         assert!(!invalid.delay_from_controls_target);
         assert!(!invalid.delay_estimated);
+    }
+
+    #[test]
+    fn decodes_parallax_action_carrot_cruise_sign_and_freshness_windows() {
+        let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
+        let make = |valid: bool, mono_ns: u64, fill: &dyn Fn(&mut event::Builder<'_>)| {
+            let mut message = capnp::message::Builder::new_default();
+            let mut event = message.init_root::<event::Builder>();
+            event.set_valid(valid);
+            event.set_log_mono_time(mono_ns);
+            fill(&mut event);
+            capnp::serialize::write_message_to_words(&message)
+        };
+        let cs = |valid: bool, mono_ns: u64, cruise: i16| {
+            make(valid, mono_ns, &|ev| {
+                ev.reborrow().init_car_state().set_carrot_cruise(cruise);
+            })
+        };
+        let plan = |valid: bool, mono_ns: u64| {
+            make(valid, mono_ns, &|ev| {
+                let _ = ev.reborrow().init_longitudinal_plan();
+            })
+        };
+        let model = |valid: bool, mono_ns: u64, eof_ns: u64| {
+            make(valid, mono_ns, &|ev| {
+                let mut m = ev.reborrow().init_model_v2();
+                m.set_timestamp_eof(eof_ns);
+                let mut action = m.init_action();
+                action.set_parallax_mode(2);
+                action.set_parallax_acceleration(-0.6);
+                action.set_parallax_curvature(0.0025);
+                action.set_parallax_should_stop(true);
+            })
+        };
+
+        let base_ns = 20_000_000_000u64;
+        state
+            .update(
+                20.0,
+                &[
+                    cs(true, base_ns, 1),
+                    plan(true, base_ns),
+                    model(true, base_ns, base_ns),
+                ],
+            )
+            .unwrap();
+        let fresh = decode(&state, 20.10).unwrap();
+        assert!(fresh.parallax_fresh);
+        assert!(fresh.car.carrot_cruise);
+        assert_eq!(fresh.model.parallax.mode, 2);
+        assert!((fresh.model.parallax.acceleration - -0.6).abs() < 1e-6);
+        assert!((fresh.model.parallax.curvature - 0.0025).abs() < 1e-6);
+        assert!(fresh.model.parallax.should_stop);
+
+        // Topic logMonoTime age >= 0.15 s fails freshness (avoid 20.15 - 20.0 f64 rounding).
+        assert!(decode(&state, 20.149).unwrap().parallax_fresh);
+        assert!(!decode(&state, 20.151).unwrap().parallax_fresh);
+        // Future logMonoTime fails freshness.
+        assert!(!decode(&state, 19.99).unwrap().parallax_fresh);
+
+        // model.timestampEof age >= 0.20 s fails freshness even with fresh topics.
+        state
+            .update(
+                20.15,
+                &[
+                    cs(true, 20_150_000_000, -1),
+                    plan(true, 20_150_000_000),
+                    model(true, 20_150_000_000, 19_949_000_000),
+                ],
+            )
+            .unwrap();
+        let late_eof = decode(&state, 20.15).unwrap();
+        assert!(!late_eof.parallax_fresh);
+        assert!(!late_eof.car.carrot_cruise, "negative carrotCruise must stay false");
+
+        // Invalid modelV2 fails freshness.
+        state
+            .update(
+                20.16,
+                &[
+                    cs(true, 20_160_000_000, 1),
+                    plan(true, 20_160_000_000),
+                    model(false, 20_160_000_000, 20_160_000_000),
+                ],
+            )
+            .unwrap();
+        assert!(!decode(&state, 20.16).unwrap().parallax_fresh);
     }
 }

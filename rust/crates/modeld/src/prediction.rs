@@ -20,6 +20,8 @@ pub struct DrivingPrediction {
     pub direct_curvature: Option<f32>,
     /// NOO auxiliary head (`noo_aux` slice, 17 raw values) when the model has one.
     pub noo_aux: Option<[f32; NOO_AUX_LEN]>,
+    /// Parallax forecast `[mode, acceleration, curvature, should_stop]` when active.
+    pub parallax: Option<[f32; 4]>,
 }
 
 /// Width of the `noo_aux` output slice (training PC `noo/train_noo_aux.py` OUTS).
@@ -76,6 +78,7 @@ impl DrivingPrediction {
             } else {
                 None
             },
+            parallax: None,
         })
     }
 }

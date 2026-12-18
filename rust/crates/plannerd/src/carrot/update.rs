@@ -32,7 +32,7 @@ impl CarrotPlanner {
         parameters: &mut impl Parameters,
         clock: &mut impl FnMut() -> f64,
         mono_clock: &mut impl FnMut() -> f64,
-        mut signals: Option<&mut dyn super::SignalSource>,
+        mut signals: Option<&mut (dyn super::SignalSource + '_)>,
     ) -> Result<f64, Error> {
         let suspended = match signals.as_deref_mut() {
             Some(source) => source.policy()?,

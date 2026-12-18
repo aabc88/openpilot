@@ -172,7 +172,7 @@ impl Kick {
         Self {
             configured,
             bus,
-            owner: Owner::new("CANFD Kick"),
+            owner: Owner::nonblocking("CANFD Kick"),
             contract: Session::new(bus.ecan),
             contract_admitted: false,
             next_update: 0.,
@@ -1042,7 +1042,7 @@ mod tests {
     fn a_new_request_waits_for_the_stock_contract_and_a_neutral_lever() {
         let mut kick = Kick::new(true, bus());
         let dir = std::env::temp_dir().join(format!("kick-owner-{}", std::process::id()));
-        kick.owner = Owner::with_directory("CANFD Kick", dir.clone());
+        kick.owner = Owner::with_options("CANFD Kick", dir.clone(), true);
         kick.kick_setting = true;
         kick.onroad = true;
         // No lease, no contract and no lever: never ready.
@@ -1071,7 +1071,7 @@ mod tests {
             "kick-nolever-{}-{no_lever}",
             std::process::id()
         ));
-        kick.owner = Owner::with_directory("CANFD Kick", dir.clone());
+        kick.owner = Owner::with_options("CANFD Kick", dir.clone(), true);
         kick.kick_setting = true;
         kick.onroad = true;
         kick.no_lever = no_lever;
@@ -1277,7 +1277,7 @@ mod tests {
     fn no_stock_is_ready_only_while_no_stock_frame_is_seen() {
         let (mut kick, _) = no_stock_kick();
         let dir = std::env::temp_dir().join(format!("kick-nostock-{}", std::process::id()));
-        kick.owner = Owner::with_directory("CANFD Kick", dir.clone());
+        kick.owner = Owner::with_options("CANFD Kick", dir.clone(), true);
         kick.update(true, 10.);
         assert!(kick.update(true, 10.06), "lease held, no stock sender, no lever check");
         kick.stock_at = 10.07;
@@ -1395,5 +1395,32 @@ mod tests {
             .iter()
             .all(|f| f.address == spas::APRK && f.data[..2] == [0x02, 0x10]));
         assert_eq!(kick.aprk, Aprk::Idle);
+    }
+
+    #[test]
+    fn busy_owner_lock_fails_closed_without_overwriting_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut kick, _) = no_stock_kick();
+        kick.owner = Owner::with_options("CANFD Kick", dir.path().to_path_buf(), true);
+        assert!(kick.update(true, 10.));
+        assert!(kick.owner.held);
+        let owner_path = dir.path().join("indicator-owner.json");
+        let lock_path = dir.path().join("indicator-owner.lock");
+        let before = std::fs::read(&owner_path).unwrap();
+        {
+            let lock = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&lock_path)
+                .unwrap();
+            lock.lock().unwrap();
+            assert!(!kick.update(true, 10.06));
+            assert!(!kick.owner.held);
+            assert!(!kick.output_ready);
+            assert_eq!(std::fs::read(&owner_path).unwrap(), before);
+            assert_eq!(kick.owner.renewed(), 10.);
+        }
+        assert!(kick.update(true, 10.12));
+        assert!(kick.owner.held);
     }
 }

@@ -89,6 +89,7 @@ pub(crate) mod ffi {
         fn rgb_hsv(data: &[u8], size: Dimensions) -> Result<Vec<u8>>;
         fn components(data: &[u8], size: Dimensions) -> Result<Components>;
         fn morphology_open(data: &[u8], size: Dimensions, kernel: Dimensions) -> Result<Vec<u8>>;
+        fn morphology_close(data: &[u8], size: Dimensions, kernel: Dimensions) -> Result<Vec<u8>>;
         fn morphology_tophat(data: &[u8], size: Dimensions, kernel: Dimensions) -> Result<Vec<u8>>;
         fn distance_transform(data: &[u8], size: Dimensions) -> Result<Vec<f32>>;
         fn external_contours(data: &[u8], size: Dimensions) -> Result<Vec<Contour>>;
@@ -143,6 +144,15 @@ mod tests {
         assert!(ffi::rgb_hsv(&[0; 23], size()).is_err());
         assert!(ffi::components(&[0; 7], size()).is_err());
         assert!(ffi::morphology_open(
+            &[0; 8],
+            size(),
+            ffi::Dimensions {
+                width: 0,
+                height: 1
+            }
+        )
+        .is_err());
+        assert!(ffi::morphology_close(
             &[0; 8],
             size(),
             ffi::Dimensions {

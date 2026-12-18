@@ -11,8 +11,8 @@ pub use image::{
 pub use net::{DnnNet, DnnReport, DnnTarget};
 pub use primitives::{
     connected_components, distance_transform, external_contours, match_template,
-    match_template_ccorr, morphology_open, morphology_tophat, rgb_to_gray, rgb_to_hsv, Component,
-    Components, Contour,
+    match_template_ccorr, morphology_close, morphology_open, morphology_tophat, rgb_to_gray,
+    rgb_to_hsv, Component, Components, Contour,
 };
 
 static THREADS: OnceLock<(u32, Result<(), String>)> = OnceLock::new();

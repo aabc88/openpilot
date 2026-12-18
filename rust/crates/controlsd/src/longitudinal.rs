@@ -104,9 +104,8 @@ impl Longitudinal {
         self.response.reset();
         self.correction = 0.;
     }
-    fn transition(&mut self, config: &Config, active: bool, input: &Inputs) {
+    fn transition(&mut self, config: &Config, active: bool, input: &Inputs, stop: bool) {
         let cs = &input.car;
-        let stop = input.longitudinal.stop;
         let starting = !stop && !cs.cruise_standstill && !cs.brake;
         self.state = if !active {
             State::Off
@@ -146,6 +145,17 @@ impl Longitudinal {
         input: &Inputs,
         limits: [f64; 2],
     ) -> Result<[f64; 3], Error> {
+        self.update_with_parallax(config, params, active, input, limits, None)
+    }
+    pub fn update_with_parallax(
+        &mut self,
+        config: &Config,
+        params: &mut impl Parameters,
+        active: bool,
+        input: &Inputs,
+        limits: [f64; 2],
+        parallax: Option<crate::carrot_cruise::ParallaxAction>,
+    ) -> Result<[f64; 3], Error> {
         self.reads += 1;
         if self.reads >= 100 {
             self.reads = 0;
@@ -158,17 +168,29 @@ impl Longitudinal {
         // Match controlsd.py: retain the engagement decision, but reset the
         // speed loop while SCC ignores acceleration under a held paddle.
         let active = active && !input.car.paddle_pause;
+        let plan = &input.longitudinal;
+        let (a_target, v_target, should_stop) = crate::carrot_cruise::longitudinal_targets(
+            parallax,
+            input.car.speed,
+            plan.acceleration,
+            plan.speed,
+            plan.stop,
+        );
         let ev4 = config.fingerprint == "KIA_EV4" && config.openpilot_long;
         let (cap, held) = self.propulsion.limit_for(ev4, active, input, self.last);
         let previous = self.state;
-        self.transition(config, active, input);
+        self.transition(config, active, input, should_stop);
         let response_ready = self.response.update(
             input,
             active && ev4,
             self.propulsion.arm == 0 && cap.is_infinite(),
         );
+        if should_stop {
+            self.response.reset();
+        }
         self.smooth_lead = false;
         if active
+            && parallax.is_none()
             && matches!(previous, State::Pid | State::Stopping)
             && matches!(self.state, State::Pid | State::Stopping)
         {
@@ -183,7 +205,6 @@ impl Longitudinal {
                 return Ok([limit_accel(target, limits, &mut self.last), target, jerk]);
             }
         }
-        let plan = &input.longitudinal;
         let output = match self.state {
             State::Off => {
                 self.reset();
@@ -206,21 +227,25 @@ impl Longitudinal {
                 config.start_accel
             }
             State::Pid => {
-                let relief = eligible_relief(config.openpilot_long, input, limits[1]);
+                let relief = if should_stop || !a_target.is_finite() || !v_target.is_finite() {
+                    0.
+                } else {
+                    eligible_relief(config.openpilot_long, input, limits[1])
+                };
                 if relief == 0. {
                     self.correction = 0.;
                 }
                 let error = if config.brand == "toyota" {
-                    plan.acceleration - input.car.accel
+                    a_target - input.car.accel
                 } else {
-                    let error = plan.speed - input.car.speed;
+                    let error = v_target - input.car.speed;
                     if response_ready {
                         self.response.error(input, error)
                     } else {
                         error
                     }
                 };
-                let mut step = Step::new(error, input.car.speed, plan.acceleration);
+                let mut step = Step::new(error, input.car.speed, a_target);
                 let previous = self.pid.i;
                 let mut output = self.pid.update(step)?;
                 if output > cap {
@@ -240,20 +265,16 @@ impl Longitudinal {
             }
         };
         let accel = limit_accel(output, limits, &mut self.last);
-        if cap.is_finite()
-            && accel.is_finite()
-            && plan.acceleration.is_finite()
-            && plan.jerk.is_finite()
-        {
-            let jerk = if held || accel.max(plan.acceleration) > cap {
+        if cap.is_finite() && accel.is_finite() && a_target.is_finite() && plan.jerk.is_finite() {
+            let jerk = if held || accel.max(a_target) > cap {
                 plan.jerk.min(0.)
             } else {
                 plan.jerk
             };
             self.last = accel.min(cap);
-            return Ok([self.last, plan.acceleration.min(cap), jerk]);
+            return Ok([self.last, a_target.min(cap), jerk]);
         }
-        Ok([accel, plan.acceleration, plan.jerk])
+        Ok([accel, a_target, plan.jerk])
     }
 }
 
@@ -816,5 +837,102 @@ mod ev4_tests {
                 .unwrap();
             assert!(!control.smooth_lead);
         }
+    }
+
+    #[test]
+    fn parallax_respects_planner_and_pid_bounds_and_disables_smooth_lead() {
+        use openpilot_cereal::car_capnp::car_params;
+        let mut message = capnp::message::Builder::new_default();
+        let mut cp = message.init_root::<car_params::Builder<'_>>();
+        cp.set_brand("hyundai");
+        cp.set_car_fingerprint("KIA_EV4");
+        cp.set_openpilot_longitudinal_control(true);
+        let config = Config::decode(&capnp::serialize::write_message_to_words(&message)).unwrap();
+        struct RejectParams;
+        impl Parameters for RejectParams {
+            fn integer(&mut self, _: &'static str) -> Result<i32, Error> {
+                panic!("unexpected integer read")
+            }
+            fn float(&mut self, key: &'static str) -> Result<f64, Error> {
+                assert_eq!(key, "StoppingAccel");
+                Ok(-50.)
+            }
+            fn boolean(&mut self, _: &'static str) -> Result<bool, Error> {
+                panic!("unexpected boolean read")
+            }
+            fn string(&mut self, _: &'static str) -> Result<Option<String>, Error> {
+                panic!("unexpected string read")
+            }
+            fn put_integer(&mut self, _: &'static str, _: i32) -> Result<(), Error> {
+                panic!("unexpected put_integer")
+            }
+            fn put_boolean(&mut self, _: &'static str, _: bool) -> Result<(), Error> {
+                panic!("unexpected put_boolean")
+            }
+        }
+        let mut params = RejectParams;
+        for (px_accel, expected) in [(-0.7, -0.7), (1.5, 0.2)] {
+            let mut control = Longitudinal::new(&config, &mut params).unwrap();
+            let mut s = Inputs::default();
+            s.car.can_valid = true;
+            s.car.speed = 14.;
+            s.longitudinal.speed = 14.;
+            s.longitudinal.acceleration = 0.2;
+            s.longitudinal.stop = false;
+            let action = crate::carrot_cruise::ParallaxAction {
+                mode: 1,
+                acceleration: px_accel,
+                curvature: 0.,
+                should_stop: false,
+            };
+            let [output, target, _] = control
+                .update_with_parallax(&config, &mut params, true, &s, [-1., 1.], Some(action))
+                .unwrap();
+            assert_eq!(target, expected);
+            assert!((-1.0..=1.0).contains(&output));
+            let [_, fallback_target, _] = control
+                .update(&config, &mut params, true, &s, [-1., 1.])
+                .unwrap();
+            assert_eq!(fallback_target, 0.2);
+        }
+
+        // Parallax also disables smooth_lead_stop and honors parallaxShouldStop.
+        let mut control = Longitudinal::new(&config, &mut params).unwrap();
+        let mut s = Inputs::default();
+        s.car.can_valid = true;
+        s.car.speed = 5.;
+        s.stop_object_inputs = true;
+        s.plan_age = 0.05;
+        s.longitudinal.speed = 5.;
+        s.longitudinal.acceleration = -0.3;
+        s.longitudinal.jerk = -0.5;
+        s.longitudinal.smooth_lead = Some([-0.6, 0.4]);
+        let _ = control
+            .update(&config, &mut params, true, &s, [-3.5, 2.])
+            .unwrap();
+        assert_eq!(control.state, State::Pid);
+
+        let action = crate::carrot_cruise::ParallaxAction {
+            mode: 1,
+            acceleration: -1.0,
+            curvature: 0.,
+            should_stop: false,
+        };
+        let [_, target, _] = control
+            .update_with_parallax(&config, &mut params, true, &s, [-3.5, 2.], Some(action))
+            .unwrap();
+        assert!(!control.smooth_lead);
+        assert_eq!(target, -1.0);
+
+        let stop_action = crate::carrot_cruise::ParallaxAction {
+            mode: 1,
+            acceleration: -1.0,
+            curvature: 0.,
+            should_stop: true,
+        };
+        let _ = control
+            .update_with_parallax(&config, &mut params, true, &s, [-3.5, 2.], Some(stop_action))
+            .unwrap();
+        assert_eq!(control.state, State::Stopping);
     }
 }

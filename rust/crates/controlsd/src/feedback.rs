@@ -75,6 +75,7 @@ mod tests {
             enabled: false,
             lateral,
             longitudinal: false,
+            parallax_active: false,
             left: false,
             right: false,
             assistant_id: String::new(),

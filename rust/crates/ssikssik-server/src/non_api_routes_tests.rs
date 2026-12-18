@@ -492,7 +492,7 @@ async fn download_params_backup_filters_canonicalizes_and_validates_errors() -> 
     // Valid object -> 200 filtered & canonicalized
     fs::write(
         &backup_path,
-        r#"{"DriverMonitoringEnabled":true,"DriverMonitoringSessionDisabled":true,"SsikJetlinkUSB":true,"IsMetric":true}"#,
+        r#"{"DriverMonitoringEnabled":true,"DriverMonitoringSessionDisabled":true,"ModelVSignalDecel":true,"SsikJetlinkUSB":true,"IsMetric":true}"#,
     )?;
     let ok = send_http(addr, Method::GET, "/download/params_backup.json", &[], &[]).await?;
     assert_eq!(ok.status, 200);
@@ -507,6 +507,7 @@ async fn download_params_backup_filters_canonicalizes_and_validates_errors() -> 
         .ok_or_else(|| Error::Source("expected JSON object".into()))?;
     assert!(!obj.contains_key("DriverMonitoringEnabled"));
     assert!(!obj.contains_key("DriverMonitoringSessionDisabled"));
+    assert!(!obj.contains_key("ModelVSignalDecel"));
     assert!(!obj.contains_key("SsikJetlinkUSB"));
     assert_eq!(obj.get(USB), Some(&serde_json::Value::Bool(true)));
     assert_eq!(obj.get("IsMetric"), Some(&serde_json::Value::Bool(true)));

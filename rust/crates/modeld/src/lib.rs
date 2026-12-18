@@ -11,7 +11,7 @@ pub mod navigation;
 mod numpy_exp;
 mod numpy_trig;
 pub mod parse;
-mod polyfit;
+pub mod polyfit;
 pub mod prediction;
 pub mod publication;
 mod wire_helpers;

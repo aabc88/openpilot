@@ -25,6 +25,7 @@ pub struct GeometryContext {
     pub rpy: [f64; 3],
     pub turning: bool,
     pub yaw_deg_s: Option<f64>,
+    pub rate_uncertain: bool,
 }
 /// Focal length (px) of the 1344x760 signal view: the OS04C10 road camera
 /// natively; the 1928x1208 AR0231/OX03C10 camera (focal 2648) after
@@ -75,11 +76,13 @@ impl Context {
             + self.angular_std[2] * self.angular_std[2])
             .sqrt()
             .to_degrees();
+        let rate_uncertain = !std.is_finite() || std > 2.;
         Some(GeometryContext {
             focal: focal(&self.sensor)?,
             rpy,
-            turning: yaw.abs() > 1.5 || std > 2.,
+            turning: yaw.abs() > 1.5 || rate_uncertain,
             yaw_deg_s: yaw.is_finite().then_some(yaw),
+            rate_uncertain,
         })
     }
 }
@@ -123,11 +126,24 @@ mod tests {
         };
         let geometry = context.geometry(10.).unwrap();
         assert!(geometry.turning);
+        assert!(!geometry.rate_uncertain);
         assert!((geometry.yaw_deg_s.unwrap() - (-1.6)).abs() < 1e-12);
 
         context.angular[2] = 1e308;
         let overflow = context.geometry(10.).unwrap();
         assert!(overflow.turning);
+        assert!(!overflow.rate_uncertain);
         assert_eq!(overflow.yaw_deg_s, None);
+
+        context.angular[2] = 0.;
+        context.angular_std[2] = 2.1_f64.to_radians();
+        let noisy = context.geometry(10.).unwrap();
+        assert!(noisy.turning);
+        assert!(noisy.rate_uncertain);
+
+        context.angular_std[2] = 1e308;
+        let std_overflow = context.geometry(10.).unwrap();
+        assert!(std_overflow.turning);
+        assert!(std_overflow.rate_uncertain);
     }
 }
