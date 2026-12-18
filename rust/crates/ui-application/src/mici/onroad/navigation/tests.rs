@@ -677,3 +677,138 @@ fn caption_and_arrow_follow_the_maneuver() {
         .zip(&right)
         .all(|(l, r)| l.0 == -r.0 && l.1 == r.1));
 }
+
+fn obd_event(
+    log_mono_time: u64,
+    state: &str,
+    connected: bool,
+    profile: &str,
+    pack_voltage: f32,
+    tires_mono_time: u64,
+    tires: &[(f32, f32)],
+) -> Vec<u8> {
+    let mut message = capnp::message::Builder::new_default();
+    let mut event = message.init_root::<event::Builder<'_>>();
+    event.set_valid(true);
+    event.set_log_mono_time(log_mono_time);
+    let mut obd = event.init_obd_data();
+    obd.set_state(state);
+    obd.set_connected(connected);
+    obd.set_profile(profile);
+    obd.set_batt_temp_max(f32::NAN);
+    obd.set_pack_voltage(pack_voltage);
+    obd.set_pack_power(f32::NAN);
+    obd.set_avail_discharge_power(f32::NAN);
+    obd.set_avail_charge_power(f32::NAN);
+    obd.set_tires_mono_time(tires_mono_time);
+    if !tires.is_empty() {
+        let mut list = obd.init_tires(tires.len() as u32);
+        for (i, &(psi, temp)) in tires.iter().enumerate() {
+            let mut item = list.reborrow().get(i as u32);
+            item.set_pressure_psi(psi);
+            item.set_temperature_c(temp);
+        }
+    }
+    capnp::serialize::write_message_to_words(&message)
+}
+
+#[test]
+fn obd_margin_requires_visible_side_rows() {
+    let mut sm = State::new(&messages::services(false), Default::default()).unwrap();
+    assert!(!obd_column_visible(true, &sm, 100.).unwrap());
+
+    // Live error/heartbeat frame: obdData is alive, yet draw_obd_side draws nothing.
+    sm.update(
+        100.,
+        &[obd_event(
+            100_000_000_000,
+            "error:not an FFF0 ELM327",
+            false,
+            "",
+            f32::NAN,
+            0,
+            &[],
+        )],
+    )
+    .unwrap();
+    assert!(sm.topic("obdData").unwrap().alive);
+    let obd = obd_column_visible(true, &sm, 100.).unwrap();
+    assert!(!obd);
+    assert_eq!(
+        origin(
+            VIEW,
+            Placement {
+                debug: true,
+                obd,
+                jetlink: true,
+                ..Default::default()
+            },
+            true,
+        ),
+        Some((304., 8.))
+    );
+
+    // Connected EV profile before any reading arrives: still no side rows.
+    sm.update(
+        101.,
+        &[obd_event(
+            101_000_000_000,
+            "polling",
+            true,
+            "ev",
+            f32::NAN,
+            0,
+            &[],
+        )],
+    )
+    .unwrap();
+    assert!(!obd_column_visible(true, &sm, 101.).unwrap());
+
+    // Valid EV battery voltage populates the side column and shifts the panel left.
+    sm.update(
+        102.,
+        &[obd_event(
+            102_000_000_000,
+            "polling",
+            true,
+            "ev",
+            742.0,
+            0,
+            &[],
+        )],
+    )
+    .unwrap();
+    assert!(obd_column_visible(true, &sm, 102.).unwrap());
+    assert!(!obd_column_visible(false, &sm, 102.).unwrap());
+    assert_eq!(
+        origin(
+            VIEW,
+            Placement {
+                debug: true,
+                obd: true,
+                jetlink: true,
+                ..Default::default()
+            },
+            true,
+        ),
+        Some((220., 8.))
+    );
+
+    // Fresh tire readings reserve the column until they expire past 30 s.
+    let four_tires = [(40.0, 20.0); 4];
+    sm.update(
+        105.,
+        &[obd_event(
+            105_000_000_000,
+            "polling",
+            true,
+            "ice",
+            f32::NAN,
+            100_000_000_000,
+            &four_tires,
+        )],
+    )
+    .unwrap();
+    assert!(obd_column_visible(true, &sm, 105.).unwrap());
+    assert!(!obd_column_visible(true, &sm, 131.).unwrap());
+}

@@ -4,6 +4,9 @@
 use super::py_round;
 use crate::onroad::hud::style::{self, Anchor, Text};
 use crate::paint::color;
+use crate::state::messages;
+use num_traits::ToPrimitive;
+use openpilot_messaging::state::State;
 use openpilot_ui_framework::{
     draw::Draw,
     geometry::Rect,
@@ -194,6 +197,36 @@ pub(crate) fn rows(tires: &[Tire], tires_mono_ns: u64, now_ns: i128, battery: Ba
         ));
     }
     rows
+}
+
+/// The OBD side rows for the current `obdData` message, shared by the OBD
+/// column renderer and the navigation panel's right-margin reservation.
+pub(crate) fn side_rows(sm: &State, now: f64) -> Result<Vec<Row>, crate::Error> {
+    let alive = sm.topic("obdData")?.alive;
+    let data = messages::obd_data(sm)?;
+    let profile = data.get_profile()?;
+    let ev = alive && profile.as_bytes() == b"ev";
+    let battery = if ev {
+        Battery {
+            temperature: f64::from(data.get_batt_temp_max()),
+            voltage: f64::from(data.get_pack_voltage()),
+            power: f64::from(data.get_pack_power()),
+            limit_out: f64::from(data.get_avail_discharge_power()),
+            limit_in: f64::from(data.get_avail_charge_power()),
+        }
+    } else {
+        Battery::NONE
+    };
+    let tires: Vec<Tire> = data
+        .get_tires()?
+        .iter()
+        .map(|tire| Tire {
+            pressure_psi: f64::from(tire.get_pressure_psi()),
+            temperature_c: f64::from(tire.get_temperature_c()),
+        })
+        .collect();
+    let now_ns = (now * 1e9).to_i128().unwrap_or(0);
+    Ok(rows(&tires, data.get_tires_mono_time(), now_ns, battery))
 }
 
 fn tint(row: &Row, alpha: u8) -> u32 {

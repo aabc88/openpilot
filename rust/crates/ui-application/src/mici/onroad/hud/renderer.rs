@@ -481,33 +481,7 @@ impl Hud {
         let now = (self.context.now_monotonic)();
         let rows = {
             let messages = self.context.messages.borrow();
-            let sm = &messages.state;
-            let alive = sm.topic("obdData").map_err(crate::Error::from)?.alive;
-            let data = messages::obd_data(sm)?;
-            let profile = data.get_profile().map_err(crate::Error::from)?;
-            let ev = alive && profile.as_bytes() == b"ev";
-            let battery = if ev {
-                obd::Battery {
-                    temperature: f64::from(data.get_batt_temp_max()),
-                    voltage: f64::from(data.get_pack_voltage()),
-                    power: f64::from(data.get_pack_power()),
-                    limit_out: f64::from(data.get_avail_discharge_power()),
-                    limit_in: f64::from(data.get_avail_charge_power()),
-                }
-            } else {
-                obd::Battery::NONE
-            };
-            let tires: Vec<obd::Tire> = data
-                .get_tires()
-                .map_err(crate::Error::from)?
-                .iter()
-                .map(|tire| obd::Tire {
-                    pressure_psi: f64::from(tire.get_pressure_psi()),
-                    temperature_c: f64::from(tire.get_temperature_c()),
-                })
-                .collect();
-            let now_ns = num_traits::ToPrimitive::to_i128(&(now * 1e9)).unwrap_or(0);
-            obd::rows(&tires, data.get_tires_mono_time(), now_ns, battery)
+            obd::side_rows(&messages.state, now)?
         };
         if rows.is_empty() {
             return Ok(());

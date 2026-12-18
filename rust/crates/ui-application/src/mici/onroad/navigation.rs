@@ -254,9 +254,20 @@ pub(crate) struct Placement {
     /// B1 or eGPU status is shown at the top right.
     pub lowered: bool,
     pub right_blindspot: bool,
-    /// The OBD dongle is enabled and `obdData` is alive.
+    /// The OBD dongle is enabled and the right-edge OBD column has rows to draw.
     pub obd: bool,
     pub jetlink: bool,
+}
+
+/// Whether the right-edge OBD column actually renders rows that the navigation
+/// panel must stay clear of. `obdData` stays alive with heartbeat/error frames
+/// when disconnected or idle, so liveness alone must not shift the panel left.
+pub(crate) fn obd_column_visible(
+    enabled: bool,
+    sm: &State,
+    now: f64,
+) -> Result<bool, crate::Error> {
+    Ok(enabled && !super::hud::obd::side_rows(sm, now)?.is_empty())
 }
 
 /// `draw_navigation`'s top-left corner, or none when nothing is drawn.
@@ -478,7 +489,7 @@ impl Navigation {
             lowered,
             // Read only when it can hide the panel, as in the source.
             right_blindspot: lowered && !debug && messages::car_state(sm)?.get_right_blindspot(),
-            obd: slow.obd_ble_dongle && sm.topic("obdData")?.alive,
+            obd: obd_column_visible(slow.obd_ble_dongle, sm, now)?,
             jetlink,
         };
         let Some(origin) = origin(rect, placement, instruction.is_some()) else {

@@ -263,8 +263,16 @@ def test_obd_readings_clear_the_compact_warning_throughout_fade(monkeypatch, opa
   assert bottom <= 138 if opacity < 1 else bottom > 138
 
 
+class _ObdSm(dict):
+  def __init__(self, alive, obd):
+    super().__init__(obdData=obd)
+    self.alive = {"obdData": alive}
+
+
 def test_guidance_leaves_room_for_the_obd_column_above_the_badges(monkeypatch):
-  ui = NS(sm=NS(alive={"obdData": True}), started_frame=0, is_metric=True, show_lane_position=False,
+  obd = NS(profile="ev", tires=[], tiresMonoTime=0, battTempMax=float("nan"), packVoltage=742.4,
+           packPower=float("nan"), availDischargePower=float("nan"), availChargePower=float("nan"))
+  ui = NS(sm=_ObdSm(True, obd), started_frame=0, is_metric=True, show_lane_position=False,
           obd_ble_dongle=True, jetlink_badge=("jetSON", "running"), usbgpu_active=False, usbgpu_recovery_badge=None)
   inst = NS(maneuverType="turn", maneuverModifier="right", maneuverPrimaryText="강남대로", maneuverDistance=350)
   monkeypatch.setattr(navigation, "current_instruction", lambda *_: inst)
@@ -278,6 +286,25 @@ def test_guidance_leaves_room_for_the_obd_column_above_the_badges(monkeypatch):
   navigation.draw_navigation(rl.Rectangle(0, 0, 536, 240), ui)
   panel = draw.call_args.args[0]
   assert panel.x + panel.width < 536 - 87
+
+
+def test_guidance_and_lane_stay_right_when_obd_alive_without_side_rows(monkeypatch):
+  obd = NS(profile="", tires=[], tiresMonoTime=0, battTempMax=float("nan"), packVoltage=float("nan"),
+           packPower=float("nan"), availDischargePower=float("nan"), availChargePower=float("nan"))
+  ui = NS(sm=_ObdSm(True, obd), started_frame=0, is_metric=True, show_lane_position=True,
+          obd_ble_dongle=True, jetlink_badge=("jetSON", "running"), usbgpu_active=False, usbgpu_recovery_badge=None)
+  inst = NS(maneuverType="turn", maneuverModifier="right", maneuverPrimaryText="강남대로", maneuverDistance=350)
+  monkeypatch.setattr(navigation, "current_instruction", lambda *_: inst)
+  monkeypatch.setattr(navigation, "lane_position_text", lambda *_: "현재 2 / 4차로")
+  monkeypatch.setattr(navigation, "b1_status", lambda: False)
+  monkeypatch.setattr(navigation, "_draw_arrow", Mock())
+  monkeypatch.setattr(navigation, "gui_app", Mock())
+  monkeypatch.setattr(navigation, "measure_text_cached", lambda *_: NS(x=100))
+  monkeypatch.setattr(navigation, "gui_label", Mock())
+  draw = Mock()
+  monkeypatch.setattr(rl, "draw_rectangle_rounded", draw)
+  navigation.draw_navigation(rl.Rectangle(0, 0, 536, 240), ui)
+  assert [call.args[0].x for call in draw.call_args_list] == [304, 304]
 
 
 @pytest.mark.parametrize("meters,metric,text", [(350, True, "350 m"), (1200, True, "1.2 km"),
