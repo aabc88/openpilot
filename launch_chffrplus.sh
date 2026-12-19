@@ -124,6 +124,14 @@ function bootstrap_runtime_dependencies {
     return 1
   fi
 
+  # Carrot imports external EGL images. Use its locked wheel before SCons and UI startup.
+  if [ -f /AGNOS ] && [ "$(< /VERSION)" = "20.8-carrot-bt1" ]; then
+    if ! ensure_python_package "importlib.metadata as md; assert md.version('comma-deps-raylib') == '6.0.0.1.post103'; import raylib" \
+          "comma-deps-raylib==6.0.0.1.post103" 1; then
+      return 1
+    fi
+  fi
+
   ensure_python_package brotli brotli 0
   ensure_python_package usb pyusb 0
 
@@ -190,6 +198,9 @@ function agnos_init {
     MODEL="${MODEL#comma }"
     if [ "$MODEL" = "c3" ] || [ "$MODEL" = "tici" ]; then
       MANIFEST="$DIR/openpilot/system/hardware/tici/agnos-tici.json"
+    elif [[ ! "$MODEL" =~ ^(tizi|mici|c3x|c4)$ ]]; then
+      show_agnos_update_failure "Unknown device model. Cannot select an AGNOS image."
+      return 1
     fi
     echo "AGNOS_PY=${AGNOS_PY}"
     echo "MANIFEST=${MANIFEST}"
@@ -626,10 +637,10 @@ function consume_rebuild_request {
 function start_manager {
   # A warm start or a long build can leave the launcher on an isolated CPU.
   # Set the manager's initial mask before Python creates threads or forks:
-  # ordinary services share CPUs 0-5; camera/model/control keep their explicit
-  # affinity overrides. The compiler can still use all eight CPUs separately.
+  # ordinary services inherit CPUs 0-4, leaving CPU 5 out of the default mask.
+  # Dedicated services can override the mask. Builds can still use all eight CPUs.
   if [ -f /AGNOS ]; then
-    taskset -c 0-5 ./manager.py
+    taskset -c 0-4 ./manager.py
   else
     ./manager.py
   fi
@@ -784,7 +795,7 @@ function launch {
   FORCE_REBUILD=0
   # A reset before the Params build must still force the full build below.
   [ "$BUILD_STATE_RESET" = "1" ] && FORCE_REBUILD=1
-  # Accept the pending external model once per real boot, before either backend.
+  # Freeze both model choices before preparing either backend.
   flock /tmp/big_model_selection.lock python3 -m openpilot.common.big_model_catalog || exit 1
   prepare_big_model_if_needed
   invalidate_modeld_build_if_needed
@@ -820,6 +831,7 @@ function launch {
     echo "Native Params still do not match this checkout; not starting manager."
     show_startup_failure "Native Params do not match this checkout"
   fi
+  python3 -m openpilot.selfdrive.modeld.internal_model || show_startup_failure "Internal model selection failed"
   start_big_model_update
   if ! run_startup_command start_manager; then
     show_startup_failure "Manager failed to start"

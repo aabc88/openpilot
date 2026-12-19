@@ -1,7 +1,7 @@
 EXTERNAL_NAVI_SOURCES = frozenset((
   "cam", "section", "bump", "police", "waze", "road", "atc", "atc2", "route",
 ))
-VEHICLE_NAVI_SOURCES = frozenset(("hda", "hda_section", "hda_bump", "hda_curve", "hda_ramp", "school"))
+VEHICLE_NAVI_SOURCES = frozenset(("hda", "hda_section", "hda_bump", "hda_curve", "hda_ramp", "hda_atc", "school"))
 
 DECELERATION_SOURCE_LABELS = {
   "cam": "cam",
@@ -18,6 +18,7 @@ DECELERATION_SOURCE_LABELS = {
   "hda_bump": "bump",
   "hda_curve": "curve",
   "hda_ramp": "ramp",
+  "hda_atc": "atc",
   "school": "school",
   "gas": "gas",
   "vturn": "vturn",
@@ -31,7 +32,7 @@ def is_vehicle_navigation_source(source: str | None) -> bool:
   return normalized in VEHICLE_NAVI_SOURCES or normalized in ("cam:v", "bump:v", "curve:v", "ramp:v", "school:v")
 
 
-def deceleration_source_presentation(source: str | None) -> tuple[str, int]:
+def deceleration_source_presentation(source: str | None, *, vehicle_navi_active: bool = False) -> tuple[str, int]:
   """Return the actual deceleration reason and its source color mode.
 
   Color mode 2 is the normal deceleration orange, mode 3 is vehicle CAN
@@ -40,6 +41,8 @@ def deceleration_source_presentation(source: str | None) -> tuple[str, int]:
   normalized = str(source or "").strip().lower()
   if not normalized:
     return "apply", 2
+  if normalized == "gas" and vehicle_navi_active:
+    return "gas", 3
   if is_vehicle_navigation_source(normalized):
     base = normalized.removesuffix(":v")
     return DECELERATION_SOURCE_LABELS.get(base, base[:8]), 3
@@ -54,6 +57,31 @@ def deceleration_source_presentation(source: str | None) -> tuple[str, int]:
     base = normalized.removesuffix(":c")
     return DECELERATION_SOURCE_LABELS.get(base, base[:8]), 2
   return DECELERATION_SOURCE_LABELS.get(normalized, normalized[:8]), 2
+
+
+def maneuver_presentation(source: str, turn_info: int | None, atc_type: str = "") -> tuple[str, int] | None:
+  """Match the web HUD, using only the winning speed constraint for the reason."""
+  source = source.strip().lower()
+  base = source[:-2] if source.endswith((":n", ":v", ":c")) else source
+  mode = 3 if source.endswith(":v") else 4 if source.endswith(":n") else 2
+  if base in ("atc", "hda_atc"):
+    label = {1: "turn", 2: "turn", 3: "fork", 4: "fork", 7: "uturn"}.get(turn_info, "atc")
+    if turn_info is None:
+      parts = str(atc_type or "").lower().split()
+      if parts[:1] == ["uturn"]:
+        label = "uturn"
+      elif len(parts) >= 2 and parts[1] in ("left", "right"):
+        label = {"turn": "turn", "atc": "turn", "fork": "fork"}.get(parts[0], "atc")
+    return label, 3 if base == "hda_atc" else 4 if source == "atc" else mode
+  if base == "atc2":  # xTurnInfo describes only the current maneuver.
+    return "atc2", 4
+  if base in ("stock_turn", "stock_ramp", "hda_curve", "hda_ramp"):
+    return base.split("_", 1)[1], 3
+  if base in ("vturn", "model"):
+    return base, 2
+  if base in ("curve", "ramp", "turn", "route"):
+    return base, 4 if source == "route" else mode
+  return None
 
 
 def format_vehicle_navi_junction(junction_type: int, side: int, distance_m: int | float) -> str:

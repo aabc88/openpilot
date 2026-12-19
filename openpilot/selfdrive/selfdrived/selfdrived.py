@@ -131,7 +131,7 @@ class SelfdriveD:
     self.enabled = False
     self.active = False
     self.mismatch_counter = 0
-    self.vehicle_fault_monitor = VehicleFaultMonitor()
+    self.vehicle_fault_monitor = VehicleFaultMonitor(self.CP.carFingerprint)
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
     self.distance_traveled = 0
@@ -394,9 +394,7 @@ class SelfdriveD:
         self.sm['pandaStates'], self.sm.logMonoTime['pandaStates'] * 1e-9,
         valid=self.sm.all_checks(['pandaStates'])):
       self.events.add(EventName.pandaCanFault)
-    if self.vehicle_fault_monitor.update_scc(
-        CS.stockSccFault, CS.radarInput.receiveMonoTime * 1e-9, valid=CS.canValid and not CS.canTimeout):
-      self.events.add(EventName.stockSccFault)
+    self.vehicle_fault_monitor.add_front_events(CS, self.events)
 
     for i, pandaState in enumerate(self.sm['pandaStates']):
       # All pandas must match the list of safetyConfigs, and if outside this list, must be silent or noOutput
@@ -742,6 +740,7 @@ class SelfdriveD:
     elif self.sm.updated['modelV2']:
       meta = self.sm['modelV2'].meta
       if (meta.laneChangeState == LaneChangeState.laneChangeStarting and
+          meta.atcLaneChange and
           self.atc_lane_change_state_last in (LaneChangeState.off, LaneChangeState.preLaneChange) and
           self.sm.alive['carrotMan'] and self.sm.valid['carrotMan']):
         # Cereal enum readers compare equal to integer constants but hash by
@@ -846,8 +845,8 @@ class SelfdriveD:
 
 
 def main():
-  # Pair short 100Hz state/control work on core6, leaving core4 for planning
-  # and radar preprocessing. Camerad remains SCHED_OTHER on the same core.
+  # Keep the 100 Hz state loop with controlsd on CPU 6. CPU 7 hosts modeld
+  # and the lower-priority driver-monitoring model; preserve their CPU headroom.
   config_realtime_process(6, Priority.CTRL_HIGH)
   s = SelfdriveD()
   s.run()
