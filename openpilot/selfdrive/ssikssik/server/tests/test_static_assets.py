@@ -93,3 +93,25 @@ def test_served_json_is_compressed(web_dir):
   assert len(body) < len(MODEL_PAYLOAD) / 2
   # .json is never fingerprinted, so it must not be marked immutable
   assert cache_control is None
+
+
+def test_ssikssik_vision_spinner_and_favicon_use_ssikssik_logo():
+  import hashlib
+  from pathlib import Path
+
+  web_root = Path(__file__).resolve().parents[2] / "web"
+  logo = web_root / "assets" / "img_chffr_wheel.png"
+  payload = logo.read_bytes()
+  assert payload.startswith(b"\x89PNG\r\n\x1a\n")
+  # Must not revert to the legacy Carrot Pilot mascot logo.
+  assert hashlib.sha256(payload).hexdigest() != "a3fbc4460be51054b9a472ffbc6d05502b68d9f9b32eb3c845214967824ffd5c"
+
+  drive_css = (web_root / "css" / "pages" / "drive.css").read_text(encoding="utf-8")
+  assert 'url("/assets/img_chffr_wheel.png?v=2612-19")' in drive_css
+  assert "img_chffr_wheel.png?v=2604-01" not in drive_css
+
+  index_html = (web_root / "index.html").read_text(encoding="utf-8")
+  assert 'href="/assets/img_chffr_wheel.png?v=2612-19"' in index_html
+
+  nav_html = (web_root / "navigation.html").read_text(encoding="utf-8")
+  assert 'href="/assets/img_chffr_wheel.png?v=2612-19"' in nav_html
