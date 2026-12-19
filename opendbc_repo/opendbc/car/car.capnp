@@ -337,6 +337,98 @@ struct CarState {
   vehicleNaviStockTbtMonoTime @150 :UInt64; # accepted native 24-byte TBT receipt, zero for projected or unavailable guidance
   vehicleNaviForkPreview @152 :VehicleNaviForkPreview; # EV4 display only, independent of ATC and exit points
 
+  # Keep @153-162 wire-compatible with ssikssik-rust. No additional producers here.
+  vehicleNaviIsolatedRightFork @153 :Bool; # EV4 IC link: explicit right TBT matches one unambiguous exit stub
+  vehicleNaviForkLane @154 :UInt8; # EV4 inferred mainline fork target from the left (may be a future lane), 0 unknown
+  vehicleNaviForkLaneHold @155 :Bool; # inhibit another automatic lane change only, never authorizes a maneuver
+  vehicleNaviForkLaneOpeningMonoTime @156 :UInt64; # start of continuous EV4 short exit observation, 0 when absent. Hold still applies.
+  stockSccNoLeadRecovery @157 :Bool; # legacy Casper no-target recovery, retained for older logs
+  stockSccNoLeadInterruption @158 :Bool; # legacy Casper no-target interruption
+  stockFcaFault @159 :Bool; # original FCA11 status / failure, before TX processing
+  stockFcaFaultConfirmed @160 :Bool; # persistent FCA failure or explicit AEB failure
+  stockSccLeadUnavailable @161 :Bool; # sustained or repeated loss of SCC11 data
+  stockSccLeadFrozen @162 :Bool; # fresh SCC11 frames with implausibly frozen object data
+
+  # Optional, read-only observations. Missing or expired data has no presence/timestamp.
+  stockHudLanes @163 :StockHudLanes;
+  stockDisplayIcons @164 :List(StockDisplayIcon);
+  stockDisplayIconMonoTime @165 :UInt64;
+  stockDisplayIconAgeMs @166 :UInt16;
+  stockLaneGeometry @167 :StockLaneGeometry;
+  rearLamps @168 :RearLamps;
+  stockAmbientLevel @169 :UInt16;
+  stockAmbientDark @170 :Bool;
+  stockNaviSamples @171 :List(StockNaviSample); # new samples this cycle, never a maneuver request
+
+  struct StockHudLanes {
+    receivedMonoTime @0 :UInt64;
+    leftCode @1 :UInt8; # OEM 0x161 display state, not a lane paint classification
+    rightCode @2 :UInt8;
+    leftPositionRaw @3 :UInt8;
+    rightPositionRaw @4 :UInt8;
+    curvatureCode @5 :UInt8;
+    curvatureDirection @6 :Bool;
+  }
+
+  struct StockNaviSample {
+    receivedMonoTime @0 :UInt64;
+    address @1 :UInt16; # source CAN ID
+    pathIndex @2 :UInt8;
+    offsetM @3 :UInt16; # at receipt, not projected from odometry
+    routeState @4 :UInt8; # 0x4B9
+    roadForm @5 :UInt8; # 0x4B9 / 0x4BF, raw FOW
+    laneCountRaw @6 :UInt8;
+    branchType @7 :UInt8; # 0x4BF, not a confirmed navigation instruction
+    turnAngleDeg @8 :Float32;
+    subPathFlags @9 :UInt8;
+    roadAttr @10 :UInt8;
+    spanM @11 :UInt16; # 0x4BA path 8 / 0x4DC path 9
+    signedRadiusM @12 :Float32;
+    profileType @13 :UInt8;
+    profileValue @14 :UInt32; # 0x4BE
+    speedBump @15 :Bool; # raw warning, may belong to a different road
+  }
+
+  struct RearLamps {
+    available @0 :Bool;
+    leftTurn @1 :Bool;
+    rightTurn @2 :Bool;
+    brake @3 :Bool;
+  }
+
+  struct StockDisplayIcon @0xa138f27131867c06 {
+    zone @0 :UInt8; # 0 front, 1 alternate front, 2 left front, 3 right front, 4 left rear, 5 right rear
+    code @1 :UInt8; # stock icon code, including colour
+    forwardDm @2 :UInt16; # longitudinal magnitude in decimetres; zone supplies the direction
+    lateralDm @3 :UInt16;
+    kind @4 :Kind;
+    enum Kind @0x917223a0f866de13 {
+      unknown @0;
+      car @1;
+      truck @2;
+      person @3;
+      bicycle @4;
+      motorcycle @5;
+      cone @6;
+    }
+  }
+
+  struct StockLaneGeometry {
+    receivedMonoTime @0 :UInt64; # exact CAN observation in boot nanoseconds, zero if missing or stale
+    leftValid @1 :Bool;
+    rightValid @2 :Bool;
+    leftPositionM @3 :Float32; # near-car lateral boundary, metres from vehicle centre, positive right
+    rightPositionM @4 :Float32;
+    leftQuality @5 :UInt8; # original OEM quality code; use the per-side validity flag for positions
+    rightQuality @6 :UInt8;
+    leftHeadingRad @7 :Float32; # near-car lane heading dy/dx in radians, positive right
+    rightHeadingRad @8 :Float32;
+    leftCurvatureInvM @9 :Float32; # near-car lane curvature d2y/dx2 in 1/m, positive right
+    rightCurvatureInvM @10 :Float32;
+    leftShapeValid @11 :Bool; # heading and curvature are populated from validated, unsaturated signals
+    rightShapeValid @12 :Bool;
+  }
+
   struct VehicleNaviForkPreview {
     distance @0 :Float32; # metres to the nearest corroborated diverge, 0 when absent
     side @1 :UInt8; # 1 left, 2 right, 3 stay on mainline. Unconfirmed previews retain the physical 0x49 side.

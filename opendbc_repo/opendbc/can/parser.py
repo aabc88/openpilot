@@ -2,6 +2,7 @@ import time
 import math
 import numbers
 from collections import defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from opendbc.car.carlog import carlog
@@ -159,6 +160,9 @@ class CANParser:
     self.message_states: dict[int, MessageState] = {}
     self.seen_addresses: set[int] = set()
     self.controls_ready = False
+    # Passive consumers can borrow this frame's validated values until the callback returns.
+    # None means unregistered. Failed checks never reach the observer.
+    self.frame_observers: dict[int, Callable[[int, int, int, bytes, dict[str, float] | None], None]] = {}
     self._updated_lists: list[list[float]] = []
 
     for name_or_addr, freq in messages:
@@ -262,6 +266,8 @@ class CANParser:
       values.clear()
     self._updated_lists.clear()
 
+    observers = self.frame_observers
+    batch_time = strings[-1][0] if observers and strings else 0
     updated_addrs: set[int] = set()
     for entry in strings:
       t = entry[0]
@@ -274,7 +280,11 @@ class CANParser:
           self.seen_addresses.add(address)
         bus_empty = False
         state = self.message_states.get(address)
-        if state is None or len(dat) > 64:
+        if len(dat) > 64:
+          continue
+        if state is None:
+          if observers and address in observers:
+            observers[address](batch_time, t, address, dat, None)
           continue
         if state.parse(t, dat):
           if address not in updated_addrs:
@@ -290,6 +300,9 @@ class CANParser:
             vl_addr[sig.name] = state.vals[i]
             vl_all_addr[sig.name] = state.all_vals[i]
             ts_addr[sig.name] = state.timestamps[-1]
+
+          if observers and address in observers:
+            observers[address](batch_time, t, address, dat, vl_addr)
 
       if not bus_empty:
         self.last_nonempty_nanos = t
