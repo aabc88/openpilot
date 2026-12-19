@@ -58,12 +58,36 @@ def write_onroad_params(started, params):
   params.put_bool("IsOffroad", not started)
 
 
+def _copy_bootlog_param(src: str, dst: str) -> None:
+  try:
+    shutil.copy2(src, dst)
+  except (PermissionError, FileNotFoundError) as e:
+    print(f"WARNING: save_bootlog skipped unreadable param {src}: {e}", flush=True)
+    try:
+      os.unlink(dst)
+    except OSError:
+      pass
+
+
 def save_bootlog():
   # copy current params
-  tmp = tempfile.mkdtemp()
-  params_dirname = pathlib.Path(Params().get_param_path()).name
+  try:
+    param_path = Params().get_param_path()
+    tmp = tempfile.mkdtemp()
+  except OSError as e:
+    print(f"WARNING: save_bootlog failed to prepare snapshot: {e}", flush=True)
+    return
+
+  params_dirname = pathlib.Path(param_path).name
   params_dir = os.path.join(tmp, params_dirname)
-  shutil.copytree(Params().get_param_path(), params_dir, dirs_exist_ok=True)
+  try:
+    shutil.copytree(param_path, params_dir, dirs_exist_ok=True, copy_function=_copy_bootlog_param)
+  except shutil.Error as e:
+    print(f"WARNING: save_bootlog partial params copy: {e}", flush=True)
+  except OSError as e:
+    print(f"WARNING: save_bootlog failed to copy params: {e}", flush=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+    return
 
   def fn(tmpdir):
     env = os.environ.copy()
@@ -72,7 +96,7 @@ def save_bootlog():
     bootlog = os.path.join(loggerd_dir, "bootlog")
     if os.path.exists(bootlog):
       subprocess.call(bootlog, cwd=loggerd_dir, env=env)
-    shutil.rmtree(tmpdir)
+    shutil.rmtree(tmpdir, ignore_errors=True)
   t = threading.Thread(target=fn, args=(tmp, ))
   t.daemon = True
   t.start()
