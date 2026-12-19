@@ -147,6 +147,13 @@ pub fn save_bootlog_executable(
         })?)
 }
 
+fn is_skippable_entry_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+    )
+}
+
 fn copy_tree(source: &Path, destination: &Path, failures: &mut Vec<(PathBuf, String)>) {
     let mut operation = || -> io::Result<()> {
         let entries = fs::read_dir(source)?.collect::<io::Result<Vec<_>>>()?;
@@ -156,6 +163,13 @@ fn copy_tree(source: &Path, destination: &Path, failures: &mut Vec<(PathBuf, Str
             let target = destination.join(entry.file_name());
             let metadata = match fs::metadata(&source) {
                 Ok(metadata) => metadata,
+                Err(error) if is_skippable_entry_error(&error) => {
+                    eprintln!(
+                        "WARNING: save_bootlog skipped unreadable param {}: {error}",
+                        source.display()
+                    );
+                    continue;
+                }
                 Err(error) => {
                     failures.push((source, error.to_string()));
                     continue;
@@ -174,7 +188,15 @@ fn copy_tree(source: &Path, destination: &Path, failures: &mut Vec<(PathBuf, Str
                         .and_then(|_| copy_stat(&source, &target, &fs::metadata(&source)?))
                 };
                 if let Err(error) = result {
-                    failures.push((source, error.to_string()));
+                    if is_skippable_entry_error(&error) {
+                        let _ = fs::remove_file(&target);
+                        eprintln!(
+                            "WARNING: save_bootlog skipped unreadable param {}: {error}",
+                            source.display()
+                        );
+                    } else {
+                        failures.push((source, error.to_string()));
+                    }
                 }
             }
         }
@@ -250,4 +272,61 @@ fn copy_xattrs(source: &Path, destination: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_skips_unreadable_param_and_preserves_readable_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let params_dir = root.path().join("params/d");
+        let temp_root = root.path().join("tmp");
+        fs::create_dir_all(&params_dir).unwrap();
+        fs::create_dir_all(&temp_root).unwrap();
+
+        fs::write(params_dir.join("GitBranch"), b"ssikssik-rust").unwrap();
+        let blocked = params_dir.join("UsbGpuStartupFailed");
+        fs::write(&blocked, b"1").unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let unreadable = matches!(
+            File::open(&blocked),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+        );
+        let result = Snapshot::capture(&params_dir, &temp_root);
+        let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o600));
+
+        let snapshot = result.expect("snapshot must skip unreadable param files");
+        let copied = snapshot.path().join("d");
+        assert_eq!(
+            fs::read_to_string(copied.join("GitBranch")).unwrap(),
+            "ssikssik-rust"
+        );
+        if unreadable {
+            assert!(!copied.join("UsbGpuStartupFailed").exists());
+        }
+        fs::remove_dir_all(snapshot.path()).unwrap();
+    }
+
+    #[test]
+    fn capture_reports_missing_params_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing/d");
+        let temp_root = root.path().join("tmp");
+        fs::create_dir_all(&temp_root).unwrap();
+
+        match Snapshot::capture(&missing, &temp_root) {
+            Err(Error::Copy { snapshot, failures }) => {
+                assert!(!failures.is_empty());
+                let _ = fs::remove_dir_all(snapshot);
+            }
+            Ok(snapshot) => {
+                let _ = fs::remove_dir_all(snapshot.path());
+                panic!("missing params root must return Error::Copy");
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
 }
