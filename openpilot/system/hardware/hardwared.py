@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import fcntl
+import gc
 import os
 import queue
 import struct
@@ -483,6 +484,9 @@ def hardware_thread(end_event, hw_queue) -> None:
 
 
 def main():
+  # Keep full collections from copying the manager's preloaded heap after fork.
+  # Freeze before creating the trace and workers so their cycles remain collectible.
+  gc.freeze()
   with FullGCTrace('hardwared') as trace:
     run_hardware(trace)
 
